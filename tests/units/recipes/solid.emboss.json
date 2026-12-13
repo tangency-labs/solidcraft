@@ -1,0 +1,371 @@
+[
+  {
+    "call": {
+      "command": "solid.emboss",
+      "params": {
+        "depth": "$V",
+        "sketch": "Logo"
+      }
+    },
+    "field": ".depth",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Logo",
+          "plane": {
+            "face": [
+              50,
+              50,
+              25.4
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            "1 in"
+          ],
+          "p1": [
+            "2 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.emboss",
+      "params": {
+        "depth": "0.25 in",
+        "face": [
+          "$V",
+          50,
+          25.4
+        ],
+        "sketch": "Logo"
+      }
+    },
+    "field": ".face",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 31.75,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.emboss): invalid parameters for `solid.emboss`: `face` must be a finite point [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Logo",
+          "plane": {
+            "face": [
+              50,
+              50,
+              25.4
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            "1 in"
+          ],
+          "p1": [
+            "2 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.emboss",
+      "params": {
+        "depth": "0.25 in",
+        "offset_x": "$V",
+        "sketch": "Logo"
+      }
+    },
+    "field": ".offset_x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 107.95,
+        "text": 107.95,
+        "unit": 107.95
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Logo",
+          "plane": {
+            "face": [
+              50,
+              50,
+              25.4
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "3.5 in",
+            "1 in"
+          ],
+          "p1": [
+            "4 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.emboss",
+      "params": {
+        "depth": "0.25 in",
+        "offset_y": "$V",
+        "sketch": "Logo"
+      }
+    },
+    "field": ".offset_y",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 82.55,
+        "text": 82.55,
+        "unit": 82.55
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Logo",
+          "plane": {
+            "face": [
+              50,
+              50,
+              25.4
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            "2.5 in"
+          ],
+          "p1": [
+            "2 in",
+            "3 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.emboss",
+      "params": {
+        "depth": "0.25 in",
+        "profiles": [
+          {
+            "point": [
+              "$V",
+              12.7
+            ]
+          }
+        ],
+        "sketch": "Logo"
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 31.75,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.emboss): invalid parameters for `solid.emboss`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Logo",
+          "plane": {
+            "face": [
+              50,
+              50,
+              25.4
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

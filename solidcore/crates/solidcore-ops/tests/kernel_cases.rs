@@ -1080,6 +1080,7 @@ fn call_with_copy(
                 None | Some(Some("mitre")) => Turn::Mitre,
                 Some(Some("swept")) => Turn::Swept,
                 Some(Some("auto")) => Turn::Auto,
+                Some(Some("mitre_first")) => Turn::MitreFirst,
                 Some(_) => return Err(bad("turn")),
             };
             let kind = match p["kind"].as_str() {
@@ -4703,6 +4704,113 @@ fn replay_entry(entry: &Path, e: &Value) -> Value {
         "expected": expected,
         "note": note,
     })
+}
+
+fn reimport_thread_offset_case(entry: &str) -> Record {
+    use solidcore_ops::CheckLevel;
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join(entry);
+    let case: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+    let source = records(&entry, &case);
+    let source = serde_json::from_value(source["b1"].clone()).unwrap();
+    let (body, order) = Body::from_record(&source, true).unwrap();
+    let input = Slot {
+        body: Arc::new(body),
+        order: Some(order),
+    };
+    let result = call(&case["calls"][0], &mut [input]).unwrap().unwrap();
+    let (record, _) = result.body.to_record().unwrap();
+    let (reopened, _) = Body::from_record(&record, true).unwrap();
+    assert_eq!(reopened.check(CheckLevel::All).unwrap().failures, 0);
+    let (record, _) = reopened.to_record().unwrap();
+    record
+}
+
+/// Moving the cap and flanks also keeps the exact circular transition when
+/// the result is written as a B-rep and read by a fresh kernel.
+#[test]
+fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+    use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
+    use solidcore_record::brep::Surface;
+
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
+    assert!(
+        reopened.faces.iter().enumerate().any(|(index, face)| {
+            matches!(
+                &face.surface,
+                Surface::Blend { definition }
+                    if matches!(definition.as_ref(), BlendDefinition::ExactRound(round)
+                        if round.class == ExactClassRecord::Circle)
+            ) && matches!(
+                face_analytic(&reopened, index),
+                Ok(Analytic::Torus { centre, major, minor, .. })
+                    if (centre[2] - 168.0).abs() < 1e-5
+                    && (major - 8.0).abs() < 1e-5 && (minor - 1.8).abs() < 1e-5
+            )
+        }),
+        "the exact round at the moved cap did not survive reimport"
+    );
+}
+
+/// Reimport must preserve both signed land offsets and the stationary shoulder.
+fn assert_thread_offset_lands_and_planes(reopened: &Record, offset: f64, cap_height: f64) {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+
+    let surfaces: Vec<_> = (0..reopened.faces.len())
+        .filter_map(|index| face_analytic(reopened, index).ok())
+        .collect();
+    // Both fixtures start with a 10 mm crest and an 8.646835306586814 mm root.
+    for input_radius in [10.0, 8.646835306586814] {
+        let expected = input_radius + offset;
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Cylinder { radius, .. } if (radius - expected).abs() < 1e-5
+            )),
+            "the reimported thread is missing land radius {expected} mm at offset {offset} mm"
+        );
+    }
+    for height in [155.0, cap_height] {
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Plane { point, normal } if (point[2] - height).abs() < 1e-5
+                    && normal[0].abs() < 1e-5 && normal[1].abs() < 1e-5
+            )),
+            "the reimported result is missing the plane at {height} mm"
+        );
+    }
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_unrounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case("shell/31237-offset-tilted-thread-fixed-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_moves_the_selected_unrounded_cap() {
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-thread-unrounded-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_rounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-inward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_expands_both_lands_with_a_fixed_cap() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, 0.05, 170.0);
 }
 
 /// Two bands on one torus can have different trims and identical surface charts. A rim's

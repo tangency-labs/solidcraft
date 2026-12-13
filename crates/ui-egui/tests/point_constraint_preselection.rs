@@ -1,7 +1,7 @@
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, sketch::ConstraintKind};
-use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_ui_egui::scenario::Harness;
 
 fn setup() -> Harness {
@@ -101,7 +101,7 @@ fn rejected_and_ambiguous_preselection_preserve_document_and_selection() {
     // Incompatible / over-limit selection is unselected and enters tool-first picking empty.
     let mut h = setup();
     let doc_before = h.app.session.doc.to_json();
-    let over = vec![Sel::SketchPoint { id: "a".into() }, Sel::SketchPoint { id: "b".into() }, Sel::Axis { name: "X".into() }];
+    let over = vec![Sel::SketchPoint { id: "a".into() }, Sel::SketchPoint { id: "b".into() }, Sel::Axis { name: "X".into(), feature: None }];
     h.app.session.selection = over;
     h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
     assert!(h.app.tool.as_ref().unwrap().picks.is_empty());

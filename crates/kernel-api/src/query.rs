@@ -5,7 +5,7 @@
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
 use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 
 use crate::Backend;
 
@@ -31,6 +31,35 @@ pub struct SurfacePoint {
     pub point: [f64; 3],
     /// Its distance from the given point.
     pub distance: f64,
+}
+
+/// Position, outward unit normal, and area scale of a B-rep face at one parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSurfaceSample {
+    /// Point in model coordinates, in mm.
+    pub point: [f64; 3],
+    /// Unit normal in the sense of the face's outward use.
+    pub normal: [f64; 3],
+    /// Area element in mm² per unit of parameter area.
+    pub jacobian: f64,
+}
+
+/// A face available for measurement on its surface and trims.
+pub trait TrimmedFace {
+    /// The parameter ranges, in order `[[u_min, u_max], [v_min, v_max]]`.
+    fn uv_bounds(&self) -> [[f64; 2]; 2];
+
+    /// The interior spans of the v line at `u`. An empty list is a valid line with no interior.
+    /// `None` means the kernel could not determine the spans.
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>>;
+
+    /// Evaluate the surface within its parameter box. Use the spans or trim samples to select
+    /// points on the trimmed face. `None` means the kernel could not evaluate the sample.
+    fn sample(&self, uv: [f64; 2]) -> Option<FaceSurfaceSample>;
+
+    /// Points on the trim curves in UV, including their endpoints. The samples help locate
+    /// extrema but do not enclose them.
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
 }
 
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
@@ -71,6 +100,14 @@ pub trait Queries: Backend {
     /// `record` made ready. A curve or surface the kernel cannot read is one the queries cannot
     /// evaluate, as a malformed one.
     fn query<'a>(&self, record: &'a Brep) -> Self::Query<'a>;
+    /// `body` made ready: the record of the form this kernel holds the body in. A body another
+    /// kernel holds has its record made, and that read counted where this is asked from.
+    #[track_caller]
+    fn query_of<'a>(&self, body: &'a Self::Form) -> Self::Query<'a>;
+    /// The record `query` reads.
+    fn query_record<'a>(&self, query: &Self::Query<'a>) -> &'a Brep
+    where
+        Self: 'a;
 
     /// Edge `e`'s point and derivative at `t` on its parameter. `None` for a traced intersection
     /// curve (its tangent is not held).
@@ -125,4 +162,9 @@ pub trait Queries: Backend {
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
+    /// The point of the record surface `surface` at the parameters `uv`, exactly (the surface's
+    /// own closed form or its basis functions, weights divided out). `None` where it has none
+    /// there (`uv` not finite or outside a closed form's range). Refused where the kernel cannot
+    /// evaluate the record.
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused>;
 }

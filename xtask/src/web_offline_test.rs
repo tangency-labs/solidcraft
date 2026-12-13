@@ -126,7 +126,7 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!("web-api-test: {result}");
-    let form_check = cdp.eval(FORM_CHECK_TEST)?;
+    let form_check = cdp.eval(&format!("{FORM_CHECK_TEST}({PULLED_BOX}, false)"))?;
     println!("web-api-test: {form_check}");
     let keys = cdp.eval(KEYS_TEST)?;
     println!("web-api-test: {keys}");
@@ -209,7 +209,8 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         }
         previous_image = image;
     }
-    println!("web-api-test smoke: three token-correlated model frames; passed in {:.1}s", started.elapsed().as_secs_f64());
+    let form = cdp.eval(&format!("window.smokeRun(() => {FORM_CHECK_TEST}({PULLED_BOX}, true))"))?;
+    println!("web-api-test smoke: three token-correlated model frames; {form}; passed in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -506,9 +507,10 @@ fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     Ok("chords, a drag let go outside, a lost release and blur leave none held; focus moving inside the page lets go of none".into())
 }
 
-// Drive the normal Form panel and hold one *real worker reply* to make
-// supersession deterministic without depending on the time spent fitting.
-const FORM_CHECK_TEST: &str = r#"(async () => {
+const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_box.json");
+// Drive the normal Form panel. The full suite also holds a real worker reply
+// to make supersession deterministic without depending on the time spent fitting.
+const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
     const Worker = window.Worker;
     let hold = false;
@@ -550,9 +552,50 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
+    const roundTrip = async () => {
+        const check = (ok, message) => { if (!ok) throw new Error('saved Form: ' + message); };
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const body = result => {
+            check(result.bodies.length === 1, 'expected one measured body');
+            const b = result.bodies[0];
+            check(b.closed === true && Number.isFinite(b.volume_mm3) && b.volume_mm3 > 0, 'body must enclose positive volume');
+            return b;
+        };
+        const [created, pulled, committed, measured] = await app.request('engine.script', recipe);
+        check(created.points.length === 8 && same(created.points[0], [-4,-4,4]), 'unexpected box before pulling');
+        check(same(pulled.points[0], [-4,-4,5]) && same(pulled.points.slice(1), created.points.slice(1)), 'the pull must move only vertex zero');
+        check(pulled.faces.length === 6 && pulled.faces.every(face => face.length === 4) && same(pulled.faces, created.faces), 'expected six intact quad faces');
+        check(Number.isSafeInteger(committed.feature), 'commit did not return a feature identity');
+        const before = body(measured);
+        const kept = await app.request('document.export');
+        check((await app.request('document.saved', {revision:kept.revision})).dirty === false, 'exported revision was not acknowledged');
+        await app.execute('file.new');
+        check((await app.inspect()).bodies.length === 0, 'new document must be empty');
+        check((await app.request('document.import', {text:kept.text})).errors === 0, 'reopened document has feature errors');
+        const reopened = await app.inspect();
+        check(reopened.bodies.length === 1 && reopened.bodies[0].feature === committed.feature, 'body lost its originating Form');
+        const after = body(await app.execute('inspect.measure'));
+        check(after.name === before.name && after.faces === before.faces && after.edges === before.edges && after.vertices === before.vertices,
+            'reopened body name or topology changed');
+        check(Math.abs(after.volume_mm3 - before.volume_mm3) <= 1e-9 * before.volume_mm3, 'reopened body volume changed');
+        await app.execute('form.edit', {feature:committed.feature});
+        const editable = await app.execute('form.prototype.inspect');
+        check(editable.editing_feature === committed.feature && same(editable.points, pulled.points) && same(editable.faces, pulled.faces),
+            'reopened cage lost the authored pull or its topology');
+        const replies = completed;
+        await openCheck();
+        const checked = await current();
+        check(completed === replies + 1 && !checked.error && checked.report?.stage === 'complete'
+            && checked.report.shape === 'solid' && checked.report.conversion.status === 'passed',
+            'worker did not certify the reopened solid: ' + JSON.stringify(checked));
+    };
     try {
         await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
         await app.execute('file.new');
+        await roundTrip();
+        if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
+        await app.execute('file.new');
+        completed = 0;
         await create();
         const source = JSON.stringify(await app.execute('form.prototype.inspect'));
         const canonical = await app.execute('form.prototype.validate', {tolerance:0.05});
@@ -580,12 +623,12 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await openCheck();
         const replacement = await current();
         if (replacement.error || completed !== 3 || !replacement.report) throw new Error('replacement check did not acquire the drained worker');
-        return 'Refined Form CAD worker result, read-only source and stale-reply drain passed';
+        return 'Sculpted Form save/reopen, refined Form CAD worker result, read-only source and stale-reply drain passed';
     } finally {
         window.Worker = Worker;
         await app.execute('file.new');
     }
-})()"#;
+})"#;
 
 /// Hold the worker's message after it computes the real Boolean. The page must still answer
 /// inspect while the preview waits, then display the result without committing the Form.

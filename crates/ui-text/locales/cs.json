@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Kontextová nabídka · podržením otevřete kruhovou nabídku",
   "prefs.cpu": "CPU (softwarově)",
   "prefs.curved_surfaces": "Zakřivené plochy",
-  "prefs.cut_preview_tint_help": "Náhled vyplní materiál, který prvek odebírá, i tvar, který nahrazuje, červeným průhledným stínem. Když je vypnuto, jsou tyto výplně zcela průhledné a kreslí se jen jejich obrysy.",
   "prefs.dark_parts_shading_help": "Stínuje pohled v lineárním světle s jemným světlem oblohy, takže tmavé plochy zachovají přechod a nezčernají",
   "prefs.design_reopen_views": "Při dalším otevření návrhu znovu otevřít jeho pohledy",
   "prefs.design_reopen_views_note": "Návrh se otevře s pohledy, které měl při zavření. Vypnuto: otevře se jen s pohledem Model.",
