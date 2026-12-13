@@ -339,6 +339,8 @@ enum Site {
     /// Bound `c` (`t0, t1`) of the parameter interval of the edge numbered `e` in the
     /// geometry record (`graph`'s walk order).
     EdgeInterval { e: usize, c: usize },
+    /// A bound of the natural interval of edge `e`'s curve in the record.
+    RecordInterval { e: usize },
 }
 
 /// The site of record index `i`: the edge count at `head`, each edge use taking `slot`
@@ -348,6 +350,9 @@ fn record_site_in(rec: &[f64], i: usize, head: usize, slot: usize) -> Site {
     for e in 0..rec[head] as usize {
         let n = curve_block(rec, j);
         if i < j + n {
+            if i > j && i < j + 3 {
+                return Site::RecordInterval { e };
+            }
             let mut at = j + 3;
             for s in 0..5 {
                 if rec[at] == 0.0 {
@@ -727,6 +732,11 @@ pub(crate) fn certify_body(
                 eprintln!("  edge {} interval {c}: main {m:e}, now {n:e}", eid.index());
                 touched.push(eid);
                 interval_edges.push(eid);
+            }
+            Site::RecordInterval { e } => {
+                eprintln!("  edge {e} record interval: index {i}");
+                touched.push(edges[e]);
+                interval_edges.push(edges[e]);
             }
             Site::RecordDomain { f } => {
                 eprintln!("  face {f} record domain: index {i}");
