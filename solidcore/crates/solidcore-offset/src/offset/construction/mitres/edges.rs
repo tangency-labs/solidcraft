@@ -85,7 +85,7 @@ fn failed(reason: OffsetFailure) -> SolidError {
 }
 
 /// Builds model-scaled datum tolerances from the kernel's size estimate and `tol`.
-fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
+pub(super) fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
     let base = datum::Tolerances::of_model(k);
     datum::Tolerances {
         linear: tol.max(EFF_ZERO),
@@ -2120,7 +2120,7 @@ pub fn build_step_wall_surface(
 /// Evaluates the midpoint of a shared edge displaced by the mean of `d_a` and `d_b` along
 /// its two face normals (used as the anchor to select the right SSI branch and periodic arc).
 ///
-/// Evaluates both edgeuses at the same mapped edge midpoint parameter
+/// Evaluates each edgeuse at its own edge's midpoint parameter
 /// `edge::interval(brep, edge).evaluate(0.5)`.
 ///
 /// # Errors

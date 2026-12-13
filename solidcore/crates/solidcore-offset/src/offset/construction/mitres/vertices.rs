@@ -30,20 +30,21 @@ use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR};
+use solidcore_kernel::geom::datum;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::{EFF_ZERO, EFF_ZERO_SQRT};
+use solidcore_kernel::math::EFF_ZERO;
 use solidcore_kernel::surface::surface::p2::SurfaceKind;
 use solidcore_kernel::surface::surface::p4::NoObject;
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
 use super::edges::{
-    plane_plane_line, select_curve_for_endpoints, sharp_mitre_curves, solve_three_planes,
-    trim_curve_between_points,
+    datum_tolerances, plane_plane_line, select_curve_for_endpoints, sharp_mitre_curves,
+    solve_three_planes, trim_curve_between_points,
 };
 use super::sheets::{sheet_displacement_normal_at, sheet_plane, PreparedSheet};
 use super::verify::surface_for_incidence_proof;
@@ -755,14 +756,18 @@ pub fn solve_vertex_mitre(
         planes.push(local_offset_plane(k, s, orig_point, tol)?);
     }
 
-    // Group tangent-coincident local offset planes so rank-1 and rank-2 corners are solved
-    // cleanly rather than failing a 3-plane triple solve.
+    // Group tangent-coincident local offset planes using the kernel's datum parallelism check
+    // over their local extent so rank-1 and rank-2 corners are solved cleanly without
+    // collapsing distinct slightly tilted halfspace constraints.
+    let dtol = datum_tolerances(k, tol);
     let mut distinct_planes: Vec<(LocalPlane, BTreeSet<SheetId>)> = Vec::new();
     for &lp in &planes {
         k.check_cancelled(OP)?;
         let mut matched = false;
         for (rep, group) in &mut distinct_planes {
-            let aligned = lp.normal.dot(rep.normal) > 1.0 - EFF_ZERO_SQRT;
+            let ext = datum::extent(&[lp.point, rep.point], &dtol);
+            let aligned = lp.normal.dot(rep.normal) > 0.0
+                && datum::tilt_within(lp.normal.cross(rep.normal).length(), ext, &dtol);
             let same_offset = (lp.point - rep.point).dot(rep.normal).abs()
                 <= lp.sheet_tol + rep.sheet_tol + tol * 2.0;
             if aligned && same_offset {
@@ -845,17 +850,12 @@ pub fn solve_vertex_mitre(
             best_p1 = Some((cross_len, *lp));
         }
     }
-    let Some((best_cross, p1)) = best_p1 else {
+    let Some((_, p1)) = best_p1 else {
         return Err(failed(OffsetFailure::FacesApart {
             face: first_sheet.source_face,
         }));
     };
-    if best_cross <= EFF_ZERO_SQRT {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    }
-    let Ok(axis) = p0.normal.cross(p1.normal).unitize() else {
+    let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() else {
         return Err(failed(OffsetFailure::FacesApart {
             face: first_sheet.source_face,
         }));
@@ -868,16 +868,11 @@ pub fn solve_vertex_mitre(
             best_p2 = Some((d, *lp));
         }
     }
-    let Some((best_dot, p2)) = best_p2 else {
+    let Some((_, p2)) = best_p2 else {
         return Err(failed(OffsetFailure::FacesApart {
             face: first_sheet.source_face,
         }));
     };
-    if best_dot <= EFF_ZERO_SQRT {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    }
     let Some(first_x) = solve_three_planes(
         k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
     )?
@@ -924,18 +919,18 @@ pub fn solve_vertex_mitre(
     };
     let mut candidates_neg: Vec<LocalCornerVertex> = Vec::new();
     let mut candidates_pos: Vec<LocalCornerVertex> = Vec::new();
-    let d_count = distinct_planes.len();
+    let p_count = planes.len();
     let mut triple_attempts: usize = 0;
 
-    for i in 0..d_count {
-        let Some((pi, gi)) = distinct_planes.get(i) else {
+    for i in 0..p_count {
+        let Some(pi) = planes.get(i) else {
             continue;
         };
-        for j in (i + 1)..d_count {
-            let Some((pj, gj)) = distinct_planes.get(j) else {
+        for j in (i + 1)..p_count {
+            let Some(pj) = planes.get(j) else {
                 continue;
             };
-            for m in (j + 1)..d_count {
+            for m in (j + 1)..p_count {
                 k.check_cancelled(OP)?;
                 triple_attempts = triple_attempts.saturating_add(1);
                 if triple_attempts > MAX_ARRANGEMENT_TRIPLES {
@@ -944,7 +939,7 @@ pub fn solve_vertex_mitre(
                         distance: first_sheet.displacement,
                     }));
                 }
-                let Some((pm, gm)) = distinct_planes.get(m) else {
+                let Some(pm) = planes.get(m) else {
                     continue;
                 };
                 let Some(x) = solve_three_planes(
@@ -974,9 +969,6 @@ pub fn solve_vertex_mitre(
                 }
 
                 let mut on_sheets = BTreeSet::new();
-                on_sheets.extend(gi.iter().copied());
-                on_sheets.extend(gj.iter().copied());
-                on_sheets.extend(gm.iter().copied());
                 let mut max_surf_tol = 0.0_f64;
                 for lp in &planes {
                     let budget = lp.sheet_tol + tol * 20.0;
@@ -984,6 +976,9 @@ pub fn solve_vertex_mitre(
                         on_sheets.insert(lp.sheet);
                         max_surf_tol = max_surf_tol.max(lp.sheet_tol);
                     }
+                }
+                if on_sheets.len() < 3 {
+                    continue;
                 }
                 let merge_tol = max_surf_tol + tol * 20.0;
                 let cand_tol = max_surf_tol.max(tol);

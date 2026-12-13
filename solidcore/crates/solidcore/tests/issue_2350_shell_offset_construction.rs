@@ -4280,3 +4280,248 @@ fn s2c_k5_pentagonal_pyramid_multi_edge_vertex_graph_splice() {
         "deeper face loop must splice both consecutive VertexGraph edges"
     );
 }
+
+#[test]
+fn s2c_review_regressions_near_parallel_tilted_and_midpoint() {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::edges::expected_edge_midpoint;
+    use solidcore::offset::construction::mitres::sheets::PreparedSheet;
+    use solidcore::offset::construction::mitres::vertices::solve_vertex_mitre;
+    use solidcore::offset::construction::mitres::{MitreOptions, SheetId, SheetSide};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::offset::curve_on_surfaces::curve_on_surfaces;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::surface::plane::Plane;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
+    use solidcore::topology::{edge, FaceuseId};
+    use std::collections::BTreeSet;
+
+    let k = Kernel::default();
+    let domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
+    let make_plane_sheet_with_normal = |id: usize, pt: Point3, n: Vec3| -> PreparedSheet {
+        let seed = if n.z.abs() < 0.9 {
+            Vec3::new(-n.y, n.x, 0.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let u = (seed - n * n.dot(seed)).unitize().unwrap();
+        let v = n.cross(u).unitize().unwrap();
+        let mut pl = Plane::new(pt, u, v, Vec2::new(1.0, 1.0), &domain);
+        pl.make_nurb().unwrap();
+        let s = Surface::from(pl);
+        PreparedSheet {
+            id: SheetId(id),
+            source_face: FaceId::from_index(id as u32),
+            source_faceuse: FaceuseId::from_index(id as u32),
+            side: SheetSide::Forward,
+            displacement: 0.0,
+            class: SheetClass::Regular,
+            base_surface: s.clone(),
+            extended_surface: s.clone(),
+            tolerance: 0.0,
+            source_surface: s,
+            source_fu_opposite: false,
+            outward_reversed: false,
+            extension_margin: 0.0,
+        }
+    };
+
+    // 1. Third-plane parallel check must follow datum tolerance rather than cutting off at 1e-6:
+    //    exact +X, +Y, and normalized (0.6, 0.8, 5e-7) through the origin meet cleanly at tol=1e-9,
+    //    while a genuinely dependent triple +X, +Y, (0.6, 0.8, 0) refuses with FacesApart.
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let s_px = make_plane_sheet_with_normal(1, origin, Vec3::new(1.0, 0.0, 0.0));
+    let s_py = make_plane_sheet_with_normal(2, origin, Vec3::new(0.0, 1.0, 0.0));
+    let s_near =
+        make_plane_sheet_with_normal(3, origin, Vec3::new(0.6, 0.8, 5e-7).unitize().unwrap());
+    let near_sol = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&s_px, &s_py, &s_near],
+        &BTreeSet::new(),
+        &[],
+        1e-9,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(near_sol.vertices.len(), 1);
+    assert!(
+        near_sol.vertices[0].point.distance(origin) < 1e-9,
+        "near-parallel valid triple must solve at origin, got {:?}",
+        near_sol.vertices[0].point
+    );
+
+    let s_dep =
+        make_plane_sheet_with_normal(4, origin, Vec3::new(0.6, 0.8, 0.0).unitize().unwrap());
+    let dep_err = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&s_px, &s_py, &s_dep],
+        &BTreeSet::new(),
+        &[],
+        1e-9,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            dep_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
+        ),
+        "genuinely dependent triple must return FacesApart, got {dep_err:?}"
+    );
+
+    // 2. Tilted 4-plane corner (x=10, y=0, z=0, z=0.001x) at tol=1e-5 must preserve distinct
+    //    halfspace constraints and resolve both (0,0,0) and (10,0,0) connected along y=z=0.
+    let tol_tilt = 1e-5;
+    let p_x10 =
+        make_plane_sheet_with_normal(10, Point3::new(10.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let p_y0 = make_plane_sheet_with_normal(11, origin, Vec3::new(0.0, 1.0, 0.0));
+    let p_z0 = make_plane_sheet_with_normal(12, origin, Vec3::new(0.0, 0.0, 1.0));
+    let p_ztilt =
+        make_plane_sheet_with_normal(13, origin, Vec3::new(-0.001, 0.0, 1.0).unitize().unwrap());
+    let split4 = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&p_z0, &p_ztilt, &p_x10, &p_y0],
+        &BTreeSet::new(),
+        &[],
+        tol_tilt,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        split4.vertices.len(),
+        2,
+        "tilted 4-plane corner must produce 2 feasible vertices"
+    );
+    assert_eq!(split4.graph_edges.len(), 1);
+    let has_origin = split4
+        .vertices
+        .iter()
+        .any(|v| v.point.distance(origin) < 1e-6);
+    let has_x10 = split4
+        .vertices
+        .iter()
+        .any(|v| v.point.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-6);
+    assert!(
+        has_origin && has_x10,
+        "missing expected vertices in {split4:?}"
+    );
+    let ge4 = &split4.graph_edges[0];
+    assert!(curve_on_surfaces(
+        &k,
+        &ge4.curve_3d,
+        ge4.interval,
+        [&p_y0.extended_surface, &p_z0.extended_surface],
+        tol_tilt,
+    )
+    .unwrap());
+
+    // 3. Tilted 5-plane corner (x=0, x=10, y=0, z=0, z=0.001x) at tol=1e-5 must attach the
+    //    slanted sheet (SheetId(13)) ONLY at (0,0,0), never at (10,0,0).
+    let p_x0 = make_plane_sheet_with_normal(14, origin, Vec3::new(-1.0, 0.0, 0.0));
+    let split5 = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&p_z0, &p_ztilt, &p_x0, &p_x10, &p_y0],
+        &BTreeSet::new(),
+        &[],
+        tol_tilt,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(split5.vertices.len(), 2);
+    assert_eq!(split5.graph_edges.len(), 1);
+    let v_origin = split5
+        .vertices
+        .iter()
+        .find(|v| v.point.distance(origin) < 1e-6)
+        .expect("vertex at (0,0,0)");
+    let v_x10 = split5
+        .vertices
+        .iter()
+        .find(|v| v.point.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-6)
+        .expect("vertex at (10,0,0)");
+    assert!(
+        v_origin.sheets.contains(&SheetId(13)),
+        "origin vertex must carry slanted sheet"
+    );
+    assert!(
+        !v_x10.sheets.contains(&SheetId(13)),
+        "(10,0,0) vertex must NOT carry slanted sheet"
+    );
+    let ge5 = &split5.graph_edges[0];
+    assert_eq!(
+        (ge5.sheet_a, ge5.sheet_b),
+        (SheetId(11), SheetId(12)),
+        "only (y=0, z=0) edge must be minted"
+    );
+
+    // 4. Direct regression test for `expected_edge_midpoint`: pick two edgeuses `eu_a` (line
+    //    seam [0, 1]) and `eu_b` (circular rim [0, 2*pi]) whose edge midpoint parameters differ.
+    let mut k_mut = Kernel::default();
+    let mut cyl = create_cylinder(&mut k_mut, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    cyl.refresh_cached_topology();
+    let mut seam_eu = None;
+    let mut rim_eu = None;
+    for e_id in bp1::edges(&cyl, None).unwrap() {
+        let Some(curve) = edge::curve(&cyl, e_id).unwrap() else {
+            continue;
+        };
+        let eus = edge::edgeuses(&cyl, e_id, None, None).unwrap();
+        let Some(&eu) = eus.first() else {
+            continue;
+        };
+        match curve.kind() {
+            CurveKind::Line(_) if seam_eu.is_none() => seam_eu = Some((e_id, eu)),
+            CurveKind::Ellipse(_) if rim_eu.is_none() => rim_eu = Some((e_id, eu)),
+            _ => {}
+        }
+    }
+    let (ea_id, eu_a) = seam_eu.expect("cylinder must have line seam edge");
+    let (eb_id, eu_b) = rim_eu.expect("cylinder must have circular rim edge");
+    let mid_a = edge::interval(&cyl, ea_id).unwrap().evaluate(0.5);
+    let mid_b = edge::interval(&cyl, eb_id).unwrap().evaluate(0.5);
+    assert!(
+        (mid_a - mid_b).abs() > 1.0,
+        "test requires distinct midpoint parameters: {mid_a} vs {mid_b}"
+    );
+    let d_a = -1.5;
+    let d_b = -2.5;
+    let opts = eu3::BinormalOptions::default();
+    let ba = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_a, mid_a, false, &opts).unwrap();
+    let bb = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_b, mid_b, false, &opts).unwrap();
+    let bb_buggy = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_b, mid_a, false, &opts).unwrap();
+    let pa = ba.point + ba.face_normal.unitize().unwrap() * d_a;
+    let pb = bb.point + bb.face_normal.unitize().unwrap() * d_b;
+    let pb_buggy = bb_buggy.point + bb_buggy.face_normal.unitize().unwrap() * d_b;
+    let expected = Point3::new(
+        0.5 * (pa.x + pb.x),
+        0.5 * (pa.y + pb.y),
+        0.5 * (pa.z + pb.z),
+    );
+    let buggy = Point3::new(
+        0.5 * (pa.x + pb_buggy.x),
+        0.5 * (pa.y + pb_buggy.y),
+        0.5 * (pa.z + pb_buggy.z),
+    );
+    assert!(
+        expected.distance(buggy) > 1.0,
+        "reusing mid_param_a for eu_b must produce a distinct point"
+    );
+    let got = expected_edge_midpoint(&k_mut, &mut cyl, eu_a, d_a, eu_b, d_b).unwrap();
+    assert!(
+        got.distance(expected) < 1e-9,
+        "expected_edge_midpoint mismatch: got {got:?} vs expected {expected:?}"
+    );
+    assert!(
+        got.distance(buggy) > 1.0,
+        "expected_edge_midpoint must not reuse mid_param_a for eu_b"
+    );
+    let _ = eu1::edge(&cyl, eu_a).unwrap();
+}
