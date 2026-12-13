@@ -1460,7 +1460,11 @@ pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
 pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
-    if crate::plugin_workspaces::active_id(app).is_some() { Vec::new() } else { crate::workspace::visible_tabs(app) }
+    if crate::plugin_workspaces::active_id(app).is_some() || crate::workspace::manufacturing_active(app) {
+        Vec::new()
+    } else {
+        crate::workspace::visible_tabs(app)
+    }
 }
 
 /// Returns `Some(already shown)` when a tab was clicked.
@@ -1469,6 +1473,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     let ids = builtin_ribbon_tabs(app);
     let labels: Vec<String> = ids.iter().map(|tab| tab_title(app, tab)).collect();
     let render = crate::render_workspace::active(app);
+    let manufacturing = crate::workspace::manufacturing_active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
     let in_ribbon = !search_in_header(app);
@@ -1496,7 +1501,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             // A plus after the last tab opens the toolbar's menu, so tabs can be shown or hidden
             // without knowing about the right-click; it stays when every tab is hidden. The
             // Render workspace's one tab can't be hidden.
-            add: (!render).then_some(add_tip.as_str()),
+            add: (!render && !manufacturing).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
             search_width: if in_ribbon {
                 crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
@@ -2212,6 +2217,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         let render = crate::render_workspace::active(app);
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        let manufacturing = crate::workspace::manufacturing_active(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
@@ -2220,6 +2226,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 tr!(app, "ui.render")
             } else if drawing {
                 app.tr_label("Drawing")
+            } else if manufacturing {
+                app.tr_label("Manufacturing")
             } else {
                 tr!(app, "ui.design")
             },
@@ -2230,6 +2238,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 "ws_render"
             } else if drawing {
                 "ws_drawing"
+            } else if manufacturing {
+                "cam_tool"
             } else {
                 "ws_design"
             },

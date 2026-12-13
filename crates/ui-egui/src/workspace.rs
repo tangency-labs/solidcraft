@@ -34,7 +34,16 @@ pub fn tab_name(tab: &str) -> String {
     solidcraft_ui_text::tr_label(&cased).to_string()
 }
 
-pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANUFACTURE", "MANAGE", "VIEW"];
+pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
+
+/// The ribbon tab the Manufacturing workspace shows. It is not in [`TABS`]: the workspace switch
+/// (the app bar's button) is how it is entered, and its panel opens with it.
+pub const MANUFACTURING_TAB: &str = "MANUFACTURE";
+
+/// Whether the Manufacturing workspace is shown.
+pub fn manufacturing_active(app: &crate::SolveApp) -> bool {
+    app.ui.tab == MANUFACTURING_TAB
+}
 
 /// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
 pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
@@ -67,9 +76,10 @@ pub fn tab_label(tab: &str) -> &str {
 /// Workspace switching has one lifecycle for menus and automation.
 pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
+        leave_manufacturing(app);
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if !matches!(workspace, "design" | "render" | "drawing") {
+    if !matches!(workspace, "design" | "render" | "drawing" | "manufacturing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
@@ -77,10 +87,23 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if let Some(reason) = crate::plugin_workspaces::leave_best_effort(app) {
         app.messages.push(&reason, true, crate::now_ms());
     }
+    // Manufacturing is a workspace over the model view, not a view of its own.
+    if workspace == "manufacturing" {
+        return enter_legacy(app, workspace);
+    }
+    leave_manufacturing(app);
     if app.preferences.workspace_follows_view {
         return focus_workspace(app, workspace);
     }
     enter_legacy(app, workspace)
+}
+
+/// Closes the Manufacturing workspace's panel and puts back the ribbon tab it was entered from.
+fn leave_manufacturing(app: &mut crate::SolveApp) {
+    if manufacturing_active(app) {
+        app.ui.tab = app.manufacture.previous_tab.take().unwrap_or_else(|| "MODEL".into());
+        app.manufacture.open = false;
+    }
 }
 
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
@@ -96,7 +119,21 @@ fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String
             crate::drawing_workspace::enter(app, false)?;
             crate::render_workspace::enter(app, workspace == "render")
         }
-        _ => Err("workspace must be design, render or drawing".into()),
+        "manufacturing" => {
+            if crate::render_workspace::active(app) {
+                crate::render_workspace::enter(app, false)?;
+            }
+            if crate::drawing_workspace::active(app) {
+                crate::drawing_workspace::enter(app, false)?;
+            }
+            if !manufacturing_active(app) {
+                app.manufacture.previous_tab = Some(app.ui.tab.clone());
+                app.ui.tab = MANUFACTURING_TAB.into();
+            }
+            app.manufacture.open = true;
+            Ok(())
+        }
+        _ => Err("workspace must be design, render, drawing or manufacturing".into()),
     }
 }
 
@@ -395,7 +432,6 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
     tab_style("ANNOTATE", AccentRamp::Main, None),
-    tab_style("MANUFACTURE", AccentRamp::Main, None),
     tab_style("MANAGE", AccentRamp::Main, None),
     tab_style("VIEW", AccentRamp::Main, None),
     tab_style("RENDER", AccentRamp::Render, None),
@@ -1576,6 +1612,11 @@ pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
 
 /// Every design tab stays hidden until the person chooses to show it again.
 pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
+    if manufacturing_active(app) {
+        // The workspace keeps its ribbon tab internally (so context syncing and command homes
+        // resolve), but the ribbon draws no tab row for it: the switcher names the workspace.
+        return vec![MANUFACTURING_TAB];
+    }
     if crate::drawing_workspace::active(app) || sheet_scope(app) {
         let mut tabs = DRAWING_TABS.to_vec();
         if app.session.active_sheet_sketch.as_ref().is_some_and(|entry| entry.view == Some(app.docs.views.active().id)) {
@@ -2342,7 +2383,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 19] = [
+        let tabs: [(&str, Slots, Option<&str>); 18] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -2355,7 +2396,6 @@ mod tests {
             ("INSERT", main, None),
             ("INSPECT", main, None),
             ("ANNOTATE", main, None),
-            ("MANUFACTURE", main, None),
             ("MANAGE", main, None),
             ("VIEW", main, None),
             ("RENDER", render, None),
@@ -2961,7 +3001,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manufacture", "Manage", "View", "Sheet Metal", "Weldments"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();

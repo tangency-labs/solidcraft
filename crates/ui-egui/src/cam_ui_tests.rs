@@ -101,7 +101,7 @@ fn disable_an_operation_and_recalculate_cam_paths() {
     h.step(&json!({"widget": "Recalculate All"})).unwrap();
     assert_eq!(h.app.session.revision, revision);
     assert!(h.app.manufacture.show_paths);
-    assert!(h.app.manufacture.cache.as_ref().is_some_and(|(_, paths, _)| paths.len() == 1));
+    assert!(h.app.manufacture.cache.as_ref().is_some_and(|(_, paths, _, _)| paths.len() == 1));
 }
 
 #[test]
@@ -800,8 +800,42 @@ fn v_tool_form_and_vcarve_form_build_the_right_command() {
 }
 
 #[test]
+fn an_operations_heights_become_plane_views_for_the_panel() {
+    let mut h = sketched();
+    define_tool(&mut h);
+    fill(&mut h, "cam.setup.create", |_| {});
+    fill(&mut h, "cam.op.pocket", |f| {
+        let Form::Op(op) = f else { panic!("not an operation form") };
+        op.bottom = "-5 mm".into();
+    });
+    h.app.manufacture.show_planes = true;
+    let _ = paths(&mut h.app);
+    let planes = &h.app.manufacture.cache.as_ref().expect("a toolpath cache").3;
+    assert_eq!(planes.len(), 1, "one distinct set of heights");
+    assert_eq!(planes[0].heights, [10.0, 2.0, 0.0, -5.0]);
+}
+
+#[test]
+fn manufacturing_is_entered_from_the_workspace_switcher_and_has_no_tab_row() {
+    let mut h = lab();
+    assert!(!crate::toolbar::TABS.contains(&"MANUFACTURE"), "no Manufacturing ribbon tab");
+    let entered = h.call("ui.workspace", json!({"workspace": "manufacturing"}));
+    assert!(entered["error"].is_null(), "{entered}");
+    assert_eq!(entered["result"]["workspace"], json!("manufacturing"));
+    assert_eq!(h.app.ui.tab, crate::workspace::MANUFACTURING_TAB);
+    assert!(h.app.manufacture.open, "the Manufacturing panel opens with the workspace");
+    assert!(crate::toolbar::builtin_ribbon_tabs(&h.app).is_empty(), "the workspace has no tab row");
+
+    let left = h.call("ui.workspace", json!({"workspace": "design"}));
+    assert!(left["error"].is_null(), "{left}");
+    assert_eq!(left["result"]["workspace"], json!("design"));
+    assert!(!h.app.manufacture.open, "leaving the workspace closes the panel");
+    assert_ne!(h.app.ui.tab, crate::workspace::MANUFACTURING_TAB);
+}
+
+#[test]
 fn manufacture_tab_shows_every_cam_command_with_a_drawn_icon() {
-    assert!(crate::toolbar::TABS.contains(&"MANUFACTURE"));
+    assert!(!crate::toolbar::TABS.contains(&"MANUFACTURE"), "Manufacturing is a workspace, not a ribbon tab");
     let specs = solidcraft_engine::command_specs();
     let on_tab: Vec<_> = specs.iter().filter(|c| c.tab == "MANUFACTURE").collect();
     assert_eq!(

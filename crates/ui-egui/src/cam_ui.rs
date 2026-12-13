@@ -319,8 +319,18 @@ pub struct SetupView {
     pub stock: Option<(Vec3, Vec3)>,
 }
 
+/// The four Z planes an operation cuts between, in the setup's work frame (mm).
+pub struct PlaneView {
+    pub frame: [Vec3; 4],
+    pub stock: Option<(Vec3, Vec3)>,
+    /// clearance, retract, top, bottom.
+    pub heights: [f64; 4],
+}
+
 pub struct CamUi {
     pub open: bool,
+    /// The ribbon tab the Manufacturing workspace was entered from.
+    pub previous_tab: Option<String>,
     /// The Tool Library window.
     pub tools_open: bool,
     /// Whether each panel is folded to its header, and where the Manufacture panel was last drawn.
@@ -335,6 +345,8 @@ pub struct CamUi {
     listing: Option<(u32, Value)>,
     /// Whether setups' stock boxes and work origins are drawn.
     pub show_setups: bool,
+    /// Whether every operation's top, bottom, retract and clearance planes are drawn.
+    pub show_planes: bool,
     pub form: Option<Form>,
     pub show_paths: bool,
     pub error: Option<String>,
@@ -345,14 +357,16 @@ pub struct CamUi {
     pub show_stock: bool,
     /// Counts changes of `stock` (the viewport redraws when it moves on).
     stock_stamp: u64,
-    /// The toolpaths of every setup, for the design revision they were worked out at.
-    cache: Option<(u64, Vec<Path>, Vec<SetupView>)>,
+    /// The toolpaths of every setup, for the design revision they were worked out at, with the
+    /// setups' views and the Z planes their operations cut between.
+    cache: Option<(u64, Vec<Path>, Vec<SetupView>, Vec<PlaneView>)>,
 }
 
 impl Default for CamUi {
     fn default() -> Self {
         CamUi {
             open: false,
+            previous_tab: None,
             tools_open: false,
             folded: false,
             tools_folded: false,
@@ -361,6 +375,7 @@ impl Default for CamUi {
             library: None,
             listing: None,
             show_setups: true,
+            show_planes: false,
             form: None,
             show_paths: true,
             error: None,
@@ -1042,12 +1057,19 @@ fn refresh(app: &mut SolveApp) {
         return;
     }
     let listed = app.session.execute("cam.list", &json!({})).unwrap_or_default();
-    let (mut all, mut views) = (Vec::new(), Vec::new());
+    let (mut all, mut views, mut planes) = (Vec::new(), Vec::new(), Vec::new());
     for setup in listed["setups"].as_array().into_iter().flatten() {
         let f = &setup["frame"];
-        if let (Some(o), Some(x), Some(y), Some(z)) = (point(&f["origin"]), point(&f["x"]), point(&f["y"]), point(&f["z"])) {
+        let frame = match (point(&f["origin"]), point(&f["x"]), point(&f["y"]), point(&f["z"])) {
+            (Some(o), Some(x), Some(y), Some(z)) => Some([o, x, y, z]),
+            _ => None,
+        };
+        let stock = {
             let b = &setup["stock_box"];
-            views.push(SetupView { frame: [o, x, y, z], stock: point(&b["min"]).zip(point(&b["max"])) });
+            point(&b["min"]).zip(point(&b["max"]))
+        };
+        if let Some(frame) = frame {
+            views.push(SetupView { frame, stock });
         }
         // A setup with an operation that cannot be cut draws no toolpath; the window says why.
         let Ok(v) = app.session.execute("cam.toolpath", &json!({ "setup": setup["id"] })) else { continue };
@@ -1059,6 +1081,15 @@ fn refresh(app: &mut SolveApp) {
                 .filter_map(|p| Some((Vec3::new(p.get(0)?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?), p.get(3)?.as_bool()?)))
                 .collect();
             all.push(path);
+            // The planes it cuts between: one set per distinct height, so a setup's operations
+            // that share top and bottom do not stack the same translucent quad.
+            let h = &op["heights"];
+            let heights = [h["clearance"].as_f64(), h["retract"].as_f64(), h["top"].as_f64(), h["bottom"].as_f64()];
+            if let (Some(frame), [Some(c), Some(r), Some(t), Some(b)]) = (frame, heights)
+                && !planes.iter().any(|p: &PlaneView| p.frame == frame && p.heights == [c, r, t, b])
+            {
+                planes.push(PlaneView { frame, stock, heights: [c, r, t, b] });
+            }
         }
     }
     // A simulation of the design as it was says nothing about it now.
@@ -1066,19 +1097,19 @@ fn refresh(app: &mut SolveApp) {
     app.manufacture.stock = None;
     app.manufacture.stock_stamp += 1;
     // These commands are not changes, but keep the key the revision as it is now.
-    app.manufacture.cache = Some((app.session.revision, all, views));
+    app.manufacture.cache = Some((app.session.revision, all, views, planes));
 }
 
 /// The toolpaths to draw.
 pub fn paths(app: &mut SolveApp) -> &[Path] {
     refresh(app);
-    app.manufacture.cache.as_ref().map_or(&[], |(_, p, _)| p.as_slice())
+    app.manufacture.cache.as_ref().map_or(&[], |(_, p, _, _)| p.as_slice())
 }
 
 /// The setups to draw.
 pub fn setup_views(app: &mut SolveApp) -> &[SetupView] {
     refresh(app);
-    app.manufacture.cache.as_ref().map_or(&[], |(_, _, v)| v.as_slice())
+    app.manufacture.cache.as_ref().map_or(&[], |(_, _, v, _)| v.as_slice())
 }
 
 /// The world edges of a setup's stock box and the three arms of its work origin (`X`, `Y`, `Z`).
@@ -1109,7 +1140,7 @@ pub fn segments(app: &SolveApp, proj: &Proj) -> Vec<(egui::Pos2, egui::Pos2, boo
     if !(app.manufacture.open && app.manufacture.show_paths) {
         return out;
     }
-    for path in app.manufacture.cache.iter().flat_map(|(_, p, _)| p) {
+    for path in app.manufacture.cache.iter().flat_map(|(_, p, _, _)| p) {
         for (a, b) in path.iter().zip(path.iter().skip(1)) {
             if out.len() >= MAX_SEGMENTS {
                 return out;
@@ -1126,7 +1157,7 @@ pub fn segments(app: &SolveApp, proj: &Proj) -> Vec<(egui::Pos2, egui::Pos2, boo
 pub fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     if app.manufacture.open && app.manufacture.show_setups {
-        for view in app.manufacture.cache.iter().flat_map(|(_, _, v)| v) {
+        for view in app.manufacture.cache.iter().flat_map(|(_, _, v, _)| v) {
             let (edges, arms) = setup_lines(view);
             for (a, b) in edges {
                 if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
@@ -1141,9 +1172,37 @@ pub fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
         }
     }
+    if app.manufacture.open && app.manufacture.show_planes {
+        for view in app.manufacture.cache.iter().flat_map(|(_, _, _, p)| p) {
+            draw_plane(painter, proj, view, &t);
+        }
+    }
     for (from, to, cutting) in segments(app, proj) {
         let stroke = if cutting { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.warning.gamma_multiply(0.7)) };
         painter.line_segment([from, to], stroke);
+    }
+}
+
+/// Draws one operation's four Z planes — clearance, retract, top and bottom — as translucent
+/// surfaces across its stock, labelled at a corner.
+fn draw_plane(painter: &egui::Painter, proj: &Proj, view: &PlaneView, t: &Tokens) {
+    let [o, x, y, z] = view.frame;
+    let (lo, hi) = view.stock.unwrap_or((Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 0.0)));
+    let at = |qx: f64, qy: f64, qz: f64| o + x * qx + y * qy + z * qz;
+    let colours = [t.text_dim, t.warning, t.accent, t.error];
+    let names = ["clearance", "retract", "top", "bottom"];
+    for ((height, name), colour) in view.heights.iter().zip(names).zip(colours) {
+        let corners = [at(lo.x, lo.y, *height), at(hi.x, lo.y, *height), at(hi.x, hi.y, *height), at(lo.x, hi.y, *height)];
+        let points: Vec<egui::Pos2> = corners.iter().filter_map(|p| proj.to_screen(*p)).collect();
+        if points.len() < 3 {
+            continue;
+        }
+        let fill = egui::Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), 36);
+        let edge = egui::Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), 170);
+        painter.add(egui::Shape::convex_polygon(points.clone(), fill, Stroke::new(1.0, edge)));
+        if let Some(corner) = points.first() {
+            painter.text(*corner, egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(t.font_micro), edge);
+        }
     }
 }
 
@@ -1718,6 +1777,7 @@ fn manufacture_window(
                 }
                 ui_kit::checkbox(ui, "Toolpaths", &mut cam.show_paths);
                 ui_kit::checkbox(ui, "Stock and origin", &mut cam.show_setups);
+                ui_kit::checkbox(ui, "Height planes", &mut cam.show_planes);
                 if cam.stock.is_some() {
                     ui_kit::checkbox(ui, "Simulated stock", &mut cam.show_stock);
                 }
@@ -1760,16 +1820,14 @@ fn manufacture_window(
                         ui.label(RichText::new(e).color(t.error));
                     }
                     for op in operations() {
+                        let disabled = op["disabled"] == true;
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            let disabled = op["disabled"] == true;
                             let label = RichText::new(format!("{}  ({}, T{})", text(op, "name"), text(op, "kind"), op["tool"].as_u64().unwrap_or(0)));
                             ui.label(if disabled { label.color(t.text_dim) } else { label });
                             if disabled {
                                 ui.label(RichText::new("Disabled").color(t.text_dim));
-                            } else if let Some(e) = op.get("error").and_then(Value::as_str) {
-                                ui.label(RichText::new(e).color(t.error));
-                            } else {
+                            } else if op.get("error").is_none() {
                                 ui.label(
                                     RichText::new(format!("{:.1} min", op["toolpath"]["cut_minutes"].as_f64().unwrap_or(0.0))).color(t.text_dim),
                                 );
@@ -1781,6 +1839,9 @@ fn manufacture_window(
                             }
                             if ui_kit::button(ui, "Edit", ui_kit::Button::Small).clicked() {
                                 asked.edit_op = Some((setup.clone(), op.clone()));
+                            }
+                            if ui_kit::button(ui, "Copy", ui_kit::Button::Small).clicked() {
+                                asked.run.push(("cam.op.copy", json!({ "setup": id, "op": op["id"] })));
                             }
                             if ui_kit::button(ui, "Post", ui_kit::Button::Enabled(!disabled && op.get("error").is_none()))
                                 .on_hover_text("Write this operation alone as G-code")
@@ -1801,6 +1862,13 @@ fn manufacture_window(
                                 asked.run.push(("cam.op.set_enabled", json!({ "setup": id, "op": op["id"], "enabled": disabled })));
                             }
                         });
+                        // Why the operation cannot be cut sits under it, not beside the buttons.
+                        if !disabled && let Some(e) = op.get("error").and_then(Value::as_str) {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                ui.label(RichText::new(e).color(t.error));
+                            });
+                        }
                     }
                     // The setup's whole program: the one thing everything here leads to.
                     ui.add_space(6.0);
@@ -1841,7 +1909,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.manufacture.open && !app.manufacture.tools_open {
         return;
     }
-    if app.manufacture.open && (app.manufacture.show_paths || app.manufacture.show_setups) {
+    if app.manufacture.open && (app.manufacture.show_paths || app.manufacture.show_setups || app.manufacture.show_planes) {
         refresh(app);
     }
     let listed = app.session.execute("cam.list", &json!({})).unwrap_or_default();
