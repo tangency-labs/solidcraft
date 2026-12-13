@@ -2735,7 +2735,11 @@ mod tests {
             .max_by(|p, q| clear(*p).total_cmp(&clear(*q)))
             .unwrap();
         assert!(clear(a) > 20.0, "the image is big enough on screen to press away from its grips: {} px", clear(a));
-        assert_eq!(super::grip_at(&c, &plane, &proj, a), Some(crate::browser::CanvasGripKind::Move), "the press point is on the image, not on another grip");
+        assert_eq!(
+            super::grip_at(&c, &plane, &proj, a),
+            Some(crate::browser::CanvasGripKind::Move),
+            "the press point is on the image, not on another grip"
+        );
         (proj, plane, a, a + egui::vec2(40.0, -25.0))
     }
 
