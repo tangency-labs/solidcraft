@@ -58,6 +58,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -1268,6 +1269,7 @@ fn the_block_beside(others: &[(NamedView, [f64; 2])]) -> (Session, u64, Vec<u64>
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         ids.push(id);
     }
@@ -4867,6 +4869,7 @@ fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -5869,4 +5872,65 @@ fn a_domes_tip_on_its_axis_is_a_corner() {
     let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 8.0, "8.00");
     assert_eq!(read["record"]["kind"], added["record"]["kind"]);
+}
+
+/// A linear dimension between two edge-on circular rims (a stepped shaft's end face and step)
+/// resolves `reach` to each rim's exact projected extent so its extension lines start a gap
+/// outside the rims instead of from the shaft's centre inside the part.
+#[test]
+fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
+    use crate::drawing_dimension_paper::{LineRole, TextDirection, ViewShape, paper_group};
+    use solidcraft_geom::paper::line::LineGroup;
+    use solidcraft_sketch::PaperFonts;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 20, "base": [20, 0, 0], "axis": "X", "operation": "join"}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}));
+    let (rim_left, rim_step) = {
+        let state = s.model.state();
+        let mesh = state.body("Shaft").unwrap().mesh();
+        let at_x = |x: f64, r: f64| {
+            mesh.edges
+                .iter()
+                .position(|l| !l.is_empty() && l.iter().all(|p| (p.x - x).abs() < 1e-4 && (cad_geom::det::hypot(p.y, p.z) - r).abs() < 1e-3))
+                .unwrap()
+        };
+        (at_x(0.0, 10.0), at_x(20.0, 6.0))
+    };
+    let kind = json!({
+        "linear": {
+            "a": {"centre": {"body": "Shaft", "index": rim_left}},
+            "b": {"centre": {"body": "Shaft", "index": rim_step}},
+            "direction": "horizontal"
+        }
+    });
+    let above = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [200, 170]}));
+    reads(&above, 20.0, "20.00");
+    let below = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [200, 130]}));
+    reads(&below, 20.0, "20.00");
+
+    let drawing = &s.doc.drawings[0];
+    let view_id = drawing.views[0].id;
+    let centre = drawing.view_centre(view_id).unwrap();
+    let on_sheet = crate::drawing_view::on_sheet(&s, drawing, view_id, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents.model, centre, "test").unwrap();
+    let above_id = solidcraft_doc::ids::decode(above["dimension"].as_str().unwrap()).unwrap();
+    let below_id = solidcraft_doc::ids::decode(below["dimension"].as_str().unwrap()).unwrap();
+    let dim_ids = [above_id, below_id];
+    let resolved = s.doc.resolve_dimensions(&s.model, drawing, &dim_ids).unwrap();
+    let fonts = PaperFonts::new("", "en", true);
+
+    for ((id, r), sign) in dim_ids.into_iter().zip(&resolved).zip([1.0, -1.0]) {
+        let dim = drawing.dimensions.iter().find(|d| d.id == id).unwrap();
+        assert!(r.reach[0].is_some() && r.reach[1].is_some(), "both edge-on rims supply reach: {:?}", r.reach);
+        let paper = paper_group(dim, r, &frame, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), 3.5).unwrap();
+        let exts: Vec<&Vec<Vec2>> = paper.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2);
+        // Left rim R10, step rim R6; gap is 1.0 mm, so extension starts sit at centre.y ± 11.0
+        // and centre.y ± 7.0 (strictly outside the shaft body, never starting at centre ± 1.0).
+        assert!((exts[0][0].y - (centre.y + sign * 11.0)).abs() < 1e-6, "left ext start {:?}", exts[0][0]);
+        assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
+    }
 }
