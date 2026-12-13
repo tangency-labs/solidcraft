@@ -5721,6 +5721,105 @@ fn two_cylinders_overlapping_a_hair_past_the_contact_tolerance_join_as_one_solid
     }
 }
 
+/// tangency-labs/solidcraft#29896: a ball centred on the axis of a cone (base radius 30000,
+/// height 40000, the centre 20000 up) or of a cylinder of radius 12000, whose radius is 12000,
+/// the distance to the wall, and `eps` more; and the same a thousand times smaller. The two
+/// surfaces cross in two circles about the axis, and between them each lies within `eps` of the
+/// other along a band all round, whose edge points lie on the other operand's boundary
+/// (docs/booleans.md §6, "Circles a hair less than tangent"): since the remaining faces' edge
+/// points are classified with the boundary solve (#24065) the bands took no class, and the cut
+/// was not a closed solid. With k the wall's slope and z₁ < z₂ the circles' heights, the ball
+/// has π (1 + k²) (z₂ − z₁)³ / 6 outside the wall. The cut is two valid solids, of the body's
+/// volume less the ball's and plus that; the upper is what the body has above z₂ less the
+/// ball's cap there. The union is one valid solid, of the body's volume and that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_ball_a_hair_past_touching_the_wall_round_it_cuts_the_body_in_two() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (scale, slope) in [(1.0, 0.75), (1e-3, 0.75), (1.0, 0.0), (1e-3, 0.0)] {
+        let (base, height, up, touch) = (
+            if slope > 0.0 { 30000.0 } else { 12000.0 } * scale,
+            40000.0 * scale,
+            20000.0 * scale,
+            12000.0 * scale,
+        );
+        let body = || {
+            if slope > 0.0 {
+                make_cone([0.0; 3], base, 0.0, height).unwrap()
+            } else {
+                solidcore_ops::make_cylinder([0.0; 3], base, height).unwrap()
+            }
+        };
+        // the sine and cosine of the wall's angle to the axis
+        let (sin, cos) = if slope > 0.0 { (0.6, 0.8) } else { (0.0, 1.0) };
+        // the volume of the body above a height
+        let above = |z: f64| {
+            let rest = height - z;
+            if slope > 0.0 {
+                PI * slope * slope * rest * rest * rest / 3.0
+            } else {
+                PI * base * base * rest
+            }
+        };
+        for eps in [
+            -2e-5, 5e-6, 1e-5, 1.1e-5, 1.5e-5, 1.9e-5, 2e-5, 2.1e-5, 2.5e-5, 3e-5, 1e-4, 1e-3,
+        ] {
+            let r = touch + eps;
+            let middle = up + touch * sin;
+            let half = (eps.max(0.0) * (r + touch)).sqrt() * cos;
+            let cap = up + r - (middle + half);
+            let upper = above(middle + half) - PI * cap * cap * (3.0 * r - cap) / 3.0;
+            let outside =
+                PI * (1.0 + slope * slope) * (2.0 * half) * (2.0 * half) * (2.0 * half) / 6.0;
+            let ball = 4.0 / 3.0 * PI * r * r * r;
+            let mut judge = |what: &str, got: Result<Option<Body>, Error>, solids, want: f64| {
+                let got = match got {
+                    Ok(Some(got)) => got,
+                    other => {
+                        wrong.push(format!("{scale} {slope} {eps} {what}: {other:?}"));
+                        return None;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                // the cone's cut at 1e-4 fails edge test 2 (an edge's interval not within its
+                // curve's), with the bands' rule and without it: its own defect
+                let checked = (scale, slope, eps, what) != (1.0, 0.75, 1e-4, "cut");
+                if (checked && !report.is_valid()) || n != solids || (v - want).abs() > 1e-10 * want
+                {
+                    wrong.push(format!(
+                        "{scale} {slope} {eps} {what}: {n} solids of {v}, closed form {want}: {}",
+                        report.text
+                    ));
+                }
+                Some(got)
+            };
+            let sphere = || make_sphere([0.0, 0.0, up], r).unwrap();
+            let cut = judge(
+                "cut",
+                boolean(body(), sphere(), BooleanOp::Subtract),
+                if eps > 0.0 { 2 } else { 1 },
+                above(0.0) - ball + outside,
+            );
+            if let (Some(cut), true) = (cut, eps > 0.0) {
+                let side = 4.0 * base;
+                let below = make_box(
+                    [-0.5 * side, -0.5 * side, -base],
+                    [side, side, middle + base],
+                )
+                .unwrap();
+                judge("upper", boolean(cut, below, BooleanOp::Subtract), 1, upper);
+            }
+            if eps > 0.0 {
+                let joined = boolean(round_tripped(&body()), sphere(), BooleanOp::Union);
+                judge("union", joined, 1, above(0.0) + outside);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
 /// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
 /// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes
@@ -8076,6 +8175,69 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
         );
         assert!(d.is_manifold_solid().unwrap(), "{c}");
         assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
+    }
+}
+
+/// solidcraft#29889: a torus about Z (R 20000, r 12000.00002) less a cylinder r 40000, 40000
+/// high, standing on the origin along (0.6, 0, 0.8). Its base, the plane 0.6x + 0.8z = 0, passes
+/// 0.6 * 20000 = 12000 from the centre of the torus's seam meridian (the circle about (20000,
+/// 0, 0) in y = 0), 2e-5 inside the tube, so the seam crosses it twice: at (12800, 0, -9600) +-
+/// 0.69282 (0.8, 0, -0.6) (half-chord sqrt(2 * 12000.00002 * 2e-5 - 4e-10)), 1.38564 apart and
+/// at 5.8e-5 rad. The curve/surface solve found both crossings, then called them one solution
+/// (they agree within 1e-4 of each parameter's interval: 1.75e-5 of the seam's [0, 1], 1.39 of
+/// the plane's 1.7e5) and kept one. The intersection curve through the other was traced without
+/// it and left open 0.005 beside it, and the difference was refused ("the merge put a face in
+/// the wrong sector").
+///
+/// The cylinder holds all of the torus on the side 0.6x + 0.8z > 0 (no point of the torus is
+/// farther than R + r = 32000.00002 from the origin), and the plane passes through the torus's
+/// centre, where p -> -p maps the torus onto itself and each side of the plane onto the other:
+/// what is left is half the torus, V = pi^2 R r^2 = 360000001200000001/125000 pi^2 =
+/// 28424460769885.555.
+#[test]
+fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
+    all_fixes();
+    let torus = solidcore_ops::make_torus([0.0; 3], 20000.0, 12000.00002).unwrap();
+    let tool = solidcore_ops::make_cylinder([0.0; 3], 40000.0, 40000.0).unwrap();
+    // Z onto the axis (0.6, 0, 0.8): a turn about Y with sine 0.6 and cosine 0.8
+    tool.transform(&[
+        [0.8, 0.0, -0.6, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.6, 0.0, 0.8, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let d = boolean(torus, tool, BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap();
+    let want = 28_424_460_769_885.555;
+    assert!(
+        (volume(&d) - want).abs() <= 1e-9 * want,
+        "{} {want}",
+        volume(&d)
+    );
+    assert!(d.is_manifold_solid().unwrap());
+    assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0);
+    // a vertex at each crossing of the seam: (12800, 0, -9600) -+ h (0.8, 0, -0.6), h =
+    // sqrt(12000.00002^2 - 12000^2) = sqrt(0.4800000004) = 0.69282032331622605
+    let (_, brep) = common::kernel_copy(&d);
+    for p in [
+        [12_799.445_743_741_347, 0.0, -9_599.584_307_806_01],
+        [12_800.554_256_258_653, 0.0, -9_600.415_692_193_99],
+    ] {
+        let nearest_sq = brep
+            .vertices()
+            .ids()
+            .map(|v| {
+                let q = brep.vertex(v).unwrap().point;
+                let (dx, dy, dz) = (q.x - p[0], q.y - p[1], q.z - p[2]);
+                dx * dx + dy * dy + dz * dz
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            nearest_sq <= 1e-10,
+            "{p:?}: nearest vertex, squared {nearest_sq}"
+        );
     }
 }
 
