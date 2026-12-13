@@ -4073,6 +4073,16 @@ mod tests {
         let bb = bbox(&s, "Strip");
         assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 13.0).abs() < 1e-6, "the strip follows the moved edge: {bb:?}");
         assert!((area(&s, "Tube") - tube).abs() < tube * 1e-3, "{} vs {tube}", area(&s, "Tube"));
+        // The kept model is the one a fresh evaluation makes, with no cache.
+        let mut fresh = solidcraft_doc::Model::new();
+        fresh.no_cache = true;
+        fresh.evaluate(&s.doc);
+        for name in ["Strip", "Tube"] {
+            let bb = |st: &solidcraft_doc::ModelState| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().bbox;
+            let (kept, made) = (bb(&s.model.state()), bb(&fresh.state()));
+            let near = |a: cad_values::Vec3, b: cad_values::Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs()) < 1e-9;
+            assert!(near(kept.min, made.min) && near(kept.max, made.max), "{name}: kept {kept:?}, fresh {made:?}");
+        }
         // Moved 10 mm more, the edges (now at x 13…23) leave both picks: the loft and the sweep
         // look for them where the box is now shown and ask for them to be picked again.
         run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [10, 0, 0]}));
