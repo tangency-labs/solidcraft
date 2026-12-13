@@ -303,6 +303,8 @@ pub mod motion_warm;
 mod named_selection;
 mod notes;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
