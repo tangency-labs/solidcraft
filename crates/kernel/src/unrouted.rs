@@ -261,20 +261,6 @@ pub fn intersect_prism(body: &Body, plane: &Plane, region: &Region2, start: f64,
     solidcraft_kernel_solidcore::intersect_prism(body, plane, region, start, end)
 }
 
-/// [`solidcraft_kernel_solidcore::join_apart`], marking the Boolean operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
-    let _ = which(OpKind::Boolean);
-    solidcraft_kernel_solidcore::join_apart(bodies)
-}
-
-/// [`solidcraft_kernel_solidcore::union_apart`], marking the Boolean operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
-    let _ = which(OpKind::Boolean);
-    solidcraft_kernel_solidcore::union_apart(bodies)
-}
-
 /// [`solidcraft_kernel_solidcore::planar_regions_boolean_with_history`], marking the Boolean operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<RegionWithHistory>> {
@@ -373,7 +359,7 @@ mod tests {
         let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
         let a = crate::box_solid(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)).expect("a box");
         let _ = take_used();
-        let _ = join_apart(&[a]);
+        let _ = crate::join_apart(&[a]);
         assert!(take_used().has(Family::Boolean));
         let _ = mesh_body(&[v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]);
         assert!(take_used().has(Family::Exchange));

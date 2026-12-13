@@ -158,6 +158,10 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     }
     let first = route.first.as_deref().and_then(|f| kernels.iter().find(|k| k.backend().0 == f)).or(kernels.first()).map(|k| k.backend().0);
     log::info!("kernel route: {}", route.words());
+    // A kernel that cannot read or write the record itself takes and gives bodies as STEP,
+    // through the shipped kernel's writer and reader (`solidcraft_kernel_api::step_crossing`).
+    #[cfg(feature = "solidcore")]
+    solidcraft_kernel_api::set_step_crossing(Arc::new(solidcraft_kernel_solidcore::SolidcoreStepCrossing));
     solidcraft_kernel_api::asked::install(kernels, route);
     first
 }

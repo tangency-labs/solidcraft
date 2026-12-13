@@ -72,6 +72,10 @@ enum K {
     /// A plane object for a new sketch or canvas (or a mirror's copies): into the active
     /// component's frame.
     HerePlane,
+    /// A list of picks a new feature of the active component keeps and finds again in its own
+    /// frame (a cylinder's or a cone's reference edges): into the active component's frame,
+    /// whichever body is under them, as the feature's `base` and `axis` go.
+    ActivePicks,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -143,7 +147,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         SURFACE_REVOLVE_EDIT => &[("axis", Axis)],
         // A new box's corner or centre and its sizes are along the world axes (`Mapper::world_box`).
         "solid.box" | BOX_EDIT | "solid.sphere" | "solid.wedge" => &[("corner", Make), ("center", Make)],
-        "solid.cylinder" | "solid.torus" | "solid.cone" => &[("base", Make), ("center", Make), ("axis", PrimitiveAxis)],
+        "solid.cylinder" | "solid.torus" | "solid.cone" => &[("base", Make), ("center", Make), ("axis", PrimitiveAxis), ("references", ActivePicks)],
         // Coil's axis may also be a reference (a named axis, an edge, `{origin, dir}`); `Axis`
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
@@ -197,7 +201,6 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "plastic.lip" => &[("face", Pick), ("body", Body)],
         "sheet.convert" => &[("face", Pick), ("faces", Picks), ("skip", Picks), ("engrave", Picks), ("bends", Picks), ("body", Body)],
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
-        "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
         // A fold's line and fixed point are read in the fold's own component, which takes them
         // into its sheet's frame itself (as it does a sketch line): left in the sheet's frame
@@ -257,6 +260,31 @@ impl Frames {
     fn bodies(&self, s: &Session) -> &[(String, String, Mat)] {
         self.bodies.get_or_init(|| s.body_frames())
     }
+}
+
+/// The matrix that takes a point picked where the model is shown to where a construction made now
+/// reads it (`None`: the same place). A construction's references are found where the design
+/// places the bodies, without the moves not captured yet, and `component::to_active_frame` takes
+/// its picks into the active component's frame as it is shown. So a pick on a body whose
+/// placement is not captured, or on another component than the active one while the active one's
+/// is not, goes from where that body is shown to where the design has it, read through the active
+/// component's shown frame: `active shown * inverse(active designed) * body designed *
+/// inverse(body shown)`. Nothing changes while no move is pending, nor for a pick on the active
+/// component's own body (its shown and designed frames cancel).
+pub(crate) fn pending_pick_frame(s: &Session, p: Vec3) -> Option<Mat> {
+    if s.pending_moves.is_empty() {
+        return None;
+    }
+    let world = s.world_state().ok()?;
+    let f = frames(s);
+    let mut placements = Vec::new();
+    let (shown, _) = frame_at(s, &world, &f, p, None, Some(&mut placements))?;
+    let name = placements.first()?;
+    let designed = s.doc.body_frames_with_source(&s.model.state()).into_iter().find(|(world, ..)| world == name).map(|(.., m)| m)?;
+    let active_designed = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.doc.path_placement(&s.active_path())?.1 };
+    let mul = solidcraft_doc::mat_mul;
+    let m = mul(&mul(&mul(&f.active, &mat_inverse(&active_designed)?), &designed), &mat_inverse(&shown)?);
+    (!is_identity(&m)).then_some(m)
 }
 
 /// Does world geometry or its instance naming differ from source components?
@@ -623,7 +651,7 @@ impl Mapper<'_> {
             Value::Object(o) => {
                 let b = o.get("body").and_then(Value::as_str).map(str::to_string);
                 let mut m = o.clone();
-                for k in ["point", "face", "edge", "vertex", "at"] {
+                for k in ["point", "face", "edge", "vertex", "at", "circle"] {
                     if let Some(x) = o.get(k)
                         && let Some(y) = self.pick(x, b.as_deref().or(body))
                     {
@@ -1424,14 +1452,14 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if !picks || (!placed(s) && !axis_edit && grouped_thread.is_none() && !copying && !copy_edit) {
         return Ok(None);
     }
-    // Commands whose entries only map into the active component's frame (Make, Dir, PrimitiveAxis)
-    // never read world geometry: an identity active frame needs no mapping at all, and a moved
-    // active frame needs no `world_state()` build.
+    // Commands whose entries only map into the active component's frame (Make, Dir, PrimitiveAxis,
+    // ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
+    // and a moved active frame needs no `world_state()` build.
     let active_only = !table(id).is_empty()
         && !matches!(id, "library.apply" | "timeline.redefine" | "sketch.redefine" | "solid.move")
         && !PICKED_PLANES.contains(&id)
         && grouped_thread.is_none()
-        && table(id).iter().all(|(_, k)| matches!(k, Make | Dir | PrimitiveAxis));
+        && table(id).iter().all(|(_, k)| matches!(k, Make | Dir | PrimitiveAxis | ActivePicks));
     if active_only && is_identity(&s.active_component_frame()) {
         return Ok(None);
     }
@@ -1696,6 +1724,22 @@ fn map_local_with_input(
                 inner[key] = saved;
             }
         }
+        // Edit Feature gives a reference edge or circle it finds nowhere in the world back at its
+        // saved point (`hole_refs::restore`, `cylinder_references_now`), which is in the feature's
+        // own frame already: mapping it again would look for the edge elsewhere.
+        let given = params.get("params").and_then(|p| p.get("references")).and_then(Value::as_array);
+        for (k, saved) in saved_references(&feature.kind, cmd).iter().enumerate() {
+            let at = pt(saved.edge.0);
+            // A hole's reference edges were mapped before cylinders' were: only its circle.
+            let keys: &[&str] = if cmd == "solid.hole" && saved.circle.is_none() { &[] } else { &["edge", "circle"] };
+            for key in keys {
+                if given.and_then(|g| g.get(k)).and_then(|r| r.get(*key)).is_some_and(|p| same_coordinates(p, &at))
+                    && let Some(r) = inner.get_mut("references").and_then(|r| r.get_mut(k)).and_then(Value::as_object_mut)
+                {
+                    r.insert((*key).into(), at.clone());
+                }
+            }
+        }
         let mut out = params.clone();
         out["params"] = inner;
         return Some(out);
@@ -1893,7 +1937,7 @@ fn map_local_with_input(
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane);
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane | ActivePicks);
             if is_pick != pass {
                 continue;
             }
@@ -1988,6 +2032,16 @@ fn map_local_with_input(
                     let frame = m.f.bodies(s).iter().find(|(world, _, _)| world == name).map(|(.., frame)| *frame)?;
                     m.local_point(&frame, point)
                 }),
+                ActivePicks => {
+                    // Found as the feature's own picks are, in the active component's frame.
+                    let keep = m.f.sketch;
+                    m.f.sketch = m.f.active;
+                    m.here = true;
+                    let r = m.picks(v, None);
+                    m.here = false;
+                    m.f.sketch = keep;
+                    r
+                }
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;
@@ -2033,6 +2087,18 @@ fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'
         (Feature::Cylinder { base, axis, .. }, "solid.cylinder") => vec![("base", point(base)), ("axis", point(axis))],
         (Feature::Coil { base, axis, .. }, "solid.coil") => vec![("base", point(base)), ("axis", point(axis))],
         _ => Vec::new(),
+    }
+}
+
+/// The reference edges and circles a cylinder, a cone or a hole keeps, as saved, when `cmd`
+/// edits it.
+fn saved_references<'a>(kind: &'a solidcraft_doc::FeatureKind, cmd: &str) -> &'a [solidcraft_doc::HoleReference] {
+    use solidcraft_doc::FeatureKind as Feature;
+    match (kind, cmd) {
+        (Feature::Cylinder { references, .. }, "solid.cylinder")
+        | (Feature::Cone { references, .. }, "solid.cone")
+        | (Feature::Hole { references, .. }, "solid.hole") => references,
+        _ => &[],
     }
 }
 
