@@ -98,6 +98,38 @@ fn offset_plane_from_a_planar_face_follows_the_face() {
     assert!((plane(&reopened, "Side").origin.x - 53.0).abs() < 1e-9);
 }
 
+/// #18489: an offset plane on a planar face tilts about the face plane's own axes (the axes the
+/// untilted offset plane has), through its origin, and follows the face when the box changes.
+#[test]
+fn offset_plane_from_a_planar_face_tilts_about_the_face_plane_axes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 20]}, "offset": 5, "name": "Flat"}));
+    run(
+        &mut s,
+        "construct.plane.offset",
+        json!({"base": {"face": [5, 5, 20]}, "offset": 5, "tilt_x": "30 deg", "tilt_y": "-15 deg", "name": "Tilted"}),
+    );
+    let turn = |v: solidcore_record::Vec3, d: solidcore_record::Vec3, deg: f64| {
+        let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+        v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c))
+    };
+    let check = |s: &Session, z: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let (flat, tilted) = (plane(s, "Flat"), plane(s, "Tilted"));
+        assert!((flat.origin.z - z).abs() < 1e-9, "{flat:?}");
+        // About the flat plane's x by 30, then about the turned y by -15, through its origin.
+        let y = turn(flat.y, flat.x, 30.0);
+        let n = turn(turn(flat.normal(), flat.x, 30.0), y, -15.0);
+        assert!(tilted.normal().dist(n) < 1e-9 && tilted.origin.dist(flat.origin) < 1e-9, "{flat:?} {tilted:?}");
+    };
+    check(&s, 25.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "30"}}));
+    check(&s, 35.0);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 35.0);
+}
+
 #[test]
 fn offset_plane_rejects_bad_face_picks_without_panicking() {
     let mut s = Session::default();

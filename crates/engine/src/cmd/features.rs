@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("base: XY|XZ|YZ|plane name, or a planar face {face: [x,y,z], body?, index?, path?}; offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; name?"),
+        .params("base: XY|XZ|YZ|plane name, or a planar face {face: [x,y,z], body?, index?, path?}; offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; tilt_x?: angle expr, turns the plane about its own x axis through its origin or the through point; tilt_y?: angle expr, then about its own y axis; name?"),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle))
         .at("SOLID", "CONSTRUCT")
         .icon("plane_angle")
@@ -3199,12 +3199,21 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
             d
         }
     };
+    let tilt = |key: &str| -> Result<Option<solidcraft_doc::Expr>> {
+        if p.get(key).is_none_or(Value::is_null) {
+            return Ok(None);
+        }
+        let a = req_expr(cmd, p, key)?;
+        check_expr(s, &a, Kind::Angle, cmd, key)?;
+        Ok(Some(a))
+    };
+    let (tilt_x, tilt_y) = (tilt("tilt_x")?, tilt("tilt_y")?);
     let offset = move |base: PlaneRef| match through {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
     };
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
-    if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
+    let plane = if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
         let base = super::sketch::face::capture(s, face, cmd)?;
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
@@ -3216,10 +3225,52 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
                 **point = local;
             }
         }
-        return add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false);
+        plane
+    } else {
+        let mut kind = FeatureKind::ConstructionPlane { plane: offset(plane_param(s, p.get("base"), cmd)?) };
+        super::component::to_active_frame(s, &mut kind);
+        let FeatureKind::ConstructionPlane { plane } = kind else { return Err(bad(cmd, "the plane changed kind")) };
+        plane
+    };
+    let plane = tilted_layers(s, plane, tilt_x, tilt_y, cmd)?;
+    add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false)
+}
+
+/// `plane` (in the active component's frame) with Offset Plane's tilts (#18489) as one at-angle
+/// layer each: about the plane's own x axis, then its own y axis, through its origin or the point
+/// it goes through. Each layer saves the axis as it is now as well, for builds that can't read
+/// `about`. No tilt, no layer: the plane saves what it saved before.
+fn tilted_layers(
+    s: &Session,
+    plane: solidcraft_doc::PlaneRef,
+    tilt_x: Option<solidcraft_doc::Expr>,
+    tilt_y: Option<solidcraft_doc::Expr>,
+    cmd: &str,
+) -> Result<solidcraft_doc::PlaneRef> {
+    use solidcraft_doc::{InPlaneAxis, PlaneRef};
+    if tilt_x.is_none() && tilt_y.is_none() {
+        return Ok(plane);
     }
-    let base = plane_param(s, p.get("base"), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) })
+    let (vals, _) = s.doc.param_values();
+    let now = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state())).map_err(|e| bad(cmd, e.to_string()))?;
+    let pivot = match &plane {
+        PlaneRef::ThroughPoint { point, .. } => Some(point.clone()),
+        _ => None,
+    };
+    // Tilt Y turns about the plane's y as Tilt X left it.
+    let tx = tilt_x.as_ref().map(|e| solidcraft_doc::Document::eval_in(&vals, e, Kind::Angle)).transpose().map_err(|e| bad(cmd, e.to_string()))?;
+    let y_after_x = solidcraft_doc::tilted(&now, tx.unwrap_or(0.0), 0.0, now.origin).ok_or_else(|| bad(cmd, "the tilted plane is degenerate"))?.y;
+    let layers = [tilt_x.map(|a| (InPlaneAxis::X, now.x, a)), tilt_y.map(|a| (InPlaneAxis::Y, y_after_x, a))];
+    Ok(layers.into_iter().flatten().fold(plane, |base, (about, axis_dir, angle)| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: now.origin,
+        axis_dir,
+        angle,
+        line: None,
+        direction_only: true,
+        pivot: pivot.clone(),
+        about: Some(about),
+    }))
 }
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3244,6 +3295,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         line: line.clone(),
         direction_only,
         pivot: pivot.clone(),
+        about: None,
     };
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
     if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
@@ -3899,13 +3951,64 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();
+    // An arc's centre (a filleted corner's, say) is geometry of the arc, not a hole site, unless a
+    // circle is centred there too.
+    let circle_centres: Vec<usize> = ss
+        .sketch
+        .curves
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_sketch::CurveKind::Circle { c, .. } => Some(*c),
+            _ => None,
+        })
+        .collect();
     for c in &ss.sketch.curves {
         match &c.kind {
             solidcraft_sketch::CurveKind::Circle { .. } => {}
-            solidcraft_sketch::CurveKind::Arc { a, b, .. } | solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
+            solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+                ends.extend([*a, *b]);
+                if !circle_centres.contains(c) {
+                    ends.push(*c);
+                }
+            }
+            solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
             solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
             solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
             solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
+        }
+    }
+    // A construction rectangle's centre sits at the midpoint of its construction diagonal: it is
+    // the rectangle's reference geometry, not a hole site. It counts as that only when the diagonal
+    // closes a rectangle: each of its ends has exactly two other lines, the four reach the same two
+    // corners, and every line at any of the four corners (the edges and both diagonals) is
+    // construction.
+    let lines: Vec<(&solidcraft_sketch::Curve, [usize; 2])> = ss
+        .sketch
+        .curves
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((c, [*a, *b])),
+            _ => None,
+        })
+        .collect();
+    let at = |v: usize| lines.iter().filter(move |(_, e)| e.contains(&v));
+    let construction_rectangle_centre = |l: usize| -> bool {
+        let Some(diag) = ss.sketch.curves.get(l) else { return false };
+        let solidcraft_sketch::CurveKind::Line { a, b } = &diag.kind else { return false };
+        let (a, b) = (*a, *b);
+        let far = |v: usize| -> Vec<usize> {
+            let mut f: Vec<usize> = at(v).filter(|(_, e)| *e != [a, b] && *e != [b, a]).map(|(_, e)| if e[0] == v { e[1] } else { e[0] }).collect();
+            f.sort_unstable();
+            f
+        };
+        let (fa, fb) = (far(a), far(b));
+        fa.len() == 2 && fa == fb && !fa.contains(&a) && !fa.contains(&b) && [a, b, fa[0], fa[1]].iter().all(|&v| at(v).all(|(c, _)| c.construction))
+    };
+    for con in &ss.sketch.constraints {
+        if let solidcraft_sketch::ConstraintKind::Midpoint { p, l } = &con.kind
+            && construction_rectangle_centre(*l)
+        {
+            ends.push(*p);
         }
     }
     ss.sketch.points.iter().enumerate().filter(|(i, p)| p.id != "origin" && !ends.contains(i)).map(|(_, p)| p.id.clone()).collect()
