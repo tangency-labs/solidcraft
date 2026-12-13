@@ -10,6 +10,7 @@
 //! | [`bezier_pieces`]       | none     |
 //! | [`split_profile_at`]    | none     |
 //! | [`certify_offset_piece`] | none    |
+//! | [`nearest_on_pieces`]   | none     |
 //!
 //! Deviations: none (no upstream counterpart). The bound's subdivision recursion is capped at
 //! `MAX_BOUND_SPLITS` (6) levels, the spans at [`MAX_OFFSET_SPANS`].
@@ -593,6 +594,54 @@ fn coarsened_at(
         bound,
     })
 }
+
+/// The parameter of the point of the pieces nearest to `x`, and its distance: Newton on
+/// `(B(u) - x) . B'(u) = 0` from a few starts on each piece, kept on the piece. `None` for no
+/// piece or no finite answer.
+#[must_use]
+pub fn nearest_on_pieces(pieces: &[ProfilePiece], x: Point2) -> Option<(f64, f64)> {
+    let eval = |c: &[Point2], u: f64| split_points(c, u).0.last().copied();
+    let mut best: Option<(f64, f64)> = None;
+    for pc in pieces {
+        let b1 = hodograph(&pc.cps);
+        let b2 = hodograph(&b1);
+        for k in 0..=NEAREST_STARTS {
+            #[allow(clippy::cast_precision_loss)]
+            let mut u = k as f64 / NEAREST_STARTS as f64;
+            for _ in 0..NEAREST_STEPS {
+                let (Some(q), Some(v)) = (eval(&pc.cps, u), eval(&b1, u)) else {
+                    break;
+                };
+                let w = eval(&b2, u).unwrap_or(Point2::new(0.0, 0.0));
+                let (dx, dy) = (q.x - x.x, q.y - x.y);
+                let f = dx * v.x + dy * v.y;
+                let df = v.x * v.x + v.y * v.y + dx * w.x + dy * w.y;
+                if df.abs().partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                    break;
+                }
+                let next = (u - f / df).clamp(0.0, 1.0);
+                let done = next == u;
+                u = next;
+                if done {
+                    break;
+                }
+            }
+            let Some(q) = eval(&pc.cps, u) else {
+                continue;
+            };
+            let dist = ((q.x - x.x) * (q.x - x.x) + (q.y - x.y) * (q.y - x.y)).sqrt();
+            let t = pc.a + u * (pc.b - pc.a);
+            if dist.is_finite() && best.is_none_or(|(_, d)| dist < d) {
+                best = Some((t, dist));
+            }
+        }
+    }
+    best
+}
+
+/// Starts per piece of [`nearest_on_pieces`] (one more than this), and its Newton steps at most.
+const NEAREST_STARTS: usize = 8;
+const NEAREST_STEPS: usize = 40;
 
 /// The blossom of the Bezier `c` on `[a, b]` at `u` (as many arguments as its degree).
 fn bezier_blossom(c: &[Point2], a: f64, b: f64, u: &[f64]) -> Option<Point2> {

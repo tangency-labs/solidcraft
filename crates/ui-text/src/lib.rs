@@ -48,6 +48,7 @@ pub const SHARED: &[(&str, &str)] = &[
     ("fr", include_str!("../locales/fr.json")),
     ("gl", include_str!("../locales/gl.json")),
     ("he", include_str!("../locales/he.json")),
+    ("hi", include_str!("../locales/hi.json")),
     ("hr", include_str!("../locales/hr.json")),
     ("hu", include_str!("../locales/hu.json")),
     ("id", include_str!("../locales/id.json")),
@@ -339,23 +340,35 @@ pub const SYSTEM: &str = "system";
 /// Serbian in Latin script, so a system set to `sr-Latn-RS` keeps the Cyrillic `sr` it always had.
 const CHOSEN_BY_HAND: &[&str] = &["sr-Latn"];
 
+/// Catalogs whose script has no bundled font in the web build yet: on `wasm32`, both system
+/// matching and lookup fall back to English so the interface never draws empty boxes.
+const NO_WEB_FONT: &[&str] = &["hi"];
+
 /// Match the system's preferred locale tags against the catalogs: the exact tag first
 /// (`zh-TW`, `pt-BR`, `en-GB`), then the tag's base language (`zh-CN` → `zh`, `de-AT` → `de`),
 /// then English. Legacy `iw` tags resolve as Hebrew (`he`), and a Chinese tag goes by its script
 /// or region instead ([`chinese_catalog`]). Tags come in the system's order of preference; the
 /// first one that matches wins.
 /// A catalog in [`CHOSEN_BY_HAND`] is never picked from the system's tags.
+/// On the web (`wasm32`), a catalog in [`NO_WEB_FONT`] is skipped so browsers stay on English.
 pub fn match_system_tags(tags: &[String]) -> &'static str {
+    match_system_tags_for(tags, cfg!(target_arch = "wasm32"))
+}
+
+fn match_system_tags_for(tags: &[String], web: bool) -> &'static str {
+    let allowed = |id: &str| !(web && NO_WEB_FONT.contains(&id));
     for tag in tags {
         let tag = normalize_legacy_id(tag.trim()).replace('_', "-");
         if let Some(catalog) = chinese_catalog(&tag) {
             return catalog;
         }
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id)) {
+        if let Some(catalog) =
+            locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id) && allowed(catalog.id))
+        {
             return catalog.id;
         }
         let base = tag.split('-').next().unwrap_or(&tag);
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(base)) {
+        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(base) && allowed(catalog.id)) {
             return catalog.id;
         }
     }
@@ -419,7 +432,11 @@ impl Locale {
 
     pub fn for_language(id: &str) -> Self {
         let id = if id == SYSTEM { system_language().to_string() } else { normalize_legacy_id(id.trim()).replace('_', "-") };
-        Self(locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id)).unwrap_or_else(english))
+        let catalog = locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id)).unwrap_or_else(english);
+        if cfg!(target_arch = "wasm32") && NO_WEB_FONT.contains(&catalog.id) {
+            return Self(english());
+        }
+        Self(catalog)
     }
 
     /// The catalog this locale reads.
@@ -588,6 +605,12 @@ pub fn resolved_labels() -> ResolvedLabels {
     label_scope(true)
 }
 
+/// Whether this thread is in a [`resolved_labels`] scope, where [`tr_label`] and [`tr_command`]
+/// give their labels back unchanged: a cache of translated labels keys on it with [`language`].
+pub fn labels_resolved() -> bool {
+    RESOLVED_LABELS.with(Cell::get)
+}
+
 /// Restore catalog lookup for content embedded in a surface with pretranslated labels.
 pub fn catalog_labels() -> ResolvedLabels {
     label_scope(false)
@@ -715,9 +738,10 @@ mod tests {
         Catalog::new("de", "Deutsch", r#"{"ui.cancel":"Abbrechen","ui.profile":"Profil","dialog.selected_count":"{count} ausgewählt"}"#);
     static JAPANESE: Catalog = Catalog::new("ja", "日本語", r#"{"document.save_changes":"{name} への変更を保存しますか？"}"#);
     static HEBREW: Catalog = Catalog::new("he", "עברית", r#"{"ui.cancel":"ביטול חלון"}"#);
+    static HINDI: Catalog = Catalog::new("hi", "हिन्दी", r#"{"ui.cancel":"रद्द करें"}"#);
     static CHINESE: Catalog = Catalog::new("zh", "中文", "{}");
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", "{}");
-    static LOCALES: &[&Catalog] = &[&ENGLISH, &GERMAN, &JAPANESE, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL];
+    static LOCALES: &[&Catalog] = &[&ENGLISH, &GERMAN, &JAPANESE, &HEBREW, &HINDI, &CHINESE, &CHINESE_TRADITIONAL];
 
     fn installed() {
         install(LOCALES);
@@ -896,6 +920,11 @@ mod tests {
         assert!(is_supported("iw"));
         assert_eq!(Locale::for_language("iw").catalog().id, "he");
         assert_eq!(Locale::for_language("iw_IL").catalog().id, "en");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), false), "hi");
+        assert_eq!(match_system_tags_for(&tags(&["hi"]), false), "hi");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), true), "en", "web has no Devanagari font yet");
+        assert_eq!(match_system_tags_for(&tags(&["hi"]), true), "en", "web has no Devanagari font yet");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN", "de-DE"]), true), "de", "web falls through to the next supported tag");
     }
 
     #[test]

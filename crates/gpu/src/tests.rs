@@ -751,12 +751,8 @@ fn bench_plate() {
 /// Plans that use every packed field: a plane face with a pinned node, a flipped rational NURBS
 /// face closed along u, and a revolved face with its parameters swapped under a mirroring transform.
 fn synthetic_plans() -> Vec<KernelPlan> {
-    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan, to_kernel};
-    let plane = EvalSurface::Plane {
-        origin: to_kernel(Vec3::new(1.0, 2.0, 3.0)),
-        du: to_kernel(Vec3::new(0.5, 0.0, 0.0)),
-        dv: to_kernel(Vec3::new(0.0, 0.25, 0.0)),
-    };
+    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan};
+    let plane = EvalSurface::Plane { origin: Vec3::new(1.0, 2.0, 3.0), du: Vec3::new(0.5, 0.0, 0.0), dv: Vec3::new(0.0, 0.25, 0.0) };
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let ctrl = vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 2.0, 1.0], [w, w, 2.0 * w, w], [0.0, 1.0, 2.0, 1.0]];
     let nurbs = EvalSurface::Nurbs {
@@ -769,8 +765,8 @@ fn synthetic_plans() -> Vec<KernelPlan> {
     let profile = EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 1.5, 1.0]] };
     let revolved = EvalSurface::Revolved {
         profile,
-        origin: to_kernel(Vec3::new(0.0, 0.0, -1.0)),
-        axis: to_kernel(Vec3::Z),
+        origin: Vec3::new(0.0, 0.0, -1.0),
+        axis: Vec3::Z,
         transform: [[-1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5]],
         swap: true,
     };

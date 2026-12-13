@@ -1,0 +1,1 @@
+blend: a chamfer chain past its corner rounds' radius builds with sharp inner corners where it was refused (#12127)

@@ -24,11 +24,12 @@ mod parameter_line;
 
 pub use curve::{CurvePiece, NurbsCurve};
 
-/// Highest polynomial degree accepted in either direction: the B-rep record's own bound
-/// (`Brep::validate`), so every spline a record may hold can be evaluated. A G4 blend is of
-/// degree 9 (five conditions at each end). A [`NurbsCurve`] has the same bound, which bounds
-/// the work a hostile curve can ask for.
-pub const MAX_SPLINE_DEGREE: usize = solidcore_record::brep::MAX_SPLINE_DEGREE;
+/// Highest polynomial degree accepted in either direction: the plan evaluator's bound
+/// (`solidcore_nurbs::MAX_SPLINE_DEGREE`), which is the B-rep record's own (`Brep::validate`;
+/// solidcore-ops' `the_bounds_are_the_records` pins the two equal), so every spline a record may
+/// hold can be evaluated. A G4 blend is of degree 9 (five conditions at each end). A
+/// [`NurbsCurve`] has the same bound, which bounds the work a hostile curve can ask for.
+pub const MAX_SPLINE_DEGREE: usize = solidcore_nurbs::MAX_SPLINE_DEGREE;
 /// Most knots accepted in one knot vector.
 pub const MAX_KNOTS: usize = 1 << 14;
 /// Most control points accepted in one tensor surface.
@@ -512,7 +513,6 @@ impl NurbsSurface {
             return None;
         }
         crate::tess::nurbs_derivs(self.degree(), self.knots(), self.count(), self.homogeneous(), uv, |c| [c.x, c.y, c.z, c.w])
-            .map(crate::tess::from_kernel3)
     }
     /// A surface from Cartesian points and positive weights (one per point, u fastest).
     pub fn new(degree: [usize; 2], knots: [Vec<f64>; 2], points: &[Vec3], weights: &[f64]) -> SplineResult<NurbsSurface> {
@@ -1028,8 +1028,8 @@ pub(crate) mod tests {
             let v = std::array::from_fn::<_, 2, _>(|axis| chart[3][axis] - chart[0][axis]);
             for (a, b) in [(0.02, 0.03), (0.3, 0.65), (0.5, 0.52), (0.98, 0.91)] {
                 let uv = std::array::from_fn::<_, 2, _>(|axis| chart[0][axis] + a * u[axis] + b * v[axis]);
-                let before = crate::tess::SurfaceJet::from_kernel(original.jet(uv[0], uv[1]).unwrap());
-                let after = crate::tess::SurfaceJet::from_kernel(child.jet(a, b).unwrap());
+                let before = original.jet(uv[0], uv[1]).unwrap();
+                let after = child.jet(a, b).unwrap();
                 let first = |d: [f64; 2]| before.du * d[0] + before.dv * d[1];
                 let second =
                     |a: [f64; 2], b: [f64; 2]| before.duu * (a[0] * b[0]) + before.duv * (a[0] * b[1] + a[1] * b[0]) + before.dvv * (a[1] * b[1]);
@@ -1410,20 +1410,19 @@ mod curve_n_tests {
         }
         let Ok(reference) = NurbsSurface::new([3, 2], knots.clone(), &pts, &wts) else { panic!("valid surface") };
         use crate::prelude::*;
-        use crate::tess::from_kernel;
         let ctrl = reference.homogeneous().iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
         let s = crate::tess::EvalSurface::nurbs([3, 2], knots, [nu, nv], ctrl);
         for i in 0..=8 {
             for j in 0..=8 {
                 let (u, v) = (i as f64 / 8.0, j as f64 / 4.0);
                 let Ok(want) = reference.eval(u, v) else { panic!("in domain") };
-                let Some((p, du, dv)) = s.derivs(u, v).map(crate::tess::from_kernel3) else { panic!("evaluates") };
+                let Some((p, du, dv)) = s.derivs(u, v) else { panic!("evaluates") };
                 assert!(p.dist(want) <= 1e-12, "({u}, {v}): {p:?} vs {want:?}");
                 // Derivatives against central differences (one-sided at the domain ends).
                 let h = 1e-6;
                 let fd = |a: (f64, f64), b: (f64, f64)| {
                     let (Some(pa), Some(pb)) = (s.derivs(a.0, a.1), s.derivs(b.0, b.1)) else { panic!("evaluates") };
-                    from_kernel(pb.0 - pa.0) * (1.0 / (b.0 - a.0 + b.1 - a.1))
+                    (pb.0 - pa.0) * (1.0 / (b.0 - a.0 + b.1 - a.1))
                 };
                 let fu = fd((u.max(h) - h, v), ((u + h).min(1.0), v));
                 let fv = fd((u, v.max(h) - h), (u, (v + h).min(2.0)));

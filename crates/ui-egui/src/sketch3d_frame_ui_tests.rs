@@ -1210,10 +1210,10 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // The pick is put straight into the running tool, so the per-frame stale-pick filter
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
-    // Parallel and Perpendicular keep it.
+    // Parallel and Perpendicular keep it, and Coincident, which holds a 3D point on one (#30208).
     for (cmd, kept) in [
         ("sketch.constraint.tangent", false),
-        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
     ] {

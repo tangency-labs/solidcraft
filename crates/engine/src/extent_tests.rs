@@ -2883,3 +2883,30 @@ fn extrude_to_the_cut_face_of_a_split_keeps_it_when_another_body_reaches_the_poi
     let expected = PI * 9.0 * 15.0;
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }
+
+/// A revolve To the cut face of a split turns to the picked point, as it does to a construction
+/// point there: a ring section (radius 20 to 25, 5 high) about Z to [10, 10, 5] on the cut face
+/// x = 10 turns 45° one way or 315° the other. It was refused, saying the face "no longer exists
+/// as it was picked", because both halves keep the cut face's name (#31138).
+#[test]
+fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
+    let ring = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[20, 0], [25, 0], [25, 5], [20, 5]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut point = Session::default();
+    ring(&mut point);
+    run(&mut point, "construct.point.vertex", json!({"point": {"point": [10, 10, 5]}, "name": "Stop"}));
+    run(&mut point, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"construct_point": "Stop"}, "body_name": "Arc"}));
+    let expected = volume_of(&mut point, "Arc");
+    let turned = |degrees: f64| PI * (625.0 - 400.0) * 5.0 * degrees / 360.0;
+    assert!([45.0, 315.0].iter().any(|d| (expected - turned(*d)).abs() < 1e-3 * expected), "to the point: {expected}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    ring(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [10, 10, 5], "operation": "new", "body_name": "Arc"}));
+    let volume = volume_of(&mut s, "Arc");
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}

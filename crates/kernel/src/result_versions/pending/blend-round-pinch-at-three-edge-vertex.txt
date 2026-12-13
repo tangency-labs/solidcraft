@@ -1,0 +1,1 @@
+blend: a closed tangent-chain round that pinches to a point at a vertex of three edges (a revolved boss's top, its seam the third edge) builds, where it failed with a surface computation failure (#31367)

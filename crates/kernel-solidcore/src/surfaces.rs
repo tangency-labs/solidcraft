@@ -30,13 +30,15 @@ use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, Result, record};
 
 impl Body {
-    /// A surface body: some shell does not close (an edge bounds a face on one side only).
+    /// A surface body: some shell does not close (an edge bounds a face on one side only),
+    /// or the body encloses no material region (a closed all-void shell).
     pub fn is_surface(&self) -> bool {
         if let Some(sheet) = self.held_body().and_then(|h| h.is_sheet()) {
             return sheet;
         }
         // Topology only: a placed copy answers from its part's record without moving its own.
-        !self.is_mesh() && self.record.topology().edges.iter().any(|e| e.uses.len() == 1)
+        let topo = self.record.topology();
+        !self.is_mesh() && (topo.edges.iter().any(|e| e.uses.len() == 1) || topo.material_regions().is_empty())
     }
 
     /// The number of open boundary edges, read from exact topology. A face's periodic seam

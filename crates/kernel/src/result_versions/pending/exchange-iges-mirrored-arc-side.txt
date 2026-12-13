@@ -1,0 +1,1 @@
+exchange: an IGES arc or ellipse placed by a mirror matrix trims its face on the side the mirror puts it (#31449)

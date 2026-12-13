@@ -136,6 +136,127 @@ fn a_mirrored_hole_is_reported_where_it_ends_up() {
     assert!(holes(&r).iter().all(|h| close(&h["diameter"], 6.0) && h["through"] == true), "{r}");
 }
 
+/// A 100 x 20 x 60 rib from (0, 220, 0) with two Ø9 holes countersunk Ø18 x 90°: at x = 30 from
+/// its y = 220 face along +y, at x = 70 from its y = 240 face along −y.
+fn countersunk_rib(s: &mut Session) {
+    let sunk = |pos: [f64; 3], dir: [f64; 3], name: &str| json!({"position": pos, "direction": dir, "diameter": 9, "type": "countersink", "cs_diameter": 18, "cs_angle": "90 deg", "name": name});
+    run(s, "solid.box", json!({"length": 100, "width": 20, "height": 60, "corner": [0, 220, 0], "operation": "new", "body_name": "Rib"}));
+    run(s, "solid.hole", sunk([30.0, 220.0, 30.0], [0.0, 1.0, 0.0], "PlusY"));
+    run(s, "solid.hole", sunk([70.0, 240.0, 30.0], [0.0, -1.0, 0.0], "MinusY"));
+}
+
+/// Whether `h` is a Ø9 hole through 20 mm countersunk Ø18 x 90°, entered at `center` along `axis`.
+fn countersunk_at(h: &Value, center: [f64; 3], axis: [f64; 3]) -> bool {
+    (0..3).all(|k| close(&h["center"][k], center[k]) && close(&h["axis"][k], axis[k]))
+        && close(&h["diameter"], 9.0)
+        && close(&h["depth"], 20.0)
+        && h["through"] == true
+        && close(&h["countersink"]["diameter"], 18.0)
+        && close(&h["countersink"]["angle_deg"], 90.0)
+}
+
+/// A body mirror's copy of a countersunk hole is the hole mirrored: its entry on the copy's face,
+/// the rib's thickness deep, with its countersink. The copy's cylinder and cone are held on
+/// forms whose `v` runs the other way along their axes from their labels', from other origins;
+/// read as the labels' heights, they put the wall 200 mm off the copy, 15.5 mm long (the wall
+/// without its cone), and lost the countersink.
+#[test]
+fn a_mirrored_bodys_countersunk_holes_are_reported_where_they_end_up() {
+    let mut s = crate::session();
+    countersunk_rib(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Rib"], "plane": "XZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 4, "{r}");
+    let of = |body: &str| holes(&r).into_iter().filter(|h| h["body"] == body).collect::<Vec<_>>();
+    let (rib, copy) = (of("Rib"), of("Rib (2)"));
+    assert!(rib.iter().any(|h| countersunk_at(h, [30.0, 220.0, 30.0], [0.0, 1.0, 0.0])), "the rib keeps its holes: {r}");
+    assert!(rib.iter().any(|h| countersunk_at(h, [70.0, 240.0, 30.0], [0.0, -1.0, 0.0])), "the rib keeps its holes: {r}");
+    assert!(copy.iter().any(|h| countersunk_at(h, [30.0, -220.0, 30.0], [0.0, -1.0, 0.0])), "the copy's holes are mirrored: {r}");
+    assert!(copy.iter().any(|h| countersunk_at(h, [70.0, -240.0, 30.0], [0.0, 1.0, 0.0])), "the copy's holes are mirrored: {r}");
+
+    // A web drilled along +x and mirrored across YZ: the same on forms along another axis.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 60, "corner": [100, 0, 0], "operation": "new", "body_name": "Web"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [100, 30, 30], "direction": [1, 0, 0], "diameter": 9, "type": "countersink", "cs_diameter": 18, "cs_angle": "90 deg", "name": "PlusX"}),
+    );
+    run(&mut s, "solid.mirror", json!({"bodies": ["Web"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Web (2)"}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    assert!(countersunk_at(&holes(&r)[0], [-100.0, 30.0, 30.0], [-1.0, 0.0, 0.0]), "{r}");
+}
+
+/// The copies a body mirror makes of a plain through hole and a plain blind one, and the copies
+/// linear and circular body patterns make of countersunk holes, are where they end up, as deep as
+/// their sources.
+#[test]
+fn copied_bodies_report_their_holes_where_they_end_up() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 60, "corner": [0, 220, 0], "operation": "new", "body_name": "Rib"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 220, 30], "direction": [0, 1, 0], "diameter": 9, "name": "Through"}));
+    run(&mut s, "solid.hole", json!({"position": [70, 240, 30], "direction": [0, -1, 0], "diameter": 9, "depth": 12, "name": "Blind"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Rib"], "plane": "XZ"}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Rib (2)"}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    let through = at(&r, 30.0, -220.0);
+    assert!(close(&through["depth"], 20.0) && through["through"] == true && through["countersink"].is_null(), "{through}");
+    let blind = at(&r, 70.0, -240.0);
+    assert_eq!(blind["axis"], json!([0.0, 1.0, 0.0]), "{blind}");
+    assert!(close(&blind["depth"], 12.0) && blind["through"] == false, "{blind}");
+
+    let mut s = crate::session();
+    countersunk_rib(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Rib"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 100}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": ["Rib"], "axis": "Z", "count": 2}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 6, "{r}");
+    for (center, axis) in [
+        ([30.0, 220.0, 130.0], [0.0, 1.0, 0.0]),
+        ([70.0, 240.0, 130.0], [0.0, -1.0, 0.0]),
+        ([-30.0, -220.0, 30.0], [0.0, -1.0, 0.0]),
+        ([-70.0, -240.0, 30.0], [0.0, 1.0, 0.0]),
+    ] {
+        assert!(holes(&r).iter().any(|h| countersunk_at(h, center, axis)), "{center:?}: {r}");
+    }
+}
+
+/// A body mirror turns a tapped hole's thread the other way: the copy of a right-hand M6 is a
+/// left-hand hole and the copy of an M6-LH a right-hand one, as `model.threads` records them,
+/// though the copies' faces still trace to the Hole features.
+#[test]
+fn a_mirrored_tapped_hole_is_reported_with_the_hand_its_copy_turns() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6", "depth": 8, "name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 4, "{r}");
+    for (x, hand) in [(15.0, "right"), (-15.0, "left"), (45.0, "left"), (-45.0, "right")] {
+        let h = at(&r, x, 20.0);
+        assert_eq!(h["thread"]["hand"], hand, "x {x}: {h}");
+    }
+    assert_eq!(at(&r, -15.0, 20.0)["source_feature"]["name"], "Right", "{r}");
+    // Each hand of each designation is a specification of its own.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(4), "{r}");
+
+    // The hand is the one of the hole's own thread, not of a longer thread on a wider step of
+    // the same axis: an M6-LH tapped 2 mm from below into the floor of an M10 tapped 4 mm deep.
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M10", "depth": 4, "name": "Wide"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 0], "direction": [0, 0, 1], "thread": "M6-LH", "depth": 6, "thread_depth": 2, "name": "Narrow"}),
+    );
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let h = holes(&r).into_iter().find(|h| h["source_feature"]["name"] == "Narrow").unwrap_or_else(|| panic!("no Narrow hole: {r}"));
+    assert_eq!((&h["thread"]["designation"], &h["thread"]["hand"]), (&json!("M6-LH"), &json!("left")), "{h}");
+}
+
 #[test]
 fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
     let mut s = crate::session();

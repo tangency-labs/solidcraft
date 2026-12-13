@@ -1,1 +1,0 @@
-make: a loft between sections whose segments share a line leaves out the wall of no area between them (tangency-labs/solidcore#3676)

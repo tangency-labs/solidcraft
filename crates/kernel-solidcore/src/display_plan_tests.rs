@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 
-use crate::services::tess::from_kernel;
 use solidcore_record::brep::Curve;
 use solidcore_tess::PlanStats;
 use solidcore_tess::TessPlan;
@@ -493,7 +492,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
         let at = |i: u32| {
             fp.fixed.get(i as usize).copied().unwrap_or_else(|| {
                 let q = fp.uv[i as usize];
-                crate::services::tess::from_kernel(s.eval(q[0], q[1]).0)
+                s.eval(q[0], q[1]).0
             })
         };
         let (mut flat, mut surface) = (0.0, 0.0);
@@ -510,7 +509,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
                     for &(di, dj) in pieces {
                         let (x, y) = ((i as f64 + di) / N as f64, (j as f64 + dj) / N as f64);
                         let q = [a[0] + (b[0] - a[0]) * x + (c[0] - a[0]) * y, a[1] + (b[1] - a[1]) * x + (c[1] - a[1]) * y];
-                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(crate::services::tess::from_kernel3) {
+                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]) {
                             surface += su.cross(sv).len() * area / (N * N) as f64;
                         }
                     }
@@ -919,14 +918,14 @@ fn public_exact_face_and_edge_adapters_preserve_boundaries_and_parameters() {
                         let (point, tangent) = edge.at(fraction).unwrap();
                         assert!(tangent.is_finite());
                         let uv = face.parameters(point, None, 1e-7).unwrap();
-                        assert!(from_kernel(face.surface.eval(uv[0], uv[1]).0).dist(point) < 1e-7);
+                        assert!(face.surface.eval(uv[0], uv[1]).0.dist(point) < 1e-7);
                     }
                 }
             }
             let at = face.loops[face.outer][0].at(0.37).unwrap().0;
             let uv = face.parameters(at, None, 1e-7).unwrap();
             let (_, normal) = face.surface.eval(uv[0], uv[1]);
-            assert!(face.parameters(at + from_kernel(normal), Some(uv), 1e-7).is_err());
+            assert!(face.parameters(at + normal, Some(uv), 1e-7).is_err());
             assert!(face.parameters(Vec3::ZERO, None, f64::NAN).is_err());
         }
         let mesh = body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();

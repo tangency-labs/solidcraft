@@ -1756,9 +1756,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
-    if let Some(slot) = st.surface_sheets.get_mut(i) {
-        *slot = sk;
-    }
+    st.surface_sheets.set(i, sk);
     Ok(())
 }
 
@@ -1903,7 +1901,9 @@ pub(super) fn sheet_eval(
             let mut next = before.clone();
             let built = st.body(&before.body).ok_or_else(|| DocError::reselect(&before.body))?;
             corner.apply(&mut next, |source| before.bend_joint_for_edge_name(source, built), |expr| val(vals, expr, Kind::Length))?;
-            *st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))? = next;
+            if !st.surface_sheets.set(i, next) {
+                return Err(DocError::Invalid("sheet".into()));
+            }
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetFlange {
@@ -2213,9 +2213,7 @@ pub(super) fn sheet_eval(
                 }
                 sk.parts = prev;
             }
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
@@ -2350,9 +2348,7 @@ pub(super) fn sheet_eval(
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|p| p.0))),
@@ -2476,9 +2472,7 @@ pub(super) fn sheet_eval(
             }
             match <[(usize, crate::SurfaceSheet); 1]>::try_from(took) {
                 Ok([(i, sk)]) => {
-                    if let Some(slot) = st.surface_sheets.get_mut(i) {
-                        *slot = sk;
-                    }
+                    st.surface_sheets.set(i, sk);
                     rebuild_surface_sheet(st, i)
                 }
                 Err(took) if !took.is_empty() => Err(DocError::Invalid(sheet::TAB_SEVERAL.into())),
@@ -2602,9 +2596,7 @@ pub(super) fn sheet_eval(
             if !notes.is_empty() {
                 append_warning(warning, notes.join("; "));
             }
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetUnfold { body, refold, fixed } => {
@@ -2964,9 +2956,7 @@ pub(super) fn surface_prism_cut(
             sk.labels.extend(flat);
         }
         handled.push(sk.body.clone());
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
     }
     Ok(handled)
@@ -3190,9 +3180,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     let mut handled = Vec::with_capacity(plans.len());
     for (i, sk) in plans {
         handled.push(sk.body.clone());
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
     }
     Ok(handled)
@@ -3312,9 +3300,7 @@ pub(super) fn surface_sheet_join(
             return Ok(Vec::new());
         }
         let body = out.body.clone();
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = out;
-        }
+        st.surface_sheets.set(i, out);
         rebuild_surface_sheet(st, i)?;
         return Ok(vec![body]);
     }

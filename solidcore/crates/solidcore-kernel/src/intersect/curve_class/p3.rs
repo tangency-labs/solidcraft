@@ -2407,6 +2407,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let any_unclassified = [&ivl.start, &ivl.end]
             .iter()
             .any(|end| end.point_class() == PointClassType::Unknown);
+        let mut between_distinct_vertices = false;
         if candidates.is_empty() && any_unclassified {
             if let Some((fb, EntityRef::Face(f))) =
                 self.face().and_then(|face| geometry.topology_entity(face))
@@ -2423,6 +2424,30 @@ impl<O: ClassObject> CurveClassification<O> {
                     for e in topo_vertex::edges(vb, v, Some(f))? {
                         if let Some(h) = geometry.topology_handle_in(vb, EntityRef::Edge(e)) {
                             candidates.push(h);
+                        }
+                    }
+                }
+            }
+        } else if candidates.is_empty() {
+            // When both ends classify to distinct vertices of the face (e.g. a short edge
+            // whose curve-edge overlap was absorbed into its endpoint vertices), check any
+            // boundary edge of the face joining those two vertices.
+            if let (
+                Some((fb, EntityRef::Face(f))),
+                (PointClassType::Vertex, Some(start_v)),
+                (PointClassType::Vertex, Some(end_v)),
+            ) = (
+                self.face().and_then(|face| geometry.topology_entity(face)),
+                (ivl.start.point_class(), ivl.start.object()),
+                (ivl.end.point_class(), ivl.end.object()),
+            ) {
+                let (sb, sv) = vertex_of(geometry, start_v, "SmVertex::GetEdges")?;
+                let (eb, ev) = vertex_of(geometry, end_v, "SmVertex::GetEdges")?;
+                if core::ptr::eq(sb, fb) && core::ptr::eq(eb, fb) && sv != ev {
+                    for e in topo_vertex::common_edges(fb, sv, Some(ev), Some(f))? {
+                        if let Some(h) = geometry.topology_handle_in(fb, EntityRef::Edge(e)) {
+                            candidates.push(h);
+                            between_distinct_vertices = true;
                         }
                     }
                 }
@@ -2455,6 +2480,17 @@ impl<O: ClassObject> CurveClassification<O> {
             let on_edge = if straight {
                 let edge_ivl = edge_interval(geometry, edge)?;
                 straight_run_on_line(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?
+            } else if between_distinct_vertices {
+                // Both ends already match this boundary edge's two distinct vertices, so
+                // prove directly against the edge's full interval even when the edge is
+                // shorter than the combined intersection tolerance.
+                let edge_ivl = edge_interval(geometry, edge)?;
+                let runs =
+                    curve_runs_along(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?;
+                if runs {
+                    k.work_counters.add_curved_edge_run();
+                }
+                runs
             } else {
                 curve_piece_runs_along_edge(
                     k,

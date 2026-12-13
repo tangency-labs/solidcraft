@@ -537,6 +537,97 @@ fn a_square_record_builds_a_sheet_holding_both_sides() {
     valid(&mut k, &mut b);
 }
 
+/// Adds to `r`'s infinite region a wire shell, two line edges meeting at a corner, and a vertex
+/// shell, after `r`'s own edges and vertices (as the canonical order puts them).
+fn add_wire_and_point(r: &mut Record) {
+    let (e0, v0) = (r.edges.len() as u32, r.vertices.len() as u32);
+    let p = [[5., 0., 0.], [6., 0., 0.], [6., 2., 0.], [7., 7., 7.]];
+    for i in 0..2 {
+        r.edges.push(Edge {
+            nurbs: None,
+            curve: Curve::Line {
+                start: p[i],
+                end: p[i + 1],
+            },
+            interval: [0.0, 1.0],
+            vertices: [v0 + i as u32, v0 + i as u32 + 1],
+            tolerance: 1e-6,
+            uses: vec![],
+        });
+    }
+    r.vertices.extend(p.iter().map(|&point| Vertex {
+        point,
+        tolerance: 1e-6,
+    }));
+    let s = r.shells.len() as u32;
+    r.shells.push(Shell::Wire {
+        edges: vec![e0, e0 + 1],
+    });
+    r.shells.push(Shell::Vertex { vertex: v0 + 3 });
+    r.regions[0].shells.extend([s, s + 1]);
+}
+
+/// Wire and vertex shells (curves and points as bodies, #30918) go round alone and beside a
+/// solid, healed or not: the kernel builds a wire shell and a vertex shell, and the record comes
+/// back the same.
+#[test]
+fn wire_and_vertex_shells_go_round() {
+    let mut k = kernel();
+    let alone = Record {
+        version: VERSION,
+        tolerance: 1e-6,
+        regions: vec![Region {
+            shells: vec![],
+            void: false,
+        }],
+        shells: vec![],
+        faces: vec![],
+        edges: vec![],
+        vertices: vec![],
+    };
+    for (name, mut r, faces, trusted) in [
+        ("alone", alone.clone(), 0, true),
+        ("alone, healed", alone, 0, false),
+        ("beside a cube", cube(1.0), 6, true),
+        ("beside a cube, healed", cube(1.0), 6, false),
+    ] {
+        let counts = [faces, r.edges.len() + 2, r.vertices.len() + 4];
+        add_wire_and_point(&mut r);
+        r.validate().unwrap();
+        let (mut b, order) =
+            to_kernel(&mut k, &r, trusted).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, &r, &b);
+        assert_eq!(
+            [
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len()
+            ],
+            counts,
+            "{name}"
+        );
+        let infinite = b.infinite_region().unwrap();
+        let shells = b.region(infinite).unwrap().shells.clone();
+        let wire = shells
+            .iter()
+            .filter(|&&s| b.shell(s).unwrap().is_wire_shell());
+        let point = shells
+            .iter()
+            .filter(|&&s| b.shell(s).unwrap().is_vertex_shell());
+        assert_eq!((wire.count(), point.count()), (1, 1), "{name}");
+        valid(&mut k, &mut b);
+        let (back, _) = to_record(&mut k, &mut b).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if !trusted {
+            // the healer resets every tolerance from the model size: twice the zone 1e-5 of
+            // sizes 0.5 to 500 (`size_estimate_to_zone_tol_3d`)
+            r.tolerance = 2e-5;
+            r.edges.iter_mut().for_each(|e| e.tolerance = 2e-5);
+            r.vertices.iter_mut().for_each(|v| v.tolerance = 2e-5);
+        }
+        assert_eq!(back, r, "{name}");
+    }
+}
+
 /// A record not marked trusted is healed as it is built, and the healed cube is the cube.
 #[test]
 fn an_untrusted_record_is_healed_into_the_same_body() {

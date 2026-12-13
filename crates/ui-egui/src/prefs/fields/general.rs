@@ -43,6 +43,12 @@ macro_rules! general_preferences {
             /// private storage, so closing or reloading the tab doesn't ask through the browser's own
             /// "leave site?" box; the next visit offers them back. Off: the browser asks, as before.
             keep_unsaved_in_browser: bool = false, PAGE_GENERAL;
+            /// The kernel the designs are built on, by name: empty (the default) or `solidcore` for
+            /// solidcore, the kernel we ship. Only a build with more than one kernel shows the row
+            /// (General › Kernel) and can switch; choosing another rebuilds the open designs on it,
+            /// and what it does not make still runs on solidcore. A saved name this build has no
+            /// kernel for runs on solidcore.
+            kernel: String = String::new(), PAGE_GENERAL;
             /// Interface language: a registered locale ID, or `system` to follow the system's language
             /// on every start (#10138). A saved language keeps winning, so existing users don't change.
             language: String = "system".into(), 0;

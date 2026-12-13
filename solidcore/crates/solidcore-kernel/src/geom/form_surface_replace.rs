@@ -1,8 +1,8 @@
 //! Positive-weight support qualification for replacing a planar face by a skin.
 //! Conservative convex-hull bounds; unsupported surfaces remain unqualified.
 
-use crate::eval::plan::EvalSurface;
 use crate::Vec3;
+use solidcore_nurbs::plan::EvalSurface;
 
 /// An oriented plane, with its supplied unit normal.
 #[derive(Clone, Copy)]
@@ -80,6 +80,7 @@ pub fn maximum_height(
             transform,
             ..
         } => {
+            let (origin, axis) = (&Vec3::from(*origin), &Vec3::from(*axis));
             let n = plane.normal;
             let [x, y, z] = *transform;
             let pullback = Vec3::new(

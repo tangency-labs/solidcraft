@@ -786,3 +786,120 @@ fn a_face_list_out_of_id_order_splits_the_faces_asked() {
         assert_eq!(made, usize::from(crosses), "record face {i}: {bx:?}");
     }
 }
+
+/// The canopy the tests below split: `[x, y, z]` at `s` in `[-1, 1]` across it and `t` in
+/// `[0, 1]` along it, mm.
+fn canopy_point(s: f64, t: f64) -> [f64; 3] {
+    let t5 = t * t * t * t * t;
+    [
+        550.0 * s * (1.0 - 0.05 * t),
+        1780.0 * t,
+        1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t5,
+    ]
+}
+
+/// The clamped uniform cubic knots of `n` control points over `[0, 1]`.
+fn cubic_knots(n: usize) -> Vec<f64> {
+    let spans = n - 3;
+    let mut k = vec![0.0; 4];
+    k.extend((1..spans).map(|i| i as f64 / spans as f64));
+    k.extend([1.0; 4]);
+    k
+}
+
+/// A one-face sheet on a cubic B-spline surface of `nu` by `nv` control points, each the
+/// canopy's point at its Greville parameters.
+fn canopy(nu: usize, nv: usize) -> (Body, Order) {
+    let greville = |knots: &[f64], i: usize| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+    let (ku, kv) = (cubic_knots(nu), cubic_knots(nv));
+    let points: Vec<Vec<[f64; 3]>> = (0..nu)
+        .map(|i| {
+            (0..nv)
+                .map(|j| canopy_point(2.0 * greville(&ku, i) - 1.0, greville(&kv, j)))
+                .collect()
+        })
+        .collect();
+    let spline = RecordSurface::Spline {
+        u_knots: ku,
+        v_knots: kv,
+        points,
+    };
+    let sheet = crate::session::run("sheet", |k| {
+        let (s, _) = from_parameters(
+            k,
+            &solidcore_convert::surface(&spline).unwrap(),
+            [[0.0, 1.0], [0.0, 1.0]],
+        )?;
+        Ok(sheet_on(k, s, 1e-6)?.0)
+    })
+    .map(Body::new)
+    .unwrap();
+    let o = kernel_order(&sheet);
+    (sheet, o)
+}
+
+/// A closed curve of `n` cubic pieces in the plane y = 1900 (a rounded rectangle 760 by 180
+/// about (0, 950)), each piece swept along y from -200 to 2200: `n` strips, each sharing its
+/// two end rulings with its neighbours.
+fn window(n: usize) -> Vec<Tool> {
+    let at = |i: usize| {
+        let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+        let (c, s) = (det::cos(a), det::sin(a));
+        [
+            380.0 * c.abs().sqrt().copysign(c),
+            950.0 + 90.0 * s.abs().sqrt().copysign(s),
+        ]
+    };
+    (0..n)
+        .map(|i| {
+            let (before, p0, p1, after) = (at(i + n - 1), at(i), at(i + 1), at(i + 2));
+            let ctrl = [
+                p0,
+                [
+                    p0[0] + (p1[0] - before[0]) / 6.0,
+                    p0[1] + (p1[1] - before[1]) / 6.0,
+                ],
+                [
+                    p1[0] - (after[0] - p0[0]) / 6.0,
+                    p1[1] - (after[1] - p0[1]) / 6.0,
+                ],
+                p1,
+            ];
+            let row = |y: f64| {
+                ctrl.iter()
+                    .map(|[x, z]| [*x, y, *z, 1.0])
+                    .collect::<Vec<_>>()
+            };
+            Tool {
+                surface: RecordSurface::RationalSpline {
+                    u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    homogeneous: vec![row(-200.0), row(2200.0)],
+                },
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+            }
+        })
+        .collect()
+}
+
+/// A sheet split by a closed curve of six cubic pieces, each swept into a strip (#26359).
+/// Each strip is cut against the whole face, and the search for the cut's start points
+/// solves the strip's two end rulings against the face's surface cache. Each solve took two
+/// copies of that cache, each a pass over the face's whole decomposition: four for a strip.
+/// The solves of one strip now read one copy. The loop cuts the sheet in two, and the two
+/// faces keep its area.
+#[test]
+fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, copies) = crate::session::counted(
+        solidcore::kernel::WorkCounters::boundary_solve_cache_copies,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(copies, 6, "one copy of the face's cache for each strip");
+}

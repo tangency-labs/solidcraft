@@ -140,6 +140,10 @@ pub(super) struct Placement {
     scale: usize,
     style: usize,
     parent: Option<u64>,
+    /// Whether the Orientation buttons can act: on the base view being placed, or on a parent that
+    /// is a base view. A projected parent looks from its side of its own parent, and the command
+    /// refuses to turn it (#31852).
+    orientable: bool,
     /// The occurrence path a base view draws (`None`: the whole design).
     source: Option<Vec<u64>>,
     key: Option<(u64, Value)>,
@@ -157,6 +161,7 @@ impl Placement {
             scale: 2,
             style: 0,
             parent: None,
+            orientable: true,
             source: None,
             key: None,
             preview: None,
@@ -173,7 +178,14 @@ impl Placement {
         }
         drawing.can_project_from(parent).ok()?;
         placement.parent = Some(parent);
+        placement.orientable = matches!(drawing.view(parent)?.kind, solidcraft_engine::doc::drawing::view::ViewKind::Base { .. });
         Some(placement)
+    }
+
+    /// The named view the Orientation buttons show as chosen.
+    #[cfg(test)]
+    pub(super) fn orientation(&self) -> NamedView {
+        self.orientation
     }
 
     /// Draw the whole design (`None`) or one occurrence path, as the model drop-down does.
@@ -191,6 +203,13 @@ impl Placement {
     #[cfg(test)]
     pub(super) fn request_at(&self, drawing: &Drawing, cursor: Vec2) -> Option<Value> {
         self.target(drawing, cursor).map(|(_, _, request)| request)
+    }
+
+    /// Base View's placement looking isometric from the front right: the ribbon's Pictorial View (#18995).
+    pub(super) fn pictorial(app: &SolveApp) -> Option<Self> {
+        let mut placement = Self::new(app)?;
+        placement.orientation = NamedView::IsoFrontRight;
+        Some(placement)
     }
 
     fn direction(&self) -> Option<ViewDirection> {
@@ -248,7 +267,7 @@ impl Placement {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
         let mut selected = Some(self.orientation);
-        let pick = orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle);
+        let pick = ui.add_enabled_ui(self.orientable, |ui| orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle)).inner;
         if let Some(chosen) = selected {
             self.orientation = chosen;
         }

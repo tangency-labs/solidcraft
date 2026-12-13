@@ -612,7 +612,7 @@ fn uv_drop_key(
     let mut d = Digest::new();
     d.tag(0x0D_0C_0A_7E);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(context_xsect_tol_3d(k, None, SmallTopoType::NormalSize));
     d.f64(approx_tol_3d(k, SmallTopoType::NormalSize));
@@ -650,7 +650,7 @@ fn fit_gap_edge_digest_of(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Opt
     let mut d = Digest::new();
     d.tag(0xF17_6A9);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(xsect_tol);
     interval.content(&mut d)?;
@@ -3905,18 +3905,9 @@ pub(crate) fn cover_joined_faces(
     b: &mut Brep,
     e: EdgeId,
     faces: &[FaceId],
+    ahead: &mut JoinedBoundsAhead,
 ) -> Result<()> {
-    let mut trimmed: Vec<FaceId> = Vec::new();
-    for &x in &b.edge(e)?.edgeuses {
-        if b.edgeuse(x)?.uv_trim_curve.is_none() {
-            continue;
-        }
-        if let Some(fu) = faceuse(b, x)? {
-            if let Some(f) = faceuse_face(b, fu)? {
-                trimmed.push(f);
-            }
-        }
-    }
+    let trimmed = trimmed_faces(b, e)?;
     let mut done: Vec<FaceId> = Vec::new();
     // (the faces with a proved bound, and whether any face raised)
     let mut settle: Vec<(FaceId, f64)> = Vec::new();
@@ -3931,9 +3922,13 @@ pub(crate) fn cover_joined_faces(
         }
         let tol = b.edge(e)?.tolerance;
         let fit = fit_tolerance(k, b, e)?;
-        let Some(gap) =
-            edge_face_gap_bound(k, b, e, f, fit, [tol, f64::INFINITY])?.filter(|g| g.is_finite())
-        else {
+        // (the bound worked out ahead where it was taken at this tolerance and fit, else here:
+        // the same query on the same curve and surface, so the same bound)
+        let bound = match ahead.take(k, e, f, tol, fit) {
+            Some(taken) => taken.gap,
+            None => edge_face_gap_bound(k, b, e, f, fit, [tol, f64::INFINITY])?,
+        };
+        let Some(gap) = bound.filter(|g| g.is_finite()) else {
             continue;
         };
         // Past the limit (#18166): a bound the B-rep check refuses as an edge tolerance is a
@@ -3977,6 +3972,129 @@ pub(crate) fn cover_joined_faces(
         cover_vertex_ends(k, b, e)?;
     }
     Ok(())
+}
+
+/// The faces of `e` whose edge use has a UV trim (the faces [`cover_joined_faces`] leaves to
+/// [`cover_joined_trims`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn trimmed_faces(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
+    let mut trimmed: Vec<FaceId> = Vec::new();
+    for &x in &b.edge(e)?.edgeuses {
+        if b.edgeuse(x)?.uv_trim_curve.is_none() {
+            continue;
+        }
+        if let Some(fu) = faceuse(b, x)? {
+            if let Some(f) = faceuse_face(b, fu)? {
+                trimmed.push(f);
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Not upstream: the face bounds [`cover_joined_faces`] takes for the edges a stitch joined,
+/// worked out ahead, beside each other ([`crate::beside::work_out_beside`]), on the B-rep as the
+/// stitch's covers start. Each is kept with the edge tolerance and fit it was taken at
+/// ([`edge_face_gap_bound`]'s only inputs besides the edge's curve and interval and the face's
+/// surface and domain, which no cover changes: a cover only raises edge and vertex
+/// tolerances). The cover takes a bound from here only where its edge's tolerance and fit are
+/// still those, bit for bit, so it takes the same bound it would work out itself, with the work
+/// that bound counted; any other is worked out by the cover as before.
+#[derive(Default)]
+pub(crate) struct JoinedBoundsAhead {
+    bounds: std::collections::BTreeMap<(EdgeId, FaceId), BoundAhead>,
+}
+
+/// A bound [`JoinedBoundsAhead::take`] gave: `gap` as [`edge_face_gap_bound`] answers (`None`
+/// where it is not enclosed).
+struct TakenBound {
+    gap: Option<f64>,
+}
+
+/// One bound of [`JoinedBoundsAhead`]: the tolerance and fit it was taken at (their bits) and
+/// the bound with the work it counted.
+struct BoundAhead {
+    tolerance: u64,
+    fit: u64,
+    bound: crate::beside::Beside<Option<f64>>,
+}
+
+impl JoinedBoundsAhead {
+    /// The bounds of `edges` (each with the faces the stitch joined it to, as
+    /// [`cover_joined_faces`] is given them) worked out beside each other on `b`: those the
+    /// covers will ask for first, each edge's faces that hold it without a UV trim, at the
+    /// edge's tolerance and fit as they stand. Empty where the kernel works alone
+    /// ([`crate::beside::works_alone`]), for fewer than two bounds, or where the workers do
+    /// not run. Nothing here fails: an edge whose faces, trims or fit cannot be read, and a
+    /// bound that fails, are left out, and the cover works them out (and fails) itself.
+    pub(crate) fn new(k: &Kernel, b: &mut Brep, edges: &[(EdgeId, Vec<FaceId>)]) -> Self {
+        if crate::beside::works_alone(k) {
+            return Self::default();
+        }
+        let mut pairs: Vec<(EdgeId, FaceId, f64, f64)> = Vec::new();
+        for (e, faces) in edges {
+            let e = *e;
+            let (Ok(tol), Ok(trimmed), Ok(holding)) = (
+                b.edge(e).map(|edge| edge.tolerance),
+                trimmed_faces(b, e),
+                crate::topology::edge::faces(b, e, None),
+            ) else {
+                continue;
+            };
+            let mut asked: Vec<FaceId> = Vec::new();
+            for &f in faces {
+                if asked.contains(&f) || trimmed.contains(&f) || !holding.contains(&f) {
+                    continue;
+                }
+                asked.push(f);
+            }
+            if asked.is_empty() {
+                continue;
+            }
+            let Ok(fit) = fit_tolerance(k, b, e) else {
+                continue;
+            };
+            pairs.extend(asked.into_iter().map(|f| (e, f, tol, fit)));
+        }
+        if pairs.len() < 2 {
+            return Self::default();
+        }
+        let b: &Brep = b;
+        let made = crate::beside::work_out_beside(k, pairs.len(), |wk, i| {
+            let &(e, f, tol, fit) = pairs.get(i)?;
+            edge_face_gap_bound(wk, b, e, f, fit, [tol, f64::INFINITY]).ok()
+        });
+        let Some(made) = made else {
+            return Self::default();
+        };
+        let mut bounds = std::collections::BTreeMap::new();
+        for (&(e, f, tol, fit), answer) in pairs.iter().zip(made) {
+            if answer.answer().is_none() {
+                continue;
+            }
+            bounds.insert(
+                (e, f),
+                BoundAhead {
+                    tolerance: tol.to_bits(),
+                    fit: fit.to_bits(),
+                    bound: answer.map(Option::flatten),
+                },
+            );
+        }
+        Self { bounds }
+    }
+
+    /// The bound of `e` on face `f` worked out ahead, its counted work added to `k`'s, where it
+    /// was taken at tolerance `tol` and fit `fit`; `None` (and the bound dropped) otherwise.
+    fn take(&mut self, k: &Kernel, e: EdgeId, f: FaceId, tol: f64, fit: f64) -> Option<TakenBound> {
+        let ahead = self.bounds.remove(&(e, f))?;
+        (ahead.tolerance == tol.to_bits() && ahead.fit == fit.to_bits()).then(|| TakenBound {
+            gap: ahead.bound.take(k),
+        })
+    }
 }
 
 /// How many times the largest sampled distance ([`sampled_face_gap`]) a face bound past the
@@ -4925,8 +5043,14 @@ pub(crate) fn evaluate_binormal_in(
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutCurve))?;
     let eu_orientation = orientation(b, eu)?;
 
-    // evaluate the unoriented curve position and tangent values
-    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, true, true)?);
+    // Evaluate on the span inside the edge's own parameter interval so a sub-interval
+    // edge meeting a C0 knot of a composite curve reads its own side of the kink:
+    // `Curve::evaluate`'s `from_left` flag selects `knots::Side::Left` (`[u, u+)`, the
+    // span starting at `u`) when `true` and `knots::Side::Right` (`(u-, u]`, the span
+    // ending at `u`) when `false`, so the upper endpoint `edge_ivl.max()` needs `false`.
+    let from_left = !(edge_ivl.length() > 0.0
+        && (parameter - edge_ivl.max()).abs() <= EFF_ZERO * (1.0 + edge_ivl.max().abs()));
+    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, from_left, true)?);
 
     // while tangent length is zero - step along curve looking for a nonDegenerate
     // tangent direction
@@ -6993,6 +7117,37 @@ mod tests {
         );
     }
 
+    /// A stitch's face bounds worked out ahead are the bounds the cover works out itself, bit for
+    /// bit, taken only at the tolerance and fit they were worked out at.
+    #[test]
+    fn joined_bounds_ahead_are_the_bounds_the_cover_works_out() {
+        let (k, mut b, e, _) = box_with_moved_trim(0.0);
+        // (an edge the stitch joined: its uses carry no UV trim yet)
+        for eu in b.edge(e).unwrap().edgeuses.clone() {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let faces = crate::topology::edge::faces(&b, e, None).unwrap();
+        assert_eq!(faces.len(), 2);
+        let mut ahead = JoinedBoundsAhead::new(&k, &mut b, &[(e, faces.clone())]);
+        if ahead.bounds.is_empty() {
+            // (one core, or another test's call holds the workers: nothing worked out ahead)
+            return;
+        }
+        let tol = b.edge(e).unwrap().tolerance;
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        let here: Vec<Option<f64>> = faces
+            .iter()
+            .map(|&f| edge_face_gap_bound(&k, &b, e, f, fit, [tol, f64::INFINITY]).unwrap())
+            .collect();
+        let taken = ahead
+            .take(&k, e, faces[0], tol, fit)
+            .expect("worked out ahead");
+        assert_eq!(taken.gap.map(f64::to_bits), here[0].map(f64::to_bits));
+        // (at another tolerance the bound is dropped, and the cover works it out)
+        assert!(ahead.take(&k, e, faces[1], 2.0 * tol, fit).is_none());
+        assert!(ahead.take(&k, e, faces[1], tol, fit).is_none());
+    }
+
     /// A 1 x 2 x 3 box, one of its line edges with a trim moved `d` off it in UV, square to
     /// the trim and toward the middle of its plane's parameter box (a trim off the box is
     /// not bounded): the box, the edge and the edge use whose trim moved.
@@ -7621,6 +7776,73 @@ mod tests {
         assert!(
             normal_tol > orig_tol,
             "expected ordinary finish(ii=2) to raise tolerance from {orig_tol}, got {normal_tol}"
+        );
+    }
+
+    #[test]
+    fn evaluate_binormal_reads_inside_edge_interval_at_c0_knot() {
+        use crate::nurbs::knots::Side;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+
+        // Find a planar face on z = 0 and one of its loop edgeuses.
+        let (eu, e) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let e = b.edgeuse(eu).ok()?.edge?;
+                let f = super::super::p1::face(&b, eu).ok()??;
+                let s = b.face(f).ok()?.surface.as_ref()?;
+                let p = s.evaluate_point(&k, Point2::new(0.0, 0.0)).ok()?;
+                let n = s
+                    .evaluate_normal(&k, Point2::new(0.0, 0.0), Side::Left, Side::Left)
+                    .ok()?;
+                (p.z.abs() < 1e-9 && n.z.abs() > 0.99).then_some((eu, e))
+            })
+            .unwrap();
+
+        // Build one composite curve with a 90-degree C0 kink at `t = 1.0`:
+        // `[0, 1]` runs along `+X` (`(0,0,0) -> (1,0,0)`),
+        // `[1, 2]` runs along `+Y` (`(1,0,0) -> (1,1,0)`).
+        let seg1 =
+            BSplineCurve::create_line_segment(3, Point3::ZERO, Point3::new(1.0, 0.0, 0.0)).unwrap();
+        let seg2 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let mut pieces = vec![seg1, seg2];
+        let joined = BSplineCurve::create_by_joining(&mut pieces, None).unwrap();
+        let nat = joined.natural_interval();
+        let kink = 0.5 * (nat.min() + nat.max());
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(joined));
+        b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+
+        // Sub-edge ending at `kink` (`[min, kink]`): must read the `+X` span
+        // (`from_left = false` -> `knots::Side::Right`, span `(u-, kink]`), so its
+        // binormal on the z = 0 plane lies along `+-Y`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(nat.min(), kink);
+        let upper =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            upper.binormal.y.abs() > 0.99 && upper.binormal.x.abs() < 1e-6,
+            "upper endpoint at C0 knot must use left span (+X -> binormal +-Y), got {:?}",
+            upper.binormal
+        );
+
+        // Sub-edge starting at `kink` (`[kink, max]`): must read the `+Y` span
+        // (`from_left = true` -> `knots::Side::Left`, span `[kink, u+)`), so its
+        // binormal on the z = 0 plane lies along `+-X`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(kink, nat.max());
+        let lower =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            lower.binormal.x.abs() > 0.99 && lower.binormal.y.abs() < 1e-6,
+            "lower endpoint at C0 knot must use right span (+Y -> binormal +-X), got {:?}",
+            lower.binormal
         );
     }
 }

@@ -11,6 +11,8 @@
 //! | [`SectionPair`]           | none     |
 //! | `Station` (private)       | none     |
 //! | `meet` (private)          | none     |
+//! | `Leaving` (private)       | none     |
+//! | `leaving` (private)       | none     |
 //!
 //! A Mitre turn's edge runs from X, where the two rounds' rails cross on the face they
 //! share, to S on the side edge between their other faces. Both rounds are tangent to the
@@ -36,8 +38,19 @@
 //!
 //! **Which mitres take it** is read off the two rounds' definitions before anything is
 //! solved ([`section_pair`]): circular sections of one constant radius, one plane among
-//! their faces, and each one's other face a plane or an extrusion square to it. Cylinders
-//! keep their plane conic ([`super::exact_mitre_curve`]), every other pair its trace.
+//! their faces, and each one's other face a plane, a cylinder or an extrusion square to it.
+//! A round of an exact class on such faces is one too (#30357): along a line a cylinder,
+//! along an arc a torus, its net one quarter circle across, as a traced round's is. Where a
+//! line meets an arc 0.08 degrees off tangent the two touch at X as any such pair does. Two
+//! cylinders keep their plane conic ([`super::exact_mitre_curve`]), every other pair its
+//! trace.
+//!
+//! **Its ends.** The curves take the mitre's own derivatives at X and S, from the same
+//! equations. A distance proved over the whole edge says nothing of the tangent at its ends,
+//! and a later round along the mitre is judged there: whether the plane square to the edge
+//! holds the centre of a ball as wide as both rounds. Between a rib's and a boss's foot
+//! rounds of radius 2, a curve through 16 stations alone stood 1.7e-5 off the mitre and that
+//! plane up to 1e-3 off the centre, so the round along it was refused (#30357).
 //!
 //! **What is proved.** At every station the two rounds' points agree within [`AGREE`] of
 //! the part's size, and the end stations are the vertices X and S within the corner's
@@ -63,7 +76,8 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
-use crate::surface::procedural_blend::{BlendDefinition, NetScope};
+use crate::surface::procedural_blend::exact::ExactClass;
+use crate::surface::procedural_blend::{BlendRef, NetScope};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -144,6 +158,54 @@ fn meet(
     Ok(None)
 }
 
+/// How the mitre leaves a station ([`leaving`]): the rate of its point and those of its
+/// parameters on the two rounds (`z` unused).
+#[derive(Clone, Copy)]
+struct Leaving {
+    point: Vec3,
+    uv: [Vec3; 2],
+}
+
+/// How the mitre leaves a station: the rates of its point and of its parameters on the two
+/// rounds, where the parameters across run at the rates `dv`. From `S1(u1, v1) = S2(u2, v2)`
+/// along the mitre, `dS1/du u1' - dS2/du u2' = dS2/dv v2' - dS1/dv v1'`, the equations
+/// [`meet`] solves for its step. `None` where the directions along are parallel.
+fn leaving(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    station: &Station,
+    dv: [f64; 2],
+) -> Result<Option<Leaving>> {
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: false,
+    };
+    let [s1, s2] = surfaces;
+    let [uv1, uv2] = station.uv;
+    let d1 = s1.evaluate(k, uv1, 1, 1, flags)?;
+    let d2 = s2.evaluate(k, uv2, 1, 1, flags)?;
+    let at = |d: &[Vec<Point3>], i: usize, j: usize| d.get(i).and_then(|row| row.get(j)).copied();
+    let (Some(a), Some(a_across), Some(b), Some(b_across)) =
+        (at(&d1, 1, 0), at(&d1, 0, 1), at(&d2, 1, 0), at(&d2, 0, 1))
+    else {
+        return Ok(None);
+    };
+    let q = b_across * dv[1] - a_across * dv[0];
+    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    let det = aa * bb - ab * ab;
+    if det <= EFF_ZERO * aa * bb {
+        return Ok(None);
+    }
+    let (qa, qb) = (q.dot(a), q.dot(b));
+    let du = [(bb * qa - ab * qb) / det, (ab * qa - aa * qb) / det];
+    Ok(Some(Leaving {
+        point: a * du[0] + a_across * dv[0],
+        uv: [Vec3::new(du[0], dv[0], 0.0), Vec3::new(du[1], dv[1], 0.0)],
+    }))
+}
+
 const OP: &str = "blend::blend_corner::section_mitre::section_mitre_curve";
 
 /// A refusal of a mitre that is of this kind and is not proved.
@@ -180,23 +242,38 @@ pub struct SectionPair {
 
 /// The plane a round of constant radius rolls on with a circular section, where its
 /// other face stands upright on that plane: the plane's point and unit normal, and the
-/// radius, for the plane of support `flat`. `None` for any other round.
+/// radius, for the plane of support `flat`. The round is `surface`, read by its definition:
+/// one kept as that, or one of an exact class (a cylinder, a torus) whose net runs along
+/// its leader in `u`. `None` for any other surface.
 fn upright_round(
     k: &Kernel,
-    def: &BlendDefinition,
+    surface: &Surface,
     flat: usize,
 ) -> Result<Option<(Point3, Vec3, f64)>> {
-    let [r0, r1] = def.offsets;
-    if def.law.is_some()
-        || def.chamfer.is_some()
-        || def.order != 1
-        || def.swapped
-        || r0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
-        || (r0 - r1).abs() > EFF_ZERO * r0
-    {
+    let Some(blend) = surface.procedural_blend() else {
         return Ok(None);
-    }
-    let (Some(floor), Some(wall)) = (def.supports.get(flat), def.supports.get(1 - flat)) else {
+    };
+    let radius = match blend {
+        BlendRef::Procedural(blend) => {
+            let def = blend.definition();
+            let [r0, r1] = def.offsets;
+            let one = def.law.is_none()
+                && def.chamfer.is_none()
+                && !def.swapped
+                && (r0 - r1).abs() <= EFF_ZERO * r0;
+            one.then_some(r0)
+        }
+        BlendRef::Exact { round, .. } => {
+            let rolled = matches!(round.class(), ExactClass::Line | ExactClass::Circle);
+            (rolled && round.chamfer().is_none() && !round.leader_map().along_v)
+                .then_some(round.radius())
+        }
+        _ => None,
+    };
+    let Some(radius) = radius.filter(|r| blend.order() == 1 && *r > 0.0) else {
+        return Ok(None);
+    };
+    let (Some(floor), Some(wall)) = (blend.support(flat), blend.support(1 - flat)) else {
         return Ok(None);
     };
     let SurfaceKind::Plane(plane) = floor.kind() else {
@@ -208,11 +285,17 @@ fn upright_round(
         return Ok(None);
     }
     let normal = normal * (1.0 / length);
-    // square to the plane: a plane whose normal lies in it, or an extrusion along its normal
+    // square to the plane: a plane whose normal lies in it, or a cylinder or an extrusion
+    // along its normal
     let upright = match wall.kind() {
         SurfaceKind::Plane(other) => {
             let (_, n, _) = other.is_planar();
             n.dot(normal).abs() <= AGREE * n.length()
+        }
+        SurfaceKind::Cone(cone) => {
+            cone.is_cylinder_class()
+                && cone.semi_angle_deg() == 0.0
+                && cone.rev.position().z_axis().cross(normal).length() <= AGREE
         }
         SurfaceKind::SurfOfExtrusion(extrusion) => {
             let along = extrusion.extrusion_vector();
@@ -229,12 +312,12 @@ fn upright_round(
         }
         _ => false,
     };
-    Ok(upright.then_some((origin, normal, r0)))
+    Ok(upright.then_some((origin, normal, radius)))
 }
 
 /// Whether the mitre `mitre` is one this module builds, read off the two rounds before
 /// anything is solved (module docs): a Mitre turn's edge between the rails' crossing X and
-/// the side vertex S, on two rounds kept as their definitions, of one constant radius with
+/// the side vertex S, on two rounds read by their definitions, of one constant radius with
 /// circular sections, rolling on one plane, each one's other face square to that plane.
 /// `None` for every other edge, which keeps its own construction.
 ///
@@ -282,17 +365,12 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     ) else {
         return Ok(None);
     };
-    let (SurfaceKind::ProceduralBlend(blend0), SurfaceKind::ProceduralBlend(blend1)) =
-        (surface0.kind(), surface1.kind())
-    else {
-        return Ok(None);
-    };
     // one plane among the faces of both, each one's other face square to it
     let mut shared = false;
     for (flat0, flat1) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
         let (Some((o0, n0, r0)), Some((o1, n1, r1))) = (
-            upright_round(k, blend0.definition(), flat0)?,
-            upright_round(k, blend1.definition(), flat1)?,
+            upright_round(k, surface0, flat0)?,
+            upright_round(k, surface1, flat1)?,
         ) else {
             continue;
         };
@@ -414,6 +492,22 @@ pub fn section_mitre_curve(
         return Err(refused(NO_ENDS));
     }
 
+    // how the mitre leaves its two ends, as the edge runs (from S, against t)
+    let dv = [s0.y - x0.y, s1.y - x1.y];
+    let (Some(at_first), Some(at_last)) = (
+        leaving(k, surfaces, &first, dv)?,
+        leaving(k, surfaces, &last, dv)?,
+    ) else {
+        return Err(refused(NO_STATION));
+    };
+    let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
+        if from_s {
+            [pick(&at_last) * -1.0, pick(&at_first) * -1.0]
+        } else {
+            [pick(&at_first), pick(&at_last)]
+        }
+    };
+
     // the stations, doubled until the curves through them are proved on both rounds
     let mut count = 8;
     let (curve, uvs) = loop {
@@ -443,7 +537,10 @@ pub fn section_mitre_curve(
         } else {
             ordered
         };
-        let through = |pick: &dyn Fn(&Station) -> Point3, dim: u64| -> Result<BSplineCurve> {
+        let through = |pick: &dyn Fn(&Station) -> Point3,
+                       ends: [Vec3; 2],
+                       dim: u64|
+         -> Result<BSplineCurve> {
             let (params, points): (Vec<f64>, Vec<Point3>) =
                 ordered.iter().map(|(t, st)| (*t, pick(st))).unzip();
             BSplineCurve::create_interpolating_curve_with_params(
@@ -451,13 +548,13 @@ pub fn section_mitre_curve(
                 dim,
                 3,
                 &points,
-                &[],
+                &ends,
                 None,
                 false,
                 Some(&params),
             )
         };
-        let curve = Curve::from(through(&|st| st.point, 3)?);
+        let curve = Curve::from(through(&|st| st.point, ends(&|at| at.point), 3)?);
         let mut trims = Vec::with_capacity(2);
         for (ii, surface) in surfaces.into_iter().enumerate() {
             let mut trim = through(
@@ -465,6 +562,7 @@ pub fn section_mitre_curve(
                     let uv = st.uv.get(ii).copied().unwrap_or_default();
                     Point3::new(uv.x, uv.y, 0.0)
                 },
+                ends(&|at| at.uv.get(ii).copied().unwrap_or_default()),
                 2,
             )?;
             held_in_domain(&mut trim, &surface.natural_uv_domain_with_nurb(k)?)?;

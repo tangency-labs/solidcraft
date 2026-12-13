@@ -1121,19 +1121,33 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
     }
     drop(state);
+    // A body copied with the history rolled back skips the names bodies get after the marker.
+    let later = super::clipboard::later_body_names(s);
     let mut scratch = s.scratch();
     let mut copies = Vec::new();
     for ((from, from_path), bodies) in groups {
         // The copy is made where its body is, so it starts out in the same place.
         scratch.active_component = from;
         scratch.active_occurrence_path = None;
-        let mut made = string_list(cmd, &scratch.execute("solid.move", &json!({"bodies": bodies, "copy": true}))?, "created_bodies")?;
+        let mut params = json!({"bodies": bodies, "copy": true});
+        // With the history rolled back the copies are named as they are made: renamed afterwards,
+        // the later body of that name would be renamed too.
+        if !later.is_empty() {
+            let state = scratch.model.state();
+            let mut names: Vec<String> = Vec::new();
+            for original in &bodies {
+                let name = solidcraft_doc::copy_name(original, |n| state.body(n).is_some() || later.contains(n) || names.iter().any(|x| x == n));
+                names.push(name);
+            }
+            params["body_names"] = json!(names);
+        }
+        let mut made = string_list(cmd, &scratch.execute("solid.move", &params)?, "created_bodies")?;
         // Each copy is its body's name numbered as all copies are (`Cube (2)`, `Cube (2)(2)`): the
         // move names a copy of `Cube (2)` `Cube (2) (2)`.
         if made.len() == bodies.len() {
             for (copy, original) in made.iter_mut().zip(&bodies) {
                 let state = scratch.model.state();
-                let name = solidcraft_doc::copy_name(original, |n| n != copy.as_str() && state.body(n).is_some());
+                let name = solidcraft_doc::copy_name(original, |n| (n != copy.as_str() && state.body(n).is_some()) || later.contains(n));
                 drop(state);
                 if name != *copy {
                     scratch.execute("body.rename", &json!({"body": copy, "name": name}))?;

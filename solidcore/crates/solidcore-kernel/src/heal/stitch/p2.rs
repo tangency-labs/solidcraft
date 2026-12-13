@@ -1653,9 +1653,19 @@ impl Stitch<'_> {
                     }
 
                     // First set the position of the surviving vertex to the midpoint
-                    // of the two, to keep tolerances from growing excessively.
-                    let mid = (vertex::point(b, v)? + vertex::point(b, new_v)?) * 0.5;
-                    self.edit_set_point(k, b, v, mid)?;
+                    // of the two, to keep tolerances from growing excessively — unless
+                    // exactly one sits on a closed face's singular pole, in which case
+                    // keep the pole position so gluing does not expose an unedged seam stub.
+                    let p_v = vertex::point(b, v)?;
+                    let p_new = vertex::point(b, new_v)?;
+                    let v_pole = !vertex::poles_at(k, b, v, p_v)?.is_empty();
+                    let new_pole = !vertex::poles_at(k, b, new_v, p_new)?.is_empty();
+                    if new_pole && !v_pole {
+                        self.edit_set_point(k, b, v, p_new)?;
+                    } else if !v_pole || new_pole {
+                        let mid = (p_v + p_new) * 0.5;
+                        self.edit_set_point(k, b, v, mid)?;
+                    }
 
                     // (status not checked upstream; passed on here, WR-658)
                     self.edit_glue_vertices(k, b, v, new_v, None)?;
@@ -1672,7 +1682,7 @@ impl Stitch<'_> {
                         Some(TopologyToUpdate::Vertex(v)),
                         dist_to_edge,
                         0.0,
-                        false,
+                        v_pole != new_pole,
                     )?;
                     update_object_tolerance(
                         k,

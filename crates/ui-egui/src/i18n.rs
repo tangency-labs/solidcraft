@@ -45,6 +45,7 @@ static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
 static HEBREW: Catalog = Catalog::numbered("he", "עברית", reading_json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")));
+static HINDI: Catalog = Catalog::numbered("hi", "हिन्दी", json!("hi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hi.tbl.z")));
 static CROATIAN: Catalog = Catalog::numbered("hr", "Hrvatski", json!("hr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hr.tbl.z")));
 static HUNGARIAN: Catalog = Catalog::numbered("hu", "Magyar", json!("hu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hu.tbl.z")));
 static INDONESIAN: Catalog = Catalog::numbered("id", "Bahasa Indonesia", json!("id"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/id.tbl.z")));
@@ -94,6 +95,7 @@ pub const LOCALES: &[&Catalog] = &[
     &FRENCH,
     &GALICIAN,
     &HEBREW,
+    &HINDI,
     &CROATIAN,
     &HUNGARIAN,
     &INDONESIAN,
@@ -3670,6 +3672,21 @@ mod tests {
         let lo = Locale::for_language("lo");
         assert_eq!(lo.name(), "ພາສາລາວ");
         assert!(is_supported("lo"));
+    }
+
+    #[test]
+    fn hindi_catalog_is_registered_and_translates_keys() {
+        install();
+        let hi = Locale::for_language("hi");
+        assert_eq!(hi.name(), "हिन्दी");
+        assert!(is_supported("hi"));
+        assert_eq!(solidcraft_ui_text::match_system_tags(&["hi-IN".to_string()]), "hi");
+        assert_eq!(hi.text("ui.preferences"), "प्राथमिकताएँ");
+        assert_eq!(hi.label("Extrude"), "एक्सट्रूड");
+        assert_eq!(hi.command("cmd.file_export", "Export"), "निर्यात");
+        assert_eq!(tr!(hi, "document.save_changes", name = "My {design}"), "क्या My {design} में बदलाव सहेजें?");
+        assert_eq!(hi.dynamic("Sketch1"), "स्केच1");
+        assert_eq!(hi.dynamic("Body2"), "बॉडी2");
     }
 
     #[test]

@@ -46,6 +46,7 @@ use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover_at, FilletSolver, FilletSolverOps,
 };
+use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result, SolidError};
@@ -404,9 +405,9 @@ fn continued_cliff_crossing(
 /// The walls a concave blend's run off its face is trimmed by (not the fork's): where the
 /// blend adds material (its edge is concave) and the run leaves `face` and comes back onto
 /// it (`ends`) across edges (rims) that are convex there, each rim's other face (its wall)
-/// is planar, and the run's point at `outside_param` lies past one of the walls' planes:
-/// each rim with its wall. `None` otherwise, and for every blend that takes material off
-/// (the cliff overflow's own case).
+/// is planar or an analytic cylinder that continues as itself, and the run's point at
+/// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
+/// otherwise, and for every blend that takes material off (the cliff overflow's own case).
 fn concave_blend_walls_past(
     solver: &FilletSolver,
     k: &Kernel,
@@ -440,16 +441,63 @@ fn concave_blend_walls_past(
             [a, b] if *b == face => *a,
             _ => return Ok(None),
         };
-        let Ok((origin, normal)) = crate::blend::fillet_overflow::outward_plane(k, target, wall)
-        else {
+        let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
-        past |= (point - origin).dot(normal) > solver.approx_tol_3d;
+        past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
         }
     }
     Ok(past.then_some(walls))
+}
+
+/// The walls a concave chamfer's rail that is nowhere on its face is trimmed by (not the
+/// fork's, #24779): where the chamfer adds material (its edge is concave) and every other edge
+/// of `face` is a rim, convex and between `face` and one other face (its wall), each rim with
+/// its wall. The face is narrower than the blend everywhere (a slot's floor beside the wall
+/// it is chamfered to, its far side the body's outline): the blend fills the void over the
+/// whole of it, and each wall, continued into the void, trims it there, as
+/// [`concave_blend_walls_past`] trims a run that leaves the face and comes back. A wall may be
+/// curved. `None` otherwise: a round, a face with another concave edge, or an edge of it that
+/// is not between two faces, and every chamfer that takes material off.
+fn concave_blend_rims_of_face(
+    solver: &FilletSolver,
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
+    // a chamfer's: a round's ball over the consumed face is not this construction
+    let chamfer = solver
+        .fsg
+        .as_ref()
+        .is_some_and(|g| g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear);
+    if !chamfer {
+        return Ok(None);
+    }
+    let fil_edge = filleted_edge(solver, target)?;
+    if !is_concave_edge(k, target, fil_edge)? {
+        return Ok(None);
+    }
+    let mut walls: Vec<(EdgeId, FaceId)> = Vec::new();
+    for rim in face_p4::edges(target, face, None, false, None)? {
+        if rim == fil_edge {
+            continue;
+        }
+        if !edge::is_manifold(target, rim)? || is_concave_edge(k, target, rim)? {
+            return Ok(None);
+        }
+        let faces = edge::faces(target, rim, None)?;
+        let wall = match faces.as_slice() {
+            [a, b] if *a == face && *b != face => *b,
+            [a, b] if *b == face && *a != face => *a,
+            _ => return Ok(None),
+        };
+        if !walls.contains(&(rim, wall)) {
+            walls.push((rim, wall));
+        }
+    }
+    Ok((!walls.is_empty()).then_some(walls))
 }
 
 /// `SmFilletSolver::LeavesPastAnEnd`: whether a rail that leaves the face it rolls on at
@@ -1095,16 +1143,26 @@ impl FilletSolver {
                         } else {
                             vec![Extent1d::from_min_max(d_leave, d_back)]
                         };
-                        // A stretch in span is passed only where one bound is the cross
-                        // section of an end E and the other the run's crossing of the face's
-                        // side edge at E heading out past it (or in from beyond it), which
-                        // `run_end_past` puts past E: the End at E judges what lies past the
-                        // crossing. A run with no stretch in span lies wholly past the ends,
-                        // which trim it. Any other stretch is off the face between the ends.
+                        // A stretch in span is passed where:
+                        // - one bound is the cross section of an end E and the other the
+                        //   run's crossing of the face's side edge at E heading out past
+                        //   it (or in from beyond it), which `run_end_past` puts past E:
+                        //   the End at E judges what lies past the crossing; or
+                        // - both bounds are the cross section of the same end E: the off-
+                        //   face loop beyond E dipped across E's normal plane and crossed
+                        //   back past E without touching the face or reaching the other
+                        //   end, so the corner at E trims it before the excursion.
+                        // A run with no stretch in span lies wholly past the ends, which
+                        // trim it. Any other stretch is off the face between the ends.
                         let mut judged = false;
                         for stretch in
                             in_span_stretches(solver.solver(), k, target, &curve, &pieces)?
                         {
+                            if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
+                                if a == b {
+                                    continue;
+                                }
+                            }
                             let crossing = match (stretch.from, stretch.to) {
                                 (None, Some(end)) => Some((end, d_leave, leave, true)),
                                 (Some(end), None) => Some((end, d_back, &last.end, false)),
@@ -1379,6 +1437,23 @@ impl FilletSolver {
                         if inside {
                             into_material = true;
                         }
+                    }
+                }
+                // Not the fork's (#24779): a concave chamfer's rail nowhere on its face, which
+                // is narrower than the chamfer everywhere, fills the void over the face up to
+                // the walls past its rims: each continued trims it (the concave overflow trim,
+                // off as above for the ops blend's retry).
+                if !on_face && !closed_rail && trims_concave_overflow {
+                    if let Some(walls) =
+                        concave_blend_rims_of_face(solver.solver(), k, target, face)?
+                    {
+                        concave_overflow_trim = true;
+                        for wall in walls {
+                            if !continued_cliffs.contains(&wall) {
+                                continued_cliffs.push(wall);
+                            }
+                        }
+                        continue;
                     }
                 }
                 if !on_face {

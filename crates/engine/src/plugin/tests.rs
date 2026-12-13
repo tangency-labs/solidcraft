@@ -4029,6 +4029,28 @@ mod native {
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
             }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
+            }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
@@ -6103,6 +6125,9 @@ mod exporters {
         // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
         assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());

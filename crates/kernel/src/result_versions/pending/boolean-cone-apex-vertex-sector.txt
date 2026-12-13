@@ -1,0 +1,1 @@
+boolean: skip the single-tangent-plane seam filter at surface singularities in find_vertex_sector so multiple generatrices leaving a pointed cone apex find their vertex sectors (#31718)

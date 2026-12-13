@@ -263,35 +263,19 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
-        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
-        // copies' ids collected.
+        // Only a sketch a thin extrude follows has copies for it to follow, so only then are the
+        // patterns as they were kept.
         let followed = sketch_id.filter(|id| {
             doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
         });
-        let copies_before: Vec<String> = if followed.is_some() {
-            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
-        } else {
-            Vec::new()
-        };
+        let before: Vec<SketchPattern> =
+            if followed.is_some() { sk.patterns.iter().chain(std::iter::once(&pattern)).cloned().collect() } else { Vec::new() };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
-        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
-        // them stops following them instead of failing on an unknown curve (#30887).
+        // A pattern that now makes more or fewer copies: a thin extrude that followed its copies
+        // follows the ones it makes now, instead of failing on an unknown curve (#30887).
         if let Some(sketch_id) = followed {
-            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
-            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
-            if !gone.is_empty() {
-                for f in &mut doc.features {
-                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
-                        && sketch.0 == sketch_id
-                    {
-                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
-                        if !kept.is_empty() {
-                            thin.curves = kept;
-                        }
-                    }
-                }
-            }
+            crate::follow_thin_copies(&mut doc.features, sketch_id, &before, sk);
         }
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;

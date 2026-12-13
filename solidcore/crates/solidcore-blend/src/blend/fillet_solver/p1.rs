@@ -690,6 +690,9 @@ pub struct FilletSolver {
     /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
     /// obliquely backward past the filleted edge's end.
     pub trace_reach_along: f64,
+    /// Contact curves of continued end faces, in the corresponding rail face's UV.
+    /// The two ends can have different seams. The target's trims keep their original bounds.
+    pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -815,6 +818,7 @@ impl FilletSolver {
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
+            foot_trims: std::collections::BTreeMap::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,

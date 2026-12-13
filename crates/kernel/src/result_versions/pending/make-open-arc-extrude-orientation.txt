@@ -1,1 +1,0 @@
-make: orient uncapped linear sweep cylinder walls along tangent cross sweep direction (#31030)

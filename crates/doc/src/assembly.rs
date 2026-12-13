@@ -1966,6 +1966,69 @@ impl<'a> WorldNames<'a> {
     }
 }
 
+/// [`WorldNames`] that a cache can keep beside the design and model it was made from: the same
+/// indexes, holding positions in the design's occurrences and owned body names instead of
+/// references. A cache asked for one placement at a time then indexes the design once, not once
+/// for each placement it is asked for.
+pub struct WorldNameIndex {
+    /// The position of the first occurrence with each id.
+    by_id: std::collections::HashMap<u64, usize>,
+    /// The positions of the occurrences with each name, in document order.
+    by_name: std::collections::HashMap<String, Vec<usize>>,
+    /// The position of each component's first occurrence ([`Document::occurrence_of`]).
+    first_of: std::collections::HashMap<u64, usize>,
+    bodies: std::collections::HashSet<String>,
+    /// Some occurrence or body name has a slash or the fallback key's marker.
+    reserved: bool,
+}
+
+impl WorldNameIndex {
+    pub fn new(doc: &Document, st: &crate::ModelState) -> WorldNameIndex {
+        let mut by_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
+        let mut by_name: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut first_of = std::collections::HashMap::new();
+        for (i, o) in doc.occurrences.iter().enumerate() {
+            by_id.entry(o.id).or_insert(i);
+            by_name.entry(o.name.clone()).or_default().push(i);
+            first_of.entry(o.component).or_insert(i);
+        }
+        let reserved =
+            doc.occurrences.iter().any(|o| o.name.contains('/') || o.name.contains("@occ[")) || st.bodies.iter().any(|b| b.name.contains("@occ["));
+        let bodies = st.bodies.iter().map(|b| b.name.clone()).collect();
+        WorldNameIndex { by_id, by_name, first_of, bodies, reserved }
+    }
+
+    /// [`WorldNames::name`]: the world name of the body `source` of `component` placed through
+    /// `path`, `doc` being the design this index was made from.
+    pub fn name(&self, doc: &Document, source: &str, component: u64, path: &[u64]) -> String {
+        placed_name(&IndexedNames { index: self, doc }, source, component, path)
+    }
+}
+
+/// A [`WorldNameIndex`] with the design it indexes.
+struct IndexedNames<'a> {
+    index: &'a WorldNameIndex,
+    doc: &'a Document,
+}
+
+impl NameLookup for IndexedNames<'_> {
+    fn occurrence(&self, id: u64) -> Option<&crate::Occurrence> {
+        self.index.by_id.get(&id).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn each_named(&self, name: &str, f: &mut dyn FnMut(&crate::Occurrence)) {
+        self.index.by_name.get(name).into_iter().flatten().filter_map(|i| self.doc.occurrences.get(*i)).for_each(f);
+    }
+    fn first_of(&self, component: u64) -> Option<&crate::Occurrence> {
+        self.index.first_of.get(&component).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn reserved(&self) -> bool {
+        self.index.reserved
+    }
+    fn has_body(&self, name: &str) -> bool {
+        self.index.bodies.contains(name)
+    }
+}
+
 /// What naming a placed body looks up in the design: by scanning it ([`Scan`], for one name)
 /// or through its indexes ([`WorldNames`], for many).
 trait NameLookup {

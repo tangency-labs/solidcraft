@@ -729,3 +729,23 @@ fn extrude_to_next_ends_each_region_on_its_own_cone() {
     let want = (3500.0 + 608.0 / 3.0 + 8116.0 / 3.0) * PI;
     assert!((volume_of(&s, "Steps") - want).abs() < 1e-6 * want, "{} {want}", volume_of(&s, "Steps"));
 }
+
+/// Refs #6750: replay the reported command workflow with hand-checkable dimensions.
+#[test]
+fn negative_distance_cut_from_cube_face_makes_a_through_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":5}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[5,5,5]},"project_edges":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[5,5],"radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":2,"distance":"-5mm","direction":"positive","operation":"cut"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let measured = s.execute("inspect.measure", &json!({})).unwrap();
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["closed"], json!(true));
+    // A 10 × 10 × 5 block minus a radius-1 cylinder through its thickness.
+    let expected = 500.0 - 5.0 * std::f64::consts::PI;
+    assert!((bodies[0]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
+    assert_eq!(bodies[0]["face_types"]["cylinder"], json!(1));
+}

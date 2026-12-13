@@ -2545,7 +2545,6 @@ impl FilletBrep {
         target: &Brep,
         orig_edge: EdgeId,
     ) -> Result<()> {
-        const OP_SEAM: &str = "blend::fillet_geom::p5::FilletBrep::calc_edge_on_tangent_seam";
         let (start_fv, end_fv) = self.edge_ends(e, OP_SEAM)?;
         let seam_curve =
             edge::curve(target, orig_edge)?.ok_or_else(|| broken_link(OP_SEAM, SEAM_NO_CURVE))?;
@@ -2570,6 +2569,18 @@ impl FilletBrep {
             .at(EntityRef::Edge(orig_edge))
             .into_error());
         }
+        let points = [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?];
+        let tol = smax(
+            edge::tolerance(target, orig_edge)?,
+            corner.this_approx_tol_3d(),
+        );
+        if let Some((_, foot)) = corner
+            .continued_foot
+            .as_deref()
+            .filter(|(id, _)| *id == orig_edge)
+        {
+            return self.trim_tangent_cap(k, e, foot.clone(), points, tol);
+        }
         let mut seam = seam_curve.clone();
 
         // Continue T at both ends by as far as the farther vertex lies from the edge's ends.
@@ -2578,7 +2589,6 @@ impl FilletBrep {
             seam.evaluate_point(k, ivl.min())?,
             seam.evaluate_point(k, ivl.max())?,
         ];
-        let points = [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?];
         let mut reach = 0.0;
         for p in points {
             reach = smax(reach, smin(p.distance(ends[0]), p.distance(ends[1])));
@@ -2613,11 +2623,19 @@ impl FilletBrep {
             seam
         };
 
+        self.trim_tangent_cap(k, e, curve, points, tol)
+    }
+
+    /// Cut the seam between the vertex on the old edge and the new contact.
+    fn trim_tangent_cap(
+        &mut self,
+        k: &Kernel,
+        e: EdgeId,
+        curve: Curve,
+        points: [Point3; 2],
+        tol: f64,
+    ) -> Result<()> {
         // T's points at the two vertices: both lie on it, to the fillet's tolerance.
-        let tol = smax(
-            edge::tolerance(target, orig_edge)?,
-            corner.this_approx_tol_3d(),
-        );
         let curve_ivl = curve.natural_interval();
         let mut params = [0.0_f64; 2];
         for (param, p) in params.iter_mut().zip(points) {
@@ -4305,6 +4323,8 @@ const EXTENDED_FACE_NO_SURFACE: &str = "a face of the extended edge has no surfa
 /// Why a turned-back cap edge does not end at the foot edge's vertex.
 const TURNED_BACK_OFF_N: &str = "neither end of the turned-back cap edge is on the foot edge's \
      vertex, though the corner makes the cap edge with an end there";
+/// Source of errors constructing and trimming a tangent seam.
+const OP_SEAM: &str = "blend::fillet_geom::p5::FilletBrep::calc_edge_on_tangent_seam";
 /// Why the tangent seam has no curve.
 const SEAM_NO_CURVE: &str = "the tangent seam has no curve, though the corner found it tangent \
      by evaluating its curve at the vertex";

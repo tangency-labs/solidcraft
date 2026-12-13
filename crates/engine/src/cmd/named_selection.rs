@@ -197,7 +197,9 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
     };
     let near: solidcraft_kernel::api::record::Vec3 = serde_json::from_value(it.get("point")?.clone()).ok()?;
     if kind == "face" {
-        let (index, point) = solidcraft_doc::naming::face_on_body(b, name, near)?;
+        // A point that picks this face again: once the face has moved off the saved point, its
+        // nearest point is on an edge, which the face beside it shares.
+        let (index, point) = solidcraft_doc::naming::face_pick_on_body(state, &body_name, name, near)?;
         Some(json!({"type": "face", "body": body_name, "index": index, "point": point}))
     } else {
         let point = solidcraft_doc::naming::find_edge(b, name, near).ok()?;

@@ -2784,6 +2784,7 @@ pub(crate) fn set_up_polar_conversion(
             if highest_deg <= lowest_deg + EFF_ZERO {
                 highest_deg += 360.0; // closed curve.
             }
+            let whole_turn = highest_deg - lowest_deg >= 360.0 - EFF_ZERO;
 
             // Move to period of greatest overlap with input sAnalIvl.
             let input_mid = anal_ivl.mid();
@@ -2823,14 +2824,19 @@ pub(crate) fn set_up_polar_conversion(
             // keeps the STEP end, by its angle (upstream, guarded so a tiny angle change on
             // a huge near-line ellipse does not keep an end point farther off the NURB end
             // than scaled point zero, solidcraft#27978) or, not upstream (#18461), where the
-            // two are one point to the scaled zero of the measured point's coordinates
+            // two are one point to the scaled zero of the measured point's coordinates. A NURB
+            // of a whole turn keeps its own ends there: the STEP interval is short of a turn
+            // here, by the rounding of the coordinates over a small radius, and taking an end
+            // of it opened the circle, so its seam was no longer closed (solidcraft#29879)
             let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
                 let change_deg = measured_deg - step_deg;
                 let within_angle = change_deg < EFF_ZERO * 1000.0
                     && change_deg > -EFF_ZERO * 1000.0
                     && (e.step_point(step_deg) - pnt).length()
                         <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
-                within_angle || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                within_angle
+                    || !whole_turn
+                        && same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
@@ -3603,6 +3609,49 @@ mod tests {
         let got = foot_gap(t, dx, dy, rx, ry);
         // rounding of points 1e7 from the centre: a few ulps of 1e7
         assert!((got - 9.1e-6).abs() < 1e-8, "{got}");
+    }
+
+    /// A NURB of a whole turn keeps its whole turn where the interval it is given is short of
+    /// one by the rounding of its coordinates (solidcraft#29879). On the rim of a hole 1e-4
+    /// across its radius, 2e5 from the origin, 5.8e-11 of rounding is 3.3e-5 degrees: the
+    /// interval's end and the NURB's are one point to rounding, and taking the interval's end
+    /// opened the circle.
+    #[test]
+    fn a_whole_turn_keeps_its_ends_beside_an_interval_short_by_rounding() {
+        let k = kernel();
+        let rounding = 5.8e-11_f64;
+        for centre in [
+            Vec3::new(12_345.6, -789.0, 4_321.0),
+            Vec3::new(1.0e5, -2.0e5, 5.0e4),
+        ] {
+            for radius in [1.0e-4, 3.0e-4] {
+                let make = |end: f64, nurb: Option<&BSplineCurve>| {
+                    Ellipse::new(
+                        &k,
+                        centre,
+                        Vec3::X,
+                        Vec3::Y,
+                        Extent1d::from_min_max(0.0, end),
+                        radius,
+                        radius,
+                        &EllipseOptions {
+                            nurb,
+                            ..EllipseOptions::default()
+                        },
+                    )
+                    .expect("circle")
+                };
+                let whole = make(360.0, None);
+                let short = 360.0 - rad_to_deg(rounding / radius);
+                let step = make(short, Some(whole.base())).step_interval();
+                assert!(
+                    (step.length() - 360.0).abs() < 1e-9,
+                    "at {centre:?}, radius {radius}: [{}, {}] from [0, {short}]",
+                    step.min(),
+                    step.max()
+                );
+            }
+        }
     }
 
     /// An arc of the very long section ellipse trimmed inside its interval: its STEP domain,

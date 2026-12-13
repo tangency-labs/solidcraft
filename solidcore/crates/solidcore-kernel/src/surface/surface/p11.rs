@@ -1253,7 +1253,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CsGlobalSolver<'t, '_, O
         // (surface::surface::p5)
         // the solutions name the solve's curve and surface (`&crCurve`, `this`)
         if let Some(operands) = &self.operands {
-            cs_identical_solutions_in(self.kernel, &self.base, self.surface, sol1, sol2, operands)
+            cs_identical_solutions_in(
+                self.kernel,
+                &self.base,
+                self.surface,
+                self.curve,
+                sol1,
+                sol2,
+                operands,
+            )
         } else {
             let domains = super::p1::SolveOperands {
                 operands: [
@@ -1261,7 +1269,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CsGlobalSolver<'t, '_, O
                     super::p5::surface_operand(&self.base, 1, self.surface_cache, self.surface),
                 ],
             };
-            cs_identical_solutions_in(self.kernel, &self.base, self.surface, sol1, sol2, &domains)
+            cs_identical_solutions_in(
+                self.kernel,
+                &self.base,
+                self.surface,
+                self.curve,
+                sol1,
+                sol2,
+                &domains,
+            )
         }
     }
 }

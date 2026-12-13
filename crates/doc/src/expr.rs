@@ -1552,6 +1552,8 @@ pub struct ParamDef {
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     // Each command evaluates the design's parameters (every named feature input is one) several
     // times over, mostly unchanged: the last few results are kept (per thread) for the same
     // definitions, compared in full.
@@ -1672,12 +1674,16 @@ fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
 /// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
 const MAX_QUOTED: usize = 8;
 
-fn eval_params_uncached_with(
+/// Evaluate `params` in dependency order, starting from the values `done` and the errors
+/// `errors` of names they may read, without the kept results of [`eval_params`].
+pub(crate) fn eval_params_uncached_with(
     params: &[ParamDef],
     mut done: BTreeMap<String, Value>,
     mut errors: BTreeMap<String, String>,
     doc_len: f64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
     /// A parameter being worked out: the parameters its expression reads that are still to be
     /// read, the one being read, and the values of the ones read.

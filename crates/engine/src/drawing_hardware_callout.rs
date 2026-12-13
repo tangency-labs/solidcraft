@@ -7,8 +7,9 @@ use solidcraft_doc::drawing::hardware_callout::{self, HardwareRef};
 use solidcraft_doc::drawing::hole_callout::{DEFAULT_DECIMALS, TextStyle};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::{Drawing, Units};
-use solidcraft_doc::expr;
+use solidcraft_doc::{Document, ModelState, expr};
 use solidcraft_kernel::api::record::Vec2;
+use std::sync::{Arc, Weak};
 
 use crate::Session;
 
@@ -44,9 +45,43 @@ pub(crate) fn flat_tip(s: &Session, d: &Drawing, note: &Note, cmd: &str) -> Opti
 /// number and the text a callout of it would say now. On a flat pattern view they are its body's, in the order
 /// the flat pattern lists them; on a view of the model, every hole whose circular edge is on a flat panel of
 /// the folded sheet, where a callout's leader can end. None for a view that can't be read.
+///
+/// A view's edit panel asks on every frame, and a view of the model lays out each sheet that has hardware to
+/// find its holes' edges: the list of a drawing of the design is kept ([`HolesAnswer`]) until the design, its
+/// model or the view asked about changes.
 pub fn holes(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> {
-    let Ok(resolved) = d.resolve_view(view) else { return Vec::new() };
     let state = s.model.state();
+    // Only a drawing the design holds is the one the design's address stands for.
+    if s.doc.drawing(d.id).is_none_or(|own| !std::ptr::eq(Arc::as_ptr(own), d)) {
+        return holes_now(s, d, &state, view);
+    }
+    let Ok(mut answer) = s.hardware_holes_cache.lock() else { return holes_now(s, d, &state, view) };
+    if let Some(kept) = answer.as_ref().filter(|a| a.view == view && a.doc.as_ptr() == Arc::as_ptr(&s.doc) && a.state.as_ptr() == Arc::as_ptr(&state))
+    {
+        return kept.holes.clone();
+    }
+    let holes = holes_now(s, d, &state, view);
+    *answer = Some(HolesAnswer { doc: Arc::downgrade(&s.doc), state: Arc::downgrade(&state), view, holes: holes.clone() });
+    holes
+}
+
+/// The last list [`holes`] worked out for a drawing of the design: the design and the model state it was read
+/// from, and the view. Both are held weakly: their allocations are not handed to another value while the
+/// answer lives, and an edit in place (`Arc::make_mut`) moves a weakly held value to an allocation of its own,
+/// so an answer is never given for a design or a model it was not read from. The session lets it go before it
+/// edits its design in place, so that edit stays in place.
+pub(crate) struct HolesAnswer {
+    doc: Weak<Document>,
+    state: Weak<ModelState>,
+    view: u64,
+    holes: Vec<(u64, u32, String)>,
+}
+
+/// [`holes`] worked out now, from the model state `state`.
+fn holes_now(s: &Session, d: &Drawing, state: &ModelState, view: u64) -> Vec<(u64, u32, String)> {
+    #[cfg(test)]
+    crate::tests::hardware_holes_read::record();
+    let Ok(resolved) = d.resolve_view(view) else { return Vec::new() };
     let style = style(s, d);
     let mut seen: Vec<(u64, u32)> = Vec::new();
     match resolved.flat {

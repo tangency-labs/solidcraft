@@ -353,16 +353,26 @@ impl KnotLines {
     /// (#18488); the nearest when two are that close.
     #[must_use]
     pub fn ahead_within_zero(&self, from: Point2, along: Vec2) -> Option<KnotLine> {
+        self.ahead_within(from, along, self.zero)
+    }
+
+    /// The line within `reach` (in u for a `u = knot` line, in v for a `v = knot` line)
+    /// of `from` that a curve at `from` with the UV tangent `along` heads for: `from`
+    /// strictly before it and `along` pointing at it; the nearest when two are that close.
+    /// [`KnotLines::ahead_within_zero`] with the parameter zero as the reach; the drop's
+    /// span walk asks it with a share of its UV tolerances (`p3`'s `knot_beside_line`).
+    #[must_use]
+    pub fn ahead_within(&self, from: Point2, along: Vec2, reach: [f64; 2]) -> Option<KnotLine> {
         let mut nearest: Option<KnotLine> = None;
-        for (direction, knots, x, dx) in [
-            (SurfParamType::U, &self.u, from.x, along.x),
-            (SurfParamType::V, &self.v, from.y, along.y),
+        for (direction, knots, x, dx, reach) in [
+            (SurfParamType::U, &self.u, from.x, along.x, reach[0]),
+            (SurfParamType::V, &self.v, from.y, along.y, reach[1]),
         ] {
             for &knot in knots {
                 let line = KnotLine { direction, knot };
                 let ahead = (x < knot && dx > 0.0) || (x > knot && dx < 0.0);
                 if ahead
-                    && self.is_within_zero(line, from)
+                    && line.offset(from).abs() <= reach
                     && nearest.is_none_or(|n| line.offset(from).abs() < n.offset(from).abs())
                 {
                     nearest = Some(line);
@@ -615,5 +625,12 @@ mod tests {
         assert_eq!(ahead(p(1.0 - 1e-7, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), -1.0, 0.0), None);
+        // a reach of its own in each direction: 1e-7 before u = 1 is within a u reach of
+        // 1e-6, not within the same reach in v only
+        let within =
+            |from: Point2, reach: [f64; 2]| lines.ahead_within(from, Vec2::new(1.0, 0.0), reach);
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [1e-6, 0.0]), Some(U_LINE));
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [0.0, 1e-6]), None);
+        assert_eq!(within(p(1.0 - 2e-6, 0.4), [1e-6, 1e-6]), None);
     }
 }

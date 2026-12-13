@@ -366,6 +366,13 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
     };
     g.name_picks(st);
+    // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
+    if cmd.starts_with("construct.")
+        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g
+        && let Some(m) = crate::frames::pending_pick_frame(s, *at)
+    {
+        *at = solidcraft_doc::apply_point(&m, *at);
+    }
     Ok(g)
 }
 
@@ -633,7 +640,11 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
     let face = pick_ref(s, p.get("face"), cmd, "face")?;
     let at = match (opt_vec3(cmd, p, "at")?, &face) {
-        (Some(a), _) => a,
+        // Where it touches is read where the face is, as the face pick is (`geo_in`).
+        (Some(a), _) => match p.get("face").map(geo_form) {
+            Some(Ok(GeoForm::Face(picked))) => crate::frames::pending_pick_frame(s, picked).map_or(a, |m| solidcraft_doc::apply_point(&m, a)),
+            _ => a,
+        },
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),
     };

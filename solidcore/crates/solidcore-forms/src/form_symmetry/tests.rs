@@ -2,6 +2,9 @@
 use super::*;
 use crate::form_cage::{build, CageGeometry, Primitive};
 use cad_geom::det;
+use cad_geom::symmetry::MirrorPlane;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_values::Vec3;
 
 /// A cage that owns its controls and faces.
 #[derive(Clone, Default)]
@@ -404,8 +407,8 @@ fn parts_moved_far_away_keep_their_pairs() {
         for p in net.points.iter_mut().filter(|p| moves(**p)) {
             *p += by;
         }
-        let pairing = pair(net.view(), &plane(Vec3::X, 0.0), &mut Work::new()).unwrap();
-        assert_eq!(pairing.partners, nearest(&original, across_x));
+        let found = partners(net.view(), &plane(Vec3::X, 0.0)).unwrap();
+        assert_eq!(found, nearest(&original, across_x));
     };
     let sheet = |rows: usize| {
         let size = [2.0, rows as f64, 1.0];

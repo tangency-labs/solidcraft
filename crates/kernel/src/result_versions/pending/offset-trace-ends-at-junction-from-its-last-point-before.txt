@@ -1,0 +1,1 @@
+offset: a cavity edge that ends where one round ends on another ends at that junction on its own line, where the shell was refused as a cusp (#26766)

@@ -2490,6 +2490,8 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
             // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
             || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
+            // A corner added with Include 3D Geometry, a one-point linked wire (#29215, #30208).
+            || (crate::tools::takes_drawn_3d_point(t.cmd) && ss.sketch.wires.iter().any(|w| w.id == id && w.link.is_some() && w.pts.len() == 1))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")

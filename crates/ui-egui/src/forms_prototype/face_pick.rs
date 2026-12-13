@@ -3,7 +3,7 @@ use super::{Element, context, live_cad};
 use crate::SolveApp;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::record::brep::Brep;
-use solidcraft_kernel::services::ray;
+use solidcraft_kernel::forms_view as ray;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -119,7 +119,7 @@ fn usable_form(app: &SolveApp) -> bool {
 
 /// Prepared bounds can be used for repeated rays on the same snapshot.
 pub struct Prepared {
-    scene: ray::Scene<Arc<Brep>, Owner>,
+    scene: ray::Scene<Owner>,
 }
 
 impl Prepared {

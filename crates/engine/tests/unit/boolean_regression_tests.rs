@@ -366,6 +366,57 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
 }
 
+/// #31100: a 100 x 80 rectangle with a circle of radius 10 and a regular polygon on the same
+/// centre whose corners lie a few nanometres off the circle. The circle's inside is split into
+/// the polygon and the circle segments beyond its sides, each a hole of the rectangle's region, so
+/// the holes share edges, and the extrude failed ("SMLib failed (status 1005)", or 1001, or an
+/// index out of range). The pieces inside the circle are one hole: the plate builds with one round
+/// hole, as it does with the corners exactly on the circle, 5 mm thick: 100 x 80 x 5 - pi 10^2 x 5.
+/// With the corners 100 nm out (radius 10.0001) they are past the join tolerance and the hole is
+/// the circle and the polygon together: 16 arcs between 16 corner caps of two short sides each,
+/// of area R r sin(phi) - r^2 phi, phi = pi/16 - acos(R cos(pi/16) / r) (as in the sketch test).
+#[test]
+fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() {
+    let r = 10.0;
+    let pi = std::f64::consts::PI;
+    for (sides, radius) in
+        [(16u32, 10.0), (16, 10.000003), (16, 9.999997), (16, 10.000001), (16, 10.00001), (4, 10.000003), (8, 9.999997), (16, 10.0001)]
+    {
+        let case = format!("{sides} sides, radius {radius}");
+        let mut s = crate::session();
+        s.set_validation(solidcraft_kernel::Validation::EachStep);
+        let script = json!({"commands": [
+            {"command": "sketch.create", "params": {"plane": "XY"}},
+            {"command": "sketch.rectangle.center", "params": {"center": [0, 0], "corner": [50, 40]}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 10}},
+            {"command": "sketch.polygon.inscribed", "params": {"center": [0, 0], "radius": radius, "sides": sides}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": 1, "distance": "5", "profiles": [0], "direction": "positive", "operation": "new", "exact_regions": true}},
+        ]});
+        let ran = s.run_script(&script);
+        assert!(ran.is_ok(), "{case}: {ran:?}");
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{case}: {errors:?}");
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+        let counts = (body.face_count(), body.edge_count(), body.vertex_count());
+        let (hole, want_counts) = if radius > 10.00005 {
+            let n = f64::from(sides);
+            let phi = pi / n - (radius * (pi / n).det_cos() / r).det_acos();
+            // The box's 6 faces and 48 hole walls; 12 + 2 x 48 rim edges + 48 wall edges; 8 + 2 x 48 corners.
+            (pi * r * r + n * (radius * r * phi.det_sin() - r * r * phi), (54, 156, 104))
+        } else {
+            // A plate with one round hole: the box's 6 faces and the hole's wall; its 12 edges, the
+            // hole's two rims and the wall's seam; its 8 corners and a vertex on each rim.
+            (pi * r * r, (7, 15, 10))
+        };
+        let v = volume(&s, "Body1");
+        let want = 100.0 * 80.0 * 5.0 - hole * 5.0;
+        assert!((v - want).abs() < 1e-6, "{case}: {v} against {want}");
+        assert_eq!(counts, want_counts, "{case}: faces, edges, vertices");
+    }
+}
+
 /// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
 /// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
 /// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
@@ -5184,4 +5235,200 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         (v_joined + v_int - (v_wall + v_tongue)).abs() < 1e-4,
         "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
     );
+}
+
+/// Mirroring an open 5-face box across its open boundary plane with `combine: true` closes the
+/// shell into a watertight closed surface body (area 600, volume 0, 1 shell, 0 open edges)
+/// instead of failing with `portable B-rep: shell count`; `surface.stitch` then turns it into a
+/// 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_open_surface_closes_shell_31037() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    assert!(s.model.state().body("OpenBox").unwrap().is_surface());
+
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface(), "mirrored combined shell should stay a surface body");
+        assert!(mb.is_closed_sheet(), "mirrored combined shell should be a closed sheet");
+        assert!(!mb.is_closed(), "mirrored combined shell should not be a solid yet");
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        assert_eq!(mb.body.material_region_count(), 0);
+        assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+        let bb = mb.body.exact_bounds().unwrap();
+        assert!((bb.min.x + 5.0).abs() < 1e-4 && (bb.max.x - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.y + 5.0).abs() < 1e-4 && (bb.max.y - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.z + 5.0).abs() < 1e-4 && (bb.max.z - 5.0).abs() < 1e-4, "bbox={bb:?}");
+    }
+    let measured = s.execute("inspect.measure", &json!({"bodies": ["OpenBox"]})).unwrap();
+    assert_eq!(measured["bodies"][0]["closed"].as_bool(), Some(false), "{measured}");
+    assert!(measured["bodies"][0]["volume_mm3"].is_null(), "{measured}");
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(!mb.is_closed_sheet());
+    assert!(mb.is_closed());
+    assert_eq!(mb.body.shell_count(), 1);
+    assert_eq!(mb.body.material_region_count(), 1);
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring a reversed open 5-face box across its open boundary plane with `combine: true`
+/// closes as a surface body and `surface.stitch` orients it outward with positive volume (#31037).
+#[test]
+fn mirror_combine_reversed_open_surface_closes_as_sheet_and_stitches_outward() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("surface.reverse_normal", &json!({"body": "OpenBox"})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 5-face box whose open boundary is past the mirror plane (`x = -1`, mirrored
+/// across `YZ`) with `combine: true` closes as a surface body, and `surface.stitch` turns it into
+/// a 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_crossing_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [-1, -5, -5], "length": 6, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[-1, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 4-face tube across its boundary plane with `combine: true` stays an open
+/// surface body (#31037).
+#[test]
+fn mirror_combine_open_tube_stays_open() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "Tube", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "Tube", "faces": [[0, 0, 0], [5, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["Tube"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("Tube").unwrap();
+    assert!(mb.is_surface(), "open tube should remain a surface body");
+    assert!(!mb.is_closed_sheet(), "open tube must not report as a closed sheet");
+    assert!(mb.body.open_edge_count().unwrap() > 0);
+    assert_eq!(mb.body.face_count(), 4);
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
+/// as a surface body, and `surface.stitch` turns it into a valid 10x10x10 solid (#31037).
+#[test]
+fn circular_pattern_join_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.pattern.circular", &json!({"bodies": ["OpenBox"], "axis": "Z", "count": 2, "angle": "360 deg", "join": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Refs #12785: refilling a hex pocket must preserve a side hole ending at its corner.
+/// The hole ends at x=-r, outside the hex except for its corner. After filling,
+/// volume is just the block less the cylinder of length 50.145-r.
+#[test]
+fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
+    let r = 6.3685;
+    let points: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::PI / 3.0;
+            [r * angle.det_cos(), r * angle.det_sin()]
+        })
+        .collect();
+    let mut s = crate::session();
+    s.run_script(&json!({"commands": [
+        {"command": "solid.box", "params": {"length": 100.29, "width": 32, "height": 10, "corner": [-50.145, -16, 0]}},
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": points, "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": 2, "distance": 10, "operation": "cut"}},
+        {"command": "solid.cylinder", "params": {"radius": 1.25, "height": 50.145-r, "base": [-50.145, 0, 5], "axis": "X", "operation": "cut"}},
+        {"command": "solid.extrude", "params": {"sketch": 2, "distance": 10, "operation": "join", "exact_regions": true}}
+    ]}))
+    .unwrap();
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
+    let want = 100.29 * 32.0 * 10.0 - std::f64::consts::PI * 1.25 * 1.25 * (50.145 - r);
+    let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }

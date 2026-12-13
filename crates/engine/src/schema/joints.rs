@@ -641,7 +641,7 @@ impl JsonSchema for JointOriginArg {
                     "type": "object",
                     "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()],
                     "properties": {
-                        "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
+                        "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: the placement of `body`, else found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
                         "path": {"description": "The placement picked, as occurrence ids from the top of the assembly down to occurrence: says which copy of a sub-assembly placed more than once.", "anyOf": [path, {"type": "null"}]},
                         "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name.", "anyOf": [point, {"type": "string"}]},
                         "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name.", "anyOf": [point, {"type": "string"}]},
@@ -659,7 +659,7 @@ impl JsonSchema for JointOriginArg {
                         "end": {"description": "A circle's end: the name of the face across its rim there.", "type": "string"},
                         "on": at("An edge origin: a point on the face to use."),
                         "corner": at("An edge origin: a point near one end of the edge, for the corner there."),
-                        "body": {"description": "The body a face name is on.", "type": "string"}
+                        "body": {"description": "The body the origin is on, by its name as model.bodies lists it: the origin goes on that body's placement, even where another part is as near the point (a copy's name says which copy; the body's own name, its placement nearest the point). With occurrence or path: a body of that placement. Also the body a face name is on.", "type": "string"}
                     }
                 }
             ]
@@ -2638,7 +2638,8 @@ impl JsonSchema for BetweenFacesSnap {
 /// outright, that joints can then take for a side by its name. Give one of `face`, `circle`,
 /// `edge`, `point` or `frame`; a face or circle given by its name is found again by name, so the
 /// origin follows its face as the design changes. Keys that apply only to some of these (`on` and
-/// `corner` to an edge; `end` to a circle; `body` to a name) are read only then.
+/// `corner` to an edge; `end` to a circle) are read only then. `body` puts the origin on that
+/// body's placement.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = origin_required)]
 pub struct MakeJointOriginParams {
@@ -2650,14 +2651,15 @@ pub struct MakeJointOriginParams {
     /// Default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_frame: Option<bool>,
-    /// The occurrence the origin is on, by id or name. Default: found from the point, or the
-    /// named face's component.
+    /// The occurrence the origin is on, by id or name. Default: the placement of `body`, else
+    /// found from the point, or the named face's component.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceKey")]
     pub occurrence: Option<OccurrenceKey>,
     /// The placement picked on: occurrence ids from the top of the assembly down, ending at
     /// `occurrence`, so a part in a sub-assembly placed more than once is on that copy. Default:
-    /// the occurrence's first placement, or with no occurrence the placement nearest the pick.
+    /// the occurrence's first placement, or with no occurrence the placement of `body` or else
+    /// the placement nearest the pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<OccurrencePath>")]
     pub path: Option<Value>,
@@ -2744,7 +2746,10 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub end: Option<Value>,
-    /// With a face or circle given by its name: the body the face is on.
+    /// The body the origin is on, by its name as `model.bodies` lists it: the origin goes on that
+    /// body's placement, even where another part is as near the point (a copy's name says which
+    /// copy; the body's own name, its placement nearest the point). With `occurrence` or `path`:
+    /// a body of that placement. Also the body a face name is on.
     #[serde(default)]
     pub body: Option<String>,
 }

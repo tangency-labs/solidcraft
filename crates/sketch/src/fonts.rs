@@ -181,8 +181,8 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
 /// Why a saved text's requested face could not be loaded and what would replace it.
 #[derive(Debug)]
 pub struct SavedFontNote {
-    reason: String,
-    substitution: String,
+    pub(crate) reason: String,
+    pub(crate) substitution: String,
 }
 
 impl SavedFontNote {
@@ -221,7 +221,7 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
 /// the axis reaches past semibold from a lighter default. None for a face with no such axis.
-fn variable_bold(data: &FontData) -> Option<f32> {
+pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
     let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))

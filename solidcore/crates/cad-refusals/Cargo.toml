@@ -1,6 +1,6 @@
 [package]
 name = "cad-refusals"
-description = "Typed refusals a kernel gives its applications for a datum construction or a dome, with their words. Belongs to no kernel; computes nothing."
+description = "Typed refusals a kernel gives its applications for a datum construction or a dome (and the dome shape asked for), with their words. Belongs to no kernel; computes nothing."
 edition = "2024"
 license.workspace = true
 version.workspace = true

@@ -3289,22 +3289,33 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     let pq = sk.point(q);
     let through =
         |i: usize| pq.is_some_and(|pq| sk.exact_pieces(i).iter().any(|s| s.point_at(s.closest_param(pq)).dist(pq) <= 1e-9 * (1.0 + pq.len())));
-    let at: Vec<usize> = (0..sk.curves.len())
-        .filter(|i| {
-            !sk.is_linked_curve(*i)
-                && !sk.is_ellipse_axis(*i)
-                && sk.curves.get(*i).is_some_and(|c| match c.kind.ends() {
-                    Some((a, b)) => a == q || b == q,
-                    None => c.kind.uses(q) && through(*i),
-                })
+    let reaches = |i: usize| {
+        sk.curves.get(i).is_some_and(|c| match c.kind.ends() {
+            Some((a, b)) => a == q || b == q,
+            None => c.kind.uses(q) && through(i),
         })
-        .collect();
-    let at: Vec<usize> = if at.len() == 2 { at } else { at.into_iter().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    };
+    let at: Vec<usize> = (0..sk.curves.len()).filter(|i| !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect();
+    let counted: Vec<usize> =
+        if at.len() == 2 { at.clone() } else { at.iter().copied().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    // Curves that reach the corner but do not count as its sides, named so the refusal explains them (#31467).
+    let named = |is: Vec<usize>| is.iter().filter_map(|i| sk.curves.get(*i).map(|c| format!("`{}`", c.id))).collect::<Vec<_>>().join(", ");
+    let linked = named((0..sk.curves.len()).filter(|i| sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect());
+    let construction = named(at.iter().copied().filter(|i| !counted.contains(i)).collect());
+    let mut left_out = String::new();
+    if !linked.is_empty() {
+        let be = if linked.contains(", ") { "are" } else { "is" };
+        left_out += &format!("; {linked} {be} projected from the model and not counted (use Break Link first)");
+    }
+    if !construction.is_empty() {
+        left_out += &format!("; construction {construction} not counted when more than two curves meet here");
+    }
+    let at = counted;
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if !lines => bad(cmd, "the corner must join exactly two curves (or give the two curves as `a` and `b`)"),
-        None => bad(cmd, "the corner must join exactly two lines (or give the two lines as `a` and `b`)"),
+        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){left_out}")),
+        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){left_out}")),
     }
 }
 

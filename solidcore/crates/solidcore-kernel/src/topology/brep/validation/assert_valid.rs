@@ -670,6 +670,17 @@ fn check_with_keys_counted(
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
     let may_lack_trims = standing.is_some();
+    // not upstream: with the memo on, a body that has its trims is checked on a copy too. A
+    // check run on the body itself leaves there what it measured and linked (the gaps it caches
+    // on the uses, its surfaces' owners), and one that skips the neighbourhoods an earlier check
+    // found clean leaves none of it, so the body, and every operation after it, would depend on
+    // whether, and when, another check had met them: a design's checks run beside its
+    // evaluation and share one memo, and the same design gave other last bits from one run to
+    // the next. On the copy, `b` keeps nothing of any check, as it keeps nothing of one that
+    // builds missing trims (above).
+    if standing.is_none() && salt.is_some() {
+        standing = Some(b.clone_standing_for_self_keeping_definitions()?);
+    }
     let stars = |b: &Brep, salt| {
         check_memo::Stars::of(b, salt, level.code(), |f| {
             !may_lack_trims || trims_present(b, f)

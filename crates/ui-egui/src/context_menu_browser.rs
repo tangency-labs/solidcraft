@@ -340,6 +340,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "sketch.export_dxf", json!({"sketch": id}));
             }
         }
+        "ui.exportFaceDxf" => {
+            let name = p["body"].as_str().unwrap_or_default();
+            app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": name, "point": p["point"]}));
+        }
         "ui.exportSvg" => {
             if let Some(id) = id_of(p, "sketch") {
                 let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();

@@ -80,7 +80,7 @@ pub(crate) fn salt(k: &Kernel, b: &Brep) -> Option<ContentId> {
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
     d.tag(0xFB08);
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(b.tolerance());
     Some(d.finish())
@@ -203,7 +203,7 @@ pub(crate) fn curve_digest(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Op
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
     d.tag(0xCB08);
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     match curve.owner_zone_tol_3d() {
         Some(tol) => {

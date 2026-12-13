@@ -346,5 +346,5 @@ fn seam_nodes(s: &EvalSurface, swap: bool, x: f64, y0: f64, y1: f64, rules: &Rul
         }
     }
     let inner = ys.get(1..ys.len() - 1)?;
-    Some(inner.iter().map(|&y| (y, s.eval(uv(y)[0], uv(y)[1]).0)).collect())
+    Some(inner.iter().map(|&y| (y, Vec3::from(s.eval(uv(y)[0], uv(y)[1]).0))).collect())
 }

@@ -143,3 +143,19 @@ fn a_round_through_the_wall_into_a_cavity_is_refused_and_a_smaller_one_builds() 
     let v = crate::measure(&f).unwrap().volume;
     assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
 }
+
+/// A chamfer at the foot of a ring standing on a plate (major radius 17, minor 3, its centre on
+/// the plate's top): the largest that fits is 3 mm, where its line touches the ring at its foot
+/// there. Every size above is refused and that one named, past the ring's top (4.243 mm from the
+/// edge) as short of it: there it built with another size than the one asked (#31445).
+#[test]
+fn a_chamfer_past_a_ring_s_top_names_the_one_that_fits() {
+    let plate = box_solid(Vec3::new(-35.0, -35.0, -10.0), Vec3::new(35.0, 35.0, 0.0)).unwrap();
+    let ring = crate::build::torus(Vec3::ZERO, 17.0, 3.0).unwrap();
+    let body = boolean(&plate, &ring, BoolOp::Union).unwrap().unwrap();
+    let edge = [Vec3::new(20.0, 0.0, 0.0)];
+    for d in [4.0, 4.3, 5.0, 6.0, 7.0] {
+        assert!(crate::chamfer(&body, &edge, d).is_err(), "{d}");
+        assert_eq!(crate::chamfer_max(&body, &edge, d).unwrap().map(|x| x.0), Some(3.0), "{d}");
+    }
+}

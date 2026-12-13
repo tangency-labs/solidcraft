@@ -1,5 +1,6 @@
 //! Endplate Connectors: one end plate type fitted to many frame member ends.
 use super::CommandSpec;
+use super::features::built_length;
 use crate::params::bad;
 use crate::schema::end_cap::Direction;
 use crate::schema::end_plate::{
@@ -190,7 +191,7 @@ fn mating(s: &Session, m: MatingParams) -> Result<Mating> {
     let sizes = [("hole", out.hole.as_ref()), ("slot", Some(&out.slot)), ("hole_top", Some(&out.hole_top)), ("hole_bottom", Some(&out.hole_bottom))];
     for (what, e) in sizes {
         let Some(e) = e else { continue };
-        let v = s.doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("mating {what}: {err}")))?;
+        let v = built_length(s, e).map_err(|err| bad(cmd, format!("mating {what}: {err}")))?;
         let least = if what == "hole" { v > 0.0 } else { v >= 0.0 };
         if !(v.is_finite() && least && v <= 1e6) {
             let from = if what == "hole" { "more than 0" } else { "0 or more" };
@@ -500,7 +501,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let at = end_plate::holes_at(&vals, holes).map_err(doc_err)?;
-    let d = s.doc.eval(bolt, Kind::Length).map_err(doc_err)?;
+    let d = built_length(s, bolt).map_err(doc_err)?;
     // The checks get finite numbers only.
     let finite = |p: &PlateNums| [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot, p.limit].iter().chain(&p.ch).all(|v| v.is_finite());
     if !(d.is_finite() && finite(&ep) && fp.as_ref().is_none_or(finite) && at.iter().all(|h| h.x.is_finite() && h.y.is_finite())) {

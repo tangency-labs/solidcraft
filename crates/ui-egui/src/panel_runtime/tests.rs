@@ -14648,6 +14648,39 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
 }
 
 #[test]
+fn plugin_panel_text_and_buttons_start_where_a_table_card_does() {
+    use solidcraft_engine::plugin::ui::*;
+    // #29501: only tables were set in from the panel's sides; text and buttons sat on its edge.
+    let mut panel = plugin_table_snapshot();
+    let table = panel.panel.layout.nodes[0].clone();
+    let text = Node { widget: Widget::Text("Operations, cut from the top down.".into()) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into() }]) };
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Group(vec![1, 2, 3, 4]) }, text, bar, table, apply] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+    for _ in 0..3 {
+        crate::scenario::clear_handles();
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0));
+    }
+    let side = solidcraft_theme::Tokens::get().space_12;
+    let row = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap();
+    let text = crate::scenario::rect_of("plugin-panel:machining:tools:text:1").unwrap();
+    let check = crate::scenario::rect_of("plugin-panel:machining:tools:button:check").unwrap();
+    let apply = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+    for (name, rect) in [("text", text), ("toolbar button", check), ("button", apply)] {
+        assert!((rect.left() - text.left()).abs() < 0.5, "the {name} starts where the text does: {rect:?} {text:?}");
+        assert!(rect.left() >= side - 0.5, "the {name} is set in by the table card's margin: {rect:?}");
+        // A row sits inside the card: past its border and the cell padding, never left of the text.
+        let inside = row.left() - rect.left();
+        assert!((0.0..=side).contains(&inside), "the {name} starts at the table card's edge, just left of its rows: {rect:?} {row:?}");
+        assert!(rect.right() <= screen.right() - side + 0.5, "the {name} ends inside the same margin: {rect:?}");
+    }
+}
+
+#[test]
 fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
     use solidcraft_engine::plugin::ui::*;
 

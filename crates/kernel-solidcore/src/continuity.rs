@@ -209,11 +209,21 @@ pub struct ContinuityReport {
 /// must be an existing index. An empty list means every two-sided seam of the body, and a pick
 /// of an edge that is not a seam between two faces is refused, not guessed at.
 pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
-    body.require_brep("continuity")?;
+    // A body another kernel holds is checked without making its record: its picks are found
+    // from its kernel's topology and edge curves ([`held_pick_edges`]).
+    let held = body.held_body().is_some();
+    if held {
+        body.require_brep_query("continuity")?;
+    } else {
+        body.require_brep("continuity")?;
+    }
     if picks.len() > MAX_PICKS {
         return Err(KernelError::Invalid(format!("pick at most {MAX_PICKS} edges")));
     }
     crate::guard("continuity picks", || {
+        if held {
+            return held_pick_edges(body, picks);
+        }
         let Topology { record, adjacent, .. } = topology(body)?;
         if picks.is_empty() {
             return Ok((0..record.edges.len()).filter(|i| two_sided(&adjacent, *i)).collect());
@@ -235,6 +245,61 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         out.sort_unstable();
         Ok(out)
     })
+}
+
+/// [`pick_edges`] of a body another kernel holds, as solidcore finds them on the record, but from
+/// the body's topology and its kernel's edge curves ([`Body::edge_curve`]): no record is made
+/// when its kernel gives both.
+fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
+    let topology = body.topology();
+    if topology.face_count() > MAX_FACES {
+        return Err(KernelError::TooLarge(format!("the body has more than {MAX_FACES} faces")));
+    }
+    let edges = topology.edge_count();
+    if edges > MAX_EDGES {
+        return Err(KernelError::TooLarge(format!("the body has more than {MAX_EDGES} edges")));
+    }
+    let two_sided = |index: usize| index < edges && topology.edge_faces(index).len() == 2;
+    if picks.is_empty() {
+        return Ok((0..edges).filter(|&i| two_sided(i)).collect());
+    }
+    let reach = body.size() * 0.05 + 1e-6;
+    let curves: Vec<Option<crate::body::EdgeCurve>> = (0..edges).map(|i| body.edge_curve(i)).collect();
+    let mut out: Vec<usize> = Vec::new();
+    for pick in picks {
+        let index = match *pick {
+            EdgePick::Index(index) => index,
+            EdgePick::Point(p) => nearest_held_edge(&curves, p, reach)?,
+        };
+        if !two_sided(index) {
+            return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
+        }
+        if !out.contains(&index) {
+            out.push(index);
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// [`nearest_edge`] over edge curves a body's kernel gave ([`held_pick_edges`]): the same samples.
+fn nearest_held_edge(curves: &[Option<crate::body::EdgeCurve>], p: Vec3, reach: f64) -> Result<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (index, curve) in curves.iter().enumerate() {
+        let Some(curve) = curve else { continue };
+        let [t0, t1] = curve.interval();
+        for k in 0..=PICK_SAMPLES {
+            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
+            let d = q.dist(p);
+            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, index));
+            }
+        }
+    }
+    match best {
+        Some((d, index)) if d <= reach => Ok(index),
+        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
+    }
 }
 
 /// Sample the two-sided seams `edges` of `body` (indices in display-mesh order; empty: every

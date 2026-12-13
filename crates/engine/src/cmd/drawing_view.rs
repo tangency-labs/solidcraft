@@ -204,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id; ",
-            "set: {scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base view keeps a scale; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base view keeps a scale; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
@@ -837,6 +837,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         balloons: d.balloons.iter().filter(|balloon| balloon.view == view.id).map(|balloon| ids::encode(balloon.id)).collect(),
         centre_marks: d.centre_marks.iter().filter(|mark| mark.view == view.id).map(|mark| ids::encode(mark.id)).collect(),
         centre_lines: d.centre_lines.iter().filter(|line| line.view == view.id).map(|line| ids::encode(line.id)).collect(),
+        name: (!view.name.is_empty()).then(|| view.name.clone()),
         label: view.label.as_ref().map(|label| LabelResult {
             letter: label.letter.clone(),
             words: label.words.clone(),
@@ -1069,6 +1070,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(percent) = set.reference_shown_percent {
         view.reference_shown_percent = percent;
     }
+    if let Some(name) = &set.name {
+        view.name = name.trim().to_string();
+    }
     if let Some(direction) = set.view {
         let ViewKind::Base { view: looking, .. } = &mut view.kind else { return Err(bad(EDIT, own_direction)) };
         *looking = direction.0;
@@ -1226,6 +1230,7 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
         ("place", a.place != b.place),
         ("label", a.label != b.label),
         ("rotation", a.rotation != b.rotation),
+        ("name", a.name != b.name),
     ];
     fields.into_iter().filter(|(_, changed)| *changed).map(|(name, _)| name.to_string()).collect()
 }
@@ -1736,8 +1741,19 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let place = ViewPlace::At([position.x, position.y]);
     let kind = ViewKind::Base { source, view: direction };
     let percent = request.reference_shown_percent.unwrap_or(0.0);
-    let mut view =
-        View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: percent,
+        centre_marks: None,
+        breaks: None,
+        label: None,
+        rotation: 0.0,
+        name: String::new(),
+    };
     // The record's rules first, at 1:1 unless a scale is given, so a bad direction, percent or place
     // is refused as the record says; then what it shows; then the fitted scale, which is saved. With
     // nothing to measure, 1:1.
@@ -1811,6 +1827,7 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     if request.place.is_none() {
         // Staged on its parent's centre to measure it, then moved until its boundary is the gap past
@@ -1885,6 +1902,7 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     // Staged (on its parent's centre unless placed): the record's rules, then measured to unfold it.
     let mut staged = Drawing::clone(&record);
@@ -1962,6 +1980,7 @@ fn along_reference(
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     let mut staged = Drawing::clone(record);
     staged.add_views([Arc::new(view.clone())]);
@@ -2126,6 +2145,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             centre_marks: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
     }
     let [main, top, right, iso] = ids;
@@ -2144,6 +2164,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             centre_marks: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         };
         let projected = |id, side: ProjectedSide, at: Vec2| View {
             id,
@@ -2156,6 +2177,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             centre_marks: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
@@ -2172,6 +2194,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
                 centre_marks: None,
                 rotation: 0.0,
                 breaks: None,
+                name: String::new(),
             });
         }
         views
@@ -2486,6 +2509,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     // The record's rules first, at 1:1 unless a scale is given; then the fitted scale, which is saved.
     let mut staged = Drawing::clone(&record);
@@ -2758,7 +2782,19 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DETAIL, e.to_string()))?;
     let kind = ViewKind::Detail { parent, boundary, border: false };
     let settings = ViewOverrides { scale: Some(scale), ..ViewOverrides::default() };
-    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
+    let view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        breaks: None,
+        label: None,
+        rotation: 0.0,
+        name: String::new(),
+    };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
@@ -2795,6 +2831,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         centre_marks: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);

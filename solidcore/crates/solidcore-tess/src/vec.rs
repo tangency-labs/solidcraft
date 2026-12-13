@@ -72,3 +72,11 @@ macro_rules! vec_ext {
 // The record's vector and the kernel's: the same formulas on each.
 vec_ext!(Vec3);
 vec_ext!(solidcore::Vec3);
+
+/// A point and two derivatives from the plan evaluator (`solidcore_nurbs::plan`, on the record's
+/// plain [`Vec3`]) as the kernel's vectors, field by field; the kernel's pass unchanged.
+pub(crate) fn k3<A: Into<solidcore::Vec3>>(
+    (a, b, c): (A, A, A),
+) -> (solidcore::Vec3, solidcore::Vec3, solidcore::Vec3) {
+    (a.into(), b.into(), c.into())
+}

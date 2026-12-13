@@ -1,0 +1,1 @@
+exchange: a small whole circle far from the origin, read from a file, keeps its whole turn, where rounding could leave its ends short of one (#29879)

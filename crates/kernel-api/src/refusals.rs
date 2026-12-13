@@ -2,7 +2,10 @@
 //! words: a lip's band ([`LipRefusal`]), a repair with nothing to do ([`RepairRefusal`], with the
 //! check's failure it names, [`CheckFailure`]) and a heal that gave no answer ([`HealFailure`]).
 //! They are the interface's, so a build without a kernel has the same types and words; the
-//! adapter makes them from its kernel's own answers.
+//! adapter makes them from its kernel's own answers. A dome's refusal ([`DomeRefusal`]) and the
+//! shape asked for ([`DomeShape`]) are `cad-refusals`', re-exported here.
+
+pub use cad_refusals::{DomeRefusal, DomeShape};
 
 /// Why a band cannot be raised where it would leave no sound face beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

@@ -2131,6 +2131,37 @@ fn listing_a_subtree_makes_the_name_index_once() {
     assert_eq!(unique.len(), 131, "each placement's body has its own world name");
 }
 
+/// Asking for the placements one at a time (each Browser row asks for its own after a design
+/// change) makes the design's name index once, not once for each placement: on a 1000-body
+/// assembly that was over 120 ms of the frame after each change. The names are the same.
+#[test]
+fn placements_asked_one_by_one_make_the_name_index_once() {
+    let mut s = Session::default();
+    let (assembly_component, _assembly) = created(&mut s, "Assembly");
+    run(&mut s, "component.activate", json!({"component": assembly_component}));
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Part"}));
+    for i in 0..130 {
+        run(&mut s, "occurrence.copy", json!({"component": part, "translate": [i as f64 * 10.0, 0.0, 0.0]}));
+    }
+    // Every placement, the design itself (its empty path) left out.
+    let placements: Vec<_> = s.doc.placements().into_iter().filter(|(_, path, _)| !path.is_empty()).collect();
+    assert_eq!(placements.len(), 132, "the assembly, the part and its 130 copies");
+    crate::occurrences::NAME_INDEXES.with(|n| n.set(0));
+    let asked: Vec<_> = placements.iter().map(|(_, path, _)| s.occurrence_placement(path).unwrap()).collect();
+    let made = crate::occurrences::NAME_INDEXES.with(std::cell::Cell::get);
+    assert!(made <= 1, "one name index for the 132 placements, not {made}");
+    let state = s.model.state();
+    let mut named = 0;
+    for placement in &asked {
+        for body in &placement.bodies {
+            assert_eq!(body.world, s.doc.world_body_name(&state, &body.source, placement.component, &placement.path));
+            named += 1;
+        }
+    }
+    assert_eq!(named, 131, "each placed body is named");
+}
+
 /// Finding the bodies a hidden placement hides looks at each placed body once, not at every
 /// body of the design for every placement: with anything hidden, each design change and each
 /// joint drag frame paid the placements times the bodies.
@@ -4467,4 +4498,34 @@ fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
         let reply = run(&mut s, "occurrence.move", quiet);
         assert!(reply.get("angle_note").is_none(), "{reply}");
     }
+}
+
+/// `changed` counts the hide and show settings a call really changes, not the targets it
+/// names: showing bodies that already show changes nothing, and a body, placement or folder
+/// already hidden adds nothing when it is hidden again.
+#[test]
+fn visibility_changed_counts_only_the_states_that_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    let (_, first) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    let changed = |s: &mut Session, p: Value| run(s, "browser.visibility", p)["changed"].clone();
+
+    // Bodies: none is hidden, so showing them changes nothing.
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": true})), json!(0));
+    assert_eq!(changed(&mut s, json!({"items": ["A"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": false})), json!(1), "A was hidden already");
+    assert_eq!(s.visibility.hidden_bodies, ["A", "B"]);
+    // Placements.
+    assert_eq!(changed(&mut s, json!({"paths": [[first]], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"paths": [[first], [second]], "visible": false})), json!(1), "the first was hidden already");
+    // Browser folders.
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(0));
+    // Showing every body shows the two hidden bodies and the two hidden placements, once.
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(4));
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(0));
+    assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
 }

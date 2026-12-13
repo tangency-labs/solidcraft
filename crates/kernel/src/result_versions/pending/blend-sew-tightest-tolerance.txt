@@ -1,0 +1,1 @@
+blend: a surface blend sewn to its faces takes the tightest tolerance of the three bodies, whichever comes first (#31023)

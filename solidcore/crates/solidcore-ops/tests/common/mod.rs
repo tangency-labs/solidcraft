@@ -84,18 +84,29 @@ pub fn kernel_copy(b: &Body) -> (Kernel, Brep) {
     (k, brep)
 }
 
-/// The index of the edge of `b` through `p`.
+/// The index of the edge of `b` through `p`: the first within 1e-9, else the nearest within
+/// 1e-6. An edge's curve may be an intersection curve fitted within the edge's tolerance:
+/// #26813's flat touching the cone's rim (`cone_with_a_flat_touching_its_rim`) is 7.5e-7 off
+/// the exact hyperbola at the point asked, under the edge's 2e-5 (MEASURED; 1.2e-14 when the
+/// curve came out exact). The first rule keeps every pick that met it as it was.
 pub fn edge_at(b: &Body, p: [f64; 3]) -> usize {
     let (k, brep) = kernel_copy(b);
     let q = Vec3::new(p[0], p[1], p[2]);
-    brep.edge_list()
+    let gaps: Vec<f64> = brep
+        .edge_list()
         .iter()
-        .position(|&e| {
+        .map(|&e| {
             edge_closest_point(&k, &brep, e, q)
                 .unwrap()
                 .closest
                 .distance
-                < 1e-9
+        })
+        .collect();
+    gaps.iter()
+        .position(|&d| d < 1e-9)
+        .or_else(|| {
+            let (i, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
+            (*d < 1e-6).then_some(i)
         })
         .unwrap()
 }

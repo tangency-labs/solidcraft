@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hole_callout::{CountPlace, TextStyle};
 use crate::hardware_catalog::HardwareKind;
-use crate::{DocError, Result, SurfaceSheet, display_units};
+use crate::{DocError, Result, SurfaceSheets, display_units};
 
 /// The most holes a hardware reference may count in (the feature's own limit, as a hole callout's).
 pub const MAX_COPIES: u32 = 10_000;
@@ -60,7 +60,7 @@ pub struct Hardware {
 /// What the evaluated `sheets` say of `hole`, or why it is lost. The count is every hole of the same
 /// sheet with the same kind, thread and length: a pattern's or a mirror's copies are holes of their own
 /// feature, and a callout reads "4×" for all the hardware a shop fits alike.
-pub fn read(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<Hardware, String> {
+pub fn read(sheets: &SurfaceSheets, hole: &HardwareRef) -> std::result::Result<Hardware, String> {
     let mut any = false;
     for sheet in sheets {
         any |= sheet.hardware.iter().any(|h| h.feature == hole.feature);
@@ -81,7 +81,7 @@ pub fn read(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<
 /// A point on each circular edge (one on each face of the sheet) of the hole `hole` names, in the design's
 /// frame as the sheet is folded, found as [`read`] finds the hole: the way to name the hole's edge on a
 /// view of the model. Refused when the hole is in no flat panel (a bend).
-pub fn edge_points(sheets: &[SurfaceSheet], hole: &HardwareRef) -> std::result::Result<[Vec3; 2], String> {
+pub fn edge_points(sheets: &SurfaceSheets, hole: &HardwareRef) -> std::result::Result<[Vec3; 2], String> {
     for sheet in sheets {
         // `hardware_copies` lists the holes in `hardware_edge_points`' order.
         let at = sheet.hardware_copies().iter().position(|(h, copy)| h.feature == hole.feature && *copy == hole.copy);
@@ -180,6 +180,6 @@ mod tests {
 
     #[test]
     fn no_sheets_means_lost() {
-        assert!(read(&[], &HardwareRef { feature: 3, copy: 0 }).is_err());
+        assert!(read(&SurfaceSheets::default(), &HardwareRef { feature: 3, copy: 0 }).is_err());
     }
 }

@@ -195,8 +195,11 @@ pub(super) fn eval_n<const N: usize, C: CurveEvaluate + ?Sized>(
     from_left: bool,
     non_zero_tangents: bool,
 ) -> Result<[Vec3; N]> {
-    let v = curve.evaluate(k, t, num_derivs, from_left, non_zero_tangents)?;
     let mut out = [Vec3::UNDEF; N];
+    if curve.evaluate_into(k, t, num_derivs, &mut out)? {
+        return Ok(out);
+    }
+    let v = curve.evaluate(k, t, num_derivs, from_left, non_zero_tangents)?;
     for (d, s) in out.iter_mut().zip(v) {
         *d = s;
     }

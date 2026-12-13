@@ -29,6 +29,36 @@ fn a_modelled_l_measures_its_thickness_and_bend_radius() {
     assert!(m["surface"][1].as_f64().is_some_and(|y| y.abs() < 1e-9), "{m}");
 }
 
+/// The surface point Measure Sheet Metal Body gives lies inside one face of the sheet's surface,
+/// off its edges, so given back as `face` it names that face again and reads the same point: on
+/// the L, inside its outside leg (y = 0, x 4 … 60, z 0 … 100); on a 60 × 20 plate 1.6 thick,
+/// inside its top or its bottom. The point was the middle of the face's first edge, which the
+/// face shares with the face next to it (the L's at x = 4, the bend's tangent line): given back,
+/// the face found there was whichever rounding put first.
+#[test]
+fn the_surface_point_is_inside_its_face_and_reads_the_same_face_again() {
+    let point = |m: &Value| -> Vec<f64> { m["surface"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+    let inside = |v: f64, lo: f64, hi: f64| lo + 1e-6 < v && v < hi - 1e-6;
+    let mut l = Session::default();
+    modelled_l(&mut l);
+    let mut plate = Session::default();
+    run(&mut plate, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for (s, name, t) in [(&mut l, "Section", 2.0), (&mut plate, "Plate", 1.6)] {
+        let m = run(s, "sheet.measure_body", json!({"body": name}));
+        let at = point(&m);
+        let on_face = match at.as_slice() {
+            [x, y, z] if name == "Section" => y.abs() < 1e-9 && inside(*x, 4.0, 60.0) && inside(*z, 0.0, 100.0),
+            [x, y, z] => (z.abs() < 1e-9 || (z - 1.6).abs() < 1e-9) && inside(*x, 0.0, 60.0) && inside(*y, 0.0, 20.0),
+            _ => false,
+        };
+        assert!(on_face, "{name}: {m}");
+        let again = run(s, "sheet.measure_body", json!({"body": name, "face": m["surface"].clone()}));
+        let back = point(&again);
+        assert!(back.len() == 3 && back.iter().zip(&at).all(|(a, b)| (a - b).abs() < 1e-9), "{name}: {m} then {again}");
+        assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - t).abs() < 1e-9, "{name}: {again}");
+    }
+}
+
 /// `new_rule` makes a rule of the body's 2 mm and R 2, its K-factor the active rule's (0.44),
 /// and the sheet takes it: the body comes back as it was, its volume unchanged, and its flat is
 /// the outside lengths less one deduction, 40 + 60 − (2·4·tan 45° − (π/2)(2 + 0.44·2)), 100
@@ -117,6 +147,39 @@ fn a_face_picked_on_a_placed_component_is_read_where_it_is_shown() {
     let made = s.doc.sheet.rules.iter().find(|r| r.name == "From the L").cloned();
     assert!(made.as_ref().is_some_and(|r| r.thickness == "2 mm" && r.bend_radius == "2 mm"), "{made:?}");
     assert_eq!(s.model.state().surface_sheets.len(), 1);
+}
+
+/// The surface point Measure Sheet Metal Body gives is where the body is shown, for every placement
+/// of its component: the L of `a_modelled_l_measures_its_thickness_and_bend_radius` in a component
+/// moved 50 along x and 30 along z (shown x 50 … 110, z 30 … 130), and its mirror image across XY
+/// (z −130 … −30). Each point lies on the outside as shown (its leg y = 0, its leg x = 50, or its
+/// bend's outside, radius 4 about x = 54, y = 4), within the placement's height, and picked again
+/// as `face` it reads the same side and thickness. Which face of the outside it lies on is not
+/// asked: the L's two legs are both the outside. The point was the component's own (x 0 … 60,
+/// z 0 … 100), off the body as shown, and picked again it named no face of it.
+#[test]
+fn the_surface_point_of_a_placed_body_is_where_the_body_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    modelled_l(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 30]}));
+    run(&mut s, "component.mirror", json!({"components": ["Part"], "plane": "XY"}));
+    for (name, z) in [("Section", 30.0..=130.0), ("Section (Part:2)", -130.0..=-30.0)] {
+        let m = run(&mut s, "sheet.measure_body", json!({"body": name}));
+        let point = |m: &Value| -> Vec<f64> { m["surface"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+        let outside = |x: f64, y: f64| {
+            (y.abs() < 1e-9 && (54.0 - 1e-9..=110.0).contains(&x))
+                || ((x - 50.0).abs() < 1e-9 && (4.0 - 1e-9..=40.0).contains(&y))
+                || (x <= 54.0 && y <= 4.0 && ((x - 54.0).det_hypot(y - 4.0) - 4.0).abs() < 1e-9)
+        };
+        let at = point(&m);
+        assert!(matches!(at.as_slice(), [x, y, z_at] if outside(*x, *y) && z.contains(z_at)), "{name}: {m}");
+        let again = run(&mut s, "sheet.measure_body", json!({"body": name, "face": m["surface"].clone()}));
+        let back = point(&again);
+        assert!(matches!(back.as_slice(), [x, y, z_at] if outside(*x, *y) && z.contains(z_at)), "{name}: {m} then {again}");
+        assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{name}: {again}");
+    }
 }
 
 /// A list of faces given as anything but a list is refused, the design left as it was: Convert's

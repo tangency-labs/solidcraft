@@ -1822,6 +1822,15 @@ pub fn face_on_body(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec
     crate::name_lookup::locate_on(body, name, p).map(|hit| (hit.face, hit.point))
 }
 
+/// [`face_on_body`] on the body called `body` in `st`, with a point that picks the face found
+/// again by itself: `p` while it still lies on the face, else the face's nearest point clear of
+/// its edges (`FaceHit::exact_pick`). The nearest point of a face that moved
+/// off `p` is on its edge, which the face beside it shares, and a pick there finds either face.
+pub fn face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    let hit = crate::name_lookup::locate_owned_face(st, body, name, p)?;
+    Some((hit.face, hit.exact_pick(st, p).unwrap_or(hit.point)))
+}
+
 #[cfg(test)]
 mod tests {
     thread_local! {

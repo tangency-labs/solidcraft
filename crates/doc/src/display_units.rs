@@ -308,11 +308,17 @@ fn format_display(x: f64, scale: f64, decimals: u8, f: &NumberFormat, step: Opti
         Some(step) => round_decimal_step(x, step, decimals, resolution, f.ties)?,
         None => round_decimal(x, decimals, resolution, f.ties)?,
     };
-    let (integer, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let text = decimal_text(&rounded, value.is_sign_negative(), f);
+    Ok(Shown { text, value })
+}
+
+/// Apply the number presentation to already-rounded, unsigned decimal digits.
+pub(crate) fn decimal_text(rounded: &str, negative: bool, f: &NumberFormat) -> String {
+    let (integer, fraction) = rounded.split_once('.').unwrap_or((rounded, ""));
     let fraction = if f.trailing_zeros { fraction } else { fraction.trim_end_matches('0') };
     let integer = if !f.leading_zero && integer == "0" && !fraction.is_empty() { "" } else { integer };
     let mut text = String::new();
-    if value.is_sign_negative() {
+    if negative {
         text.push('−');
     }
     grouped_digits(&mut text, integer, true, f.groups);
@@ -320,7 +326,7 @@ fn format_display(x: f64, scale: f64, decimals: u8, f: &NumberFormat, step: Opti
         text.push(f.marker.char());
         grouped_digits(&mut text, fraction, false, f.groups);
     }
-    Ok(Shown { text, value })
+    text
 }
 
 /// The most decimals a number is written with: the one cap for the formatter and for what names

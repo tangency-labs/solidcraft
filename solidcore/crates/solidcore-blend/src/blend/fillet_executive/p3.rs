@@ -2730,6 +2730,15 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Actual solver resolution errors.
     fn faces_solver_tolerance(&self, solver: O) -> Result<f64>;
+    /// Upper bound on the intermediate B-rep's tolerance derived from any concave
+    /// bevel-gap patch's `OnEdge` length so its endpoint tolerance balls stay disjoint
+    /// through stitching, target trimming, and validation.
+    ///
+    /// # Errors
+    /// Actual corner or curve evaluation errors.
+    fn faces_bevel_gap_tolerance_cap(&self, _k: &Kernel, _corners: &[O]) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// Resolve the indexed entry in the actual solver's retained geometry list.
     ///
     /// # Errors
@@ -4696,10 +4705,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             index += 1;
         }
+        let target_tol = access.faces_tolerance(k, target)?;
+        let gap_cap = access.faces_bevel_gap_tolerance_cap(k, &self.corners)?;
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
-            let tolerance = access.faces_solver_tolerance(solver)?;
+            let mut tolerance = access.faces_solver_tolerance(solver)?;
+            if let Some(cap) = gap_cap {
+                tolerance = tolerance.min(cap.max(target_tol));
+            }
             if access.faces_tolerance(k, fillet)? < tolerance
                 && access.faces_tolerance(k, fillet)? < tolerance
             {

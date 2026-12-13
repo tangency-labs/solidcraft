@@ -149,6 +149,25 @@ fn hidden_component_is_not_framed() {
     same(crate::view::bounds(&s).unwrap(), drawn(&s));
 }
 
+/// A body at 0% display opacity is shown in the Browser but not drawn: Home and Fit leave it out,
+/// as they leave out a hidden one. At 1% it is drawn and framed. A body or placement's opacity
+/// changes only the modelling view: Render's bounds keep it.
+#[test]
+fn body_at_zero_opacity_is_not_framed() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Near"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [600, 0, 0], "body_name": "Far", "operation": "new"}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
+    run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["Far"]}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
+    near(crate::view::unmeshed_bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    near(crate::view::product_bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
+    run(&mut s, "browser.opacity", json!({"percent": 1, "bodies": ["Far"]}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
+}
+
 /// Two leaves joined by a hinge (as in the joint tests).
 fn hinge(s: &mut Session) {
     for name in ["LeafA", "LeafB"] {

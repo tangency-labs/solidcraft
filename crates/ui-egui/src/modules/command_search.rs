@@ -119,33 +119,94 @@ fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
     let include = |c: &solidcraft_engine::CommandSpec| {
         !crate::workspace::AGENT_ONLY.contains(&c.id) && available_in_workspace(app, c.id) && (c.id == q || !hidden.contains(c.id))
     };
-    let mut v: Vec<_> = CatalogCommand::matching(app, include)
-        .filter_map(|command| {
-            let c = command.spec;
-            let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
-            let info = &command.info;
-            let (label, tab, panel) = (
-                solidcraft_ui_text::tr_command(c.id, info.label),
-                solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
-                solidcraft_ui_text::tr_label(home_panel),
-            );
-            let place = (!home_tab.is_empty()).then_some((tab, panel));
-            let s = command_score(&q, label)
-                .max(command_score(&q, c.label))
-                .max(command_score(&q, info.label))
-                .max(command_score(&q, c.id) * 9 / 10)
-                .max(keyword_score(&q, keywords(c.id)))
-                .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
-                .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
-            let recent = app.sbox.recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-            // Commands that can run now come before those that can't.
-            let usable = if info.enabled { 150 } else { 0 };
-            let row = (c.id, label, info.icon, place);
-            (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, command))
-        })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
-    v.into_iter().map(|(_, row, command)| (command, row)).collect()
+    // Whether a command can run is read live at every call; only the scoring and the sort are
+    // reused, while everything they read is unchanged.
+    let commands: Vec<_> = CatalogCommand::matching(app, include).collect();
+    let ranking = match app.sbox.ranking.take() {
+        Some(ranking) if ranking.fits(&q, &app.sbox.recent, &commands) => ranking,
+        _ => Ranking::new(q, &app.sbox.recent, &commands),
+    };
+    let mut commands: Vec<_> = commands.into_iter().map(Some).collect();
+    let rows = ranking.order.iter().filter_map(|&(at, row)| Some((commands.get_mut(at)?.take()?, row))).collect();
+    *app.sbox.ranking.borrow_mut() = Some(ranking);
+    rows
+}
+
+/// What the score and the row of a listed command read besides the query, the language and the
+/// recent commands: its id, label and icon, and whether it can run now.
+type RankedFacts = (&'static str, &'static str, &'static str, bool);
+
+fn ranked_facts(command: &CatalogCommand) -> RankedFacts {
+    let info = &command.info;
+    (command.spec.id, info.label, info.icon, info.enabled)
+}
+
+/// The order of the listed commands for one query, and everything it was worked out from. The
+/// open palette asks for it at every frame; scoring every command each time cost a few
+/// milliseconds a frame, so it is worked out again only when one of these changes.
+pub(crate) struct Ranking {
+    query: String,
+    /// The labels are translated in this language, or given back as they are when resolved.
+    language: &'static str,
+    resolved: bool,
+    recent: Vec<String>,
+    /// The listed commands, in catalog order: those left out, hidden or in another workspace
+    /// are not in it, so a change to them shows here too.
+    commands: Vec<RankedFacts>,
+    /// Positions in `commands`, best first, with their rows.
+    order: Vec<(usize, SearchMatch)>,
+}
+
+impl Ranking {
+    fn new(q: String, recent: &[String], commands: &[CatalogCommand]) -> Self {
+        #[cfg(test)]
+        super::command_search_tests::RANKINGS.with(|n| n.set(n.get() + 1));
+        let mut v: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .filter_map(|(at, command)| {
+                let c = command.spec;
+                let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
+                let info = &command.info;
+                let (label, tab, panel) = (
+                    solidcraft_ui_text::tr_command(c.id, info.label),
+                    solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
+                    solidcraft_ui_text::tr_label(home_panel),
+                );
+                let place = (!home_tab.is_empty()).then_some((tab, panel));
+                let s = command_score(&q, label)
+                    .max(command_score(&q, c.label))
+                    .max(command_score(&q, info.label))
+                    .max(command_score(&q, c.id) * 9 / 10)
+                    .max(keyword_score(&q, keywords(c.id)))
+                    .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
+                    .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
+                let recent = recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
+                // Commands that can run now come before those that can't.
+                let usable = if info.enabled { 150 } else { 0 };
+                let row = (c.id, label, info.icon, place);
+                (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, at))
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
+        Self {
+            order: v.into_iter().map(|(_, row, at)| (at, row)).collect(),
+            query: q,
+            language: solidcraft_ui_text::language(),
+            resolved: solidcraft_ui_text::labels_resolved(),
+            recent: recent.to_vec(),
+            commands: commands.iter().map(ranked_facts).collect(),
+        }
+    }
+
+    fn fits(&self, q: &str, recent: &[String], commands: &[CatalogCommand]) -> bool {
+        self.query == q
+            && self.language == solidcraft_ui_text::language()
+            && self.resolved == solidcraft_ui_text::labels_resolved()
+            && self.recent == recent
+            && self.commands.len() == commands.len()
+            && self.commands.iter().zip(commands).all(|(facts, command)| *facts == ranked_facts(command))
+    }
 }
 
 /// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.

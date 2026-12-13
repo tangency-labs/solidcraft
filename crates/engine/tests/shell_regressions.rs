@@ -448,3 +448,81 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
+
+/// Refs #5412: deleting a thin shell must allow a thicker shell on the same prism.
+#[test]
+fn triangle_shell_can_be_deleted_and_reapplied_thicker() {
+    let mut s = crate::session();
+    let root3 = 1.7320508075688772_f64;
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [20.0, 0.0], [10.0, 10.0 * root3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "0.5 mm", "name": "FirstShell"}));
+    sound(&s);
+    run(&mut s, "timeline.delete", json!({"feature": "FirstShell"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "2 mm"}));
+    sound(&s);
+    // An inward offset t shortens each side by 2 sqrt(3) t; the floor is t thick.
+    let inner_side = 20.0 - 4.0 * root3;
+    let want = 1000.0 * root3 - root3 / 4.0 * inner_side * inner_side * 8.0;
+    assert!((volume(&s) - want).abs() < 1e-6 * want);
+}
+
+/// Refs #9722: shell the attached design's two cylinders joined by a conical loft.
+/// The recreated attachment uses a 6.35 mm gap (the original prose says 12.7).
+#[test]
+fn shell_two_cylinders_joined_by_a_short_conical_loft() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50.8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lower", "distance": -25.4, "operation": "new_body"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 6.35, "name": "Upper"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 47.625}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Upper", "distance": 38.1, "operation": "new_body"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Upper"}, {"sketch": "Lower"}], "operation": "join"}));
+    run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[0, 0, 44.45], [0, 0, -25.4]], "tangent_chain": true, "thickness": 3.175}));
+    sound(&s);
+    // Outer solid: cylinder r 50.8 over z -25.4..0, cone r 50.8 -> 47.625 over 0..6.35
+    // (slope 0.5), cylinder r 47.625 over 6.35..44.45. Both end caps are open, so the
+    // inner surface is each wall offset 3.175 mm along its normal: cylinders r 47.625
+    // and r 44.45, and the cone moved inward radially by 3.175 * sqrt(1.25), giving
+    // r = a - 0.5 z with a = 50.8 - 3.175 * sqrt(1.25). It meets the inner cylinders at
+    // z1 = 2 (a - 47.625) and z2 = 2 (a - 44.45).
+    let pi = std::f64::consts::PI;
+    let frustum = |r1: f64, r2: f64, h: f64| pi * h * (r1 * r1 + r1 * r2 + r2 * r2) / 3.0;
+    let outer = pi * 50.8 * 50.8 * 25.4 + frustum(50.8, 47.625, 6.35) + pi * 47.625 * 47.625 * 38.1;
+    let a = 50.8 - 3.175 * 1.25_f64.sqrt();
+    let (z1, z2) = (2.0 * (a - 47.625), 2.0 * (a - 44.45));
+    let inner = pi * 47.625 * 47.625 * (z1 + 25.4) + frustum(47.625, 44.45, z2 - z1) + pi * 44.45 * 44.45 * (44.45 - z2);
+    let want = outer - inner;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
+}
+
+/// #4567: the pole is on the curved wall, not a planar bottom cap. Opening it
+/// removes the wall; opening the actual cap at y=46 keeps the wall instead.
+#[test]
+fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
+    for (pick, opens_wall) in [(json!([[0, 0, 0]]), true), (json!([[0, 46, 0]]), false)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0,0],[14,3],[22,14],[22,26],[14,36],[6,40],[6,46]]}));
+        run(&mut s, "sketch.line", json!({"points": [[6,46],[0,46]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0,46],[0,0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg"}));
+        run(&mut s, "solid.shell", json!({"faces": pick, "thickness": "2 mm"}));
+        sound(&s);
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        // Exact point classification: a point in the wide wall survives only
+        // when the cap was opened. No display mesh is used for this decision.
+        assert_eq!(
+            body.classify_point(cad_values::Vec3::new(22.0, 20.0, 0.0)).unwrap(),
+            if opens_wall { solidcraft_kernel::PointClass::Outside } else { solidcraft_kernel::PointClass::Inside }
+        );
+    }
+}

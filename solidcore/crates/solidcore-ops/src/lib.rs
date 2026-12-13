@@ -48,6 +48,7 @@ pub mod bspline;
 pub mod cancel;
 pub mod cap;
 pub mod check;
+pub mod cone_gap;
 pub mod conic_projection;
 pub mod constraint;
 pub mod contact;
@@ -124,6 +125,7 @@ pub mod prism;
 pub mod probe;
 pub mod profile;
 pub mod provenance;
+pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
 #[doc(hidden)]
@@ -133,6 +135,7 @@ pub use solidcore::eval::ray_tensor;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
+pub mod round_end;
 pub mod ruled_strip;
 pub mod section_corners;
 pub mod section_nearest;

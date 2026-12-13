@@ -1799,3 +1799,2165 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
         .iter()
         .any(|d| matches!(d, ClosednessDefect::EmptySheet { .. })));
 }
+
+// ---- Stage S2 part (b): per-edge classification, SSI mitres, certified offsets, step walls (#13827) ----
+
+#[test]
+fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::nurbs::crv_fit::p1::ParamMethod;
+    use solidcore::offset::construction::mitres::edges::{
+        closest_param_on_curve, plane_plane_line, select_curve_for_endpoints, solve_three_planes,
+        trim_curve_between_points,
+    };
+    use std::f64::consts::PI;
+
+    let k = Kernel::default();
+    let tol = 1e-5;
+
+    // 1. plane_plane_line (delegating to geom::datum::planes_meet): orthogonal planes meet
+    //    along x=2, y=2; parallel planes return Ok(None).
+    let line = plane_plane_line(
+        &k,
+        Point3::new(2.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 2.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Point3::new(2.0, 2.0, 5.0),
+        10.0,
+        tol,
+    )
+    .unwrap()
+    .expect("non-parallel planes must meet in a line");
+    let lc = Curve::from(line);
+    let li = lc.natural_interval();
+    let lp0 = lc.evaluate_point(&k, li.min()).unwrap();
+    let lp1 = lc.evaluate_point(&k, li.max()).unwrap();
+    assert!((lp0.x - 2.0).abs() < 1e-12 && (lp0.y - 2.0).abs() < 1e-12);
+    assert!((lp1.x - 2.0).abs() < 1e-12 && (lp1.y - 2.0).abs() < 1e-12);
+    assert!((lp1.z - lp0.z).abs() >= 19.9);
+    assert!(plane_plane_line(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Point3::new(5.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        10.0,
+        tol,
+    )
+    .unwrap()
+    .is_none());
+
+    // 2. solve_three_planes (delegating to geom::datum::three_planes): unique point vs
+    //    degenerate pencil of planes.
+    let corner = solve_three_planes(
+        &k,
+        Point3::new(2.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 3.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Point3::new(0.0, 0.0, 4.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        tol,
+    )
+    .unwrap()
+    .expect("three orthogonal planes must intersect");
+    assert!(corner.distance(Point3::new(2.0, 3.0, 4.0)) < 1e-12);
+    assert!(solve_three_planes(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .is_none());
+
+    // 3. closest_param_on_curve (delegating to Curve::global_point_solve) on Line, Circle,
+    //    and cubic BSplineCurve.
+    let full_circle = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let circ_ivl = full_circle.natural_interval();
+    let (_, cp_circ, dist_circ) =
+        closest_param_on_curve(&k, &full_circle, circ_ivl, Point3::new(15.0, 0.0, 0.0), tol)
+            .unwrap();
+    assert!(cp_circ.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9);
+    assert!((dist_circ - 5.0).abs() < 1e-9);
+
+    let bsp = Curve::from(
+        BSplineCurve::interpolate_points(
+            &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(3.0, 4.0, 0.0),
+                Point3::new(7.0, 4.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            ],
+            None,
+            3,
+            None,
+            None,
+            false,
+            ParamMethod::ChordLength,
+        )
+        .unwrap(),
+    );
+    let bsp_ivl = bsp.natural_interval();
+    let mid_pt = bsp.evaluate_point(&k, bsp_ivl.evaluate(0.5)).unwrap();
+    let (_, cp_bsp, dist_bsp) =
+        closest_param_on_curve(&k, &bsp, bsp_ivl, mid_pt + Vec3::new(0.0, 0.0, 2.0), tol).unwrap();
+    assert!(cp_bsp.distance(mid_pt) < 1e-6);
+    assert!((dist_bsp - 2.0).abs() < 1e-6);
+
+    // 4. select_curve_for_endpoints: picks matching branch by midpoint proximity, and
+    //    strictly returns None when no candidate meets both endpoints.
+    let seg_ok = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        3,
+    ));
+    let seg_far = Curve::from(Line::from_points(
+        Point3::new(0.0, 5.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        3,
+    ));
+    let cands = vec![
+        (seg_far.clone(), seg_far.natural_interval()),
+        (seg_ok.clone(), seg_ok.natural_interval()),
+    ];
+    let chosen = select_curve_for_endpoints(
+        &k,
+        &cands,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(5.0, 0.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .expect("matching candidate must be selected");
+    assert!(
+        chosen
+            .0
+            .evaluate_point(&k, chosen.1.evaluate(0.5))
+            .unwrap()
+            .distance(Point3::new(5.0, 0.0, 0.0))
+            < 1e-9
+    );
+    let rejected = select_curve_for_endpoints(
+        &k,
+        &cands,
+        Point3::new(0.0, 2.0, 0.0),
+        Point3::new(10.0, 2.0, 0.0),
+        Point3::new(5.0, 2.0, 0.0),
+        tol,
+    )
+    .unwrap();
+    assert!(
+        rejected.is_none(),
+        "candidates failing endpoint match must be strictly rejected"
+    );
+
+    // 5. trim_curve_between_points on a full circle preserves > 180° arcs (both when an
+    //    endpoint sits at the seam and when the 270° arc crosses the seam).
+    let r = 10.0;
+    let diag = r * 0.5_f64.sqrt();
+
+    // 5a: 0° (on seam) -> 270° with midpoint at 135° (270° CCW arc, NOT 90° CW complement).
+    let (arc_a, ivl_a) = trim_curve_between_points(
+        &k,
+        &full_circle,
+        circ_ivl,
+        Point3::new(r, 0.0, 0.0),
+        Point3::new(0.0, -r, 0.0),
+        Some(Point3::new(-diag, diag, 0.0)),
+        tol,
+    )
+    .unwrap();
+    assert!(
+        arc_a
+            .evaluate_point(&k, ivl_a.min())
+            .unwrap()
+            .distance(Point3::new(r, 0.0, 0.0))
+            < 1e-6
+    );
+    assert!(
+        arc_a
+            .evaluate_point(&k, ivl_a.max())
+            .unwrap()
+            .distance(Point3::new(0.0, -r, 0.0))
+            < 1e-6
+    );
+    assert!(
+        arc_a
+            .evaluate_point(&k, ivl_a.evaluate(0.5))
+            .unwrap()
+            .distance(Point3::new(-diag, diag, 0.0))
+            < 1e-6,
+        "270° arc starting on seam must keep 135° midpoint, not flip to 315°"
+    );
+
+    // 5b: Seam-crossing 270° arc: 270° -> 180° with midpoint at 45° (crosses 0°/360° seam).
+    let (arc_b, ivl_b) = trim_curve_between_points(
+        &k,
+        &full_circle,
+        circ_ivl,
+        Point3::new(0.0, -r, 0.0),
+        Point3::new(-r, 0.0, 0.0),
+        Some(Point3::new(diag, diag, 0.0)),
+        tol,
+    )
+    .unwrap();
+    assert!(
+        arc_b
+            .evaluate_point(&k, ivl_b.min())
+            .unwrap()
+            .distance(Point3::new(0.0, -r, 0.0))
+            < 1e-6
+    );
+    assert!(
+        arc_b
+            .evaluate_point(&k, ivl_b.max())
+            .unwrap()
+            .distance(Point3::new(-r, 0.0, 0.0))
+            < 1e-6
+    );
+    assert!(
+        arc_b
+            .evaluate_point(&k, ivl_b.evaluate(0.5))
+            .unwrap()
+            .distance(Point3::new(diag, diag, 0.0))
+            < 1e-6,
+        "seam-crossing 270° arc must keep 45° midpoint, not flip to 225°"
+    );
+    // Verify arc length is 1.5 * pi * r (270°), not 0.5 * pi * r (90°).
+    let mut chord_sum = 0.0;
+    let steps = 64u32;
+    for i in 0..steps {
+        let p0 = arc_b
+            .evaluate_point(&k, ivl_b.evaluate(f64::from(i) / f64::from(steps)))
+            .unwrap();
+        let p1 = arc_b
+            .evaluate_point(&k, ivl_b.evaluate(f64::from(i + 1) / f64::from(steps)))
+            .unwrap();
+        chord_sum += p0.distance(p1);
+    }
+    let want_len = 1.5 * PI * r;
+    assert!(
+        (chord_sum - want_len).abs() < 0.05,
+        "270° arc length {chord_sum} vs expected {want_len}"
+    );
+
+    // 6. Line trim projects endpoints onto the source line (never replaces it with a shifted
+    //    chord) and rejects collapsed spans.
+    let (line_trim, line_trim_ivl) = trim_curve_between_points(
+        &k,
+        &seg_ok,
+        seg_ok.natural_interval(),
+        Point3::new(1.0, 5.0 * tol, 0.0),
+        Point3::new(9.0, 5.0 * tol, 0.0),
+        None,
+        tol,
+    )
+    .unwrap();
+    let lt0 = line_trim.evaluate_point(&k, line_trim_ivl.min()).unwrap();
+    let lt1 = line_trim.evaluate_point(&k, line_trim_ivl.max()).unwrap();
+    assert!(
+        lt0.distance(Point3::new(1.0, 0.0, 0.0)) < 1e-12
+            && lt1.distance(Point3::new(9.0, 0.0, 0.0)) < 1e-12,
+        "line trim must project onto source line y=0, got {lt0:?} -> {lt1:?}"
+    );
+    assert!(
+        trim_curve_between_points(
+            &k,
+            &seg_ok,
+            seg_ok.natural_interval(),
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 0.0),
+            None,
+            tol,
+        )
+        .is_err(),
+        "collapsed line trim must be rejected"
+    );
+
+    // 7. Full-loop trim re-anchors a closed curve when the requested vertex sits off the seam.
+    let top_v = Point3::new(0.0, r, 0.0);
+    let (reanchored, re_ivl) =
+        trim_curve_between_points(&k, &full_circle, circ_ivl, top_v, top_v, None, tol).unwrap();
+    assert!(
+        reanchored
+            .evaluate_point(&k, re_ivl.min())
+            .unwrap()
+            .distance(top_v)
+            < 1e-6,
+        "re-anchored full circle must start at requested vertex"
+    );
+    assert!(
+        reanchored
+            .evaluate_point(&k, re_ivl.max())
+            .unwrap()
+            .distance(top_v)
+            < 1e-6,
+        "re-anchored full circle must end at requested vertex"
+    );
+    assert!(
+        reanchored
+            .evaluate_point(&k, re_ivl.evaluate(0.5))
+            .unwrap()
+            .distance(Point3::new(0.0, -r, 0.0))
+            < 1e-6,
+        "re-anchored full circle midpoint must be opposite requested vertex"
+    );
+}
+
+#[test]
+fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::classify_edge_pair;
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreKind, MitreOptions, OffsetSpec, SheetSide};
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p4::stitch_faces;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::{face, loopuse};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Default::default()
+    };
+
+    // 1. Filleted box (`316`, r = 2.4, bottom open at z = 0, shelled -2):
+    //    must classify Sharp (side-side/side-top), TangentSame (fillet-side), and
+    //    StepWall (fillet meeting open bottom face).
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    let bottom_edges: Vec<_> = b
+        .edges()
+        .iter()
+        .filter(|(_, e)| {
+            let c = e.curve.as_ref().unwrap();
+            [e.interval.min(), e.interval.max()].into_iter().all(|u| {
+                let p = c.evaluate_point(&k, u).unwrap();
+                p.z.abs() < 1e-9
+            })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    fillet_edges(&mut k, &mut b, &bottom_edges, 2.4, 1, 1, 1.0).unwrap();
+    b.refresh_cached_topology();
+    let open_faces: BTreeSet<FaceId> = planar_faces_at(&k, &b, 2, 0.0).into_iter().collect();
+    let opts = MitreOptions::default();
+    let plan = build_offset_sheets(
+        &k,
+        &mut b,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces,
+        },
+        &opts,
+    )
+    .unwrap();
+    let tol = b.tolerance();
+
+    let (mut sharp_cnt, mut tan_same_cnt, mut step_cnt) = (0usize, 0usize, 0usize);
+    let mut seen_edges = BTreeSet::new();
+    for s in &plan.sheets {
+        let fu = face::p2::outer_faceuse(&b, s.source_face).unwrap().unwrap();
+        for lu in b.faceuse(fu).unwrap().loopuses.clone() {
+            if !loopuse::is_edge_loopuse(&b, lu).unwrap() {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(&b, lu).unwrap() {
+                let Some(e_id) = eu1::edge(&b, eu_a).unwrap() else {
+                    continue;
+                };
+                if !seen_edges.insert(e_id) {
+                    continue;
+                }
+                let Some(eu_b) = eu1::radial(&b, eu_a).unwrap() else {
+                    continue;
+                };
+                let Some(fb) = eu1::face(&b, eu_b).unwrap() else {
+                    continue;
+                };
+                let sb = &plan.sheets[plan.by_face[&(fb, SheetSide::Forward)].0];
+                match classify_edge_pair(&k, &mut b, eu_a, eu_b, s, sb, tol, &opts).unwrap() {
+                    MitreKind::Sharp => sharp_cnt += 1,
+                    MitreKind::TangentSame => tan_same_cnt += 1,
+                    MitreKind::StepWall => step_cnt += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(sharp_cnt >= 8, "expected sharp edges, got {sharp_cnt}");
+    assert!(
+        tan_same_cnt >= 4,
+        "expected fillet-side TangentSame edges, got {tan_same_cnt}"
+    );
+    assert!(
+        step_cnt >= 4,
+        "expected fillet-bottom StepWall edges, got {step_cnt}"
+    );
+
+    // 2. Whole-edge tangency proof: a C2 cubic B-spline face sharing a straight edge with
+    //    a plane z = 0, flat (normal == +Z) at EVERY station in
+    //    {0, 0.12, 0.25, 0.34, 0.5, 0.55, 0.75, 0.78, 0.93, 1.0} while tilting inside
+    //    u ∈ (0.56, 0.74). Point-sampling calls it tangent, but `classify_edge_pair`'s
+    //    `curve_on_surfaces` whole-edge proof must classify it as `MitreKind::Sharp`.
+    let uk = [
+        0.0, 0.0, 0.0, 0.0, 0.56, 0.60, 0.65, 0.70, 0.74, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let vk = [0.0, 0.0, 1.0, 1.0];
+    let mut pw_tilt: Vec<Vec<CPoint>> = Vec::new();
+    for i in 0..9 {
+        let x = 10.0 * (uk[i + 1] + uk[i + 2] + uk[i + 3]) / 3.0;
+        let z_lift = if i == 4 { 0.5 } else { 0.0 };
+        pw_tilt.push(vec![
+            CPoint::new(x, 0.0, 0.0, 1.0),
+            CPoint::new(x, 5.0, z_lift, 1.0),
+        ]);
+    }
+    let tilt_surf = Surface::from(
+        BSplineSurface::from_data(8, 1, 3, 1, uk.len() - 1, 3, &pw_tilt, &uk, &vk).unwrap(),
+    );
+    let pw_flat = vec![
+        vec![
+            CPoint::new(0.0, -5.0, 0.0, 1.0),
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+        ],
+        vec![
+            CPoint::new(10.0, -5.0, 0.0, 1.0),
+            CPoint::new(10.0, 0.0, 0.0, 1.0),
+        ],
+    ];
+    let flat_surf = Surface::from(
+        BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw_flat, &[0., 0., 1., 1.], &vk).unwrap(),
+    );
+
+    let mut sewn = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    for surf in [flat_surf, tilt_surf] {
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&sewn);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(&mut k, &mut sewn, Some(surf), &dom, &mut fenv).unwrap();
+    }
+    stitch_faces(&mut k, &mut sewn, 1e-5, None, true).unwrap();
+    sewn.refresh_cached_topology();
+
+    let sewn_tol = sewn.tolerance();
+    for test_dist in [0.2, 0.0] {
+        let plan_d = build_offset_sheets(
+            &k,
+            &mut sewn,
+            &OffsetSpec::SolidOffset {
+                distance: test_dist,
+            },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(plan_d.sheets.len(), 2);
+        let mut shared_found = false;
+        for s in &plan_d.sheets {
+            let fu = face::p2::outer_faceuse(&sewn, s.source_face)
+                .unwrap()
+                .unwrap();
+            for lu in sewn.faceuse(fu).unwrap().loopuses.clone() {
+                if !loopuse::is_edge_loopuse(&sewn, lu).unwrap() {
+                    continue;
+                }
+                for eu_a in eu1::loopuse_edgeuses(&sewn, lu).unwrap() {
+                    let Some(eu_b) = eu1::radial(&sewn, eu_a).unwrap() else {
+                        continue;
+                    };
+                    let Some(fb) = eu1::face(&sewn, eu_b).unwrap() else {
+                        continue;
+                    };
+                    if fb == s.source_face {
+                        continue;
+                    }
+                    let sb = &plan_d.sheets[plan_d.by_face[&(fb, SheetSide::Forward)].0];
+                    let kind =
+                        classify_edge_pair(&k, &mut sewn, eu_a, eu_b, s, sb, sewn_tol, &opts)
+                            .unwrap();
+                    assert_eq!(
+                        kind,
+                        MitreKind::Sharp,
+                        "spline tilting between stations must be classified as Sharp at d={test_dist}"
+                    );
+                    shared_found = true;
+                }
+            }
+        }
+        assert!(shared_found, "stitched faces must share the straight edge");
+    }
+}
+
+#[test]
+fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
+    use solidcore::curve::curve::{Curve, CurveKind};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::{
+        is_lamina_edge, offset_edge_curve, sharp_mitre_curves,
+    };
+    use solidcore::offset::construction::mitres::sheets::{
+        build_offset_sheets, sheet_displacement_normal_at,
+    };
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
+    use solidcore::offset::curve_on_surfaces::curve_on_surfaces;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    use solidcore::surface::surface::p2::SurfaceKind;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::{face, loopuse};
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Default::default()
+    };
+    let opts = MitreOptions::default();
+
+    // 1. Cylinder r=10 h=20 offset -2: sharp mitre between top cap (z=18) and lateral wall
+    //    (r=8) produces an exact radius-8 circle at z=18, and `offset_edge_curve` on the
+    //    circular rim returns an exact radius-8 circle (`tolerance == 0.0`).
+    let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    cyl.refresh_cached_topology();
+    let cyl_tol = cyl.tolerance();
+    let cyl_plan = build_offset_sheets(
+        &k,
+        &mut cyl,
+        &OffsetSpec::SolidOffset { distance: -2.0 },
+        &opts,
+    )
+    .unwrap();
+    let side_sheet = cyl_plan
+        .sheets
+        .iter()
+        .find(|s| matches!(s.base_surface.kind(), SurfaceKind::Cone(_)))
+        .expect("cylinder side sheet");
+    let top_sheet = cyl_plan
+        .sheets
+        .iter()
+        .find(|s| {
+            matches!(s.base_surface.kind(), SurfaceKind::Plane(_))
+                && s.base_surface
+                    .evaluate_point(
+                        &k,
+                        s.base_surface
+                            .natural_uv_domain_with_nurb(&k)
+                            .unwrap()
+                            .mid(),
+                    )
+                    .unwrap()
+                    .z
+                    > 10.0
+        })
+        .expect("cylinder top cap sheet");
+    let branches = sharp_mitre_curves(
+        &k,
+        side_sheet,
+        top_sheet,
+        Point3::new(8.0, 0.0, 18.0),
+        20.0,
+        cyl_tol,
+        &opts,
+    )
+    .unwrap();
+    assert!(!branches.is_empty());
+    let (ref mitre_c, mitre_ivl) = branches[0];
+    for frac in [0.0, 0.25, 0.5, 0.75] {
+        let p = mitre_c
+            .evaluate_point(&k, mitre_ivl.evaluate(frac))
+            .unwrap();
+        let rad = (p.x * p.x + p.y * p.y).sqrt();
+        assert!((rad - 8.0).abs() < 1e-6, "mitre radius {rad} vs 8.0");
+        assert!((p.z - 18.0).abs() < 1e-6, "mitre z {} vs 18.0", p.z);
+    }
+    assert!(curve_on_surfaces(
+        &k,
+        mitre_c,
+        mitre_ivl,
+        [&side_sheet.base_surface, &top_sheet.base_surface],
+        cyl_tol,
+    )
+    .unwrap());
+
+    // Exact coaxial offset circle on the lateral face rim (edge interval != [0,1] on circles!).
+    let side_fu = face::p2::outer_faceuse(&cyl, side_sheet.source_face)
+        .unwrap()
+        .unwrap();
+    let mut checked_rim = false;
+    for lu in cyl.faceuse(side_fu).unwrap().loopuses.clone() {
+        if !loopuse::is_edge_loopuse(&cyl, lu).unwrap() {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(&cyl, lu).unwrap() {
+            let e_id = eu1::edge(&cyl, eu).unwrap().unwrap();
+            if !matches!(
+                cyl.edge(e_id).unwrap().curve.as_ref().unwrap().kind(),
+                CurveKind::Ellipse(_)
+            ) {
+                continue;
+            }
+            let off = offset_edge_curve(&k, &mut cyl, eu, side_sheet, cyl_tol).unwrap();
+            assert_eq!(off.tolerance, 0.0);
+            let CurveKind::Ellipse(ell) = off.curve.kind() else {
+                panic!("offset of circular rim must stay an exact Ellipse/Circle");
+            };
+            assert!(
+                (ell.radius_x - 8.0).abs() < 1e-9,
+                "offset rim radius {} vs 8.0",
+                ell.radius_x
+            );
+            checked_rim = true;
+        }
+    }
+    assert!(checked_rim, "must test circular rim offset_edge_curve");
+
+    // 2. Parabolic sheet (1-span and 2-span) thickened (-1, 1): every lamina edge's offset
+    //    curve is certified <= tol, curved boundary rails are smooth (degree > 1, never
+    //    polylines), satisfy `distance_to_arc == 1.0`, and pass `curve_on_surfaces` against
+    //    the exact `OffsetSurface(S, d)`.
+    for two_spans in [false, true] {
+        let mut sheet = parabola_sheet(&mut k, two_spans);
+        let tol = sheet.tolerance();
+        let plan = build_offset_sheets(
+            &k,
+            &mut sheet,
+            &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(plan.sheets.len(), 2);
+        let mut curved_checked = 0usize;
+        for s in &plan.sheets {
+            let def = s
+                .base_surface
+                .offset_definition()
+                .expect("parabola sheet keeps OffsetDefinition");
+            let exact_off = Surface::from(
+                OffsetSurface::new(&k, def.distance(), def.base().clone(), true, SS_UNKNOWN)
+                    .unwrap(),
+            );
+            let fu = face::p2::outer_faceuse(&sheet, s.source_face)
+                .unwrap()
+                .unwrap();
+            for lu in sheet.faceuse(fu).unwrap().loopuses.clone() {
+                if !loopuse::is_edge_loopuse(&sheet, lu).unwrap() {
+                    continue;
+                }
+                for eu in eu1::loopuse_edgeuses(&sheet, lu).unwrap() {
+                    assert!(is_lamina_edge(&sheet, eu).unwrap());
+                    let off = offset_edge_curve(&k, &mut sheet, eu, s, tol).unwrap();
+                    assert!(
+                        off.tolerance <= tol,
+                        "offset edge tolerance {} > {tol}",
+                        off.tolerance
+                    );
+                    assert!(
+                        curve_on_surfaces(
+                            &k,
+                            &off.curve,
+                            off.interval,
+                            [&exact_off, &exact_off],
+                            tol,
+                        )
+                        .unwrap(),
+                        "offset edge must be proved on exact OffsetSurface (two_spans={two_spans})"
+                    );
+                    // Verify traversal endpoints match the displaced edgeuse endpoints, and
+                    // check curved parabolic boundary edges stay at their source z height.
+                    let e_id = eu1::edge(&sheet, eu).unwrap().unwrap();
+                    let src_e = sheet.edge(e_id).unwrap();
+                    let src_c = src_e.curve.as_ref().unwrap();
+                    let src_ivl = src_e.interval;
+                    let (t_src0, t_src1) = if matches!(
+                        eu1::orientation(&sheet, eu).unwrap(),
+                        solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType::Same
+                    ) {
+                        (src_ivl.min(), src_ivl.max())
+                    } else {
+                        (src_ivl.max(), src_ivl.min())
+                    };
+                    let src_p0 = src_c.evaluate_point(&k, t_src0).unwrap();
+                    let src_p1 = src_c.evaluate_point(&k, t_src1).unwrap();
+                    let n0 = sheet_displacement_normal_at(&k, s, src_p0, tol).unwrap();
+                    let n1 = sheet_displacement_normal_at(&k, s, src_p1, tol).unwrap();
+                    let exp_p0 = src_p0 + n0 * s.displacement;
+                    let exp_p1 = src_p1 + n1 * s.displacement;
+                    let off_p0 = off.curve.evaluate_point(&k, off.interval.min()).unwrap();
+                    let off_p1 = off.curve.evaluate_point(&k, off.interval.max()).unwrap();
+                    assert!(
+                        off_p0.distance(exp_p0) <= tol && off_p1.distance(exp_p1) <= tol,
+                        "offset rail endpoints ({off_p0:?}, {off_p1:?}) must match displaced edgeuse endpoints ({exp_p0:?}, {exp_p1:?})"
+                    );
+                    let const_z = ((src_p0.z - src_p1.z).abs() < 1e-9).then_some(src_p0.z);
+                    if let CurveKind::BSpline(bsp) = off.curve.kind() {
+                        assert!(
+                            bsp.degree().unwrap() >= 2,
+                            "curved offset rail must be smooth (degree >= 2), not a degree-1 polyline"
+                        );
+                        for i in 0..=16 {
+                            let p = off
+                                .curve
+                                .evaluate_point(&k, off.interval.evaluate(f64::from(i) / 16.0))
+                                .unwrap();
+                            let err = (distance_to_arc(p.x, p.y) - 1.0).abs();
+                            assert!(
+                                err <= tol,
+                                "parabolic offset rail off distance 1 by {err} (two_spans={two_spans})"
+                            );
+                            if let Some(z_want) = const_z {
+                                assert!(
+                                    (p.z - z_want).abs() <= tol,
+                                    "parabolic offset rail drifted from z={z_want} to {} (two_spans={two_spans})",
+                                    p.z
+                                );
+                            }
+                        }
+                        curved_checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            curved_checked, 8,
+            "2 sides * 4 lamina edges must be checked (two_spans={two_spans})"
+        );
+        let _ = SheetSide::Forward;
+    }
+
+    // 3. Whole-interval iso-line guard on an S1 B-spline sheet: a spline edge lying exactly on
+    //    `parabola_sheet` that sits on the `v = 0` iso-line at EVERY station in
+    //    `{0, 0.25, 0.5, 0.75, 1.0}` while bulging strictly off `v = 0` in `(0.56, 0.74)` must
+    //    NOT be accepted as the flat `v = 0` iso-curve; `offset_edge_curve` must refuse with
+    //    `OffsetFailure::NotCertified` (both with a consistent wavy 2D pcurve and even if a
+    //    stale flat 2D pcurve were left attached).
+    let mut wavy = parabola_sheet(&mut k, false);
+    let wavy_tol = wavy.tolerance();
+    let wavy_plan = build_offset_sheets(
+        &k,
+        &mut wavy,
+        &OffsetSpec::SolidOffset { distance: 1.0 },
+        &opts,
+    )
+    .unwrap();
+    let wavy_sheet = &wavy_plan.sheets[0];
+    let wavy_fu = face::p2::outer_faceuse(&wavy, wavy_sheet.source_face)
+        .unwrap()
+        .unwrap();
+    let mut v0_eu = None;
+    for lu in wavy.faceuse(wavy_fu).unwrap().loopuses.clone() {
+        if !loopuse::is_edge_loopuse(&wavy, lu).unwrap() {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(&wavy, lu).unwrap() {
+            let e_id = eu1::edge(&wavy, eu).unwrap().unwrap();
+            let e = wavy.edge(e_id).unwrap();
+            let c = e.curve.as_ref().unwrap();
+            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+            if p0.z.abs() < 1e-9 && p1.z.abs() < 1e-9 {
+                v0_eu = Some((eu, e_id, p0.x > p1.x));
+                break;
+            }
+        }
+    }
+    let (v0_eu, v0_edge_id, reverse_wavy) = v0_eu.expect("parabola_sheet v = 0 edge");
+
+    // Marsden-identity cubic B-spline lying identically on `parabola_sheet`:
+    // x(t) = -10 + 20t, y(t) = 20 t (1 - t), z(t) = 4.0 * N_{4,3}(t) with support (0.56, 0.74).
+    let wk = [
+        0.0, 0.0, 0.0, 0.0, 0.56, 0.60, 0.65, 0.70, 0.74, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let mut w_pts_3d = Vec::with_capacity(9);
+    let mut w_pts_2d = Vec::with_capacity(9);
+    for i in 0..9 {
+        let u_i = (wk[i + 1] + wk[i + 2] + wk[i + 3]) / 3.0;
+        let u2_i = (wk[i + 1] * wk[i + 2] + wk[i + 2] * wk[i + 3] + wk[i + 3] * wk[i + 1]) / 3.0;
+        let v_i = if i == 4 { 0.2 } else { 0.0 };
+        w_pts_3d.push(CPoint::new(
+            -10.0 + 20.0 * u_i,
+            20.0 * (u_i - u2_i),
+            20.0 * v_i,
+            1.0,
+        ));
+        w_pts_2d.push(CPoint::new(u_i, v_i, 0.0, 1.0));
+    }
+    let mut wavy_3d = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            3,
+            8,
+            wk.len() - 1,
+            3,
+            &w_pts_3d,
+            &wk,
+        )
+        .unwrap(),
+    );
+    let mut wavy_2d = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            2,
+            8,
+            wk.len() - 1,
+            3,
+            &w_pts_2d,
+            &wk,
+        )
+        .unwrap(),
+    );
+    if reverse_wavy {
+        let iv3 = wavy_3d.natural_interval();
+        wavy_3d.reverse_parameterization(&k, &iv3).unwrap();
+        let iv2 = wavy_2d.natural_interval();
+        wavy_2d.reverse_parameterization(&k, &iv2).unwrap();
+    }
+    // Sanity-check fixture: on v = 0 (z = 0) at all 5 stations, bulges off v = 0 at t = 0.65,
+    // and stays identically on the parabolic surface everywhere.
+    let w_ivl = wavy_3d.natural_interval();
+    for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let p = wavy_3d.evaluate_point(&k, w_ivl.evaluate(s)).unwrap();
+        assert!(
+            p.z.abs() < 1e-12,
+            "station s={s} must sit on z=0, got {}",
+            p.z
+        );
+    }
+    let bulge_s = if reverse_wavy { 0.35 } else { 0.65 };
+    let p_bulge = wavy_3d.evaluate_point(&k, w_ivl.evaluate(bulge_s)).unwrap();
+    assert!(p_bulge.z > 1.0, "bulge must leave z=0, got z={}", p_bulge.z);
+    let y_on_parabola = 5.0 - p_bulge.x * p_bulge.x / 20.0;
+    assert!(
+        (p_bulge.y - y_on_parabola).abs() < 1e-12,
+        "bulge must lie exactly on parabola_sheet"
+    );
+
+    // Replace the 3D edge curve while leaving the flat iso 2D pcurve first (tests 3D guard),
+    // then also attach the consistent wavy 2D pcurve (tests pcurve convex-hull guard).
+    {
+        let e_mut = wavy.edge_mut(v0_edge_id).unwrap();
+        e_mut.interval = w_ivl;
+        e_mut.curve = Some(wavy_3d);
+    }
+    let stale_pcurve_err = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
+        .expect_err("wavy spline leaving v=0 between stations must not certify as flat iso-curve");
+    assert!(
+        matches!(
+            stale_pcurve_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "expected OffsetFailure::NotCertified (stale pcurve), got {stale_pcurve_err:?}"
+    );
+    wavy.edgeuse_mut(v0_eu).unwrap().uv_trim_curve = Some(wavy_2d);
+    let wavy_pcurve_err = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
+        .expect_err("wavy spline with consistent wavy pcurve must refuse with NotCertified");
+    assert!(
+        matches!(
+            wavy_pcurve_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "expected OffsetFailure::NotCertified (wavy pcurve), got {wavy_pcurve_err:?}"
+    );
+}
+
+#[test]
+fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::edges::{
+        build_step_wall_surface, offset_edge_curve,
+    };
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
+    use solidcore::offset::curve_on_surfaces::curve_on_surfaces;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::{face, loopuse};
+
+    let mut k = Kernel::default();
+
+    // 1. Thickened planar disk: full circular rails (r = 10 at z = 0 and z = 3) must keep
+    //    their exact rational circular NURB form (no 32-chord discretization) and recognize an
+    //    exact radius-10 cylinder whose surface proves both circles via `curve_on_surfaces`.
+    let c0 = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let c1 = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let wall = build_step_wall_surface(
+        &k,
+        &c0,
+        c0.natural_interval(),
+        &c1,
+        c1.natural_interval(),
+        1e-6,
+    )
+    .unwrap();
+    let SurfaceKind::Cone(cyl) = wall.kind() else {
+        panic!("step wall between coaxial circles must recognize an exact cylinder");
+    };
+    assert!(cyl.is_cylinder());
+    assert!((cyl.bot_radius() - 10.0).abs() < 1e-12);
+    assert!((cyl.height(&k).unwrap() - 3.0).abs() < 1e-12);
+    // Prove both circular rails lie on the exact rational NURB of the cylindrical step wall
+    // (no chordal approximation).
+    let wall_nurb = Surface::from(
+        solidcore::topology::brep::p3::with_nurb(&k, &wall)
+            .unwrap()
+            .unwrap()
+            .into_owned(),
+    );
+    assert!(curve_on_surfaces(
+        &k,
+        &c0,
+        c0.natural_interval(),
+        [&wall_nurb, &wall_nurb],
+        1e-6
+    )
+    .unwrap());
+    assert!(curve_on_surfaces(
+        &k,
+        &c1,
+        c1.natural_interval(),
+        [&wall_nurb, &wall_nurb],
+        1e-6
+    )
+    .unwrap());
+
+    // 2. Partial 270° circular arc rails (r = 8 at z = 0 and z = 2) also stay exact.
+    let a0 = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 270.0),
+            8.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let a1 = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 270.0),
+            8.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let arc_wall = build_step_wall_surface(
+        &k,
+        &a0,
+        a0.natural_interval(),
+        &a1,
+        a1.natural_interval(),
+        1e-6,
+    )
+    .unwrap();
+    let arc_wall_nurb = Surface::from(
+        solidcore::topology::brep::p3::with_nurb(&k, &arc_wall)
+            .unwrap()
+            .unwrap()
+            .into_owned(),
+    );
+    assert!(curve_on_surfaces(
+        &k,
+        &a0,
+        a0.natural_interval(),
+        [&arc_wall_nurb, &arc_wall_nurb],
+        1e-6
+    )
+    .unwrap());
+    assert!(curve_on_surfaces(
+        &k,
+        &a1,
+        a1.natural_interval(),
+        [&arc_wall_nurb, &arc_wall_nurb],
+        1e-6
+    )
+    .unwrap());
+
+    // 3. Parabolic thicken step wall at z = 0 between certified rails d1 = -1 and d2 = 1:
+    //    recognizes an exact Plane at z = 0 containing both rails within tolerance.
+    let mut sheet = parabola_sheet(&mut k, false);
+    let tol = sheet.tolerance();
+    let plan = build_offset_sheets(
+        &k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let fwd = plan
+        .sheets
+        .iter()
+        .find(|s| s.side == SheetSide::Forward)
+        .unwrap();
+    let rev = plan
+        .sheets
+        .iter()
+        .find(|s| s.side == SheetSide::Reversed)
+        .unwrap();
+    let fu = face::p2::outer_faceuse(&sheet, fwd.source_face)
+        .unwrap()
+        .unwrap();
+    let mut z0_eu = None;
+    for lu in sheet.faceuse(fu).unwrap().loopuses.clone() {
+        if !loopuse::is_edge_loopuse(&sheet, lu).unwrap() {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(&sheet, lu).unwrap() {
+            let e_id = eu1::edge(&sheet, eu).unwrap().unwrap();
+            let c = sheet.edge(e_id).unwrap().curve.as_ref().unwrap();
+            let ivl = sheet.edge(e_id).unwrap().interval;
+            let p0 = c.evaluate_point(&k, ivl.min()).unwrap();
+            let p1 = c.evaluate_point(&k, ivl.max()).unwrap();
+            if p0.z.abs() < 1e-9 && p1.z.abs() < 1e-9 {
+                z0_eu = Some(eu);
+                break;
+            }
+        }
+    }
+    let eu = z0_eu.expect("parabola sheet z = 0 boundary edge");
+    let r_fwd = offset_edge_curve(&k, &mut sheet, eu, fwd, tol).unwrap();
+    let r_rev = offset_edge_curve(&k, &mut sheet, eu, rev, tol).unwrap();
+    let p_wall = build_step_wall_surface(
+        &k,
+        &r_fwd.curve,
+        r_fwd.interval,
+        &r_rev.curve,
+        r_rev.interval,
+        tol,
+    )
+    .unwrap();
+    // Verify the parabolic thicken end step wall lies identically in the plane z = 0 and
+    // proves both certified offset rails via `curve_on_surfaces`.
+    let p_dom = p_wall.natural_uv_domain_with_nurb(&k).unwrap();
+    for i in 0..=8 {
+        for j in 0..=4 {
+            let uv = solidcore::math::Point2::new(
+                p_dom.min().x + (p_dom.max().x - p_dom.min().x) * f64::from(i) / 8.0,
+                p_dom.min().y + (p_dom.max().y - p_dom.min().y) * f64::from(j) / 4.0,
+            );
+            let p = p_wall.evaluate_point(&k, uv).unwrap();
+            assert!(
+                p.z.abs() < 1e-12,
+                "parabolic thicken end step wall must lie in z = 0, got z = {}",
+                p.z
+            );
+        }
+    }
+    assert!(curve_on_surfaces(&k, &r_fwd.curve, r_fwd.interval, [&p_wall, &p_wall], tol).unwrap());
+    assert!(curve_on_surfaces(&k, &r_rev.curve, r_rev.interval, [&p_wall, &p_wall], tol).unwrap());
+
+    // 4. Rotated-seam closed circular rails (c0 starts at +X, c1_rot starts 180° away at -X):
+    //    build_step_wall_surface must align the closed rail seams before ruling, recognizing
+    //    an untwisted exact radius-10 cylinder that proves both rails.
+    let c1_rot = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 3.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let aligned_wall = build_step_wall_surface(
+        &k,
+        &c0,
+        c0.natural_interval(),
+        &c1_rot,
+        c1_rot.natural_interval(),
+        1e-6,
+    )
+    .unwrap();
+    let SurfaceKind::Cone(aligned_cyl) = aligned_wall.kind() else {
+        panic!("rotated-seam circular rails must align and recognize an exact cylinder");
+    };
+    assert!(aligned_cyl.is_cylinder());
+    assert!((aligned_cyl.bot_radius() - 10.0).abs() < 1e-12);
+    let aligned_nurb = Surface::from(
+        solidcore::topology::brep::p3::with_nurb(&k, &aligned_wall)
+            .unwrap()
+            .unwrap()
+            .into_owned(),
+    );
+    assert!(curve_on_surfaces(
+        &k,
+        &c0,
+        c0.natural_interval(),
+        [&aligned_nurb, &aligned_nurb],
+        1e-6
+    )
+    .unwrap());
+    assert!(curve_on_surfaces(
+        &k,
+        &c1_rot,
+        c1_rot.natural_interval(),
+        [&aligned_nurb, &aligned_nurb],
+        1e-6
+    )
+    .unwrap());
+
+    // 5. Analytic recognition guard: a localized out-of-plane bump strictly inside (0.12, 0.24)
+    //    (invisible to coarse 4x4 grids) must NOT be collapsed to a flat Plane; the exact ruled
+    //    BSplineSurface must be preserved and prove both rails via `curve_on_surfaces`.
+    let bump_knots = [
+        0.0, 0.0, 0.0, 0.0, 0.12, 0.15, 0.18, 0.21, 0.24, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let mut bump_pts = Vec::with_capacity(9);
+    let mut flat_pts = Vec::with_capacity(9);
+    for i in 0..9 {
+        let x = 10.0 * (bump_knots[i + 1] + bump_knots[i + 2] + bump_knots[i + 3]) / 3.0;
+        let z = if i == 4 { 0.5 } else { 0.0 };
+        bump_pts.push(CPoint::new(x, 0.0, z, 1.0));
+        flat_pts.push(CPoint::new(x, 4.0, 0.0, 1.0));
+    }
+    let bump_rail = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            3,
+            8,
+            bump_knots.len() - 1,
+            3,
+            &bump_pts,
+            &bump_knots,
+        )
+        .unwrap(),
+    );
+    let flat_rail = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            3,
+            8,
+            bump_knots.len() - 1,
+            3,
+            &flat_pts,
+            &bump_knots,
+        )
+        .unwrap(),
+    );
+    let bump_wall = build_step_wall_surface(
+        &k,
+        &bump_rail,
+        bump_rail.natural_interval(),
+        &flat_rail,
+        flat_rail.natural_interval(),
+        1e-5,
+    )
+    .unwrap();
+    assert!(
+        !matches!(bump_wall.kind(), SurfaceKind::Plane(_)),
+        "localized out-of-plane bump on rail must not collapse to a flat Plane"
+    );
+    assert!(curve_on_surfaces(
+        &k,
+        &bump_rail,
+        bump_rail.natural_interval(),
+        [&bump_wall, &bump_wall],
+        1e-5,
+    )
+    .unwrap());
+    assert!(curve_on_surfaces(
+        &k,
+        &flat_rail,
+        flat_rail.natural_interval(),
+        [&bump_wall, &bump_wall],
+        1e-5,
+    )
+    .unwrap());
+
+    // 6. Rotated-seam + opposite-winding closed circle aligns seam and reverses winding;
+    //    closed-vs-open rail mismatch is refused.
+    let c1_rot_rev = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 3.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let rev_wall = build_step_wall_surface(
+        &k,
+        &c0,
+        c0.natural_interval(),
+        &c1_rot_rev,
+        c1_rot_rev.natural_interval(),
+        1e-6,
+    )
+    .unwrap();
+    let SurfaceKind::Cone(rev_cyl) = rev_wall.kind() else {
+        panic!("opposite-winding rotated-seam circles must align and recognize an exact cylinder");
+    };
+    assert!(rev_cyl.is_cylinder());
+    assert!((rev_cyl.bot_radius() - 10.0).abs() < 1e-12);
+    assert!(
+        build_step_wall_surface(
+            &k,
+            &c0,
+            c0.natural_interval(),
+            &a0,
+            a0.natural_interval(),
+            1e-6,
+        )
+        .is_err(),
+        "closed-vs-open step-wall rail mismatch must be refused"
+    );
+}
+
+// ---- Stage S2 part (c): per-vertex mitre graphs and full Σ assembly (#13827) ----
+
+#[test]
+fn s2c_box_shell_and_solid_offset_close_exactly() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    body.refresh_cached_topology();
+
+    // 1. Closed inward shell by -2.0: 6 sheets, 12 edges, 8 vertices on [2, 38] x [2, 28] x [2, 8].
+    let closed_spec = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw =
+        build_raw_offset_surface(&k, &mut body, &closed_spec, &MitreOptions::default()).unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "closed shell defects: {:?}",
+        report.defects
+    );
+    assert_eq!(raw.sheets.len(), 6);
+    assert_eq!(raw.edges.len(), 12);
+    assert_eq!(raw.vertices.len(), 8);
+    assert!(
+        report.max_endpoint_gap < 1e-9,
+        "gap {}",
+        report.max_endpoint_gap
+    );
+
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in &raw.vertices {
+        min_x = min_x.min(v.point.x);
+        max_x = max_x.max(v.point.x);
+        min_y = min_y.min(v.point.y);
+        max_y = max_y.max(v.point.y);
+        min_z = min_z.min(v.point.z);
+        max_z = max_z.max(v.point.z);
+    }
+    assert!((min_x - 2.0).abs() < 1e-9 && (max_x - 38.0).abs() < 1e-9);
+    assert!((min_y - 2.0).abs() < 1e-9 && (max_y - 28.0).abs() < 1e-9);
+    assert!((min_z - 2.0).abs() < 1e-9 && (max_z - 8.0).abs() < 1e-9);
+
+    // 2. Open-top inward shell by -2.0: top stays at z = 10, bottom at z = 2.
+    let top = planar_faces_at(&k, &body, 2, 10.0);
+    assert_eq!(top.len(), 1);
+    let open_spec = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: top.into_iter().collect(),
+    };
+    let raw_open =
+        build_raw_offset_surface(&k, &mut body, &open_spec, &MitreOptions::default()).unwrap();
+    let rep_open = raw_open.verify_closed(&k).unwrap();
+    assert!(
+        rep_open.is_closed(),
+        "open shell defects: {:?}",
+        rep_open.defects
+    );
+    let max_open_z = raw_open
+        .vertices
+        .iter()
+        .map(|v| v.point.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_open_z = raw_open
+        .vertices
+        .iter()
+        .map(|v| v.point.z)
+        .fold(f64::INFINITY, f64::min);
+    assert!((max_open_z - 10.0).abs() < 1e-9 && (min_open_z - 2.0).abs() < 1e-9);
+
+    // 3. Outward solid offset by +2.0: vertices on [-2, 42] x [-2, 32] x [-2, 12].
+    let out_spec = OffsetSpec::SolidOffset { distance: 2.0 };
+    let raw_out =
+        build_raw_offset_surface(&k, &mut body, &out_spec, &MitreOptions::default()).unwrap();
+    let rep_out = raw_out.verify_closed(&k).unwrap();
+    assert!(
+        rep_out.is_closed(),
+        "outward offset defects: {:?}",
+        rep_out.defects
+    );
+    let min_out_x = raw_out
+        .vertices
+        .iter()
+        .map(|v| v.point.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_out_x = raw_out
+        .vertices
+        .iter()
+        .map(|v| v.point.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_out_x - (-2.0)).abs() < 1e-9 && (max_out_x - 42.0).abs() < 1e-9);
+}
+
+#[test]
+fn s2c_analytic_solids_cylinder_sphere_torus_close_and_collapse() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere, create_torus};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Cylinder cup (r=10, h=20, open top, t=-2).
+    let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    cyl.refresh_cached_topology();
+    let cyl_top = planar_faces_at(&k, &cyl, 2, 20.0);
+    assert_eq!(cyl_top.len(), 1);
+    let raw_cyl = build_raw_offset_surface(
+        &k,
+        &mut cyl,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: cyl_top.into_iter().collect(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let rep_cyl = raw_cyl.verify_closed(&k).unwrap();
+    assert!(
+        rep_cyl.is_closed(),
+        "cylinder cup defects: {:?}",
+        rep_cyl.defects
+    );
+
+    // 2. Closed sphere (R=10): t=-2 closes; t=-10 collapses to spine -> Collapses refusal.
+    let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+    sph.refresh_cached_topology();
+    let raw_sph = build_raw_offset_surface(
+        &k,
+        &mut sph,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let rep_sph = raw_sph.verify_closed(&k).unwrap();
+    assert!(rep_sph.is_closed(), "sphere defects: {:?}", rep_sph.defects);
+
+    let err_sph = build_raw_offset_surface(
+        &k,
+        &mut sph,
+        &OffsetSpec::Shell {
+            thickness: -10.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_sph.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::Collapses { .. }))
+        ),
+        "expected Collapses at r + d = 0, got {err_sph:?}"
+    );
+
+    // 3. Closed torus (R=20, r=5): t=-1 Regular, t=-5 Collapses (Spine), t=-7 Inverted swallowtail.
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    tor.refresh_cached_topology();
+    let raw_tor = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -1.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let rep_tor = raw_tor.verify_closed(&k).unwrap();
+    assert!(
+        rep_tor.is_closed(),
+        "torus t=-1 defects: {:?}",
+        rep_tor.defects
+    );
+
+    let err_tor = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -5.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_tor.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::Collapses { .. }))
+        ),
+        "expected torus Collapses at r + d = 0, got {err_tor:?}"
+    );
+
+    let raw_tor_inv = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -7.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert!(raw_tor_inv.sheets.iter().any(|s| matches!(
+        s.role,
+        SheetRole::OffsetFace {
+            class: SheetClass::Inverted,
+            ..
+        }
+    )));
+    let rep_tor_inv = raw_tor_inv.verify_closed(&k).unwrap();
+    assert!(
+        rep_tor_inv.is_closed(),
+        "inverted torus defects: {:?}",
+        rep_tor_inv.defects
+    );
+}
+
+#[test]
+fn s2c_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
+    };
+
+    let mut k = Kernel::default();
+    for two_spans in [false, true] {
+        let mut sheet = parabola_sheet(&mut k, two_spans);
+
+        // One-sided thicken (0, 2) and symmetric thicken (-1, 1) in one pass (§1.5).
+        for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0), (-1.0, 1.0)] {
+            let raw = build_raw_offset_surface(
+                &k,
+                &mut sheet,
+                &OffsetSpec::Thicken { d1, d2 },
+                &MitreOptions::default(),
+            )
+            .unwrap();
+            let report = raw.verify_closed(&k).unwrap();
+            assert!(
+                report.is_closed(),
+                "two_spans={two_spans} ({d1}, {d2}) defects: {:?}",
+                report.defects
+            );
+            assert_eq!(raw.sheets.len(), 6, "2 offset sheets + 4 step walls");
+            let step_count = raw
+                .sheets
+                .iter()
+                .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
+                .count();
+            assert_eq!(step_count, 4);
+        }
+
+        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5).
+        let r_neg = build_raw_offset_surface(
+            &k,
+            &mut sheet,
+            &OffsetSpec::Thicken { d1: -11.0, d2: 0.0 },
+            &MitreOptions::default(),
+        );
+        let r_pos = build_raw_offset_surface(
+            &k,
+            &mut sheet,
+            &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
+            &MitreOptions::default(),
+        );
+        let fold_err = r_neg
+            .err()
+            .or_else(|| r_pos.err())
+            .expect("one direction must fold");
+        let Some(&Reason::Offset(OffsetFailure::Folds { largest, .. })) =
+            fold_err.failure().map(|f| &f.reason)
+        else {
+            panic!("expected OffsetFailure::Folds naming 10, got {fold_err:?}");
+        };
+        assert!((largest - 10.0).abs() < 1e-2, "largest={largest}");
+    }
+}
+
+#[test]
+fn s2c_k4_vertex_mitre_graph_splits_non_concurring_apex() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_pyramid;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeMap;
+
+    let mut k = Kernel::default();
+    let mut pyr = create_pyramid(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 15.0).unwrap();
+    pyr.refresh_cached_topology();
+
+    // Assign unequal inward displacements to opposite pairs of side faces so the 4 sloped
+    // planes no longer meet at a single apex point, forcing a k = 4 vertex mitre graph split.
+    let mut displacements = BTreeMap::new();
+    for f in bp1::faces(&pyr, None).unwrap() {
+        let surf = pyr.face(f).unwrap().surface.as_ref().unwrap();
+        if let solidcore::surface::surface::p2::SurfaceKind::Plane(pl) = surf.kind() {
+            let (_, n, _) = pl.is_planar();
+            let d = if n.z.abs() > 0.99 {
+                -1.0 // base
+            } else if n.x.abs() > n.y.abs() {
+                -2.0 // E/W sides
+            } else {
+                -1.0 // N/S sides
+            };
+            displacements.insert(f, d);
+        }
+    }
+
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut pyr,
+        &OffsetSpec::PerFace { displacements },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "k=4 pyramid defects: {:?}",
+        report.defects
+    );
+    let ridge_edges = raw
+        .edges
+        .iter()
+        .filter(|e| e.kind == MitreKind::VertexGraph)
+        .count();
+    assert_eq!(
+        ridge_edges, 1,
+        "expected 1 newly minted ridge edge from k=4 apex split"
+    );
+    assert_eq!(
+        raw.vertices.len(),
+        6,
+        "4 base corners + 2 split apex vertices"
+    );
+}
+
+#[test]
+fn s2c_rig_316_step_walls_collapsed_spine_and_inverted_round_close() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    // 40 x 30 x 10 box with bottom outline filleted at radius `r`, shelled `t = -2.0` open
+    // at the bottom (tangency-labs/solidcraft#316, ruling D1).
+    for (r, expect_steps, expect_spines, expect_inverted) in [
+        (2.4_f64, 4usize, 0usize, false),
+        (2.0_f64, 0usize, 4usize, false),
+        (1.5_f64, 4usize, 0usize, true),
+    ] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+        let bottom_edges: Vec<_> = body
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                [e.interval.min(), e.interval.max()].into_iter().all(|u| {
+                    let p = c.evaluate_point(&k, u).unwrap();
+                    p.z.abs() < 1e-9
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(bottom_edges.len(), 4);
+        fillet_edges(&mut k, &mut body, &bottom_edges, r, 1, 1, 1.0).unwrap();
+        body.refresh_cached_topology();
+
+        let bottom = planar_faces_at(&k, &body, 2, 0.0);
+        assert_eq!(bottom.len(), 1);
+        let open_faces: BTreeSet<FaceId> = bottom.into_iter().collect();
+
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut body,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces,
+            },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(
+            report.is_closed(),
+            "316 r={r} defects: {:?}",
+            report.defects
+        );
+        let step_count = raw
+            .sheets
+            .iter()
+            .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
+            .count();
+        assert_eq!(step_count, expect_steps, "316 r={r}: step wall count");
+        assert_eq!(
+            raw.dropped_spines.len(),
+            expect_spines,
+            "316 r={r}: spine count"
+        );
+        let has_inv = raw.sheets.iter().any(|s| {
+            matches!(
+                s.role,
+                SheetRole::OffsetFace {
+                    class: SheetClass::Inverted,
+                    ..
+                }
+            )
+        });
+        assert_eq!(has_inv, expect_inverted, "316 r={r}: inverted sheet flag");
+        if expect_spines > 0 {
+            assert!(
+                raw.edges.iter().any(|e| e.kind == MitreKind::AcrossSpine),
+                "316 r={r}: expected AcrossSpine mitre edges"
+            );
+        }
+    }
+}
+
+#[test]
+fn s2c_rig_cov_shell_again_step_walls_splice_into_sharp_neighbours() {
+    use offset_fixture::{planar_faces_at, shell};
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    // 70 x 50 x 30 box with R6 vertical rounds, shelled 2 mm open on top, then Stage S2 run
+    // for a second 0.5 mm shell open at the inner flat wall y = -23 (D2).
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Default::default()
+    };
+    let mut box_body =
+        create_box(&mut k, Point3::new(-35.0, -25.0, 0.0), 70.0, 50.0, 30.0).unwrap();
+    let vertical_edges: Vec<_> = box_body
+        .edges()
+        .iter()
+        .filter(|(_, e)| {
+            let c = e.curve.as_ref().unwrap();
+            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+            (p0.x - p1.x).abs() < 1e-9 && (p0.y - p1.y).abs() < 1e-9 && (p0.z - p1.z).abs() > 1.0
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(vertical_edges.len(), 4);
+    fillet_edges(&mut k, &mut box_body, &vertical_edges, 6.0, 1, 1, 1.0).unwrap();
+    box_body.refresh_cached_topology();
+
+    let top = planar_faces_at(&k, &box_body, 2, 30.0);
+    assert_eq!(top.len(), 1);
+    let mut shelled = shell(&mut k, box_body, -2.0, &top).unwrap();
+    shelled.refresh_cached_topology();
+
+    let inner_wall = planar_faces_at(&k, &shelled, 1, -23.0);
+    assert_eq!(inner_wall.len(), 1);
+    let open_faces: BTreeSet<FaceId> = inner_wall.into_iter().collect();
+
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut shelled,
+        &OffsetSpec::Shell {
+            thickness: -0.5,
+            open_faces,
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "cov-shell-again defects: {:?}",
+        report.defects
+    );
+    let step_count = raw
+        .sheets
+        .iter()
+        .filter(|s| matches!(s.role, SheetRole::StepWall { .. }))
+        .count();
+    assert_eq!(
+        step_count, 2,
+        "expected 2 vertical step walls along the inner flat's tangent edges"
+    );
+}
+
+#[test]
+fn s2c_shell_rig_sweep_closes_across_varied_solids() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::{create_box, create_cone, create_wedge};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Default::default()
+    };
+
+    // 1. Cone frustum (r_bot=10, r_top=4, h=15): open bottom, open top, inward/outward solid offset.
+    let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 4.0, 15.0).unwrap();
+    cone.refresh_cached_topology();
+    let cone_bot = planar_faces_at(&k, &cone, 2, 0.0);
+    let cone_top = planar_faces_at(&k, &cone, 2, 15.0);
+    assert_eq!(cone_bot.len(), 1);
+    assert_eq!(cone_top.len(), 1);
+
+    for (label, spec) in [
+        (
+            "cone open bottom",
+            OffsetSpec::Shell {
+                thickness: -1.5,
+                open_faces: cone_bot.iter().copied().collect(),
+            },
+        ),
+        (
+            "cone open top",
+            OffsetSpec::Shell {
+                thickness: -1.5,
+                open_faces: cone_top.iter().copied().collect(),
+            },
+        ),
+        (
+            "cone inward solid",
+            OffsetSpec::SolidOffset { distance: -1.0 },
+        ),
+        (
+            "cone outward solid",
+            OffsetSpec::SolidOffset { distance: 1.0 },
+        ),
+    ] {
+        let raw = build_raw_offset_surface(&k, &mut cone, &spec, &MitreOptions::default()).unwrap();
+        let rep = raw.verify_closed(&k).unwrap();
+        assert!(rep.is_closed(), "{label} defects: {:?}", rep.defects);
+    }
+
+    // 2. Wedge (sloped planes): shell open at y=0 and outward solid offset.
+    let mut wedge = create_wedge(
+        &mut k,
+        Point3::new(0.0, 0.0, 0.0),
+        [30.0, 20.0, 15.0],
+        [5.0, 25.0],
+        [3.0, 12.0],
+    )
+    .unwrap();
+    wedge.refresh_cached_topology();
+    let wedge_base = planar_faces_at(&k, &wedge, 1, 0.0);
+    assert_eq!(wedge_base.len(), 1);
+    for (label, spec) in [
+        (
+            "wedge shell",
+            OffsetSpec::Shell {
+                thickness: -1.5,
+                open_faces: wedge_base.into_iter().collect(),
+            },
+        ),
+        ("wedge outward", OffsetSpec::SolidOffset { distance: 1.5 }),
+    ] {
+        let raw =
+            build_raw_offset_surface(&k, &mut wedge, &spec, &MitreOptions::default()).unwrap();
+        let rep = raw.verify_closed(&k).unwrap();
+        assert!(rep.is_closed(), "{label} defects: {:?}", rep.defects);
+    }
+
+    // 3. Through-tube box (open on both z=0 and z=10).
+    let mut tube_box = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    tube_box.refresh_cached_topology();
+    let mut open_both: BTreeSet<FaceId> = BTreeSet::new();
+    open_both.extend(planar_faces_at(&k, &tube_box, 2, 0.0));
+    open_both.extend(planar_faces_at(&k, &tube_box, 2, 10.0));
+    assert_eq!(open_both.len(), 2);
+    let raw_tube = build_raw_offset_surface(
+        &k,
+        &mut tube_box,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: open_both,
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let rep_tube = raw_tube.verify_closed(&k).unwrap();
+    assert!(
+        rep_tube.is_closed(),
+        "through-tube defects: {:?}",
+        rep_tube.defects
+    );
+
+    // 4. Vertical-filleted box (r=4 on all 4 vertical edges, open top z=10) swept through
+    //    regular (t=-2), collapsed spine (t=-4), and inverted swallowtail (t=-5).
+    let mut fbox = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    let vertical_edges: Vec<_> = fbox
+        .edges()
+        .iter()
+        .filter(|(_, e)| {
+            let c = e.curve.as_ref().unwrap();
+            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+            (p0.x - p1.x).abs() < 1e-9 && (p0.y - p1.y).abs() < 1e-9 && (p0.z - p1.z).abs() > 1.0
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(vertical_edges.len(), 4);
+    fillet_edges(&mut k, &mut fbox, &vertical_edges, 4.0, 1, 1, 1.0).unwrap();
+    fbox.refresh_cached_topology();
+    let top: BTreeSet<FaceId> = planar_faces_at(&k, &fbox, 2, 10.0).into_iter().collect();
+    assert_eq!(top.len(), 1);
+
+    for (thickness, expect_spines, expect_inverted) in [
+        (-2.0_f64, 0usize, false),
+        (-4.0_f64, 4usize, false),
+        (-5.0_f64, 0usize, true),
+    ] {
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut fbox,
+            &OffsetSpec::Shell {
+                thickness,
+                open_faces: top.clone(),
+            },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        let rep = raw.verify_closed(&k).unwrap();
+        assert!(
+            rep.is_closed(),
+            "vertical-fillet box t={thickness} defects: {:?}",
+            rep.defects
+        );
+        assert_eq!(raw.dropped_spines.len(), expect_spines);
+        let has_inv = raw.sheets.iter().any(|s| {
+            matches!(
+                s.role,
+                SheetRole::OffsetFace {
+                    class: SheetClass::Inverted,
+                    ..
+                }
+            )
+        });
+        assert_eq!(has_inv, expect_inverted);
+        if expect_spines > 0 {
+            assert!(raw.edges.iter().any(|e| e.kind == MitreKind::AcrossSpine));
+        }
+    }
+}
+
+#[test]
+fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::sheets::PreparedSheet;
+    use solidcore::offset::construction::mitres::vertices::{
+        intersect_curve_with_sheet, solve_vertex_mitre,
+    };
+    use solidcore::offset::construction::mitres::{MitreOptions, SheetId, SheetSide};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::offset::curve_on_surfaces::curve_on_surfaces;
+    use solidcore::surface::plane::Plane;
+    use solidcore::topology::FaceuseId;
+    use std::collections::BTreeSet;
+
+    let k = Kernel::default();
+    let tol = 1e-5;
+    let domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
+    let make_plane_sheet = |id: usize, o: Point3, x: Vec3, y: Vec3| -> PreparedSheet {
+        let mut pl = Plane::new(o, x, y, Vec2::new(1.0, 1.0), &domain);
+        pl.make_nurb().unwrap();
+        let s = Surface::from(pl);
+        PreparedSheet {
+            id: SheetId(id),
+            source_face: FaceId::from_index(id as u32),
+            source_faceuse: FaceuseId::from_index(id as u32),
+            side: SheetSide::Forward,
+            displacement: 0.0,
+            class: SheetClass::Regular,
+            base_surface: s.clone(),
+            extended_surface: s.clone(),
+            tolerance: 0.0,
+            source_surface: s,
+            source_fu_opposite: false,
+            outward_reversed: false,
+            extension_margin: 0.0,
+        }
+    };
+
+    // 1. Parallel line and plane in `intersect_curve_with_sheet` returns `Ok(None)` (never falls
+    //    back to projecting onto the curve).
+    let z10 = make_plane_sheet(
+        0,
+        Point3::new(0.0, 0.0, 10.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let par_line = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 5.0),
+        Point3::new(10.0, 0.0, 5.0),
+        3,
+    ));
+    let hit_none = intersect_curve_with_sheet(
+        &k,
+        &par_line,
+        par_line.natural_interval(),
+        &z10,
+        Point3::new(5.0, 0.0, 5.0),
+        tol,
+    )
+    .unwrap();
+    assert!(
+        hit_none.is_none(),
+        "parallel line and plane must return Ok(None)"
+    );
+
+    // 2. Parallel-pencil 3 planes in `solve_vertex_mitre` returns `Err` (no orig_point fallback).
+    let p_x = make_plane_sheet(
+        1,
+        Point3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let p_y = make_plane_sheet(
+        2,
+        Point3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    let p_xy = make_plane_sheet(
+        3,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(-1.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    assert!(
+        solve_vertex_mitre(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            &[&p_x, &p_y, &p_xy],
+            &BTreeSet::new(),
+            &[],
+            tol,
+            &MitreOptions::default(),
+        )
+        .is_err(),
+        "parallel pencil of 3 planes must refuse with Err"
+    );
+
+    // 3. `VertexSolution::vertex_for_pair` returns `None` for unknown sheet pairs.
+    let corner_sol = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[&p_x, &p_y, &z10],
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(corner_sol.vertex_for_pair(SheetId(1), SheetId(2)), Some(0));
+    assert_eq!(corner_sol.vertex_for_pair(SheetId(1), SheetId(99)), None);
+
+    // 4. Rank-2 k = 4 two-tangent-edge split (#20432 topology): two tangent pairs (s_c0, s_c1)
+    //    and (s_w0, s_w1) whose tangent rails meet the opposite pair at distinct points
+    //    (1, 0, 0) and (4, 0, 0) split into 2 vertices joined by 1 certified `LocalGraphEdge`.
+    let s_c0 = make_plane_sheet(
+        10,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let s_c1 = make_plane_sheet(
+        11,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let s_w0 = make_plane_sheet(
+        12,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    let s_w1 = make_plane_sheet(
+        13,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    let adj_pairs: BTreeSet<(SheetId, SheetId)> = [
+        (SheetId(10), SheetId(11)),
+        (SheetId(11), SheetId(13)),
+        (SheetId(12), SheetId(13)),
+        (SheetId(10), SheetId(12)),
+    ]
+    .into_iter()
+    .collect();
+    let rail_g0 = Curve::from(Line::from_points(
+        Point3::new(1.0, -5.0, 0.0),
+        Point3::new(1.0, 5.0, 0.0),
+        3,
+    ));
+    let rail_g1 = Curve::from(Line::from_points(
+        Point3::new(4.0, 0.0, -5.0),
+        Point3::new(4.0, 0.0, 5.0),
+        3,
+    ));
+    let inc_curves = [
+        (
+            SheetId(10),
+            SheetId(11),
+            &rail_g0,
+            rail_g0.natural_interval(),
+        ),
+        (
+            SheetId(12),
+            SheetId(13),
+            &rail_g1,
+            rail_g1.natural_interval(),
+        ),
+    ];
+    let split_sol = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[&s_c0, &s_c1, &s_w1, &s_w0],
+        &adj_pairs,
+        &inc_curves,
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        split_sol.vertices.len(),
+        2,
+        "rank-2 two-tangent-edge vertex must split into 2 vertices"
+    );
+    assert_eq!(
+        split_sol.graph_edges.len(),
+        1,
+        "expected 1 minted connecting edge on diagonal sheet pair"
+    );
+    let ge = &split_sol.graph_edges[0];
+    assert!(
+        (ge.curve_3d
+            .evaluate_point(&k, ge.interval.min())
+            .unwrap()
+            .distance(Point3::new(1.0, 0.0, 0.0)))
+            < 1e-9
+    );
+    assert!(
+        (ge.curve_3d
+            .evaluate_point(&k, ge.interval.max())
+            .unwrap()
+            .distance(Point3::new(4.0, 0.0, 0.0)))
+            < 1e-9
+    );
+    assert!(curve_on_surfaces(
+        &k,
+        &ge.curve_3d,
+        ge.interval,
+        [&s_c1.extended_surface, &s_w0.extended_surface],
+        tol,
+    )
+    .unwrap());
+}

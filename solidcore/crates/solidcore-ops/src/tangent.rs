@@ -466,6 +466,38 @@ pub fn edges_smooth_ordered(
     })?
 }
 
+/// Whether each of `body`'s edges at record indices `edges` (through `order`) is one a blend
+/// refuses as smooth, nothing to round ([`crate::Unblendable::Smooth`]): the blend's own test
+/// ([`solidcore::topology::edge::blend_edgeuse_or_why`], the faces within half a degree of
+/// tangent at its stations along the edge), so the answer is the one a blend of the edge
+/// gives. It answers where [`edges_smooth_ordered`], which proves its answer, leaves an edge
+/// undecided (a round's definition the proof cannot enclose); it proves nothing itself.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the order; the kernel's refusals as for
+/// [`crate::blend::tangent_chain`].
+pub fn blend_finds_smooth_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+) -> Result<Vec<bool>> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("blend_finds_smooth_ordered", &copy, |k, b| {
+        let mut out = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let Some(&e) = mapped.edges.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            let why = edge::blend_edgeuse_or_why(k, b, e)?;
+            out.push(why == Err(edge::NotBlendable::Smooth));
+        }
+        Ok(Ok(out))
+    })?
+}
+
 /// The faces of `body` at record indices `faces` (through `order`), then every face across a
 /// smooth edge from one of them, and so on (module documentation), at the caller's `angle`.
 ///

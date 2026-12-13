@@ -302,7 +302,7 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// joints and moves place them (not one at 0% display opacity, which is not drawn), the sketches the view draws (not ones used by a feature,
 /// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
 /// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
@@ -311,7 +311,8 @@ pub fn bounds(s: &Session) -> Result<Aabb3> {
 
 /// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
 /// this and scales its controls by it, and Render draws no routes, so a route reaching past
-/// the bodies must not move the lights' aim.
+/// the bodies must not move the lights' aim. Render draws a body at 0% display opacity as its
+/// appearance says, so it counts here.
 pub fn product_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
@@ -332,9 +333,12 @@ pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
+/// `modelling`: the bounds of the modelling view's picture, which draws saved routes and leaves
+/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> =
+        st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
     if warm {
         warm_mesh_in_place(&visible);
     }
@@ -352,7 +356,7 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
     // broken anchor is not drawn, and stays out.
-    if routes {
+    if modelling {
         for (_, points) in s.shown_routes() {
             for p in points {
                 b.add(p);

@@ -1,4 +1,5 @@
-//! Ordered parallel map over independent items (desktop only; the browser build runs serially).
+//! Ordered parallel map over independent items (on the desktop a Rayon pool; the browser build
+//! its worker pool through `solidcore_par`, or the calling thread without one).
 //! Each item runs under [`guard`], so a panic in one item is that item's error and never reaches
 //! the pool.
 
@@ -72,8 +73,16 @@ pub(crate) fn map<T: Sync, R: Send>(
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Vec<Result<R>> {
     let one = |item: &T| guard(what, || f(item));
+    // The browser build: over its worker pool where it has one (solidcore_par), else here.
     #[cfg(target_arch = "wasm32")]
-    let _ = parallel;
+    if parallel && items.len() > 1 && solidcore_par::threads() > 1 {
+        return solidcore_par::map(what, items, usize::MAX, &one)
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| Err(TessError::Internal(format!("{what}: a worker failed"))))
+            })
+            .collect();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;

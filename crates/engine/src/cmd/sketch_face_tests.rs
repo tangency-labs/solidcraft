@@ -1122,6 +1122,19 @@ fn a_picked_point_names_the_exact_faces_that_hold_it() {
     assert!(edge.is_err_and(|error| error.to_string().contains("ambiguous")));
 }
 
+/// A face pick no face holds was picked off every face: the refusal says so, with the point,
+/// instead of "the selected planar face no longer exists", which blamed a face that was never
+/// there. The middle of a top face with a hole through it is in the hole.
+#[test]
+fn a_face_pick_off_every_face_says_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5, 5, 0], "axis": [0, 0, 1], "height": 10, "radius": 2, "operation": "cut"}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [5, 5, 10]}})).unwrap_err().to_string();
+    assert!(error.contains("no face of a body is at [5, 5, 10]; pick a point on a flat face"), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
+}
+
 /// A face index names a face of the body where the sketch attaches: the index of another face of
 /// that body, with the point on this one, is refused, not followed to the point. Only Redefine
 /// Sketch Plane, which reads its pick off the finished design, retries by the point.

@@ -810,11 +810,21 @@ impl Line {
     /// ones are zero.
     #[must_use]
     pub fn evaluate(&self, t: f64, num_derivs: usize) -> Vec<Vec3> {
-        // convert to STEP parameter
-        let step_param = self.convert_t_from_nurbs_to_step(t);
-
         // Set 2nd order and higher derivatives to zero
         let mut out = vec![Vec3::ZERO; num_derivs + 1];
+        self.evaluate_into(t, num_derivs, &mut out);
+        out
+    }
+
+    /// Not upstream: [`Line::evaluate`] written into `out` (the entries past `num_derivs`
+    /// or past its end are left as they are; those from 2 to `num_derivs` are set to zero),
+    /// without an allocation.
+    pub fn evaluate_into(&self, t: f64, num_derivs: usize, out: &mut [Vec3]) {
+        // convert to STEP parameter
+        let step_param = self.convert_t_from_nurbs_to_step(t);
+        for d in out.iter_mut().take(num_derivs.saturating_add(1)).skip(2) {
+            *d = Vec3::ZERO;
+        }
 
         // position
         if let Some(p) = out.first_mut() {
@@ -833,7 +843,6 @@ impl Line {
                 };
             }
         }
-        out
     }
 
     /// Position and derivatives `0..=num_derivs` at STEP parameter `t`

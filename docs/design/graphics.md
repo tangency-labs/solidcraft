@@ -109,7 +109,7 @@ check something, it says "we believe" or is left out.
 
 | Part | Where | Status |
 |---|---|---|
-| Stock eframe and egui-wgpu setup | `apps/solidcraft/src/main.rs` (`wgpu_options`) | on main ([#23352](https://github.com/tangency-labs/solidcraft/pull/23352)) |
+| Stock eframe and egui-wgpu setup | `apps/solidcraft/src/lib.rs` (`wgpu_options`) | on main ([#23352](https://github.com/tangency-labs/solidcraft/pull/23352)) |
 | D3D12 alone on Windows in Automatic | `startup::window_backends` | in progress ([T-2962](https://tickets.solidcraft.io/t/2962)) |
 | Start-up probe child process | `apps/solidcraft/src/gpu_probe.rs` | in progress |
 | Software after one failed start | `startup::SafeGraphics`, `startup::begin` | on main |

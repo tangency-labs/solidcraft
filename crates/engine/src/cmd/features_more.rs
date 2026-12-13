@@ -10,7 +10,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{
-    add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, typed_length_unit,
+    add_face_feature, add_feature, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, plane_param, point_param,
+    typed_length_unit,
 };
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
@@ -552,7 +553,7 @@ fn ring_face_under_text(
     let original = s.model.state();
     let ss = original.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
     let regions = placement.place(s, solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?)?;
-    let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+    let d = built_length(s, &s.doc.with_design_unit(depth, Kind::Length)).map_err(|e| bad(cmd, e.to_string()))?;
     let under = match flat_face_holding_profiles(body, &plane, &regions) {
         Some(found) => Some(found),
         None => match solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }) {
@@ -590,7 +591,7 @@ fn infer_emboss_selection(
     // The wall is the one the profiles lie on once the Emboss has placed them (#20386).
     let regions = placement.place(s, solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?)?;
     let sketch_owner = s.doc.feature(sketch).map(|f| f.component).ok_or_else(|| bad(cmd, "profile sketch no longer exists"))?;
-    let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+    let d = built_length(s, &s.doc.with_design_unit(depth, Kind::Length)).map_err(|e| bad(cmd, e.to_string()))?;
     let world = s.world_state()?;
     let placed = s.placed_document();
     let mut chosen = None;

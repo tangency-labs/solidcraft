@@ -93,6 +93,10 @@ in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These bec
 splines, are written as short straight `LINE` segments, and construction curves are left out.
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -137,6 +141,16 @@ on a layer named after the folder's path: a body in the folder Rails inside the 
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
 file, each body on a layer goes into a folder of that name in its component's Bodies folder, and
 a `/` in the name nests the folders, so an exported design comes back with the same folders.
+
+Physical materials travel through STEP too, as the CAx Implementor Forum's recommended practice
+for material identification and density writes them: a STEP export states each body's material
+by name and density, unless it is the Default material. When you insert or open a STEP file that
+states a body's material this way, the body gets it: the built-in material when the name and
+density are a built-in's, otherwise a material of this design with the file's name and density
+(made once; when the name is taken by a material of another density, it is followed by
+`(imported 1)`). A file that names a material without a density gets it only if the design has
+a material of that name. A file that gives the material in another way (for example as a product
+the part is made from) comes in with the Default material, as before.
 
 A glTF file (`.glb`, or `.gltf` with the `.bin` files it names in the same folder) comes in the
 same way: its nodes become nested components, a mesh placed several times is one component with
@@ -482,6 +496,11 @@ The extension is only a label and a starting point. A `.scprt` and a `.scasm` ar
 file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
 `.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
 offers all three; it starts on the type of the file open.
+
+Each kind opens at its own starting point, and so do **New Part** and **New Assembly**: a `.scasm`
+opens in Assemble mode, a `.scprt` in modelling on the Model tab, each with the Browser in front,
+and a `.scdwg` on its drawing's sheet. A `.sc` opens as it always has. The starting point locks
+nothing: **Finish** leaves Assemble mode as usual, and every command works in every kind of file.
 
 A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft

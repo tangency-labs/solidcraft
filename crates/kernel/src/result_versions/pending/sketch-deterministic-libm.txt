@@ -1,0 +1,1 @@
+sketch: sin, cos, atan2 and the other transcendental functions give the same bits on every platform, so a solved sketch can differ in its last bits (#28481)

@@ -93,8 +93,8 @@ pub fn eval_surface(
                 .ok_or_else(|| invalid("an analytic surface's frame"))?;
             Ok(EvalSurface::Revolved {
                 profile,
-                origin,
-                axis,
+                origin: origin.into(),
+                axis: axis.into(),
                 transform: IDENTITY,
                 swap: false,
             })
@@ -238,9 +238,9 @@ impl Reversed for EvalCurve {
 fn evaluator_form(s: &crate::eval::EvalSurface) -> EvalSurface {
     match s {
         crate::eval::EvalSurface::Plane { origin, du, dv } => EvalSurface::Plane {
-            origin: *origin,
-            du: *du,
-            dv: *dv,
+            origin: (*origin).into(),
+            du: (*du).into(),
+            dv: (*dv).into(),
         },
         crate::eval::EvalSurface::Nurbs(n) => {
             EvalSurface::nurbs(n.degree(), n.knots().clone(), n.count(), n.ctrl().to_vec())
@@ -257,8 +257,8 @@ fn evaluator_form(s: &crate::eval::EvalSurface) -> EvalSurface {
                 knots: profile.knots().to_vec(),
                 ctrl: profile.ctrl().to_vec(),
             },
-            origin: *origin,
-            axis: *axis,
+            origin: (*origin).into(),
+            axis: (*axis).into(),
             transform: *transform,
             swap: *swap,
         },

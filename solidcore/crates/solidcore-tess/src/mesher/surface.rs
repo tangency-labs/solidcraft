@@ -121,7 +121,8 @@ mod tests {
                     ];
                     let q = map.to_eval(uv);
                     let (p, n) = eval.eval(q[0], q[1]);
-                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]) else {
+                    let (p, n) = (solidcore::Vec3::from(p), solidcore::Vec3::from(n));
+                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]).map(crate::vec::k3) else {
                         panic!("reference at {uv:?}")
                     };
                     assert!(
@@ -155,7 +156,7 @@ mod tests {
         let surface = dense_screw_net(&u_knots, &v_knots, &rows).unwrap();
         let (point, _) = surface.eval(0.7, 0.2);
         let expected = solidcore::eval::vec::v3([1.4, 0.6, 0.9]);
-        assert!(point.dist(expected) < 1e-12, "{point:?}");
+        assert!(solidcore::Vec3::from(point).dist(expected) < 1e-12, "{point:?}");
         rows[1].push([0.0; 4]);
         assert!(matches!(
             dense_screw_net(&u_knots, &v_knots, &rows),

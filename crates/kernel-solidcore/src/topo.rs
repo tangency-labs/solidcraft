@@ -534,7 +534,17 @@ fn same_pair(faces: &Faces, a: &[usize], b: &[usize]) -> bool {
 /// The exact area of face `f` (SMLib's integration); infinite when the kernel cannot tell, so
 /// such a face is counted rather than dropped.
 fn face_area_exact(b: &Body, f: usize) -> f64 {
-    b.ops_body().and_then(|form| form.0.face_area(&form.1, f, 1e-2).ok()).unwrap_or(f64::INFINITY)
+    // A body another kernel holds: its kernel's integration, so no record of it is made.
+    if let Some(given) = b.held_face_area(f, 1e-2) {
+        return given.unwrap_or(f64::INFINITY);
+    }
+    own_face_area(b, f, 1e-2).unwrap_or(f64::INFINITY)
+}
+
+/// solidcore's exact area of face `f` of `b` to within `accuracy` (relative); `None` when it
+/// cannot tell (a mesh body, a refusal). What the loopback answers for a body it holds.
+pub(crate) fn own_face_area(b: &Body, f: usize, accuracy: f64) -> Option<f64> {
+    b.ops_body().and_then(|form| form.0.face_area(&form.1, f, accuracy).ok())
 }
 
 /// The area of the polygon through face `f`'s vertices: cheap, and a face whose corners span

@@ -66,6 +66,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         exact: true,
         // Front view: x along X and y along Z.
         points: points.iter().map(|[x, y]| Vec3::new(*x, 0.0, *y)).collect(),
+        reach: [None, None],
     }
 }
 
@@ -1419,4 +1420,71 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
     assert!(close(width(&big), 2.0 * width(&small)), "{} vs {}", width(&big), width(&small));
     assert!((width(&small) - measured("40.00")).abs() < 1e-6, "{} vs {}", width(&small), measured("40.00"));
     assert!(close(stack_mm_for(2.0 * TEXT_MM), 2.0 * stack_mm_for(TEXT_MM)));
+}
+
+/// Linear extension lines for edge-on circular rims start `SIZES.gap` past the outer rim endpoint
+/// on the dimension's side instead of from the circle's centre inside the part, on both
+/// unturned and rotated views (aligned ISO and unidirectional ASME text); a reach segment that is
+/// not perpendicular to the measurement direction is ignored.
+#[test]
+fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
+    let linear_kind = DimensionKind::Linear {
+        a: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_a".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_b".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        direction: LinearDirection::Horizontal,
+        reading: Reading::Projected,
+    };
+    let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    // Left rim R10 at x = -20 (z in [-10, 10]), right rim R6 at x = 0 (z in [-6, 6]).
+    r.reach = [Some([Vec3::new(-20.0, 0.0, -10.0), Vec3::new(-20.0, 0.0, 10.0)]), Some([Vec3::new(0.0, 0.0, -6.0), Vec3::new(0.0, 0.0, 6.0)])];
+    let fonts = PaperFonts::new("", "en", true);
+    let view = view_at("1:1");
+
+    for (offset, sign) in [(20.0, 1.0), (-20.0, -1.0)] {
+        let d = dimension(linear_kind.clone(), offset, TextPlace::Centred);
+        let on = paper_group(&d, &r, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "two extension lines at offset {offset}");
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, sign * (10.0 + SIZES.gap)), "left ext start {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, sign * (6.0 + SIZES.gap)), "right ext start {:?}", exts[1][0]);
+    }
+
+    // On a 90°-turned view (`turn.back` maps into view-local axes and `paper_group` turns back
+    // onto paper), both ISO aligned and ASME unidirectional text keep the rim gap.
+    let aligned_kind = match linear_kind.clone() {
+        DimensionKind::Linear { a, b, reading, .. } => DimensionKind::Linear { a, b, direction: LinearDirection::Aligned, reading },
+        other => other,
+    };
+    for text_dir in [TextDirection::Aligned, TextDirection::Unidirectional] {
+        let d = dimension(aligned_kind.clone(), 20.0, TextPlace::Centred);
+        let on = paper_group(&d, &r, &view, 90.0, None, LineGroup::DEFAULT, text_dir, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "rotated {text_dir:?}");
+        // `turn.back` rotates (-20,0)->(0,20), so `LineCoords::forward` runs +Y and +offset sits
+        // at -X in view-local coords, which turns back to -Y on paper (below the rims).
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, -(10.0 + SIZES.gap)), "rotated left {text_dir:?}: {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, -(6.0 + SIZES.gap)), "rotated right {text_dir:?}: {:?}", exts[1][0]);
+    }
+
+    // A reach segment parallel to the measurement direction is ignored (starts at centre + gap).
+    let mut parallel = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    parallel.reach = [Some([Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)]), None];
+    let d = dimension(linear_kind, 20.0, TextPlace::Centred);
+    let on = paper_group(&d, &parallel, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
+    let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+    assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
 }

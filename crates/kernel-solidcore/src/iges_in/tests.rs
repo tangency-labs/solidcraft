@@ -254,6 +254,37 @@ fn an_arc_revolved_about_its_centre_is_a_cap_not_a_ball() {
     assert!(rel(area, cap) < 1e-3, "area {area} vs {cap}");
 }
 
+/// A half disc (radius 10) and a half ellipse (10 by 5) above the X axis, each trimmed from a
+/// plane by a line along the axis and a curve below it that a mirror (124 form 1, y to -y) turns
+/// over. An arc or ellipse runs counter-clockwise in its own plane, so mirrored it runs clockwise:
+/// read about the unmirrored normal, its edge went round the other way, and the face was trimmed
+/// below the axis and could not be meshed.
+#[test]
+fn a_mirrored_arc_or_ellipse_trims_the_side_the_mirror_puts_it_on() {
+    let half = std::f64::consts::PI / 2.0;
+    for (curve, area) in [((100, "0.,0.,0.,-10.,0.,10.,0."), half * 100.0), ((104, "0.01,0.,0.04,0.,0.,-1.,0.,-10.,0.,10.,0."), half * 50.0)] {
+        let ents: Vec<(i64, i64, String, i64)> = vec![
+            // 1: the mirror; 3: the plane, 10 × 20 above and below the axis.
+            (124, 1, "1.,0.,0.,0.,0.,-1.,0.,0.,0.,0.,1.,0.".into(), 0),
+            (128, 0, "1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,-10.,-10.,0.,10.,-10.,0.,-10.,10.,0.,10.,10.,0.,0.,1.,0.,1.".into(), 0),
+            // 5: the axis; 7: the curve from (-10, 0) through y < 0 to (10, 0), mirrored above.
+            (110, 0, "-10.,0.,0.,10.,0.,0.".into(), 0),
+            (curve.0, if curve.0 == 104 { 1 } else { 0 }, curve.1.into(), 1),
+            // 9: the loop, 11: on the plane, 13: the face.
+            (102, 0, "2,5,7".into(), 0),
+            (142, 0, "0,3,0,9,2".into(), 0),
+            (144, 0, "3,1,0,11".into(), 0),
+        ];
+        let imp = iges_import(&iges_file_placed(&ents)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let mesh = imp.bodies[0].body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+        let (lo, hi) = mesh.positions.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        assert!(lo > -1e-6 && hi > 1.0, "curve {}: the face spans y {lo} .. {hi}, not above the axis ({:?})", curve.0, imp.warnings);
+        let measured = measure(&imp.bodies[0].body).unwrap().area;
+        assert!(rel(measured, area) < 1e-6, "curve {}: area {measured}, want {area}", curve.0);
+    }
+}
+
 /// An exported box inside a named group and nested subfigures, placed twice. The second
 /// placement composes its translation and scale with a directory transformation.
 fn assembly_file(form: i64, scale: f64) -> String {

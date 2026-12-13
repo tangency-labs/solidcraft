@@ -28,6 +28,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 
 const OP: &str = "surface::implicit::lies_on";
+/// [`lies_on_conic`]'s operation, so its failures name it (#30695 review).
+const OP_CONIC: &str = "surface::implicit::lies_on_conic";
 
 /// An analytic surface by its implicit equation's data.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +172,24 @@ impl BPoly {
     fn max_abs(&self) -> f64 {
         self.c.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
     }
+
+    /// Each coefficient's absolute value.
+    fn abs(&self) -> Self {
+        Self {
+            p: self.p,
+            q: self.q,
+            c: self.c.iter().map(|x| x.abs()).collect(),
+        }
+    }
+
+    /// Each coefficient times `s`.
+    fn scaled(&self, s: f64) -> Self {
+        Self {
+            p: self.p,
+            q: self.q,
+            c: self.c.iter().map(|x| x * s).collect(),
+        }
+    }
 }
 
 /// Whether `form` lies on `a`: on every Bézier patch, every Bernstein coefficient of the
@@ -185,20 +205,975 @@ impl BPoly {
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
+    every_patch_on(form, a, OP)
+}
+
+/// Not upstream (#30689): whether `form` lies on the conic section `c`, as [`lies_on`] proves it
+/// lies on an analytic surface: every Bernstein coefficient of `c`'s equation on every Bézier
+/// patch within the rounding of computing it.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data; `InvalidInput` for a section or stored control value that is not
+/// a number; those of the Bézier decomposition.
+pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
+    // A control point that is not a number, a weight that is not positive (no point where the
+    // homogeneous denominator vanishes), or a section origin that is not a number lies on no
+    // section: checked on the stored values first, since an axis the section does not read is
+    // set aside patch by patch below, and without a size bound, so a long finite extent the
+    // section ignores is still left to the residual (#30695 review). A section weight whose
+    // `4 w^2` is not a normal double (it underflows or overflows) is refused too: the residual
+    // reads that product, and once rounded to zero it would hold on patches off the conic.
+    // A surface with no NURBS data goes on to the traversal, which reports it.
+    //
+    // Values that are not numbers (in the section or the stored controls) are a typed invalid
+    // input, so a caller can tell them from finite geometry that is not on the section (#30695
+    // review); finite data the check cannot certify (a weight not positive, a `4 w^2` that is
+    // not normal) is `Ok(false)`.
+    let finite3 = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let (origin, weight, forms_finite) = match *c {
+        ConicSection::Sweep {
+            origin,
+            weight,
+            forms,
+            offsets,
+        } => (
+            origin,
+            weight,
+            forms.into_iter().all(finite3) && offsets.iter().all(|o| o.is_finite()),
+        ),
+        ConicSection::Turn {
+            origin,
+            axis,
+            weight,
+            forms,
+        } => (
+            origin,
+            weight,
+            finite3(axis) && forms.iter().flatten().all(|f| f.is_finite()),
+        ),
+    };
+    let weight_of = |c: &crate::nurbs::math::CPoint| if c.w == NOW { 1.0 } else { c.w };
+    let finite_control = |c: &crate::nurbs::math::CPoint| {
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        c.x.is_finite() && c.y.is_finite() && z.is_finite() && weight_of(c).is_finite()
+    };
+    if let Some(nurb) = form.gw_nurb() {
+        let finite = finite3(origin)
+            && weight.is_finite()
+            && forms_finite
+            && nurb.rows().flatten().all(finite_control);
+        if !finite {
+            return Err(SolidError::invalid_input(
+                OP_CONIC,
+                "a section or control point value that is not a number",
+            ));
+        }
+        let checkable = (4.0 * weight * weight).is_normal()
+            && nurb.rows().flatten().all(|c| weight_of(c) > 0.0);
+        if !checkable {
+            return Ok(false);
+        }
+        // The residual is homogeneous of degree 2 in the patch's `(X W, W)`: where the weights
+        // are tiny, every product of two coordinates underflows, and each coefficient reads
+        // zero within the underflow allowance however far the patch lies off the conic
+        // (weights 1e-170 turn a point with F = 1 into coefficients of 1e-340, #30695 review).
+        // A net whose least weight squared, times the double's epsilon, is not a normal double
+        // is not certified. The canonical constructor keeps weights in [`WEIGHT_MIN`,
+        // `WEIGHT_MAX`], but a net built with `from_nurb` is not checked there. The Bézier
+        // patches' weights are convex combinations of the net's, so none is smaller, and a
+        // product of two of them stays 2^52 above the least normal.
+        let least = nurb
+            .rows()
+            .flatten()
+            .map(weight_of)
+            .fold(f64::INFINITY, f64::min);
+        if !(least * least * f64::EPSILON).is_normal() {
+            return Ok(false);
+        }
+        // Every coefficient's rounding is set at the scale of the heavy end of a patch, while
+        // at its light end the coefficient is `W^d F`, `d` the residual's degree in the
+        // weights (2 for a sweep, 4 for a turn's quartic; a turn even in rho, as a sphere's,
+        // checks the quadratic `G` and is held to the same, stricter cap): with weights 1e-20 and 1 the strip
+        // of the test below, 4 off the section at its light end, read `1e-40 x 4` against a
+        // radius of 1e-31 and passed (#30695 review). What the check accepts at the light end
+        // is the heavy end's rounding times `(wmax / least)^d`. That factor is capped at 2^13,
+        // and a net past it is not certified: a conservative refusal, which keeps the
+        // check's allowance within a fixed multiple of the rounding it computes. It is not a
+        // bound on distance (the check bounds the residual, as for any weights). A sweep's
+        // net then takes weights up to 2^6.5 apart, and a turn's up to 2^3.25.
+        let heaviest = nurb.rows().flatten().map(weight_of).fold(0.0_f64, f64::max);
+        let degree = match *c {
+            ConicSection::Sweep { .. } => 2,
+            ConicSection::Turn { .. } => 4,
+        };
+        let amplification = det::powi(heaviest / least, degree);
+        if amplification.is_nan() || amplification > pow2(13) {
+            return Ok(false);
+        }
+        // A bound on the work (#30695 review): a conic section swept along a line is of
+        // degrees (2, 1) and one turned about an axis (2, 2); up to two degree elevations
+        // each way are taken, and a higher degree is not certified here. A clamped
+        // degree-17 patch would square a degree-34 polynomial per product, about 10^7
+        // operations a patch, with nothing to stop it.
+        let (p, q) = nurb.degrees();
+        if p > CONIC_DEGREE_MAX || q > CONIC_DEGREE_MAX {
+            return Ok(false);
+        }
+        // The residual scales the forms by a power of two near the largest; a nonzero one so
+        // much smaller that its scaled value is not a normal double would be read as zero, and
+        // a strip off the conic could pass (forms of 1 and 1e-200 against 1e200, #30695
+        // review). Such a section is not certified.
+        if !c.forms_survive_scaling() {
+            return Ok(false);
+        }
+        // A turn's residual squares its radial forms before `rho^2` multiplies them back: a
+        // nonzero one whose square, scaled as the residual scales it, falls below the normal
+        // range reads zero, and a patch far off passed (forms of 2^-601 at 2^600 from the axis,
+        // #30695 review). Such a turn is not certified.
+        if !c.radial_forms_resolved() {
+            return Ok(false);
+        }
+    }
+    every_patch_on(form, c, OP_CONIC)
+}
+
+/// The least subnormal double, 2^-1074: a product that underflows is off by at most half of
+/// it, an error no bound relative to the result holds (Higham, Accuracy and Stability of
+/// Numerical Algorithms, 2002, §2.1, the model with underflow).
+const UNDERFLOW: f64 = 5e-324;
+
+/// The highest degree each way [`lies_on_conic`] certifies: a conic sweep's or turn's own
+/// degrees (2, 1) or (2, 2), elevated twice.
+const CONIC_DEGREE_MAX: usize = 4;
+
+/// An equation a Bézier patch's points are checked against: its residual on a patch of degrees
+/// `p`, `q` with control points `points` (row by row, homogeneous where rational).
+trait PatchEquation {
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual;
+}
+
+impl PatchEquation for Implicit {
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual {
+        bezier_residual(p, q, points, self)
+    }
+}
+
+/// [`lies_on`] and [`lies_on_conic`]: every Bézier patch of `form`'s residual of `e` within its
+/// rounding.
+fn every_patch_on(form: &BSplineSurface, e: &impl PatchEquation, op: &'static str) -> Result<bool> {
     let nurb = form.gw_nurb().ok_or_else(|| {
-        Failure::new(OP, SurfaceFailure::NoNurb)
+        Failure::new(op, SurfaceFailure::NoNurb)
             .with_status(SM_ERR)
             .into_error()
     })?;
     for row in decompose_to_bez(nurb)? {
         for patch in row {
             let (p, q) = patch.degrees();
-            if !bezier_on(p, q, patch.rows().flatten(), a) {
+            if !e.residual(p, q, patch.rows().flatten()).within() {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#30689): the section of a fillet of two distances, the rational quadratic
+/// through its feet, tangent there to the faces, its middle control point where the tangents
+/// meet and its middle weight `w` (Piegl and Tiller, The NURBS Book, 1997, §7.2). In the
+/// section's plane the barycentric coordinates `t` of its control triangle (foot, corner, foot)
+/// meet `t_1^2 = 4 w^2 t_0 t_2` on it, a conic of the triangle's plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConicSection {
+    /// Between two planes, swept along the line they meet in: `t_i = forms[i] . X + offsets[i]`
+    /// with `X` from `origin` (each form square to the line).
+    Sweep {
+        /// The triangle's corner.
+        origin: Vec3,
+        /// Each barycentric coordinate's gradient.
+        forms: [Vec3; 3],
+        /// Each barycentric coordinate at `origin`.
+        offsets: [f64; 3],
+        /// The middle weight `w`.
+        weight: f64,
+    },
+    /// Turned about the unit `axis` through `origin`: in the half-plane of `rho` (from the
+    /// axis) and `z` (along it from `origin`), `t_i = a_i rho + b_i z + c_i` (`forms[i] = [a_i,
+    /// b_i, c_i]`). Writing `t_1^2 - 4 w^2 t_0 t_2 = G + rho H` with `G`, `H` polynomial in
+    /// `X`, the surface is `G^2 = rho^2 H^2` (`rho^2 = |X|^2 - (X . axis)^2`), the conic and its
+    /// mirror image across the axis, as the torus's equation holds both its circles.
+    Turn {
+        /// A point of the axis, where `z` is 0.
+        origin: Vec3,
+        /// The unit axis.
+        axis: Vec3,
+        /// Each barycentric coordinate's `[a, b, c]`.
+        forms: [[f64; 3]; 3],
+        /// The middle weight `w`.
+        weight: f64,
+    },
+}
+
+impl ConicSection {
+    /// A first-order estimate of how far `x` is from the surface, `|F| / |grad F|` of the
+    /// section's equation in its plane: exact to first order near the surface and 0 on it (the
+    /// distance to a conic needs a quartic's roots). A turn holds the conic and its mirror image
+    /// across the axis, so `x` is taken at `rho` and at `-rho` in the half-plane, and the nearer
+    /// branch counts.
+    #[must_use]
+    pub fn distance(&self, x: Vec3) -> f64 {
+        let d = self.distance_scaled(x, None);
+        if d.is_finite() {
+            return d;
+        }
+        // Forms near f64::MAX, or a query whose affine values or radius pass it, overflow
+        // before `first_order` can scale (#30695 review). The query and the origin are scaled
+        // by `sv`, a power of two, and `distance_scaled` brings the terms back to about 1.
+        // Ordinary inputs never reach this.
+        let origin = match *self {
+            Self::Sweep { origin, .. } | Self::Turn { origin, .. } => origin,
+        };
+        let largest = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+        let sv = power_of_two_near(1.0 / largest(x).max(largest(origin)));
+        self.distance_scaled(x, Some(sv))
+    }
+
+    /// Whether every nonzero form and offset stays a normal double once scaled by the power of
+    /// two near the largest ([`lies_on_conic`]'s residual scales them so).
+    fn forms_survive_scaling(&self) -> bool {
+        let m = power_of_two_near(1.0 / self.largest_form());
+        let ok = |v: f64| v == 0.0 || (m * v).is_normal();
+        match *self {
+            Self::Sweep { forms, offsets, .. } => forms
+                .iter()
+                .flat_map(|v| [v.x, v.y, v.z])
+                .chain(offsets)
+                .all(ok),
+            Self::Turn { forms, .. } => forms.iter().flatten().copied().all(ok),
+        }
+    }
+
+    /// Whether every nonzero radial form of a turn, scaled by the power of two near the
+    /// largest form, keeps its square times `4 w^2` and the double's epsilon a normal double
+    /// ([`lies_on_conic`]). A sweep has no radial forms: true.
+    fn radial_forms_resolved(&self) -> bool {
+        let Self::Turn { forms, weight, .. } = *self else {
+            return true;
+        };
+        let m = power_of_two_near(1.0 / self.largest_form());
+        let k = 4.0 * weight * weight;
+        forms.iter().all(|[a, _, _]| {
+            let x = m * a;
+            *a == 0.0 || (k * x * x * f64::EPSILON).is_normal()
+        })
+    }
+
+    /// The largest magnitude among the section's forms and offsets.
+    fn largest_form(&self) -> f64 {
+        match *self {
+            Self::Sweep { forms, offsets, .. } => forms
+                .iter()
+                .flat_map(|v| [v.x, v.y, v.z])
+                .chain(offsets)
+                .fold(0.0_f64, |a, v| a.max(v.abs())),
+            Self::Turn { forms, .. } => forms.iter().flatten().fold(0.0_f64, |a, v| a.max(v.abs())),
+        }
+    }
+
+    /// [`Self::distance`] with the query and the origin scaled by `scale` (a power of two), or
+    /// the plain estimate for `None`. Scaled, each barycentric coordinate becomes `sv t` and
+    /// `F / |grad F|` scales by `sv`, which is divided out. The coordinates and gradients are
+    /// [`Wide`] numbers from the forms on, so no product, sum or cancellation loses a term to
+    /// the range of a double (#30695 review).
+    fn distance_scaled(&self, x: Vec3, scale: Option<f64>) -> f64 {
+        let sv = scale.unwrap_or(1.0);
+        let wide = |v: Vec3| [Wide::of(v.x), Wide::of(v.y), Wide::of(v.z)];
+        let d = match *self {
+            Self::Sweep {
+                origin,
+                forms,
+                offsets,
+                weight,
+            } => {
+                let v = x * sv - origin * sv;
+                // each affine value kept with its own exponent: `B y` of 2^-1200 is no zero
+                let t = |f: Vec3, o: f64| {
+                    let ([fx, fy, fz], [vx, vy, vz]) = (wide(f), wide(v));
+                    fx.mul(vx)
+                        .add(fy.mul(vy))
+                        .add(fz.mul(vz))
+                        .add(Wide::of(o).mul(Wide::of(sv)))
+                };
+                let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
+                first_order([t(f0, o0), t(f1, o1), t(f2, o2)], forms.map(wide), weight)
+            }
+            Self::Turn {
+                origin,
+                axis,
+                forms,
+                weight,
+            } => {
+                let v = x * sv - origin * sv;
+                let z = v.dot(axis);
+                // the radius as the length of `v x axis`, not of `v - axis z`: far along the
+                // axis that subtraction puts the axial rounding into the radial vector
+                // (#30695 review); scaled, so a radius past sqrt(f64::MAX) does not overflow
+                let across = v.cross(axis);
+                // a cross product past f64::MAX is no zero radius: unscaled, the scaled
+                // retry in [`Self::distance`] takes it (#30695 review)
+                if !(across.x.is_finite() && across.y.is_finite() && across.z.is_finite()) {
+                    return f64::INFINITY;
+                }
+                let rho = across.length_and_unit().map_or(0.0, |(length, _)| length);
+                let at = |r: f64| {
+                    let term = |a: f64, b: f64, c: f64| {
+                        Wide::of(a)
+                            .mul(Wide::of(r))
+                            .add(Wide::of(b).mul(Wide::of(z)))
+                            .add(Wide::of(c).mul(Wide::of(sv)))
+                    };
+                    first_order(
+                        forms.map(|[a, b, c]| term(a, b, c)),
+                        forms.map(|[a, b, _]| [Wide::of(a), Wide::of(b), Wide::of(0.0)]),
+                        weight,
+                    )
+                };
+                at(rho).min(at(-rho))
+            }
+        };
+        d / sv
+    }
+}
+
+/// `|F| / |grad F|` of `t_1^2 - 4 w^2 t_0 t_2` from the barycentric coordinates `t` and their
+/// gradients `g` ([`ConicSection::distance`]).
+///
+/// Worked out in [`Wide`] numbers, each with its binary exponent kept apart from the double, so
+/// no product, sum or quotient over- or underflows whatever the weight, the forms or the query:
+/// a subnormal weight (1e-310) or `f64::MIN_POSITIVE` keeps its exponent in `4 w^2`, and a
+/// gradient term that `t` multiplies by zero sets no scale for the others (forms of 2^1020
+/// beside 2^-10). Only the final quotient is rounded to a double (#30695 review). Each term
+/// keeps the rounding of one double operation, as before.
+fn first_order(t: [Wide; 3], g: [[Wide; 3]; 3], weight: f64) -> f64 {
+    let finite = |w: &Wide| w.m.is_finite();
+    if !(t.iter().all(finite) && g.iter().flatten().all(finite) && weight.is_finite()) {
+        return f64::INFINITY;
+    }
+    let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
+    let w = Wide::of(weight);
+    let k = Wide::of(4.0).mul(w).mul(w);
+    let f = t1.mul(t1).sub(k.mul(t0).mul(t2)).abs();
+    // grad F = 2 t_1 g_1 - k (t_2 g_0 + t_0 g_2), one component at a time, each with its own
+    // exponent through the cancellation: X terms of 2^1000 that cancel leave a Y term of
+    // 2^-101 whole (#30695 review)
+    let (two_t1, k_t2, k_t0) = (Wide::of(2.0).mul(t1), k.mul(t2), k.mul(t0));
+    let component = |a: Wide, b: Wide, c: Wide| b.mul(two_t1).sub(a.mul(k_t2)).sub(c.mul(k_t0));
+    let ([x0, y0, z0], [x1, y1, z1], [x2, y2, z2]) = (g0, g1, g2);
+    let grad = wide_length([
+        component(x0, x1, x2),
+        component(y0, y1, y2),
+        component(z0, z1, z2),
+    ]);
+    if grad.m == 0.0 {
+        // no gradient: `F` itself
+        return f.value();
+    }
+    f.div(grad).value()
+}
+
+/// The length of a vector of [`Wide`] components: each brought to the largest exponent among
+/// the nonzero ones only now, after any cancellation, so a component more than 2^1022 times
+/// smaller than the largest is all that rounds away.
+fn wide_length(v: [Wide; 3]) -> Wide {
+    let Some(top) = v.iter().filter(|w| w.m != 0.0).map(|w| w.e).max() else {
+        return Wide::of(0.0);
+    };
+    let squares: f64 = v
+        .iter()
+        .map(|w| {
+            let x = ldexp(w.m, w.e.saturating_sub(top));
+            x * x
+        })
+        .sum();
+    Wide::normal(squares.sqrt(), top)
+}
+
+/// A number `m 2^e` with `|m|` in [1, 2), or zero (`m` 0, `e` 0): [`first_order`]'s terms with
+/// their exponents kept apart, as in counting-mode arithmetic (Hauser, "Handling floating-point
+/// exceptions in numeric programs", ACM TOPLAS 18(2), 1996), so they never leave the range of
+/// a double before the last step.
+#[derive(Debug, Clone, Copy)]
+struct Wide {
+    m: f64,
+    e: i32,
+}
+
+impl Wide {
+    /// `x`, exactly; a value that is not finite is kept as it is.
+    fn of(x: f64) -> Self {
+        let (m, e) = split(x);
+        Self { m, e }
+    }
+
+    /// `m 2^e` brought back to the form (`m` may be any finite double).
+    fn normal(m: f64, e: i32) -> Self {
+        let w = Self::of(m);
+        if w.m == 0.0 {
+            return Self { m: 0.0, e: 0 };
+        }
+        Self {
+            m: w.m,
+            e: w.e.saturating_add(e),
+        }
+    }
+
+    fn mul(self, o: Self) -> Self {
+        Self::normal(self.m * o.m, self.e.saturating_add(o.e))
+    }
+
+    /// `self / o` for a nonzero `o`.
+    fn div(self, o: Self) -> Self {
+        Self::normal(self.m / o.m, self.e.saturating_sub(o.e))
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            m: -self.m,
+            e: self.e,
+        }
+    }
+
+    fn abs(self) -> Self {
+        Self {
+            m: self.m.abs(),
+            e: self.e,
+        }
+    }
+
+    /// `self - o`, both brought to the larger exponent first: the smaller loses only what
+    /// falls below the larger's last bit, as in a plain subtraction.
+    fn sub(self, o: Self) -> Self {
+        if o.m == 0.0 {
+            return self;
+        }
+        if self.m == 0.0 {
+            return o.neg();
+        }
+        let top = self.e.max(o.e);
+        Self::normal(
+            ldexp(self.m, self.e.saturating_sub(top)) - ldexp(o.m, o.e.saturating_sub(top)),
+            top,
+        )
+    }
+
+    fn add(self, o: Self) -> Self {
+        self.sub(o.neg())
+    }
+
+    /// The double nearest, infinite or zero where the value leaves the range.
+    fn value(self) -> f64 {
+        ldexp(self.m, self.e)
+    }
+}
+
+/// `x` as `(m, e)` with `x = m 2^e` and `|m|` in [1, 2), exactly, subnormals included; `(x, 0)`
+/// for zero or a value that is not finite.
+fn split(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    if !x.is_normal() {
+        // 2^64 brings every subnormal to a normal double, exactly
+        let (m, e) = split(x * pow2(64));
+        return (m, e.saturating_sub(64));
+    }
+    let bits = x.to_bits();
+    let field = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(1023);
+    let m = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+    (m, field.saturating_sub(1023))
+}
+
+/// `m 2^e`, by steps of 2^1000 that are exact while the result is in range, so it is rounded
+/// once, where it leaves the normal range (to a subnormal, zero or infinity).
+fn ldexp(m: f64, e: i32) -> f64 {
+    let (mut m, mut e) = (m, e);
+    while e > 1000 && m.is_finite() && m != 0.0 {
+        m *= pow2(1000);
+        e = e.saturating_sub(1000);
+    }
+    while e < -1000 && m != 0.0 {
+        m *= pow2(-1000);
+        e = e.saturating_add(1000);
+    }
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * pow2(e)
+}
+
+/// `2^e` for `e` in [-1022, 1023], exactly; 1 outside it (never asked for by [`ldexp`]).
+fn pow2(e: i32) -> f64 {
+    match u64::try_from(e.saturating_add(1023)) {
+        Ok(field) if (1..=2046).contains(&field) => f64::from_bits(field << 52),
+        _ => 1.0,
+    }
+}
+
+impl PatchEquation for ConicSection {
+    /// The section's equation on the patch, each Bernstein coefficient with a bound on its error
+    /// worked out alongside it ([`Bounded`]): from the stored points, the forms and the weight,
+    /// each known to a few ulps, through every product and sum, so no size of the terms is
+    /// derived by hand. Coordinates and forms are first scaled by powers of two, exactly, so no
+    /// product overflows (#30689 review).
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual {
+        let points: Vec<&crate::nurbs::math::CPoint> = points.collect();
+        // A turn's section far along its axis from `origin` is checked from a point of the
+        // axis level with the patch: `t_i = a_i rho + b_i z + c_i` loses the cancellation of
+        // its axial terms at `z ~ D` otherwise (#30695 review). Moved by `z0`, the forms keep
+        // their meaning with `c_i + b_i z0`, and the rounded new origin is off the exact one by
+        // `shift` per coordinate, carried as an error of every point.
+        let (origin, z0, shift) = match *self {
+            Self::Sweep { origin, .. } => (origin, 0.0, [0.0; 3]),
+            Self::Turn { origin, axis, .. } => match level_with(&points, origin, axis) {
+                Some(z0) => {
+                    let along = axis * z0;
+                    let shift = [
+                        (origin.x, along.x),
+                        (origin.y, along.y),
+                        (origin.z, along.z),
+                    ]
+                    .map(|(o, a)| gamma(3) * (o.abs() + a.abs()));
+                    (origin + along, z0, shift)
+                }
+                None => (origin, 0.0, [0.0; 3]),
+            },
+        };
+        let Moved {
+            xs,
+            ws,
+            size,
+            absolute,
+            absolutes,
+            wmax,
+            ..
+        } = moved(p, q, points.into_iter(), origin);
+        // the axes the equation reads: a sweep reads only those its forms have a component
+        // along; a turn reads all three (its rho)
+        let read: [bool; 3] = match *self {
+            Self::Sweep { forms, .. } => {
+                [0, 1, 2].map(|c| forms.iter().any(|v| [v.x, v.y, v.z].get(c) != Some(&0.0)))
+            }
+            Self::Turn { .. } => [true; 3],
+        };
+        // the homogeneous coordinates scaled by one power of two: the equation is homogeneous
+        // in them, so its zero set is the same. The scale comes from the coordinates it reads:
+        // an axis it does not read (a sweep's long extrusion) must not shrink the others until
+        // their products underflow to a zero coefficient with a zero radius (#30695 review)
+        let used = xs
+            .iter()
+            .zip(read)
+            .filter(|(_, r)| *r)
+            .fold(0.0_f64, |a, (x, _)| a.max(x.max_abs()));
+        // the forms, each scaled by `m` (a power of two) to a largest term of about 1; a
+        // turn's constant terms are `c_i + b_i z0` from the level of the patch
+        // (a sweep has none: zeros, unread)
+        let turn_forms = match *self {
+            Self::Sweep { .. } => [[Scalar::exact(0.0); 3]; 3],
+            Self::Turn { forms, .. } => forms.map(|[a, b, c]| {
+                [
+                    Scalar::near(a),
+                    Scalar::near(b),
+                    Scalar::near(c).add(Scalar::near(b).mul(Scalar::exact(z0))),
+                ]
+            }),
+        };
+        let m = power_of_two_near(
+            1.0 / match *self {
+                Self::Sweep { forms, offsets, .. } => forms
+                    .iter()
+                    .flat_map(|v| [v.x, v.y, v.z])
+                    .chain(offsets)
+                    .fold(0.0_f64, |a, v| a.max(v.abs())),
+                Self::Turn { .. } => turn_forms
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f64, |a, v| a.max(v.v.abs())),
+            },
+        );
+        // One scale for the coordinates, from the size of the barycentric terms they make, not
+        // of the coordinates alone: forms of 1e-200 against coordinates of 1e200 make terms of
+        // 1, which a scale from the coordinates took to 1e-200 and their products to zero, so
+        // a patch off the conic passed (#30695 review). Capped, so no scaled coordinate (nor a
+        // turn's squared one) overflows where a form is tiny.
+        let (terms, cap) = match *self {
+            Self::Sweep { forms, offsets, .. } => (
+                forms
+                    .iter()
+                    .zip(offsets)
+                    .map(|(f, o)| {
+                        [f.x, f.y, f.z]
+                            .iter()
+                            .zip(&xs)
+                            .map(|(c, x)| (m * c).abs() * x.max_abs())
+                            .sum::<f64>()
+                            + (m * o).abs() * wmax
+                    })
+                    .fold(0.0_f64, f64::max),
+                det::powi(2.0, 1000),
+            ),
+            // |rho| and |z| are at most sqrt 3 `used`, under 2 `used`
+            Self::Turn { .. } => (
+                turn_forms
+                    .iter()
+                    .map(|[a, b, c]| {
+                        ((m * a.v).abs() + (m * b.v).abs()) * 2.0 * used + (m * c.v).abs() * wmax
+                    })
+                    .fold(0.0_f64, f64::max),
+                det::powi(2.0, 500),
+            ),
+        };
+        let by_coordinates = power_of_two_near(1.0 / used.max(wmax));
+        let s = if terms.is_finite() && terms > 0.0 {
+            power_of_two_near(1.0 / terms).min(by_coordinates * cap)
+        } else {
+            by_coordinates
+        };
+        // Every nonzero term `form x coordinate`, at its largest on the patch and scaled, must
+        // keep its square times `4 w^2` and the double's epsilon a normal double: a term whose
+        // square underflows adds nothing the coefficients resolve, and where it is all the
+        // equation has left, a patch far off passed (a turn's radial forms of 2^-600 beside 1,
+        // at rho in [1, 2], #30695 review). Worked out with the exponents kept apart, so the
+        // test itself does not underflow. Such a patch is not certified.
+        let unresolved = {
+            let weight = match *self {
+                Self::Sweep { weight, .. } | Self::Turn { weight, .. } => weight,
+            };
+            let k = Wide::of(4.0)
+                .mul(Wide::of(weight))
+                .mul(Wide::of(weight))
+                .mul(Wide::of(f64::EPSILON));
+            let term = |form: f64, reach: f64| {
+                Wide::of(m)
+                    .mul(Wide::of(form))
+                    .mul(Wide::of(reach))
+                    .mul(Wide::of(s))
+            };
+            let lost = |t: Wide| t.m != 0.0 && !k.mul(t).mul(t).value().is_normal();
+            match *self {
+                Self::Sweep { forms, offsets, .. } => forms.iter().zip(offsets).any(|(f, o)| {
+                    [f.x, f.y, f.z]
+                        .iter()
+                        .zip(&xs)
+                        .zip(read)
+                        .any(|((c, x), r)| r && lost(term(*c, x.max_abs())))
+                        || lost(term(o, wmax))
+                }),
+                Self::Turn { .. } => turn_forms.iter().any(|[a, b, c]| {
+                    lost(term(a.v, 2.0 * used))
+                        || lost(term(b.v, 2.0 * used))
+                        || lost(term(c.v, wmax))
+                }),
+            }
+        };
+        let xb: [Bounded; 3] = [0, 1, 2].map(|c| {
+            if read.get(c) == Some(&false) {
+                // not read: zero, so a scaled huge extent cannot overflow into a 0 x inf term
+                return Bounded::with_radius(ws.scaled(0.0), 0.0);
+            }
+            let x = xs.get(c).map_or_else(|| ws.scaled(0.0), |x| x.scaled(s));
+            // each stored coordinate a few ulps off at its absolute size, then moved to `O`;
+            // a turn's origin moved level with the patch is off by `shift` more, times W
+            let moved_by = shift.get(c).copied().unwrap_or(0.0) * wmax * (1.0 + gamma(2));
+            let r = gamma(8) * s * absolutes.get(c).copied().unwrap_or(absolute) + s * moved_by;
+            Bounded::with_radius(x, r)
+        });
+        let wb = {
+            let w = ws.scaled(s);
+            let r: Vec<f64> = w.c.iter().map(|v| gamma(4) * v.abs()).collect();
+            Bounded { v: w, r }
+        };
+        let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
+        let k = {
+            let w = Scalar::near(match *self {
+                Self::Sweep { weight, .. } | Self::Turn { weight, .. } => weight,
+            });
+            w.mul(w).mul(Scalar::exact(4.0))
+        };
+        let (f, slack, degree) = match *self {
+            Self::Sweep { forms, offsets, .. } => {
+                let t = |v: Vec3, o: f64| {
+                    let [x, y, z] = &xb;
+                    x.combine(Scalar::near(m * v.x), y, Scalar::near(m * v.y))
+                        .combine(Scalar::exact(1.0), z, Scalar::near(m * v.z))
+                        .combine(Scalar::exact(1.0), &wb, Scalar::near(m * o))
+                };
+                let [f0, f1, f2] = forms;
+                let [o0, o1, o2] = offsets;
+                let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
+                (
+                    t1.mul(&t1)
+                        .combine(Scalar::exact(1.0), &t0.mul(&t2), k.neg()),
+                    0.0,
+                    2,
+                )
+            }
+            Self::Turn { axis, .. } => {
+                let [x, y, z] = &xb;
+                let along = x
+                    .combine(Scalar::near(axis.x), y, Scalar::near(axis.y))
+                    .combine(Scalar::exact(1.0), z, Scalar::near(axis.z));
+                let one = Scalar::exact(1.0);
+                // rho^2 from the components square to the axis, never |x|^2 - along^2: there the
+                // radial part is the small difference of two large squares, and their rounding
+                // hides it (a strip far along the axis of a long, thin turn passed off its section,
+                // #30695 review). On an axis along a coordinate axis, `along` drops out of two of them.
+                let perp = |c: &Bounded, a: f64| c.combine(one, &along, Scalar::near(a).neg());
+                let (px, py, pz) = (perp(x, axis.x), perp(y, axis.y), perp(z, axis.z));
+                let rho2 =
+                    px.mul(&px)
+                        .combine(one, &py.mul(&py), one)
+                        .combine(one, &pz.mul(&pz), one);
+                let [[a0, b0, c0], [a1, b1, c1], [a2, b2, c2]] =
+                    turn_forms.map(|f| f.map(|v| Scalar::exact(m).mul(v)));
+                // t_i = a_i rho + M_i, M_i = b_i z + c_i W
+                let mi = |b: Scalar, c: Scalar| along.combine(b, &wb, c);
+                let (m0, m1, m2) = (mi(b0, c0), mi(b1, c1), mi(b2, c2));
+                let g = rho2
+                    .combine(a1.mul(a1).sub(k.mul(a0).mul(a2)), &m1.mul(&m1), one)
+                    .combine(one, &m0.mul(&m2), k.neg());
+                let h = m1
+                    .combine(a1.mul(Scalar::exact(2.0)), &m2, k.mul(a0).neg())
+                    .combine(one, &m0, k.mul(a2).neg());
+                // H = hz z + hw W. Where both vanish within their bounds (a section whose turn
+                // is even in rho, as a circle about a centre on the axis: a sphere), the section
+                // is G + rho H = 0 with rho H within `slack`, so G itself is checked: squared, a
+                // patch 1e-7 off would pass (G^2 ~ 1e-14 under the quartic's rounding).
+                let hz = a1
+                    .mul(b1)
+                    .mul(Scalar::exact(2.0))
+                    .sub(k.mul(a0.mul(b2).add(a2.mul(b0))));
+                let hw = a1
+                    .mul(c1)
+                    .mul(Scalar::exact(2.0))
+                    .sub(k.mul(a0.mul(c2).add(a2.mul(c0))));
+                if hz.vanishes() && hw.vanishes() {
+                    // |rho| <= √3 size and |z| <= √3 size, both under 2 size (scaled by `s`)
+                    let ss = s * size;
+                    let slack = 2.0 * ss * (2.0 * ss * hz.magnitude() + s * wmax * hw.magnitude());
+                    (g, slack * (1.0 + gamma(8)), 2)
+                } else {
+                    (
+                        g.mul(&g).combine(one, &rho2.mul(&h.mul(&h)), one.neg()),
+                        0.0,
+                        4,
+                    )
+                }
+            }
+        };
+        // an unresolved term bounds nothing: every coefficient's rounding is infinite
+        let radii: Vec<f64> =
+            f.r.iter()
+                .map(|r| if unresolved { f64::INFINITY } else { r + slack })
+                .collect();
+        let tol = radii.iter().copied().fold(0.0_f64, f64::max);
+        Residual {
+            degree,
+            coefficients: f.v.c,
+            radii,
+            tol,
+            absolute,
+            wmax,
+            least_weight,
+        }
+    }
+}
+
+/// Where along `axis` from `origin` a patch lies, when it is far from `origin` against its own
+/// length along the axis (more than four times it): the middle of the stored points' range,
+/// or `None` (a point at infinity, a weight not positive, values that are not numbers, or a
+/// patch near `origin`, which is checked from `origin` as before).
+fn level_with(points: &[&crate::nurbs::math::CPoint], origin: Vec3, axis: Vec3) -> Option<f64> {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in points {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if !(w > 0.0 && w.is_finite()) {
+            return None;
+        }
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        let along = (Vec3::new(c.x / w, c.y / w, z / w) - origin).dot(axis);
+        if !along.is_finite() {
+            return None;
+        }
+        low = low.min(along);
+        high = high.max(along);
+    }
+    let middle = low * 0.5 + high * 0.5;
+    (middle.is_finite() && middle.abs() > 4.0 * (high - low)).then_some(middle)
+}
+
+/// `2^e` nearest `x` from below for a positive finite `x`, else 1: a scale that rounds nothing.
+fn power_of_two_near(x: f64) -> f64 {
+    if !(x.is_finite() && x > 0.0) {
+        return 1.0;
+    }
+    let mut s = 1.0_f64;
+    // at most about 1074 halvings or doublings: the exponent range of a double
+    while s * 2.0 <= x && s < f64::MAX / 2.0 {
+        s *= 2.0;
+    }
+    while s > x && s > f64::MIN_POSITIVE {
+        s *= 0.5;
+    }
+    s
+}
+
+/// A number and a bound on its error (midpoint and radius), for the constants of a section's
+/// equation: each operation adds the error its operands carry into it and its own rounding.
+#[derive(Debug, Clone, Copy)]
+struct Scalar {
+    v: f64,
+    r: f64,
+}
+
+impl Scalar {
+    /// A value known exactly.
+    fn exact(v: f64) -> Self {
+        Self { v, r: 0.0 }
+    }
+
+    /// A value computed elsewhere, known to a few ulps.
+    fn near(v: f64) -> Self {
+        Self {
+            v,
+            r: gamma(4) * v.abs(),
+        }
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            v: -self.v,
+            r: self.r,
+        }
+    }
+
+    fn mul(self, o: Self) -> Self {
+        let v = self.v * o.v;
+        // a product that underflows is off by up to half the least subnormal, which no
+        // relative bound holds (#30695 review): [`UNDERFLOW`] per product
+        let r = (self.v.abs() * o.r + self.r * o.v.abs() + self.r * o.r + gamma(1) * v.abs())
+            * (1.0 + gamma(4))
+            + 4.0 * UNDERFLOW;
+        Self { v, r }
+    }
+
+    fn add(self, o: Self) -> Self {
+        let v = self.v + o.v;
+        Self {
+            v,
+            r: (self.r + o.r + gamma(1) * v.abs()) * (1.0 + gamma(4)),
+        }
+    }
+
+    fn sub(self, o: Self) -> Self {
+        self.add(o.neg())
+    }
+
+    /// Zero within its bound.
+    fn vanishes(self) -> bool {
+        self.v.abs() <= self.r
+    }
+
+    /// Its largest possible size.
+    fn magnitude(self) -> f64 {
+        (self.v.abs() + self.r) * (1.0 + gamma(2))
+    }
+}
+
+/// A Bernstein polynomial with a bound on each coefficient's error (running error analysis:
+/// Higham, Accuracy and Stability of Numerical Algorithms, 2002, ch. 3; Jeannerod and Rump,
+/// "Improved error bounds for inner products in floating-point arithmetic", 2013): every
+/// operation carries its operands' bounds into the result and adds its own rounding,
+/// `gamma_n` times the sum of the absolute terms it adds, so the bound of each coefficient is
+/// worked out with it, not derived by hand.
+#[derive(Debug, Clone)]
+struct Bounded {
+    v: BPoly,
+    r: Vec<f64>,
+}
+
+impl Bounded {
+    fn with_radius(v: BPoly, r: f64) -> Self {
+        let r = vec![r; v.c.len()];
+        Self { v, r }
+    }
+
+    fn radii(&self) -> BPoly {
+        BPoly {
+            p: self.v.p,
+            q: self.v.q,
+            c: self.r.clone(),
+        }
+    }
+
+    /// The product: `|a| r_b + r_a |b| + r_a r_b` carried, plus the product's own rounding (a
+    /// binomial weight of up to some 60 operations, two products and the sum of the terms).
+    fn mul(&self, o: &Self) -> Self {
+        let v = self.v.mul(&o.v);
+        let (a, b) = (self.v.abs(), o.v.abs());
+        let (ra, rb) = (self.radii(), o.radii());
+        let carried = a
+            .mul(&rb)
+            .combine(1.0, &ra.mul(&b), 1.0)
+            .combine(1.0, &ra.mul(&rb), 1.0);
+        let size = a.mul(&b);
+        let n = (self.v.p + 1) * (self.v.q + 1) * (o.v.p + 1) * (o.v.q + 1) + 64;
+        let g = gamma(n);
+        // each of the up to `n` products of a coefficient and of its carried bound may
+        // underflow, off by up to [`UNDERFLOW`] each, which no relative bound holds: a residual
+        // whose products all underflow read 0 within 0, though it was not 0 (#30695 review)
+        let eta = 4.0 * UNDERFLOW * f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+        let r = carried
+            .c
+            .iter()
+            .zip(&size.c)
+            .map(|(c, m)| (c + g * m) * (1.0 + g) + eta)
+            .collect();
+        Self { v, r }
+    }
+
+    /// `a self + b o`, of the same degrees.
+    fn combine(&self, a: Scalar, o: &Self, b: Scalar) -> Self {
+        let v = self.v.combine(a.v, &o.v, b.v);
+        let r = self
+            .v
+            .c
+            .iter()
+            .zip(&self.r)
+            .zip(o.v.c.iter().zip(&o.r))
+            .map(|((x, rx), (y, ry))| {
+                let size = (a.v * x).abs() + (b.v * y).abs();
+                let carried =
+                    a.v.abs() * rx + a.r * (x.abs() + rx) + b.v.abs() * ry + b.r * (y.abs() + ry);
+                (carried + gamma(3) * size) * (1.0 + gamma(4)) + 8.0 * UNDERFLOW
+            })
+            .collect();
+        Self { v, r }
+    }
 }
 
 /// Whether the rational curve `curve` lies on `a`, as [`lies_on`] checks it of a surface:
@@ -263,6 +1238,77 @@ pub fn plane_of_net(form: &BSplineSurface) -> Result<Option<Implicit>> {
     Ok(lies_on(form, &plane)?.then_some(plane))
 }
 
+/// A Bezier patch's control points `points` moved to `origin` in homogeneous coordinates
+/// (`X W = H - O W`), as [`bezier_residual`] and the conic sections' residual read them, with
+/// their sizes: the largest coordinate (`size`), the largest absolute homogeneous term of the
+/// move (`absolute`, `|H| + |O| W`, at least `size`) and the largest weight.
+struct Moved {
+    xs: [BPoly; 3],
+    ws: BPoly,
+    size: f64,
+    absolute: f64,
+    /// `absolute` of each coordinate: a coordinate's stored points are known to the rounding at
+    /// its own size, so a coordinate no form uses adds nothing (#30689 review)
+    absolutes: [f64; 3],
+    wmax: f64,
+}
+
+fn moved<'a>(
+    p: usize,
+    q: usize,
+    points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    origin: Vec3,
+) -> Moved {
+    let mut x = [Vec::new(), Vec::new(), Vec::new()];
+    let mut w = Vec::new();
+    // the largest absolute homogeneous term of the move to O, `|H| + |O| W`: the
+    // stored points are known to their rounding at this size, and the move rounds
+    // at it, however near O they lie
+    let mut absolute = 0.0_f64;
+    let mut absolutes = [0.0_f64; 3];
+    let om = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
+    for c in points {
+        // (stored weighted when rational: H, homogeneous either way)
+        let wi = if c.w == NOW { 1.0 } else { c.w };
+        // a net in the XY plane stores no Z: it is 0, as for the net's other readers
+        // (#30695 review)
+        let cz = if c.z == NOZ { 0.0 } else { c.z };
+        let hm = c.x.abs().max(c.y.abs()).max(cz.abs());
+        absolute = absolute.max(hm + om * wi.abs());
+        for (a, (h, o)) in
+            absolutes
+                .iter_mut()
+                .zip([(c.x, origin.x), (c.y, origin.y), (cz, origin.z)])
+        {
+            *a = a.max(h.abs() + o.abs() * wi.abs());
+        }
+        // X W = H - O W
+        let xw = Vec3::new(c.x, c.y, cz) - origin * wi;
+        x[0].push(xw.x);
+        x[1].push(xw.y);
+        x[2].push(xw.z);
+        w.push(wi);
+    }
+    let poly = |c: Vec<f64>| BPoly { p, q, c };
+    let [x0, x1, x2] = x;
+    let (xs, ws) = ([poly(x0), poly(x1), poly(x2)], poly(w));
+    let sizes = xs.each_ref().map(BPoly::max_abs);
+    let size = sizes.iter().copied().fold(0.0_f64, f64::max);
+    let absolute = absolute.max(size);
+    for (a, s) in absolutes.iter_mut().zip(sizes) {
+        *a = a.max(s);
+    }
+    let wmax = ws.max_abs();
+    Moved {
+        xs,
+        ws,
+        size,
+        absolute,
+        absolutes,
+        wmax,
+    }
+}
+
 /// The [`Residual`] of `a`'s equation over the Bézier patch of degrees `(p, q)` with
 /// homogeneous points `points` (row by row).
 fn bezier_residual<'a>(
@@ -275,31 +1321,14 @@ fn bezier_residual<'a>(
         Implicit::Plane { origin, .. } | Implicit::Cone { origin, .. } => origin,
         Implicit::Sphere { centre, .. } | Implicit::Torus { centre, .. } => centre,
     };
-    let mut x = [Vec::new(), Vec::new(), Vec::new()];
-    let mut w = Vec::new();
-    // the largest absolute homogeneous term of the move to O, `|H| + |O| W`: the
-    // stored points are known to their rounding at this size, and the move rounds
-    // at it, however near O they lie
-    let mut absolute = 0.0_f64;
-    let om = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
-    for c in points {
-        // (stored weighted when rational: H, homogeneous either way)
-        let wi = if c.w == NOW { 1.0 } else { c.w };
-        let hm = c.x.abs().max(c.y.abs()).max(c.z.abs());
-        absolute = absolute.max(hm + om * wi.abs());
-        // X W = H - O W
-        let xw = Vec3::new(c.x, c.y, c.z) - origin * wi;
-        x[0].push(xw.x);
-        x[1].push(xw.y);
-        x[2].push(xw.z);
-        w.push(wi);
-    }
-    let poly = |c: Vec<f64>| BPoly { p, q, c };
-    let [x0, x1, x2] = x;
-    let (xs, ws) = ([poly(x0), poly(x1), poly(x2)], poly(w));
-    let size = xs.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
-    let absolute = absolute.max(size);
-    let wmax = ws.max_abs();
+    let Moved {
+        xs,
+        ws,
+        size,
+        absolute,
+        wmax,
+        ..
+    } = moved(p, q, points, origin);
     let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
     let norm2 = || {
         xs[0]
@@ -348,6 +1377,7 @@ fn bezier_residual<'a>(
     let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
     Residual {
         coefficients: f.c,
+        radii: Vec::new(),
         tol,
         degree,
         absolute,
@@ -1326,7 +2356,10 @@ fn clear_of_apex<'a>(
 struct Residual {
     /// Its Bernstein coefficients.
     coefficients: Vec<f64>,
-    /// The rounding each is computed within.
+    /// Each coefficient's own bound, where it was worked out with it ([`Bounded`]); empty
+    /// where `tol` bounds them all.
+    radii: Vec<f64>,
+    /// The rounding each is computed within (the largest of `radii` where those are given).
     tol: f64,
     /// The equation's degree.
     degree: usize,
@@ -1339,14 +2372,26 @@ struct Residual {
 }
 
 impl Residual {
-    /// Every coefficient within its rounding (not a number is not).
+    /// Every coefficient within its rounding (not a number is not). A rounding that overflowed
+    /// bounds nothing, so an infinite one, or an infinite coefficient, is not within.
     fn within(&self) -> bool {
-        self.coefficients.iter().all(|v| {
-            matches!(
-                v.abs().partial_cmp(&self.tol),
-                Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-            )
-        })
+        let within = |v: f64, tol: f64| {
+            tol.is_finite()
+                && matches!(
+                    v.abs().partial_cmp(&tol),
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                )
+        };
+        if self.radii.is_empty() {
+            self.coefficients.iter().all(|v| within(*v, self.tol))
+        } else {
+            self.radii.len() == self.coefficients.len()
+                && self
+                    .coefficients
+                    .iter()
+                    .zip(&self.radii)
+                    .all(|(v, r)| within(*v, *r))
+        }
     }
 }
 
@@ -3550,7 +4595,9 @@ fn euclidean_net(form: &BSplineSurface) -> Result<(Vec<Vec<Vec3>>, usize, usize)
                 )
             })?;
             let w = if c.w == NOW { 1.0 } else { c.w };
-            row.push(Vec3::new(c.x, c.y, c.z) * (1.0 / w));
+            // a net in the XY plane stores no Z: it is 0, as the residual reads it (#30695 review)
+            let z = if c.z == NOZ { 0.0 } else { c.z };
+            row.push(Vec3::new(c.x, c.y, z) * (1.0 / w));
         }
     }
     Ok((
@@ -4430,6 +5477,1336 @@ mod tests {
             axis: Vec3::Z,
             radius,
             tan_angle,
+        }
+    }
+
+    /// The barycentric coordinates' `[a, b, c]` (`t = a x + b y + c`) of the triangle `p0`,
+    /// `p1`, `p2` in a plane, derived here on their own from the areas, for the conic tests.
+    fn barycentric(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> [[f64; 3]; 3] {
+        let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let whole = area(p0, p1, p2);
+        // t_i is the area of the triangle with p_i replaced by the point, over the whole
+        let form = |b: [f64; 2], c: [f64; 2]| {
+            [
+                (b[1] - c[1]) / whole,
+                (c[0] - b[0]) / whole,
+                (b[0] * c[1] - c[0] * b[1]) / whole,
+            ]
+        };
+        [form(p1, p2), form(p2, p0), form(p0, p1)]
+    }
+
+    /// (#30689) A two-distance fillet's section between two planes, the rational quadratic
+    /// from foot (3, 0) to foot 2 (cos 110°, sin 110°) with its middle point at the edge and
+    /// middle weight sin(110° / 2), swept 5 along z (also 150 off the origin): it lies on
+    /// [`ConicSection::Sweep`] of that triangle and weight, and not on the one of a weight
+    /// 1 % larger (a different conic through the same feet with the same tangents) nor of
+    /// a foot moved by 1e-6.
+    #[test]
+    fn a_swept_conic_section_lies_on_its_conic_sweep_only() {
+        let wedge = 110.0_f64.to_radians();
+        let w = det::sin(0.5 * wedge);
+        for shift in [Vec3::ZERO, Vec3::new(150.0, -150.0, 40.0)] {
+            let f0 = [3.0, 0.0];
+            let f2 = [2.0 * det::cos(wedge), 2.0 * det::sin(wedge)];
+            let at = |p: [f64; 2], z: f64| Point3::new(p[0] + shift.x, p[1] + shift.y, z + shift.z);
+            let points: Vec<Point3> = [f0, [0.0, 0.0], f2]
+                .iter()
+                .flat_map(|&p| [at(p, 0.0), at(p, 5.0)])
+                .collect();
+            let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&[1.0, 1.0, w, w, 1.0, 1.0]),
+                uv_domain: None,
+            })
+            .unwrap();
+            let sweep = |f0: [f64; 2], weight: f64| {
+                let [t0, t1, t2] = barycentric(f0, [0.0, 0.0], f2);
+                ConicSection::Sweep {
+                    origin: Vec3::new(shift.x, shift.y, shift.z),
+                    forms: [t0, t1, t2].map(|[a, b, _]| Vec3::new(a, b, 0.0)),
+                    offsets: [t0[2], t1[2], t2[2]],
+                    weight,
+                }
+            };
+            assert!(
+                lies_on_conic(&net, &sweep(f0, w)).unwrap(),
+                "shift {shift:?}"
+            );
+            assert!(
+                !lies_on_conic(&net, &sweep(f0, w * 1.01)).unwrap(),
+                "shift {shift:?}: weight 1 % off"
+            );
+            assert!(
+                !lies_on_conic(&net, &sweep([3.0 + 1e-6, 0.0], w)).unwrap(),
+                "shift {shift:?}: foot 1e-6 off"
+            );
+            // #30695 review: the forms do not read Z, but an origin that is not a number
+            // refuses before Z is set aside
+            let mut nan_origin = sweep(f0, w);
+            if let ConicSection::Sweep { origin, .. } = &mut nan_origin {
+                origin.z = f64::NAN;
+            }
+            let e = lies_on_conic(&net, &nan_origin).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "shift {shift:?}: NaN origin is an invalid input, not a mismatch"
+            );
+            // a surface with no NURBS data reports that, whatever the section
+            let e = lies_on_conic(&BSplineSurface::new(), &nan_origin).unwrap_err();
+            assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoNurb));
+            assert_eq!(e.upstream_status(), Some(SM_ERR));
+            // #30695 review: the net extruded to the most negative double along Z, which the
+            // forms do not read, still lies on the section (+f64::MAX on Z is the 2D marker
+            // NOZ, read as 0, so it would not reach the size the old precheck overflowed on).
+            let canonical = |points: &[Point3], weights: &[f64]| {
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(weights),
+                    uv_domain: None,
+                })
+                .unwrap()
+            };
+            let long: Vec<Point3> = [f0, [0.0, 0.0], f2]
+                .iter()
+                .flat_map(|&p| [at(p, 0.0), at(p, -f64::MAX)])
+                .collect();
+            let long = canonical(&long, &[1.0, 1.0, w, w, 1.0, 1.0]);
+            assert!(
+                lies_on_conic(&long, &sweep(f0, w)).unwrap(),
+                "shift {shift:?}: extruded to f64::MAX"
+            );
+        }
+    }
+
+    /// #30695 review: a section whose `4 w^2` underflows is refused, not certified. The strip
+    /// x in [0, 0.5], y = 0, z in [0, 1] against the forms ((1 - x - d y) / 2, d y,
+    /// (1 + x - d y) / 2) with weight d = 1e-170 has the exact residual -d^2 (1 - x^2), off the
+    /// conic; computed, every coefficient rounds to zero, so without the guard the strip would
+    /// be taken to lie on it.
+    #[test]
+    fn a_conic_whose_weight_squared_underflows_is_refused() {
+        let d = 1e-170;
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 1.0),
+            Point3::new(0.5, 0.0, 0.0),
+            Point3::new(0.5, 0.0, 1.0),
+        ];
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap();
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-0.5, -0.5 * d, 0.0),
+                Vec3::new(0.0, d, 0.0),
+                Vec3::new(0.5, -0.5 * d, 0.0),
+            ],
+            offsets: [0.5, 0.0, 0.5],
+            weight: d,
+        };
+        assert!(!lies_on_conic(&net, &section).unwrap());
+    }
+
+    /// (#30689) A two-distance fillet round a cylinder's foot on a plane, turned a quarter
+    /// about the cylinder's axis: in the half-plane of (rho, z) the rational quadratic from
+    /// the plane's foot (6, 0) to the cylinder's (4, 1), its middle point the edge (4, 0) and
+    /// its middle weight sin(90° / 2), turned by the exact quarter circle (weights 1, √½, 1,
+    /// so the net's weights are the products). It lies on [`ConicSection::Turn`] of that
+    /// triangle and weight, about an axis through (0, 0, 2) or (150, 150, 2), and not on
+    /// the one of a weight 1 % larger.
+    #[test]
+    fn a_turned_conic_section_lies_on_its_conic_turn_only() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (feet, corner) = ([[6.0, 0.0], [4.0, 1.0]], [4.0, 0.0]);
+        let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+        for centre in [Vec3::new(0.0, 0.0, 2.0), Vec3::new(150.0, 150.0, 2.0)] {
+            let section = [(feet[0], 1.0), (corner, w), (feet[1], 1.0)];
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([rho, z], ws) in &section {
+                for &([cx, cy], wc) in &quarter {
+                    points.push(Point3::new(
+                        centre.x + rho * cx,
+                        centre.y + rho * cy,
+                        centre.z + z,
+                    ));
+                    weights.push(ws * wc);
+                }
+            }
+            let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 2,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[3, 3],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap();
+            let turn = |weight: f64| ConicSection::Turn {
+                origin: centre,
+                axis: Vec3::Z,
+                forms: barycentric(feet[0], corner, feet[1]),
+                weight,
+            };
+            assert!(lies_on_conic(&net, &turn(w)).unwrap(), "centre {centre:?}");
+            assert!(
+                !lies_on_conic(&net, &turn(w * 1.01)).unwrap(),
+                "centre {centre:?}: weight 1 % off"
+            );
+        }
+    }
+
+    /// #30689 review: a bilinear patch (weights 1) of four corners, row by row.
+    fn bilinear(corners: [[f64; 3]; 4]) -> BSplineSurface {
+        let points = corners.map(|[x, y, z]| Point3::new(x, y, z));
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap()
+    }
+
+    /// #30689 review: the unit circle about the Z axis turns into the unit sphere, whose
+    /// equation is even in rho (H = 0), so the squared one would be G^2: a patch 1e-7 off the
+    /// sphere has G^2 ~ 4e-14, under the quartic's rounding (~3e-12), and passed. It is
+    /// refused, while the exact octant of the sphere still lies on it. And a sweep whose
+    /// forms are near the largest double (1e154) overflows its rounding to infinity, under
+    /// which every coefficient passed: a patch off that section is refused, as it is with
+    /// forms of 1e150, whose rounding stays finite.
+    #[test]
+    fn a_conic_check_holds_to_rounding_on_a_sphere_and_with_huge_forms() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let sphere = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 0.0, 1.0]],
+            weight: w,
+        };
+        let (e, top) = (1e-7, 1.0 + 1e-7);
+        let off = bilinear([[0.0, 0.0, top], [e, 0.0, top], [0.0, e, top], [e, e, top]]);
+        assert!(
+            !lies_on_conic(&off, &sphere).unwrap(),
+            "a patch 1e-7 off the sphere"
+        );
+        let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for &([rho, z], ws) in &quarter {
+            for &([cx, cy], wc) in &quarter {
+                points.push(Point3::new(rho * cx, rho * cy, z));
+                weights.push(ws * wc);
+            }
+        }
+        let octant = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            lies_on_conic(&octant, &sphere).unwrap(),
+            "the sphere's own octant"
+        );
+        let sweep = |a: f64| ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(-a, -a, 0.0),
+                Vec3::new(0.0, a, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let strip = bilinear([
+            [0.9, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.9, 0.001, 0.0],
+            [1.0, 0.001, 0.0],
+        ]);
+        for a in [1e150, 1e154] {
+            assert!(!lies_on_conic(&strip, &sweep(a)).unwrap(), "forms of {a:e}");
+        }
+    }
+
+    /// #30695 review: a sweep that does not read Z, on a patch 1e200 long in Z. Scaled by the
+    /// largest coordinate of all three axes (about 6.5e-201), X, Y and W shrank until the
+    /// quadratic's products (about 1e-400) underflowed: every coefficient and radius was 0, so
+    /// the patch passed, although the section's equation is -1 at x = 1 for every length. The
+    /// scale now comes from the axes the equation reads, and the patch is refused; the same
+    /// patch 1 long in Z, which never underflowed, is refused too.
+    #[test]
+    fn a_sweep_s_check_is_not_shrunk_by_a_long_extent_it_does_not_read() {
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        for length in [1.0, 1e200] {
+            let patch = bilinear([
+                [1.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [1.0, 1.0, length],
+                [2.0, 1.0, length],
+            ]);
+            assert!(
+                !lies_on_conic(&patch, &sweep).unwrap(),
+                "a patch {length:e} long, off the section"
+            );
+        }
+    }
+
+    /// #30689 review: a turn holds the conic and its mirror image across the axis. The circle
+    /// of radius 1 about (0.5, 0) in the half-plane, turned about Z, has its mirrored branch at
+    /// (-0.5, 0): the point (0.3, 0, 0.6) lies on that branch ((0.3 + 0.5)^2 + 0.6^2 = 1), so its
+    /// estimate is 0, where the positive branch alone gave about 0.47. A point on the positive
+    /// branch, (1.5, 0, 0), stays at 0, and one 0.1 outside it, (1.6, 0, 0), at about 0.1.
+    #[test]
+    fn a_turn_s_distance_counts_its_mirrored_branch() {
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.5], [-1.0, 0.0, 1.5]],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let mirrored = turn.distance(Vec3::new(0.3, 0.0, 0.6));
+        assert!(mirrored < 1e-12, "on the mirrored branch: {mirrored:e}");
+        let on = turn.distance(Vec3::new(1.5, 0.0, 0.0));
+        assert!(on < 1e-12, "on the positive branch: {on:e}");
+        let off = turn.distance(Vec3::new(1.6, 0.0, 0.0));
+        assert!((off - 0.1).abs() < 0.02, "0.1 outside: {off}");
+    }
+
+    /// #30689 review: a sweep's distance at forms of 1e70 and 1e80. At (1, 1, 0) the section
+    /// `x`, `1 - x - y`, `y` of weight sqrt(1/2) has `F = 2a^2 - 4a + 1` and a gradient of
+    /// about `(2a^2, 2a^2, 0)`, so the estimate is about sqrt(1/2) at both; at 1e80 the
+    /// gradient's squares overflow, and the unscaled norm made it infinite and the estimate 0.
+    #[test]
+    fn a_sweep_s_distance_holds_with_huge_forms() {
+        for a in [1e70, 1e80] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
+            assert!(
+                (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+                "forms of {a:e}: {d}"
+            );
+        }
+    }
+
+    /// #30695 review: the same sweep with forms of 1e154 and 1e200, where `t1 * t1` and
+    /// `k t0 t2` both pass `f64::MAX`, so `F` was `inf - inf` and the estimate NaN. Scaled by a
+    /// common power of two, the estimate is about sqrt(1/2) again, as at ordinary sizes.
+    /// #30695 review: the ordinary-size estimate against its own value. Unit forms at (2, 2, 0):
+    /// affine values 2, -3, 2, so `F = 9 - 2 * 4 = 1`, and the gradient
+    /// `2 * (-3) * (-1, -1, 0) - 2 * (2, 2, 0) = (2, 2, 0)`, of length 2 sqrt 2: the estimate is
+    /// `1 / (2 sqrt 2)`. Not a stationary point, so a wrong gradient or scale changes it.
+    #[test]
+    fn a_sweep_s_distance_at_an_ordinary_size() {
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let d = sweep.distance(Vec3::new(2.0, 2.0, 0.0));
+        let want = 1.0 / (2.0 * std::f64::consts::SQRT_2);
+        assert!((d - want).abs() < 1e-12, "{d} against {want}");
+    }
+
+    /// #30695 review: forms of 1e250 queried at (1e-100, 1e-100, 0): `F` is finite (about
+    /// 2e300) but the gradient overflows. Read as a zero gradient, the estimate was `|F|`, about
+    /// 2e300; the overflow now makes `first_order` scale and work the quotient again, about
+    /// 7.07e-101.
+    #[test]
+    fn a_sweep_s_distance_retries_when_only_the_gradient_overflows() {
+        let a = 1e250;
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(-a, -a, 0.0),
+                Vec3::new(0.0, a, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let d = sweep.distance(Vec3::new(1e-100, 1e-100, 0.0));
+        assert!(d.is_finite() && (d / 7.07e-101 - 1.0).abs() < 1e-2, "{d:e}");
+    }
+
+    #[test]
+    fn a_sweep_s_distance_holds_past_the_largest_double() {
+        for a in [1e154, 1e200] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
+            assert!(
+                d.is_finite() && (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+                "forms of {a:e}: {d}"
+            );
+        }
+    }
+
+    /// #30695 review: the unit sweep `x`, `1 - x - y`, `y` with weight 1e-170, queried at
+    /// (0.5, 0.5, 0), where the affine values are (0.5, 0, 0.5): `|F| = k / 4` and
+    /// `|grad F| = k / sqrt 2`, so the estimate is sqrt(2) / 4, about 0.353553, at any weight.
+    /// `4 w^2` underflowed to zero, and the estimate was 0. The same at weight 1e170, where it
+    /// overflows.
+    #[test]
+    fn a_sweep_s_distance_holds_when_its_weight_squared_under_or_overflows() {
+        for weight in [1e-170, 1e170] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::new(0.5, 0.5, 0.0));
+            let want = std::f64::consts::SQRT_2 / 4.0;
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
+            );
+        }
+    }
+
+    /// #30695 review: the unit sweep of the test above at weights whose `4 w^2` is far below
+    /// the doubles: a subnormal weight (1e-310) and `f64::MIN_POSITIVE`. The estimate at
+    /// (0.5, 0.5, 0) is sqrt(2) / 4 at any weight; with a subnormal weight the old rescale was
+    /// skipped and it read 0.
+    #[test]
+    fn a_sweep_s_distance_holds_at_a_subnormal_weight() {
+        for weight in [1e-310, f64::MIN_POSITIVE] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::new(0.5, 0.5, 0.0));
+            let want = std::f64::consts::SQRT_2 / 4.0;
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
+            );
+        }
+    }
+
+    /// #30695 review: where `t_0 = t_2 = 0`, `F = t_1^2` and `grad F = 2 t_1 g_1`, so the
+    /// estimate is `|t_1| / (2 |g_1|)` whatever the weight and the other forms. The sweep
+    /// `8x`, `1 - 8x - 8y`, `8y` at the origin, weight `f64::MIN_POSITIVE`: 1 / (16 sqrt 2);
+    /// the middle gradient divided by the weight overflowed, and the estimate was infinite.
+    /// The sweep `A x`, `B y`, `1 - A x - B y` with `A = 2^1020`, `B = 2^-10` at (0, 1024, 0),
+    /// weight 1/2: 1 / (2 B) = 512; the inactive forms of 2^1020 set the gradient's scale, the
+    /// quotient overflowed, and the estimate was infinite.
+    #[test]
+    fn a_sweep_s_distance_holds_beside_inactive_forms_of_any_size() {
+        let tiny = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(8.0, 0.0, 0.0),
+                Vec3::new(-8.0, -8.0, 0.0),
+                Vec3::new(0.0, 8.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: f64::MIN_POSITIVE,
+        };
+        let d = tiny.distance(Vec3::ZERO);
+        let want = 1.0 / (16.0 * std::f64::consts::SQRT_2);
+        assert!(
+            (d - want).abs() < 1e-15,
+            "weight MIN_POSITIVE: {d} against {want}"
+        );
+
+        let (big, small) = (det::powi(2.0, 1020), det::powi(2.0, -10));
+        let wide = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(big, 0.0, 0.0),
+                Vec3::new(0.0, small, 0.0),
+                Vec3::new(-big, -small, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: 0.5,
+        };
+        let d = wide.distance(Vec3::new(0.0, 1024.0, 0.0));
+        assert!(
+            (d - 512.0).abs() < 1e-9,
+            "forms of 2^1020 beside 2^-10: {d}"
+        );
+    }
+
+    /// #30695 review: a product that underflows is off by up to half the least subnormal,
+    /// which a bound relative to the result does not hold. 1e-170 squared rounds to 0 while
+    /// it is 1e-340: its bound must cover that, or a residual whose products all underflow
+    /// reads 0 within 0. Before, the bound was 0.
+    #[test]
+    fn a_product_that_underflows_keeps_its_error_in_its_bound() {
+        let d = Scalar::exact(1e-170).mul(Scalar::exact(1e-170));
+        assert_eq!(d.v, 0.0);
+        assert!(d.r >= UNDERFLOW, "bound {:e}", d.r);
+    }
+
+    /// #30695 review: the unit quarter `x`, `1 - x - y`, `y` of weight sqrt(1/2) swept 1
+    /// along z, as made (degrees (2, 1)), as the same line elevated to degree 5 along z (six
+    /// columns a fifth apart: the same surface), and with the homogeneous coordinates of its
+    /// second column negated (x, y, z and w: the same points wherever W is not 0, and a
+    /// residual that is homogeneous still vanishes, but W is 0 halfway across, a point at
+    /// infinity). Brought in through `from_nurb`, since the canonical constructor refuses
+    /// negative weights. The net as made is accepted; the mixed signs are refused; and the
+    /// degree-5 net is not certified, which bounds the work of a high-degree patch.
+    #[test]
+    fn a_conic_check_refuses_a_vanishing_denominator_and_bounds_its_degree() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let swept = |columns: usize| {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([x, y], ws) in &[([1.0, 0.0], 1.0), ([0.0, 0.0], w), ([0.0, 1.0], 1.0)] {
+                for j in 0..columns {
+                    #[allow(clippy::cast_precision_loss)]
+                    let z = j as f64 / (columns - 1) as f64;
+                    points.push(Point3::new(x, y, z));
+                    weights.push(ws);
+                }
+            }
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: columns - 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[columns, columns],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap()
+        };
+        let net = swept(2);
+        assert!(lies_on_conic(&net, &section).unwrap(), "the net as made");
+        let mut nurb = net.gw_nurb().unwrap().clone();
+        for i in 0..3 {
+            let c = nurb.cpt_mut(i, 1).unwrap();
+            let cw = if c.w == NOW { 1.0 } else { c.w };
+            (c.x, c.y, c.z, c.w) = (-c.x, -c.y, -c.z, -cw);
+        }
+        let mixed = BSplineSurface::from_nurb(nurb, false);
+        assert!(
+            !lies_on_conic(&mixed, &section).unwrap(),
+            "a net whose W vanishes halfway"
+        );
+        assert!(
+            !lies_on_conic(&swept(6), &section).unwrap(),
+            "a degree-5 net is not certified"
+        );
+    }
+
+    /// #30695 review: the least-weight guard through `from_nurb`, which checks no weight. The
+    /// strip from (1, 0, z) at weight d = 1e-170 to (0, 0, z) at weight 1, homogeneous rows
+    /// (d, 0, 0, d), (d, 0, d, d) and (0, 0, 0, 1), (0, 0, 1, 1), against the sweep of
+    /// (1 - x - y, x, y) and weight 1/2, whose equation is 1 at (1, 0): every coefficient of
+    /// the residual is about d^2, which rounds to zero, and without the guard the strip passed.
+    #[test]
+    fn a_net_whose_weights_underflow_when_multiplied_is_refused() {
+        let d = 1e-170;
+        let mut nurb = bilinear([
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (i, j, c) in [
+            (0, 0, [d, 0.0, 0.0, d]),
+            (0, 1, [d, 0.0, d, d]),
+            (1, 0, [0.0, 0.0, 0.0, 1.0]),
+            (1, 1, [0.0, 0.0, 1.0, 1.0]),
+        ] {
+            let p = nurb.cpt_mut(i, j).unwrap();
+            [p.x, p.y, p.z, p.w] = c;
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: 0.5,
+        };
+        assert!(!lies_on_conic(&strip, &section).unwrap());
+    }
+
+    /// #30695 review: a turn whose radial forms are 2^-600 beside forms of 1, with the weight
+    /// 1/2: t = (e rho + 1, 1, 1), so F = -e rho, zero only on the axis, and its gradient is
+    /// -e along rho: a patch at rho in [1, 2] lies a whole unit and more off the section. The
+    /// radial terms squared underflowed and the patch passed; such a patch is now refused.
+    #[test]
+    fn a_turn_whose_radial_forms_cannot_be_resolved_is_refused() {
+        let e = det::powi(2.0, -600);
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[e, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            weight: 0.5,
+        };
+        let off = bilinear([
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ]);
+        assert!(!lies_on_conic(&off, &turn).unwrap());
+    }
+
+    /// #30695 review: the sweep x, B y, 1 - x - B y with B = 2^-600 and weight 2^-1000, at
+    /// (0, 2^-600, 0): t = (0, 2^-1200, 1), F = 2^-2400 and grad F = (-2^-1998, 2^-1799, 0),
+    /// so the estimate is 2^-601. The middle affine value rounded to zero in a double, and the
+    /// estimate was 0.
+    #[test]
+    fn a_sweep_s_distance_keeps_an_affine_value_below_the_doubles() {
+        let b = det::powi(2.0, -600);
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, b, 0.0),
+                Vec3::new(-1.0, -b, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: det::powi(2.0, -1000),
+        };
+        let d = sweep.distance(Vec3::new(0.0, b, 0.0));
+        let want = det::powi(2.0, -601);
+        assert!((d / want - 1.0).abs() < 1e-9, "{d:e} against {want:e}");
+    }
+
+    /// #30695 review: the sweep A x, B y, 1 - A x - B y with A = 2^1000, B = 2^-100 and weight
+    /// 1/2, at (2^-1001, 0, 0): t = (1/2, 0, 1/2), |F| = 1/4, and the X terms of the gradient
+    /// cancel, leaving B / 2 along Y: the estimate is 2^99. One exponent for the whole vector
+    /// rounded B away before the cancellation, and the estimate was 1/4.
+    #[test]
+    fn a_sweep_s_distance_keeps_a_small_gradient_component_through_cancellation() {
+        let (a, b) = (det::powi(2.0, 1000), det::powi(2.0, -100));
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(0.0, b, 0.0),
+                Vec3::new(-a, -b, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: 0.5,
+        };
+        let d = sweep.distance(Vec3::new(det::powi(2.0, -1001), 0.0, 0.0));
+        let want = det::powi(2.0, 99);
+        assert!((d / want - 1.0).abs() < 1e-9, "{d:e} against {want:e}");
+    }
+
+    /// #30695 review: the turn about Z of weight 1 with forms `[-1/(2D), 1/(4D), 1/4]`,
+    /// `[0, -1/(2D), 1/2]`, `[1/(2D), 1/(4D), 1/4]` at D = 2^600, whose equation is
+    /// `(rho/D)^2 - z/D`, against a unit-weight patch with x in [2D, 3D], y in [0, D] and
+    /// z = 0, where it is 4 to 10. The radial forms squared (2^-1202) underflowed before
+    /// `rho^2` (2^1202) took them back, so every coefficient read zero and the patch passed.
+    /// The sphere's own octant, the positive control, is still certified
+    /// ([`a_conic_check_holds_to_rounding_on_a_sphere_and_with_huge_forms`]).
+    #[test]
+    fn a_turn_far_out_with_tiny_radial_forms_is_refused_off_its_section() {
+        let d = det::powi(2.0, 600);
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [
+                [-0.5 / d, 0.25 / d, 0.25],
+                [0.0, -0.5 / d, 0.5],
+                [0.5 / d, 0.25 / d, 0.25],
+            ],
+            weight: 1.0,
+        };
+        let off = bilinear([
+            [2.0 * d, 0.0, 0.0],
+            [3.0 * d, 0.0, 0.0],
+            [2.0 * d, d, 0.0],
+            [3.0 * d, d, 0.0],
+        ]);
+        assert!(!lies_on_conic(&off, &turn).unwrap());
+    }
+
+    /// #30695 review: the least-weight guard on its own. The strip from (0, 2, z) at weight
+    /// d = 1e-170 to (0.4, 0.4, z) at weight 1, against the sweep `(1 - x - y, x, y)` of
+    /// weight sqrt(1/2), whose equation `x^2 - 2 (1 - x - y) y` is 0 at (0.4, 0.4) and 4 at
+    /// (0, 2). The terms are not small (the coordinates reach 0.4 and W reaches 1), so the
+    /// per-term check passes; the coefficient at the light end is about d^2, which rounds
+    /// to zero, and the mixed one vanishes with `x = 0` there. Without the guard the strip
+    /// passed.
+    #[test]
+    fn a_net_with_one_end_of_underflowing_weight_is_refused() {
+        let d = 1e-170;
+        let mut nurb = bilinear([
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 1.0],
+            [0.4, 0.4, 0.0],
+            [0.4, 0.4, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (j, z) in [(0, 0.0), (1, 1.0)] {
+            let c = nurb.cpt_mut(0, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+            // the other end at weight 1, marked rational too: a net mixing weights with
+            // the non-rational marker is refused before the check runs
+            let c = nurb.cpt_mut(1, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        assert!(!lies_on_conic(&strip, &section).unwrap());
+    }
+
+    /// #30695 review: the strip of [`a_net_with_one_end_of_underflowing_weight_is_refused`]
+    /// with a light end of weight 1e-20, and of 1e-5, normal doubles whose squares the
+    /// least-weight guard lets through. Its coefficients' rounding is set at the heavy end
+    /// (about 1e-31 for d = 1e-20), while at the light end the coefficient is `d^2 F` =
+    /// 4e-40: the strip, 4 off the section there, passed. A sweep's net whose weights differ
+    /// by more than 2^6.5 (their square past 2^13) is now refused.
+    #[test]
+    fn a_net_whose_weights_differ_by_a_large_ratio_is_refused() {
+        for d in [1e-20, 1e-5] {
+            let mut nurb = bilinear([
+                [0.0, 2.0, 0.0],
+                [0.0, 2.0, 1.0],
+                [0.4, 0.4, 0.0],
+                [0.4, 0.4, 1.0],
+            ])
+            .gw_nurb()
+            .unwrap()
+            .clone();
+            for (j, z) in [(0, 0.0), (1, 1.0)] {
+                let c = nurb.cpt_mut(0, j).unwrap();
+                [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+                // the other end at weight 1, marked rational too: a net mixing weights with
+                // the non-rational marker is refused before the check runs
+                let c = nurb.cpt_mut(1, j).unwrap();
+                [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
+            }
+            let strip = BSplineSurface::from_nurb(nurb, false);
+            let section = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [1.0, 0.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            assert!(!lies_on_conic(&strip, &section).unwrap(), "light end {d:e}");
+        }
+    }
+
+    /// #30695 review: both sides of the weight-ratio cap, on nets that lie on their section.
+    /// The weights `(1, w, 1)` of a conic row become `(1/t, w, t)` under a rational
+    /// reparametrisation (the same points, the same surface).
+    /// - Swept: at t = 8 the ratio is 64 (amplification 4096) and the net is still
+    ///   certified; at t = 16 it is 256 (65536) and is refused, though on the section.
+    /// - Turned (the sphere's octant, the section reparametrised; a sphere's turn is even in
+    ///   rho, so its residual is the quadratic `G`, held to the turn's cap): at t = 2 the net's
+    ///   ratio is 5.7 (amplification about 1024) and it is certified; at t = 4 it is 22.6
+    ///   and is refused.
+    /// - Below the cap, an off-section net is still refused by the residual itself: the strip
+    ///   of [`a_net_whose_weights_differ_by_a_large_ratio_is_refused`] with a light end of
+    ///   1/64.
+    #[test]
+    fn the_weight_ratio_cap_keeps_reparametrised_conics_and_refuses_past_it() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net = |points: &[Point3], weights: &[f64], (p, q): (usize, usize)| {
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: p,
+                v_degree: q,
+                control_points: points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[p + 1, p + 1],
+                v_multiplicities: &[q + 1, q + 1],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                uv_domain: None,
+            })
+            .unwrap()
+        };
+        // the unit quarter x, 1 - x - y, y swept 1 along z, its row weights (1/t, w, t)
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let swept = |t: f64| {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([x, y], ws) in &[([1.0, 0.0], 1.0 / t), ([0.0, 0.0], w), ([0.0, 1.0], t)] {
+                for z in [0.0, 1.0] {
+                    points.push(Point3::new(x, y, z));
+                    weights.push(ws);
+                }
+            }
+            net(&points, &weights, (2, 1))
+        };
+        assert!(lies_on_conic(&swept(1.0), &sweep).unwrap(), "swept, t = 1");
+        assert!(lies_on_conic(&swept(8.0), &sweep).unwrap(), "swept, t = 8");
+        assert!(
+            !lies_on_conic(&swept(16.0), &sweep).unwrap(),
+            "swept, t = 16"
+        );
+        // the unit sphere's octant, its section reparametrised
+        let sphere = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 0.0, 1.0]],
+            weight: w,
+        };
+        let octant = |t: f64| {
+            let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+            let section = [([1.0, 0.0], 1.0 / t), ([1.0, 1.0], w), ([0.0, 1.0], t)];
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([rho, z], ws) in &section {
+                for &([cx, cy], wc) in &quarter {
+                    points.push(Point3::new(rho * cx, rho * cy, z));
+                    weights.push(ws * wc);
+                }
+            }
+            net(&points, &weights, (2, 2))
+        };
+        assert!(
+            lies_on_conic(&octant(2.0), &sphere).unwrap(),
+            "octant, t = 2"
+        );
+        assert!(
+            !lies_on_conic(&octant(4.0), &sphere).unwrap(),
+            "octant, t = 4"
+        );
+        // below the cap, off the section: refused by the residual
+        let d = 1.0 / 64.0;
+        let mut nurb = bilinear([
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 1.0],
+            [0.4, 0.4, 0.0],
+            [0.4, 0.4, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (j, z) in [(0, 0.0), (1, 1.0)] {
+            let c = nurb.cpt_mut(0, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+            // the other end at weight 1, marked rational too: a net mixing weights with
+            // the non-rational marker is refused before the check runs
+            let c = nurb.cpt_mut(1, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: w,
+        };
+        assert!(
+            !lies_on_conic(&strip, &section).unwrap(),
+            "off, light end 1/64"
+        );
+    }
+
+    /// #30695 review: a unit-weight bilinear strip at x in [2, 3], y = 0, z in [-D/2, D/2] is off
+    /// the turn `rho^2 + (z / D)^2 = 1` about Z (its residual is at least 3 at any D). With
+    /// rho^2 taken as |x|^2 - along^2, at D = 2^40 the two axial squares' rounding was larger
+    /// than the whole radial signal, and the strip was certified. The sphere octant (D = 1, on
+    /// the section) stays certified.
+    #[test]
+    fn a_turn_check_keeps_the_radial_signal_of_a_long_thin_turn() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        for d in [1.0, det::powi(2.0, 20), det::powi(2.0, 40)] {
+            let turn = ConicSection::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                forms: [[0.0, -1.0 / d, 1.0], [1.0, 1.0 / d, -1.0], [-1.0, 0.0, 1.0]],
+                weight: w,
+            };
+            let (lo, hi) = (-d / 2.0, d / 2.0);
+            let strip = bilinear([
+                [2.0, 0.0, lo],
+                [2.0, 0.0, hi],
+                [3.0, 0.0, lo],
+                [3.0, 0.0, hi],
+            ]);
+            assert!(
+                !lies_on_conic(&strip, &turn).unwrap(),
+                "strip off the turn, D = {d:e}"
+            );
+        }
+    }
+
+    /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
+    /// values are about (1e80, -2e80, 1e80) times `a / 1e250`, and the gradients about `a`:
+    /// `F = 2e160`, `|grad F| = 2 sqrt 2 e330` (for 1e250), so the estimate is about 7.07e-171
+    /// at either size. One common scale for both took the gradients to 1 and the values to
+    /// 1e-170, whose squares underflowed: the estimate was 0.
+    #[test]
+    fn a_sweep_s_distance_holds_for_a_tiny_query_against_huge_forms() {
+        for a in [1e250, 1e308] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1e-170, 1e-170, 0.0));
+            assert!(
+                d.is_finite() && (d / 7.07e-171 - 1.0).abs() < 1e-2,
+                "forms of {a:e}: {d:e}"
+            );
+        }
+    }
+
+    /// #30695 review: the unit sweep at the origin, where the affine values are (0, 1, 0), so
+    /// the weight's term adds nothing to `F` or its gradient: the estimate is `1 / (2 sqrt 2)`
+    /// at any weight. At weight 1e170 the middle term, divided by `2 w`, was squared to zero.
+    #[test]
+    fn a_sweep_s_distance_holds_when_only_the_middle_form_is_active_at_a_huge_weight() {
+        for weight in [0.5, 1e170, 1e308] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::ZERO);
+            let want = 1.0 / (2.0 * std::f64::consts::SQRT_2);
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
+            );
+        }
+    }
+
+    /// #30695 review: a turn about (1, 1, 0) / sqrt 2 queried at (1.3e308, -1.3e308, 0), on
+    /// the plane through the origin square to the axis, so the axial coordinate is 0 and the
+    /// radius about 1.84e308. The cross product `v x axis` overflows before its length is
+    /// taken, and an overflowed one read as a zero radius gave the pole's estimate, 0. The
+    /// estimate scales with the query, so it must be 2^1000 times that of the query scaled
+    /// down by 2^1000.
+    #[test]
+    fn a_turn_s_distance_holds_when_its_cross_product_overflows() {
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::new(1.0, 1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2,
+            forms: [[0.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 0.0, 1.0]],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let (big, down) = (1.3e308, det::powi(2.0, -1000));
+        let d = turn.distance(Vec3::new(big, -big, 0.0));
+        let want = turn.distance(Vec3::new(big * down, -big * down, 0.0)) / down;
+        assert!(
+            d.is_finite() && want > 0.0 && (d / want - 1.0).abs() < 1e-9,
+            "{d:e} against {want:e}"
+        );
+    }
+
+    /// #30695 review: a bilinear strip at y = 1e-200, x in [5e199, 1e200], z in [0, 1], against
+    /// the sweep `x / 1e200`, `1 - x / 1e200 - y / 1e-200`, `y / 1e-200` of weight sqrt(1/2).
+    /// The strip is off the conic (its residual runs from about -1 to -2), but the residual
+    /// scales the forms by the power of two near the largest, 1e200, and the x coefficient,
+    /// 1e-200, became 0: the strip was certified. It is not certified now.
+    #[test]
+    fn a_conic_check_refuses_forms_that_scaling_would_erase() {
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1e-200, 0.0, 0.0),
+                Vec3::new(-1e-200, -1e200, 0.0),
+                Vec3::new(0.0, 1e200, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let points = [
+            Point3::new(5e199, 1e-200, 0.0),
+            Point3::new(5e199, 1e-200, 1.0),
+            Point3::new(1e200, 1e-200, 0.0),
+            Point3::new(1e200, 1e-200, 1.0),
+        ];
+        let strip = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            !lies_on_conic(&strip, &section).unwrap(),
+            "a strip off the conic"
+        );
+    }
+
+    /// #30695 review: forms of 1e308 overflow `f1 . v` itself at (1, 1, 0), before
+    /// `first_order` can scale, and the estimate was infinite. With the forms and the query
+    /// scaled first it is about sqrt(1/2) again, as at forms of 1e70.
+    #[test]
+    fn a_sweep_s_distance_holds_when_its_affine_values_overflow() {
+        let a = 1e308;
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(-a, -a, 0.0),
+                Vec3::new(0.0, a, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
+        assert!(
+            d.is_finite() && (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+            "{d}"
+        );
+    }
+
+    /// #30695 review: the unit sphere's turn with its radial and axial coefficients divided
+    /// by 2^1022, queried at (1.3e308, 1.3e308, 0): the radius, about 1.84e308, passes
+    /// `f64::MAX`, and both branches were infinite. The estimate scales with the query, so it
+    /// must be 2^1000 times that of the same section and query both scaled down by 2^1000.
+    #[test]
+    fn a_turn_s_distance_holds_when_its_radius_overflows() {
+        let turn = |scale: f64| ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [
+                [0.0, -1.0 / scale, 1.0],
+                [1.0 / scale, 1.0 / scale, -1.0],
+                [-1.0 / scale, 0.0, 1.0],
+            ],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let (big, down) = (1.3e308, det::powi(2.0, -1000));
+        let d = turn(det::powi(2.0, 1022)).distance(Vec3::new(big, big, 0.0));
+        let want = turn(det::powi(2.0, 22)).distance(Vec3::new(big * down, big * down, 0.0)) / down;
+        assert!(
+            d.is_finite() && want.is_finite() && (d / want - 1.0).abs() < 1e-9,
+            "{d:e} against {want:e}"
+        );
+    }
+
+    /// #30695 review: a turn about (1, 1, 0) / sqrt 2 of the meridian triangle (6, 0),
+    /// (4, 0), (4, sqrt 2 D) with weight sqrt(1/2), queried at (D, D, 4): its last foot, at
+    /// radius 4 and height sqrt 2 D. At D = 2^53 the radius as the length of `v - axis z` took
+    /// the axial rounding, (-2, -2, 4), and the estimate was about 1.27; as the length of
+    /// `v x axis` it is 4, and the estimate 0 to rounding.
+    #[test]
+    fn a_turn_s_distance_takes_its_radius_without_the_axial_rounding() {
+        let d = det::powi(2.0, 53);
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::new(1.0, 1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2,
+            forms: barycentric([6.0, 0.0], [4.0, 0.0], [4.0, std::f64::consts::SQRT_2 * d]),
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let e = turn.distance(Vec3::new(d, d, 4.0));
+        assert!(e < 1e-6, "{e}");
+    }
+
+    /// #30695 review: the quarter conic `x / D`, `1 - x / D - y`, `y` of weight sqrt(1/2) at
+    /// D = 1e200. A unit-weight patch at y = 1 with x in [D / 2, D] is off it (coefficients
+    /// about -1 to -0.75 at D = 1), but a scale taken from the coordinates alone shrank the
+    /// terms to 1e-200 and their products to zero, so it passed. The section's own sweep at
+    /// that size, from (D, 0) through the corner (0, 0) to (0, 1), still lies on it.
+    #[test]
+    fn a_conic_check_scales_by_its_terms_not_its_coordinates() {
+        let (big, w) = (1e200, std::f64::consts::FRAC_1_SQRT_2);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0 / big, 0.0, 0.0),
+                Vec3::new(-1.0 / big, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let off = bilinear([
+            [big / 2.0, 1.0, 0.0],
+            [big, 1.0, 0.0],
+            [big / 2.0, 1.0, 1.0],
+            [big, 1.0, 1.0],
+        ]);
+        assert!(
+            !lies_on_conic(&off, &section).unwrap(),
+            "a patch off the conic at 1e200"
+        );
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for &([x, y], ws) in &[([big, 0.0], 1.0), ([0.0, 0.0], w), ([0.0, 1.0], 1.0)] {
+            for z in [0.0, 0.5, 1.0] {
+                points.push(Point3::new(x, y, z));
+                weights.push(ws);
+            }
+        }
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            lies_on_conic(&net, &section).unwrap(),
+            "the section's own sweep at 1e200"
+        );
+    }
+
+    /// #30695 review: the unit sphere's turn moved D = 2^30 along its axis (forms
+    /// `[0, -1, D + 1]`, `[1, 1, -D - 1]`, `[-1, 0, 1]`). A unit-weight patch at z = D with x
+    /// in [2, 3] is at least one unit off the sphere, but checked from the turn's origin its
+    /// terms of size D^2 hid that in their rounding, and it passed. Checked from the point of
+    /// the axis level with the patch it is refused, and the sphere's octant moved by D still
+    /// lies on it.
+    #[test]
+    fn a_turn_far_along_its_axis_is_checked_level_with_the_patch() {
+        let (d, w) = (det::powi(2.0, 30), std::f64::consts::FRAC_1_SQRT_2);
+        let sphere = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, d + 1.0], [1.0, 1.0, -d - 1.0], [-1.0, 0.0, 1.0]],
+            weight: w,
+        };
+        let off = bilinear([[2.0, 0.0, d], [3.0, 0.0, d], [2.0, 1.0, d], [3.0, 1.0, d]]);
+        assert!(
+            !lies_on_conic(&off, &sphere).unwrap(),
+            "a patch off the moved sphere"
+        );
+        let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for &([rho, z], ws) in &quarter {
+            for &([cx, cy], wc) in &quarter {
+                points.push(Point3::new(rho * cx, rho * cy, z + d));
+                weights.push(ws * wc);
+            }
+        }
+        let octant = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            lies_on_conic(&octant, &sphere).unwrap(),
+            "the sphere's octant moved by D"
+        );
+    }
+
+    /// #30689 review: the quarter conic `x`, `1 - x - y`, `y` of weight `w = sqrt(1/2)`
+    /// swept along Z, whose forms do not use Z. Against a section of weight `1.01 w` its
+    /// largest residual coefficient is about 0.0067, refused at length 5 and, now that Z's
+    /// extent no longer enters the rounding, at length 1e6 too, where the shared extent took
+    /// the tolerance to about 0.057. The section of the sweep's own weight still holds at
+    /// both lengths.
+    #[test]
+    fn a_long_sweep_does_not_widen_the_conic_check() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let section = |weight: f64| ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight,
+        };
+        for length in [5.0, 1e6] {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for ([x, y], wc) in [([1.0, 0.0], 1.0), ([0.0, 0.0], w), ([0.0, 1.0], 1.0)] {
+                for z in [0.0, length] {
+                    points.push(Point3::new(x, y, z));
+                    weights.push(wc);
+                }
+            }
+            let swept = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap();
+            assert!(
+                lies_on_conic(&swept, &section(w)).unwrap(),
+                "its own section, length {length:e}"
+            );
+            assert!(
+                !lies_on_conic(&swept, &section(1.01 * w)).unwrap(),
+                "weight 1.01 w, length {length:e}"
+            );
         }
     }
 

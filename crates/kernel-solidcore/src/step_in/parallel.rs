@@ -497,7 +497,9 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
-    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+    // Shell counts are invariant under placement. Inspect the source so this test does not
+    // materialize every single-shell instance's lazy record just to find it needs no form.
+    if proven && body.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
         if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());
@@ -834,6 +836,9 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
     Ok(Part { body, closed, file_faces, face_origin, refused: Some(refused.to_string()), split_edges: 0 })
 }
 
+/// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.
+const PARTS_PER_WEIGHING_THREAD: usize = 64;
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct QueuedJob {
     weight: u64,
@@ -934,23 +939,43 @@ impl Queue {
         // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
         // away without exceeding the two-window memory bound (#25383).
         if !self.seeded {
-            let parent_stop = solidcraft_smlib::stop::current();
-            let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+            // The threads `map_on_threads` starts run under this thread's stop token and watch.
+            let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
+            if stopped() {
+                return;
+            }
             let mut seen = std::collections::HashSet::new();
-            for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
-                if crate::watch::cancelled() || parent_stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
-                    return;
-                }
-                if !seen.insert(p.item)
-                    || self.submitted.contains(&p.item)
-                    || reader.oriented.contains_key(&p.item)
-                    || reader.unreadable.contains_key(&p.item)
-                {
-                    continue;
-                }
-                let weight = item_weight(&reader.ex, p.item);
-                self.weights.insert(p.item, weight);
-                heavy.push((idx, p.item, weight));
+            let distinct: Vec<(usize, u64)> = reader
+                .plan
+                .iter()
+                .enumerate()
+                .skip(self.next)
+                .filter(|(_, p)| {
+                    seen.insert(p.item)
+                        && !self.submitted.contains(&p.item)
+                        && !reader.oriented.contains_key(&p.item)
+                        && !reader.unreadable.contains_key(&p.item)
+                })
+                .map(|(idx, p)| (idx, p.item))
+                .collect();
+            // The workers are idle until the first batch is queued: weigh the parts on up to as
+            // many threads as there are workers rather than one after another on the reader, with
+            // enough parts for each thread to be worth starting.
+            let ex: &Exchange = &reader.ex;
+            let threads = self.workers.min(distinct.len() / PARTS_PER_WEIGHING_THREAD).max(1);
+            let weighed = crate::par::map_on_threads(&distinct, threads, |&(_, item)| (!stopped()).then(|| item_weight(ex, item)));
+            let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+            for (&(idx, item), weight) in distinct.iter().zip(weighed) {
+                // `Some(None)`: the read was stopped before this part was weighed. `None`: its
+                // weighing panicked under the threads' guard, so it is weighed again here, where
+                // the panic reaches the reader as it did when every part was weighed here.
+                let weight = match weight {
+                    Some(Some(weight)) => weight,
+                    Some(None) => return,
+                    None => item_weight(ex, item),
+                };
+                self.weights.insert(item, weight);
+                heavy.push((idx, item, weight));
             }
             self.seeded = true;
             heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));

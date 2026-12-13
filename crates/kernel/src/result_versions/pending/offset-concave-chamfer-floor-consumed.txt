@@ -1,0 +1,1 @@
+offset: Move/Offset Face's put-back of a concave chamfer as wide as its floor or wider builds it flush with the continued outer wall instead of refusing (#24779)

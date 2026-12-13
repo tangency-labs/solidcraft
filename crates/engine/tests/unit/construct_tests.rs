@@ -909,6 +909,21 @@ fn plane_through_three_points() {
 }
 
 #[test]
+fn plane_tangent_to_an_extruded_circle() {
+    // Refs #3674: use the reported sketch + extrude path, rather than a cylinder primitive.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "25.4 in", "operation": "new"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"body": "Body1", "face": [10, 0, 300]}, "name": "Tangent"}));
+    let t = plane(&s, "Tangent");
+    // The radius-10 circle extruded along Z has tangent plane x = 10 at this pick.
+    assert!(parallel(t.normal(), Vec3::X) && on_plane(&t, Vec3::new(10.0, 0.0, 300.0)), "{t:?}");
+    assert!(on_plane(&t, Vec3::new(10.0, 5.0, 400.0)), "{t:?}");
+}
+
+#[test]
 fn plane_tangent_to_a_cylinder() {
     let mut s = part();
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [65, 0, 5]}, "name": "T"}));
@@ -918,6 +933,19 @@ fn plane_tangent_to_a_cylinder() {
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 0, 65]}, "name": "U"}));
     let u = plane(&s, "U");
     assert!(parallel(u.normal(), Vec3::Z) && on_plane(&u, Vec3::new(3.0, 3.0, 65.0)), "{u:?}");
+}
+
+/// Both halves of a split keep the cut face under one name, so a pick on it is on two bodies'
+/// faces, on one plane: the tangent plane is that plane, x = 10 (#31138). It was refused, saying
+/// the face "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn plane_tangent_to_the_cut_face_of_a_split() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 17.5, 5.5]}, "name": "T"}));
+    let t = plane(&s, "T");
+    assert!(parallel(t.normal(), Vec3::X) && on_plane(&t, Vec3::new(10.0, 3.0, 2.0)) && on_plane(&t, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
 }
 
 /// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in

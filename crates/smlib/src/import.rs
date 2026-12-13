@@ -197,8 +197,12 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
     };
 
     // Regions and shells. Each region gets its own copy of each shell it lists.
-    let enclosed_by: HashMap<u32, usize> =
-        brep.regions.iter().enumerate().skip(1).filter_map(|(r, region)| region.shells.first().map(|&s| (s, r))).collect();
+    let outside_of: HashMap<u32, usize> = brep
+        .regions
+        .iter()
+        .enumerate()
+        .flat_map(|(r, region)| region.shells.iter().enumerate().filter(move |&(k, _)| r == 0 || k > 0).map(move |(_, &s)| (s, r)))
+        .collect();
     let listed = |s: u32| brep.regions.iter().filter(|r| r.shells.contains(&s)).count();
     for (r, region) in brep.regions.iter().enumerate() {
         let runtime = runtime_shells(&region.shells, r > 0 && !region.void, joined);
@@ -216,12 +220,13 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
                     return Err(Unsupported::NotYet("wire edges embedded in a shell"));
                 }
                 if listed(s) == 2 {
-                    // A closed shell: the outward normals (out of the material) point into the
-                    // region that is not material. As the outer shell of region r (k == 0) the
-                    // shell encloses r; as an inner shell r lies outside it.
-                    let inside = enclosed_by.get(&s).copied().ok_or(Unsupported::Invalid("closed shell encloses no region"))?;
-                    let inside_is_void = brep.regions.get(inside).is_some_and(|e| e.void);
-                    let normals_into_this = if k == 0 && r > 0 { inside_is_void } else { !inside_is_void };
+                    // A closed shell: the outward normals (out of the enclosed region, or into a
+                    // cavity in material) point into the outside region unless it is material. As
+                    // the outer shell of region r (k == 0) the shell encloses r; as an inner shell
+                    // r lies outside it.
+                    let outside = outside_of.get(&s).copied().ok_or(Unsupported::Invalid("closed shell has no outside region"))?;
+                    let cavity_in_material = outside > 0 && brep.regions.get(outside).is_some_and(|e| !e.void);
+                    let normals_into_this = if k == 0 && r > 0 { cavity_in_material } else { !cavity_in_material };
                     uses.extend(faces.iter().map(|f| (f.face, f.forward == normals_into_this)));
                 } else {
                     // An open shell lies in one region and holds both sides of each face; a face

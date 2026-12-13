@@ -142,8 +142,9 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             // `Thickness` is the rule's own: check the others with it standing in.
             let probe = e.replace("Thickness", "(1 mm)");
             check_expr(s, &probe, kind, cmd, k)?;
+            // A bare length is in the design's unit: `0.1` is `0.1 in` in an inch design.
             if let Some(slot) = rule.field_mut(k) {
-                *slot = e.into();
+                *slot = s.doc.with_design_unit(&e, kind);
             }
         }
     }
@@ -946,5 +947,19 @@ mod tests {
             }
             other => panic!("expected Rest, got {other:?}"),
         }
+    }
+
+    /// A rule's bare lengths are in the design's unit, as the Plastic Rules dialog saves them: in an
+    /// inch design a thickness of 0.1 is 0.1 in (2.54 mm), not 0.1 mm. An angle keeps degrees.
+    #[test]
+    fn a_rules_bare_lengths_are_in_the_designs_unit() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let reply = run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": 0.1, "clearance": "0.02", "draft": 2}));
+        let rule = &reply["rule"];
+        assert_eq!((&rule["expressions"]["thickness"], &rule["expressions"]["clearance"]), (&json!("0.1 in"), &json!("0.02 in")), "{reply}");
+        assert!((rule["values"]["thickness"].as_f64().unwrap_or(f64::NAN) - 2.54).abs() < 1e-9, "{reply}");
+        assert!((rule["values"]["clearance"].as_f64().unwrap_or(f64::NAN) - 0.508).abs() < 1e-9, "{reply}");
+        assert!((rule["values"]["draft_deg"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{reply}");
     }
 }

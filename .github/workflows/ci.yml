@@ -1722,9 +1722,22 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
     timeout-minutes: ${{ vars.CI_RUNNER_WINDOWS && 135 || 45 }}
+    outputs:
+      # On a pull request, the main commit this build merged onto and the merged tree, so that
+      # windows-startup runs its smoke scripts from the tree the exe was built from (as the
+      # SolidCore shards do). Empty for other events, whose checkout is already fixed.
+      main_sha: ${{ steps.merged.outputs.main_sha }}
+      tree: ${{ steps.merged.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+      - id: merged
+        name: Record the merge windows-startup runs on
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          echo "main_sha=$(git rev-parse HEAD~1)" | tee -a "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -1765,6 +1778,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+        with:
+          base-sha: ${{ needs.windows-build.outputs.main_sha }}
+      - name: Check the tree is the one the app was built from
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BUILT_TREE: ${{ needs.windows-build.outputs.tree }}
+          MAIN_SHA: ${{ needs.windows-build.outputs.main_sha }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "Running on main $MAIN_SHA: tree $tree, built from $BUILT_TREE"
+          test "$tree" = "$BUILT_TREE"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-app
@@ -2328,9 +2353,24 @@ jobs:
         working-directory: solidcore
     env:
       CARGO_INCREMENTAL: 0
+    outputs:
+      # On a pull request, the main commit this build merged the PR onto (merge-main) and the
+      # merged tree: every shard runs the archive on that same merge, not on main as it is when the
+      # shard starts. The tests read their data (tests/data, goldens) from the shard's checkout, so
+      # a shard that merged a newer main ran these binaries against another tree's files, and a
+      # re-run of the failed shards reuses this build. Empty for other events, whose checkout is
+      # already fixed (a merge group's or batch's commit, a push).
+      main_sha: ${{ steps.merged.outputs.main_sha }}
+      tree: ${{ steps.merged.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+      - id: merged
+        name: Record the merge the shards run on
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "main_sha=$(git rev-parse HEAD~1)" | tee -a "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
       - name: Toolchain (solidcore/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       # Main saves the cache; every other run restores it, read-only.
@@ -2390,6 +2430,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+        with:
+          base-sha: ${{ needs.solidcore-tests-build.outputs.main_sha }}
+      - name: Check the tree is the one the archive was built from
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        env:
+          BUILT_TREE: ${{ needs.solidcore-tests-build.outputs.tree }}
+          MAIN_SHA: ${{ needs.solidcore-tests-build.outputs.main_sha }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "Running on main $MAIN_SHA: tree $tree, built from $BUILT_TREE"
+          test "$tree" = "$BUILT_TREE"
       - name: Toolchain (solidcore/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28

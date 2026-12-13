@@ -2256,10 +2256,17 @@ fn read_surfaces(
     }
     refuse_unread()?;
     // Measuring: the body's own thickness, each modelled bend's inside radius, and the face the
-    // walk started on, whose side is the sheet's surface.
+    // walk started on, whose side is the sheet's surface. The point given is inside that face, off
+    // its edges: given back as the face, it names that face and no other (a point of an edge
+    // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
-        let surface = crate::apply_point(to_world, face_point(&q, start).unwrap_or_default());
+        let inner = || -> Option<Vec3> {
+            let (chart, _) = charts.get(start)?.as_ref()?;
+            let shape = probe(start)?;
+            Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
+        };
+        let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
         return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
     };
 
@@ -2918,24 +2925,37 @@ fn read_surfaces(
     // signed area from its own lines and arcs: none, or less, is no material. Refused by name
     // before any solid is sewn from it. A planar panel's outline runs counter-clockwise in the
     // flat as in its chart; a roll's is not read here.
+    // Each face is named as well as given by a point (#29448): the point is on the face's edge,
+    // which the face beside it shares (a thin block's side's is on its corner with the next
+    // side), so given back as `skip` it may leave out that face instead; the name finds this one.
+    let named = |faces: &[usize]| -> String {
+        let names: Vec<String> = faces.iter().filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect();
+        if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }
+    };
     let planar = |i: usize| model.panels.get(i).is_some_and(|p| p.surface == Surface::Plane);
-    let gone: Vec<String> = development
+    let gone: Vec<usize> = development
         .panels
         .iter()
         .enumerate()
         .filter(|(i, flat)| planar(*i) && flat.as_ref().is_some_and(|f| f.region.outer.signed_area() <= 0.0))
-        .map(|(i, _)| format!("the panel from the face at {}", at(order.get(i).and_then(|f| face_point(&q, *f)).unwrap_or_default())))
+        .map(|(i, _)| i)
+        .collect();
+    let gone_faces: Vec<usize> = gone.iter().filter_map(|i| order.get(*i).copied()).collect();
+    let gone: Vec<String> = gone
+        .iter()
+        .map(|i| format!("the panel from the face at {}", at(order.get(*i).and_then(|f| face_point(&q, *f)).unwrap_or_default())))
         .collect();
     if let [rest @ .., last] = gone.as_slice() {
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        let names = named(&gone_faces);
         // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
         // with the thickness Recognize reads.
         let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
             Some(Ok(m)) => format!(
-                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces, or use a thinner rule",
+                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces{names}, or use a thinner rule",
                 m.thickness
             ),
-            _ => "Skip those faces, or use a thinner rule".to_owned(),
+            _ => format!("Skip those faces{names}, or use a thinner rule"),
         };
         return err(format!(
             "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
@@ -2974,11 +2994,19 @@ fn read_surfaces(
             Part::Bend(j) => format!("the bend at {}", at(conversion.edges.get(j).copied().unwrap_or_default())),
         };
         if let Some((x, y, m)) = shared {
+            let panels: Vec<usize> = [x, y]
+                .into_iter()
+                .filter_map(|p| match p {
+                    Part::Panel(i) => conversion.faces.get(i).copied(),
+                    Part::Bend(_) => None,
+                })
+                .collect();
             return err(format!(
-                "{} and {} overlap at {}: each is the rule's {t:.3} mm behind its face, and their material meets there. Skip one of the faces, or convert under a thinner rule",
+                "{} and {} overlap at {}: each is the rule's {t:.3} mm behind its face, and their material meets there. Skip one of the faces{}, or convert under a thinner rule",
                 name(x),
                 name(y),
-                at(m)
+                at(m),
+                named(&panels)
             ));
         }
         let said: Vec<String> =

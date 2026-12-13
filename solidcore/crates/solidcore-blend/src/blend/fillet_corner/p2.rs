@@ -452,20 +452,13 @@ impl FilletCorner {
             .surface
             .as_ref()
             .ok_or_else(|| null_deref("side face without surface"))?;
-        // Not upstream (which extends, then copies as an analytic surface when it can): the
-        // side surface is taken as what it is first (a planar net as its plane), and that is
-        // extended. The same surface, a plane widened as a plane by any distance, where the
-        // continuation of its degree-1 net is measured only so far beside the net (a model at
-        // 1e5 whose rails meet the side edge 3e4 apart asks 3e5 of a net that gives 2e5).
-        let new_analytic_surface = side_surface
-            .copy_and_add_analytics(k)?
-            .extended_sides(
-                k,
-                &crate::surface::side::BoxSide::ALL,
-                crate::surface::extend::Continuity::Tangent,
-                10.0 * gap_dist,
-            )?
-            .surface;
+        // Take the side surface as its analytic kind first so planar B-spline nets widen
+        // as planes by any distance. When that produces (or starts from) an open surface
+        // of revolution whose generator is not a circle arc, `extended_sides` leaves the
+        // sides around the axis untouched (`SideExtension::AroundAxis`), so widen its
+        // angular sweep around the axis before extending along the generator.
+        let new_analytic_surface =
+            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], 10.0 * gap_dist)?;
 
         // pAdjustVert comes in with two mates, in the common face: the other ends of its
         // SM_FE_CROSS_SECTION FilletEdges. Each cross section's fillet geometry (its edge
@@ -573,6 +566,122 @@ impl FilletCorner {
 
         Ok(())
     }
+}
+
+/// Extends a concave corner's side surface past every side of its natural domain by
+/// `distance`.
+///
+/// The surface is converted to its analytic kind first so planar B-spline nets widen as
+/// planes by any distance. When that produces (or starts from) an open surface of
+/// revolution whose generator is not a circle arc, [`Surface::extended_sides`] leaves the
+/// sides around the axis unextended (`SideExtension::AroundAxis`). In that case, widen
+/// the revolution's angular sweep around its axis by the angle corresponding to
+/// `distance` at `corner_points` (capped at a quarter of the open turn on each side so the
+/// widened sweep stays strictly below a full turn) before extending along the generator.
+fn extend_concave_side_surface(
+    k: &Kernel,
+    side_surface: &Surface,
+    corner_points: [Point3; 2],
+    distance: f64,
+) -> Result<Surface> {
+    let analytic = side_surface.copy_and_add_analytics(k)?;
+    let extended = analytic.extended_sides(
+        k,
+        &crate::surface::side::BoxSide::ALL,
+        crate::surface::extend::Continuity::Tangent,
+        distance,
+    )?;
+    if !extended
+        .sides
+        .contains(&crate::surface::extend::SideExtension::AroundAxis)
+    {
+        return Ok(extended.surface);
+    }
+    let Some(widened) = widen_revolution_sweep_around_axis(k, &analytic, corner_points, distance)?
+    else {
+        return Ok(extended.surface);
+    };
+    widened
+        .extended_sides(
+            k,
+            &crate::surface::side::BoxSide::ALL,
+            crate::surface::extend::Continuity::Tangent,
+            distance,
+        )?
+        .surface
+        .copy_and_add_analytics(k)
+}
+
+/// Widens an open [`crate::surface::surf_of_revolution::SurfOfRevolution`] (or offset
+/// stack wrapping one) around its revolution axis on both sweep ends by the angle
+/// corresponding to arc length `distance` at `corner_points`, capped at a quarter of the
+/// remaining open turn on each side. Returns `Ok(None)` when the surface is not an open
+/// surface of revolution or no positive widening applies.
+fn widen_revolution_sweep_around_axis(
+    k: &Kernel,
+    surface: &Surface,
+    corner_points: [Point3; 2],
+    distance: f64,
+) -> Result<Option<Surface>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Ok(None);
+    }
+    let mut offsets = Vec::new();
+    let mut carrier = surface;
+    while let crate::surface::surface::SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        offsets.push(o.offset_distance());
+        carrier = o.base_surface();
+    }
+    let crate::surface::surface::SurfaceKind::SurfOfRevolution(rev) = carrier.kind() else {
+        return Ok(None);
+    };
+    let dom = rev.step_uv_domain();
+    let u_min = dom.min().x;
+    let u_max = dom.max().x;
+    let open_deg = 360.0 - (u_max - u_min);
+    if !(open_deg.is_finite() && open_deg > 0.0) {
+        return Ok(None);
+    }
+    let pos = rev.position();
+    let origin = pos.origin();
+    let axis = pos.z_axis().unitize_or_z();
+    let mut min_radius: Option<f64> = None;
+    for p in corner_points {
+        let v = p - origin;
+        let rad = (v - axis * v.dot(axis)).length();
+        if rad.is_finite() && rad > EFF_ZERO {
+            min_radius = Some(match min_radius {
+                Some(cur) => cur.min(rad),
+                None => rad,
+            });
+        }
+    }
+    let Some(radius) = min_radius else {
+        return Ok(None);
+    };
+    let delta_deg = rad_to_deg(distance / radius).min(0.25 * open_deg);
+    if !(delta_deg.is_finite() && delta_deg > EFF_ZERO) {
+        return Ok(None);
+    }
+    let mut widened = rev.clone_exact();
+    let new_dom = crate::geom::extent2d::Extent2d::from_bounds(
+        u_min - delta_deg,
+        dom.min().y,
+        u_max + delta_deg,
+        dom.max().y,
+    );
+    widened.adjust_step_uv_domain(k, &new_dom)?;
+    let mut out = Surface::from(widened);
+    for &d in offsets.iter().rev() {
+        out = Surface::from(crate::surface::offset_surface::OffsetSurface::new(
+            k,
+            d,
+            out,
+            true,
+            crate::surface::offset_surface::SS_UNKNOWN,
+        )?);
+    }
+    Ok(Some(out))
 }
 
 impl FilletCorner {

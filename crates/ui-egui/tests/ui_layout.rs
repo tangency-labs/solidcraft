@@ -40,9 +40,10 @@ fn every_dialog_opens_at_the_right_within_its_width_limits() {
         h.frames(4);
         if h.app.dialog.is_some() {
             seen += 1;
-            // Wide cards use the kit's bounded table/timeline width.
+            // Wide cards use the kit's bounded table/timeline width. A motion study with no key
+            // yet has no table and is a card wide (#31525).
             let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
-            let limits = if matches!(spec.id, "config.table" | "config.configure" | "motion.study") {
+            let limits = if matches!(spec.id, "config.table" | "config.configure") {
                 let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
                 json!({"min":width - 4.0,"max":width + 2.0})
             } else if w > 400.0 {

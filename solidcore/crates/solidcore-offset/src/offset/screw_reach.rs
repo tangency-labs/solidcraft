@@ -11,10 +11,13 @@ mod thread_extent;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use crate::surface::cone::Cone;
+use crate::surface::plane::Plane;
 use crate::surface::procedural_sweep::section_order::{
     cap_axial_motion, cap_box_parameters, cap_disk_parameters, cap_slab, parallel_cylinder_band,
-    plane_clears_thread, Affine, Band, Flank,
+    plane_clears_thread, screw_meridian, slab_cylinder_band, unit_screw_axis, Affine, Band, Flank,
 };
+use crate::surface::procedural_sweep::ScrewAxialLift;
 use crate::surface::procedural_sweep::{
     screw_offset::ScrewOffsetSection, ProceduralSweep, ScrewMotion,
 };
@@ -144,18 +147,55 @@ pub(crate) fn prepare_offset(
     let Some(axis) = common.screw().map(ScrewMotion::axis) else {
         return Ok(None);
     };
-    let mut replacements = sources
-        .into_iter()
-        .map(|(id, definition, signed)| {
-            let fitted = crate::sweep::screw::offset_screw_support(
-                k,
-                definition,
-                signed,
-                body.tolerance() * 0.5,
-            )?;
-            Ok((id, fitted))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Restrict the compact representation to flanks adjoining a slanted cylinder.
+    // The usual axis-aligned thread keeps the same stored result net.
+    let mut flank_edges = BTreeSet::new();
+    for (face, _, _) in &sources {
+        flank_edges.extend(face_edges(body, *face)?);
+    }
+    let mut lift = ScrewAxialLift::Quadratic;
+    for &face in &all {
+        let Some(surface) = body.face(face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        if cone.is_cylinder()
+            && cone.canonical().origin.z_axis().cross(axis) != Vec3::ZERO
+            && face_edges(body, face)?
+                .iter()
+                .any(|edge| flank_edges.contains(edge))
+        {
+            lift = ScrewAxialLift::Cubic;
+            break;
+        }
+    }
+    let fit_flanks = |lift| {
+        sources
+            .iter()
+            .map(|&(id, definition, signed)| {
+                let fitted = crate::sweep::screw::offset_screw_support_with_lift(
+                    k,
+                    definition,
+                    signed,
+                    body.tolerance() * 0.5,
+                    lift,
+                )?;
+                Ok((id, fitted))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut replacements = match fit_flanks(lift) {
+        Err(err)
+            if lift == ScrewAxialLift::Cubic
+                && !err.is_unported_or_cancelled()
+                && !err.is_defect() =>
+        {
+            fit_flanks(ScrewAxialLift::Quadratic)?
+        }
+        fitted => fitted?,
+    };
     for id in supports {
         let Some(surface) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
@@ -243,6 +283,7 @@ struct Land {
     nominal: [f64; 2],
     radius: Affine,
     radius_by_angle: f64,
+    radius_by_height: f64,
 }
 
 struct LandGroup {
@@ -250,6 +291,7 @@ struct LandGroup {
     common_radius: Ivl,
     radius: Affine,
     radius_by_angle: f64,
+    radius_by_height: f64,
 }
 
 /// A stationary land may have been reconstructed as several almost identical
@@ -274,6 +316,7 @@ fn group_lands(mut lands: Vec<Land>) -> (Vec<LandGroup>, BTreeMap<FaceId, usize>
                 group.radius.origin = group.radius.origin.hull(land.radius.origin);
                 group.radius.rate = group.radius.rate.hull(land.radius.rate);
                 group.radius_by_angle = group.radius_by_angle.max(land.radius_by_angle);
+                group.radius_by_height = group.radius_by_height.max(land.radius_by_height);
                 labels.insert(land.face, label);
                 continue;
             }
@@ -284,9 +327,96 @@ fn group_lands(mut lands: Vec<Land>) -> (Vec<LandGroup>, BTreeMap<FaceId, usize>
             common_radius: land.radius.origin,
             radius: land.radius,
             radius_by_angle: land.radius_by_angle,
+            radius_by_height: land.radius_by_height,
         });
     }
     (groups, labels)
+}
+
+struct CylinderSupport<'a> {
+    id: FaceId,
+    old: &'a Cone,
+    new: &'a Cone,
+    adjacent: bool,
+}
+
+impl CylinderSupport<'_> {
+    fn nominal(&self) -> [f64; 2] {
+        [self.old.canonical().radius, self.new.canonical().radius]
+    }
+}
+
+/// A trial radial disk defines a finite height window between both moving
+/// caps. A slanted support is admissible only if its enclosed intersection
+/// stays inside that same disk throughout the window and the entire move.
+struct CylinderWindow {
+    radius: f64,
+    height: Ivl,
+}
+
+impl CylinderWindow {
+    fn between_caps(
+        cylinders: &[CylinderSupport<'_>],
+        planes: &[(&Plane, &Plane)],
+        round: Option<&round_end::RoundMotion>,
+        motion: &ScrewMotion,
+    ) -> Option<Self> {
+        let [(a0, a1), (b0, b1)] = planes else {
+            return None;
+        };
+        let largest_land = cylinders
+            .iter()
+            .filter(|land| land.adjacent)
+            .flat_map(CylinderSupport::nominal)
+            .fold(0.0, f64::max);
+        let radius = largest_land * 2.0;
+        if !radius.is_finite() || radius <= 0.0 {
+            return None;
+        }
+        let rise = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
+        let range = |plane: &Plane| {
+            cap_slab(
+                plane.position(),
+                motion.origin(),
+                motion.axis(),
+                rise,
+                radius,
+            )
+            .ok()
+        };
+        let height = range(a0)?
+            .hull(range(a1)?)
+            .hull(range(b0)?)
+            .hull(range(b1)?);
+        let height = round.map_or(height, |round| height.hull(round.slab()));
+        Some(Self { radius, height })
+    }
+
+    fn enclose(&self, support: &CylinderSupport<'_>, motion: &ScrewMotion) -> Option<Land> {
+        let placement = support.old.canonical().origin;
+        let [before, after] = support.nominal().map(Ivl::from);
+        let band =
+            |r| slab_cylinder_band(&placement, motion.origin(), motion.axis(), self.height, r);
+        let initial = band(before)?;
+        let moving = band(before.hull(after))?;
+        if moving.radius.hi >= self.radius {
+            return None;
+        }
+        Some(Land {
+            face: support.id,
+            nominal: support.nominal(),
+            radius: Affine {
+                origin: initial.radius,
+                rate: if before == after {
+                    Ivl::from(0.0)
+                } else {
+                    (after - before) * moving.radius_by_cylinder_radius
+                },
+            },
+            radius_by_angle: moving.radius_by_angle,
+            radius_by_height: moving.radius_by_height,
+        })
+    }
 }
 
 /// A common periodic thread operation supplies its geometric reach, rather than
@@ -329,30 +459,12 @@ pub fn thread_extension_reach(
     }
     let origin = motion.origin();
     let axis = motion.axis();
-    let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-    if !axes.contains(&axis) {
+    let axial = unit_screw_axis(axis)?;
+    let [a, b] = first.2 .0;
+    let [c, d] = second.2 .0;
+    let Some((radial, transverse)) = screw_meridian(origin, axis, &[a, b, c, d]) else {
         return Ok(None);
-    }
-    let radial = axes
-        .into_iter()
-        .find(|&e| {
-            if axis.dot(e) != 0.0 {
-                return false;
-            }
-            let f = axis.cross(e);
-            [first, second].into_iter().all(|wall| {
-                wall.2 .0.into_iter().all(|p| {
-                    let q = subtract(boxed(p.to_array()), boxed(origin.to_array()));
-                    dot(q, boxed(e.to_array())).lo > 0.0
-                        && [p.x, p.y, p.z]
-                            .into_iter()
-                            .zip([origin.x, origin.y, origin.z])
-                            .zip([f.x, f.y, f.z])
-                            .all(|((p, o), f)| f == 0.0 || p == o)
-                })
-            })
-        })
-        .ok_or_else(|| bad("thread sources have no common exact radial half-plane"))?;
+    };
     let mut adjoining = BTreeSet::new();
     for wall in families.iter().flat_map(|family| &family.members) {
         adjoining.extend(face_edges(body, wall.0)?);
@@ -403,11 +515,10 @@ pub fn thread_extension_reach(
         }
         round = Some((terminal.cap, terminal.members.into_iter().collect(), motion));
     }
-    let mut lands = Vec::new();
+    let mut cylinders = Vec::new();
     let mut planes = Vec::new();
     let mut outside_planes = Vec::new();
     let mut cap_ids = Vec::new();
-    let mut outside = Vec::new();
     let mut outside_faces = Vec::new();
     for (&id, new) in faces.iter().zip(replacements) {
         if family::same_motion(
@@ -445,49 +556,12 @@ pub fn thread_extension_reach(
                 {
                     return Ok(None);
                 }
-                // The placement equality above fixes the centre through the move.
-                // Bound the radial motion along the same screw ray, using the
-                // cylinder radius derivative rather than subtracting unrelated rays.
-                let stationary = a.radius == b.radius;
-                let centre_budget = body.tolerance() * 1e-3;
-                let (Some(ra), Some(rb)) = (
-                    parallel_cylinder_band(old, origin, axis, centre_budget)?,
-                    parallel_cylinder_band(new, origin, axis, centre_budget)?,
-                ) else {
-                    if fixed_outside {
-                        outside_faces.push(id);
-                        continue;
-                    }
-                    return Ok(None);
-                };
-                let radius = Affine {
-                    origin: ra
-                        .radius
-                        .hull(if stationary { rb.radius } else { ra.radius }),
-                    rate: if stationary {
-                        Ivl::from(0.0)
-                    } else {
-                        let gain = ra.radius_by_circle.hull(rb.radius_by_circle);
-                        (rb.circle_radius - ra.circle_radius) * gain
-                    },
-                };
-                let Some(polar) = new.rev().polar_curve() else {
-                    return Ok(None);
-                };
-                let domain = polar.canonical().domain;
-                if domain.max() - domain.min() != 360.0 {
-                    return Ok(None);
-                }
-                if adjacent {
-                    lands.push(Land {
-                        face: id,
-                        nominal: [a.radius, b.radius],
-                        radius,
-                        radius_by_angle: ra.radius_by_angle.max(rb.radius_by_angle),
-                    });
-                } else {
-                    outside.push((id, radius));
-                }
+                cylinders.push(CylinderSupport {
+                    id,
+                    old,
+                    new,
+                    adjacent,
+                });
             }
             (SurfaceKind::Plane(old), SurfaceKind::Plane(new)) => {
                 let old_position = old.position();
@@ -510,6 +584,76 @@ pub fn thread_extension_reach(
             }
             _ if fixed_outside => outside_faces.push(id),
             _ => return Ok(None),
+        }
+    }
+    let mut lands = Vec::new();
+    let mut outside = Vec::new();
+    let mut window = None;
+    for support in &cylinders {
+        let CylinderSupport {
+            id,
+            old,
+            new,
+            adjacent,
+        } = *support;
+        let centre_budget = body.tolerance() * 1e-3;
+        let nominal = support.nominal();
+        let land = match (
+            parallel_cylinder_band(old, origin, axis, centre_budget)?,
+            parallel_cylinder_band(new, origin, axis, centre_budget)?,
+        ) {
+            (Some(before), Some(after)) => {
+                let rate = if nominal[0] == nominal[1] {
+                    Ivl::from(0.0)
+                } else {
+                    let gain = before.radius_by_circle.hull(after.radius_by_circle);
+                    (after.circle_radius - before.circle_radius) * gain
+                };
+                Land {
+                    face: id,
+                    nominal,
+                    radius: Affine {
+                        origin: before.radius,
+                        rate,
+                    },
+                    radius_by_angle: before.radius_by_angle.max(after.radius_by_angle),
+                    radius_by_height: 0.0,
+                }
+            }
+            _ if !adjacent && !moved.contains(&id) => {
+                outside_faces.push(id);
+                continue;
+            }
+            _ if adjacent => {
+                if window.is_none() {
+                    window = CylinderWindow::between_caps(
+                        &cylinders,
+                        &planes,
+                        round.as_ref().map(|(_, _, round)| round),
+                        motion,
+                    );
+                }
+                let Some(land) = window
+                    .as_ref()
+                    .and_then(|window| window.enclose(support, motion))
+                else {
+                    return Ok(None);
+                };
+                land
+            }
+            _ => return Ok(None),
+        };
+        let Some(polar) = new.rev().polar_curve() else {
+            return Ok(None);
+        };
+        let domain = polar.canonical().domain;
+        if domain.max() - domain.min() != 360.0 {
+            return Ok(None);
+        }
+        if adjacent {
+            lands.push(land);
+        } else {
+            outside.push((id, land.radius));
         }
     }
     let (groups, mut labels) = group_lands(lands);
@@ -560,11 +704,11 @@ pub fn thread_extension_reach(
             radius: Affine {
                 origin: dot(
                     subtract(boxed(a.to_array()), boxed(origin.to_array())),
-                    boxed(radial.to_array()),
+                    transverse[0],
                 ),
                 rate: dot(
                     subtract(boxed(b.to_array()), boxed(a.to_array())),
-                    boxed(radial.to_array()),
+                    transverse[0],
                 ),
             },
             distance: Affine {
@@ -626,7 +770,7 @@ pub fn thread_extension_reach(
     let radial_travel = if radial_a.is_some() || radial_b.is_some() {
         // Plain runouts already use the ordinary continuation. Keep the
         // certified radial chart here for a rounded end that must stay attached.
-        if round.is_none() {
+        if round.is_none() || window.is_some() {
             return Ok(None);
         }
         // Every point of a flank at fixed azimuth has the same axial
@@ -676,6 +820,8 @@ pub fn thread_extension_reach(
     let envelope = thread_extent::ThreadExtent {
         origin,
         axis,
+        axial,
+        transverse,
         radius: (Ivl::from(upper.at(family).hi) + gap).hi,
         height: caps + Ivl::new(-gap.hi, gap.hi),
     };
@@ -714,7 +860,12 @@ pub fn thread_extension_reach(
         }
         for group in &groups {
             let radius = group.radius;
-            let root = flank.inverse(domain, radius, family)?;
+            let (root, rate, azimuth) = flank.inverse(domain, radius, family)?.follow_cylinder(
+                radius.rate,
+                group.radius_by_angle,
+                group.radius_by_height,
+                rise,
+            )?;
             reach = reach.max(root.height_rate.mag());
             for (cap_id, old, plane, radial) in [
                 (cap_a_id, old_cap_a, cap_a, radial_a),
@@ -729,8 +880,8 @@ pub fn thread_extension_reach(
                     rise,
                     Ivl::from(radius_max),
                     &root,
-                    radius.rate,
-                    group.radius_by_angle,
+                    rate,
+                    azimuth,
                 )?);
             }
         }
@@ -840,10 +991,7 @@ pub fn thread_extension_reach(
         );
         let source = required.hull(old);
         let point = flank.section.point_enclosure(source)?;
-        let height = dot(
-            subtract(point, boxed(origin.to_array())),
-            boxed(axis.to_array()),
-        );
+        let height = dot(subtract(point, boxed(origin.to_array())), axial);
         let angles = (caps - height) / rise;
         let [start, end] = family.turns;
         let extra = (Ivl::from(start) - Ivl::from(angles.lo))
@@ -905,4 +1053,32 @@ pub fn thread_extension_reach(
         return Err(bad("thread support turns are not finite"));
     }
     Ok(Some(ThreadReach { reach, caps, turns }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_on_a_tilted_axis_keep_their_common_meridian() {
+        let origin = Vec3::new(0.0, -1.7537542377575964e-15, 153.5840812163513);
+        let axis = Vec3::new(0.0, -1.1418854244972904e-17, 1.0);
+        let first = [
+            Vec3::new(0.0, 10.125, 154.75),
+            Vec3::new(0.0, 8.646835306586812, 153.8965812163513),
+        ];
+        let second = [
+            Vec3::new(0.0, 8.646835306586812, 153.2715812163513),
+            Vec3::new(0.0, 10.125, 152.4181624327026),
+        ];
+        let (radial, [unit, _]) =
+            screw_meridian(origin, axis, &[first[0], first[1], second[0], second[1]]).unwrap();
+        assert_eq!(radial, axis.cross(Vec3::X));
+        let orthogonality = dot(boxed(axis.to_array()), unit);
+        assert!(orthogonality.lo <= 0.0 && orthogonality.hi >= 0.0);
+
+        let [a, b] = second;
+        let outside = Vec3::new(1.0e-18, b.y, b.z);
+        assert!(screw_meridian(origin, axis, &[first[0], first[1], a, outside]).is_none());
+    }
 }

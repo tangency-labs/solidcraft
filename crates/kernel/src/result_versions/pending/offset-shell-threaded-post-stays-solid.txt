@@ -1,0 +1,1 @@
+offset: a post with a modelled thread, narrower than two walls, is kept solid by a shell that was refused at the thread's faces (#29710)

@@ -221,6 +221,44 @@ fn partial_face_and_edge_picks_follow_edits() {
     assert!(s.execute("named_selection.save", &json!({"items": [{"type": "face", "body": "Block", "index": 999}]})).is_err(), "no such face");
 }
 
+/// A saved face that an edit moved off its saved point is selected with a point that picks it
+/// again by itself. The block 10 x 10 x 10, its length `L`: each face across it (top, bottom,
+/// front, back) saved at x = 8, then `L` made 5. Each face now ends at x = 5, where it meets the
+/// +x side; its nearest point to the saved one, (5, y, z), is on that shared edge, where a pick
+/// finds either face. The point selected lies inside the face, and picking it alone selects the
+/// same face.
+#[test]
+fn a_saved_face_moved_off_its_point_is_selected_by_a_point_that_picks_it_again() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 10, "height": 10, "body_name": "Block"}));
+    let faces = [("top", [8.0, 5.0, 10.0]), ("bottom", [8.0, 5.0, 0.0]), ("front", [8.0, 0.0, 5.0]), ("back", [8.0, 10.0, 5.0])];
+    for (what, at) in faces {
+        let items = json!([{"type": "face", "body": "Block", "point": at}]);
+        run(&mut s, "named_selection.save", json!({"name": what, "items": items}));
+    }
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "5 mm"}));
+    let face_name = |s: &Session| -> Option<(String, [f64; 3])> {
+        let st = s.world_state().ok()?;
+        s.selection.iter().find_map(|x| match x {
+            Sel::Face { body, index, point } => {
+                st.body(body).and_then(|b| solidcraft_doc::naming::face_names(b).get(*index).cloned()).map(|n| (n, [point.x, point.y, point.z]))
+            }
+            _ => None,
+        })
+    };
+    for (what, _) in faces {
+        let saved = s.doc.named_selections.iter().find(|x| x.name == what).and_then(|x| x.items[0]["name"].as_str()).unwrap().to_string();
+        let applied = run(&mut s, "named_selection.apply", json!({"selection": what}));
+        assert_eq!(applied["selected"].as_u64(), Some(1), "{what}: {applied}");
+        let (name, point) = face_name(&s).unwrap();
+        assert_eq!(name, saved, "{what}");
+        assert!(point[0] < 5.0 - 1e-3, "{what}: the point {point:?} is on the edge at x = 5");
+        run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "Block", "point": point}]}));
+        assert_eq!(face_name(&s).map(|(n, _)| n), Some(saved), "{what}: picked again at {point:?}");
+    }
+}
+
 /// A saved body that is deleted (the feature that made it removed from the timeline), its name
 /// then given to another body: applying skips it rather than selecting the other body.
 #[test]

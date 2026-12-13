@@ -171,8 +171,12 @@ use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
 use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType, SkinnedSurfaceOptions};
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::srf_basic::Direction as NurbDirection;
+use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabled};
@@ -2570,7 +2574,373 @@ pub(crate) fn circle_swept_or_revolved(
             }
         }
     }
+    if sweep && !rails_match_linear_param(rail1, rail2, approx_tol_3d)? {
+        sweep = false;
+    }
+    if revolve {
+        if let Some((ref_frame, _, _, end_ang)) = &arc {
+            if !rails_match_revolve_param(k, ref_frame, *end_ang, rail1, rail2, approx_tol_3d)? {
+                revolve = false;
+            }
+        }
+    }
     Ok((sweep, revolve, arc))
+}
+
+/// Maximum polynomial degree supported by the whole-span Bernstein synchronization bound.
+const MAX_BERNSTEIN_SYNC_DEGREE: usize = 16;
+
+/// Maximum binary subdivision depth used to tighten the Bernstein hull on a Bezier span.
+const MAX_BERNSTEIN_SYNC_DEPTH: usize = 8;
+
+/// Exact binomial coefficient `C(n, k)` for `n <= MAX_BERNSTEIN_SYNC_DEGREE`.
+fn sync_binom(n: usize, k: usize) -> f64 {
+    let k = k.min(n.saturating_sub(k));
+    let mut c = 1.0;
+    for i in 1..=k {
+        c = c * (n + 1 - i) as f64 / i as f64;
+    }
+    c
+}
+
+/// Converts a NURBS control point into its homogeneous coordinates `[wx, wy, wz, w]` with
+/// positive finite weight.
+fn cpoint_homogeneous(cp: CPoint) -> Option<[f64; 4]> {
+    let z = if cp.z == NOZ { 0.0 } else { cp.z };
+    let w = if cp.w == NOW { 1.0 } else { cp.w };
+    if !(cp.x.is_finite() && cp.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0) {
+        return None;
+    }
+    Some([cp.x, cp.y, z, w])
+}
+
+/// Splits a homogeneous Bezier polygon at `s` in `[0, 1]` via de Casteljau's algorithm.
+fn de_casteljau_split_homogeneous(pts: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let mut work: Vec<[f64; 4]> = pts.to_vec();
+    let n = work.len();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let om = 1.0 - s;
+    for level in 0..n {
+        if let Some(&first) = work.first() {
+            left.push(first);
+        }
+        if let Some(&last) = work.get(n - 1 - level) {
+            right.push(last);
+        }
+        for i in 0..(n - 1 - level) {
+            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1)) {
+                if let Some(slot) = work.get_mut(i) {
+                    *slot = [
+                        om * a[0] + s * b[0],
+                        om * a[1] + s * b[1],
+                        om * a[2] + s * b[2],
+                        om * a[3] + s * b[3],
+                    ];
+                }
+            }
+        }
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// Restricts a homogeneous Bezier polygon from `[0, 1]` to `[s0, s1]`.
+fn restrict_bezier_homogeneous(pts: &[[f64; 4]], s0: f64, s1: f64) -> Vec<[f64; 4]> {
+    if s0 <= 0.0 && s1 >= 1.0 {
+        return pts.to_vec();
+    }
+    if s0 <= 0.0 {
+        return de_casteljau_split_homogeneous(pts, s1).0;
+    }
+    if s1 >= 1.0 {
+        return de_casteljau_split_homogeneous(pts, s0).1;
+    }
+    let (_, tail) = de_casteljau_split_homogeneous(pts, s0);
+    let rel = ((s1 - s0) / (1.0 - s0)).clamp(0.0, 1.0);
+    de_casteljau_split_homogeneous(&tail, rel).0
+}
+
+/// Euclidean distance between two homogeneous points `[wx, wy, wz, w]` with `w > 0`.
+fn homogeneous_point_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = a[0] / a[3] - b[0] / b[3];
+    let dy = a[1] / a[3] - b[1] / b[3];
+    let dz = a[2] / a[3] - b[2] / b[3];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Proves whether two rational Bezier spans `a(s) = P(s)/w(s)` and `b(s) = Q(s)/v(s)` stay
+/// within `tol` everywhere on `s in [0, 1]`.
+///
+/// The difference `a(s) - b(s) = D(s) / W(s)` has numerator `D(s) = P(s) v(s) - Q(s) w(s)`
+/// and positive denominator `W(s) = w(s) v(s)` of degree `p + q`. Because the Bernstein
+/// basis functions are non-negative and `W_k > 0`,
+/// `||D(s)|| / W(s) <= max_k (||D_k|| / W_k)` holds for every `s in [0, 1]`.
+/// When the coarse hull is wider than `tol` while endpoints and midpoint lie within `tol`,
+/// the pair is bisected via de Casteljau up to [`MAX_BERNSTEIN_SYNC_DEPTH`]; any span whose
+/// bound cannot be proved is declined.
+fn bezier_pair_within_tol(a: &[[f64; 4]], b: &[[f64; 4]], tol: f64, depth: usize) -> bool {
+    let (Some(p), Some(q)) = (a.len().checked_sub(1), b.len().checked_sub(1)) else {
+        return false;
+    };
+    if p > MAX_BERNSTEIN_SYNC_DEGREE || q > MAX_BERNSTEIN_SYNC_DEGREE {
+        return false;
+    }
+    let deg = p + q;
+    let mut num = [[0.0_f64; 3]; 2 * MAX_BERNSTEIN_SYNC_DEGREE + 1];
+    let mut den = [0.0_f64; 2 * MAX_BERNSTEIN_SYNC_DEGREE + 1];
+    for (i, pa) in a.iter().enumerate() {
+        let bi = sync_binom(p, i);
+        for (j, qb) in b.iter().enumerate() {
+            let c = bi * sync_binom(q, j);
+            let k = i + j;
+            if let (Some(nk), Some(dk)) = (num.get_mut(k), den.get_mut(k)) {
+                nk[0] += c * (pa[0] * qb[3] - qb[0] * pa[3]);
+                nk[1] += c * (pa[1] * qb[3] - qb[1] * pa[3]);
+                nk[2] += c * (pa[2] * qb[3] - qb[2] * pa[3]);
+                *dk += c * (pa[3] * qb[3]);
+            }
+        }
+    }
+    let safe_tol = tol * (1.0 - 1.0e-12);
+    let mut proved = true;
+    for k in 0..=deg {
+        let (Some(&nk), Some(&dk)) = (num.get(k), den.get(k)) else {
+            return false;
+        };
+        if !(dk.is_finite()
+            && dk > 0.0
+            && nk[0].is_finite()
+            && nk[1].is_finite()
+            && nk[2].is_finite())
+        {
+            return false;
+        }
+        let dist_sq = nk[0] * nk[0] + nk[1] * nk[1] + nk[2] * nk[2];
+        let bound = safe_tol * dk;
+        if dist_sq > bound * bound {
+            proved = false;
+            break;
+        }
+    }
+    if proved {
+        return true;
+    }
+    if depth >= MAX_BERNSTEIN_SYNC_DEPTH {
+        return false;
+    }
+    let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (a.first(), a.last(), b.first(), b.last())
+    else {
+        return false;
+    };
+    if homogeneous_point_dist(a0, b0) > tol || homogeneous_point_dist(a1, b1) > tol {
+        return false;
+    }
+    let (a_lo, a_hi) = de_casteljau_split_homogeneous(a, 0.5);
+    let (b_lo, b_hi) = de_casteljau_split_homogeneous(b, 0.5);
+    let (Some(&am), Some(&bm)) = (a_lo.last(), b_lo.last()) else {
+        return false;
+    };
+    if homogeneous_point_dist(am, bm) > tol {
+        return false;
+    }
+    bezier_pair_within_tol(&a_lo, &b_lo, tol, depth + 1)
+        && bezier_pair_within_tol(&a_hi, &b_hi, tol, depth + 1)
+}
+
+/// Proves whether two NURBS curves `a` and `b` share the same parameter domain and stay
+/// within `tol` of each other at every parameter `u` across every Bezier span.
+fn curves_match_param_within_tol(a: &NurbCurve, b: &NurbCurve, tol: f64) -> Result<bool> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(false);
+    }
+    let (a_u0, a_u1) = a.param_bounds();
+    let (b_u0, b_u1) = b.param_bounds();
+    let span = a_u1 - a_u0;
+    if !(span.is_finite() && span > 0.0 && (b_u1 - b_u0) > 0.0) {
+        return Ok(false);
+    }
+    let end_tol = EFF_ZERO * (1.0 + span);
+    if (a_u0 - b_u0).abs() > end_tol || (a_u1 - b_u1).abs() > end_tol {
+        return Ok(false);
+    }
+    let segs_a = a.decompose_bez()?;
+    let segs_b = b.decompose_bez()?;
+    if segs_a.is_empty() || segs_b.is_empty() {
+        return Ok(false);
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut covered_to = a_u0.max(b_u0);
+    while let (Some(sa), Some(sb)) = (segs_a.get(ia), segs_b.get(ib)) {
+        let (a0, a1) = sa.param_bounds();
+        let (b0, b1) = sb.param_bounds();
+        let lo = a0.max(b0);
+        let hi = a1.min(b1);
+        if hi > lo && a1 > a0 && b1 > b0 {
+            let Some(ha) = sa
+                .cpts()
+                .iter()
+                .copied()
+                .map(cpoint_homogeneous)
+                .collect::<Option<Vec<[f64; 4]>>>()
+            else {
+                return Ok(false);
+            };
+            let Some(hb) = sb
+                .cpts()
+                .iter()
+                .copied()
+                .map(cpoint_homogeneous)
+                .collect::<Option<Vec<[f64; 4]>>>()
+            else {
+                return Ok(false);
+            };
+            let sa0 = ((lo - a0) / (a1 - a0)).clamp(0.0, 1.0);
+            let sa1 = ((hi - a0) / (a1 - a0)).clamp(0.0, 1.0);
+            let sb0 = ((lo - b0) / (b1 - b0)).clamp(0.0, 1.0);
+            let sb1 = ((hi - b0) / (b1 - b0)).clamp(0.0, 1.0);
+            let sub_a = restrict_bezier_homogeneous(&ha, sa0, sa1);
+            let sub_b = restrict_bezier_homogeneous(&hb, sb0, sb1);
+            if !bezier_pair_within_tol(&sub_a, &sub_b, tol, 0) {
+                return Ok(false);
+            }
+            covered_to = hi;
+        }
+        if a1 <= b1 {
+            ia += 1;
+        }
+        if b1 <= a1 {
+            ib += 1;
+        }
+    }
+    Ok((covered_to - a_u1.min(b_u1)).abs() <= end_tol)
+}
+
+/// Whether `rail1` and `rail2` are proved to stay within `approx_tol_3d` of `surface`'s
+/// `v_min`/`v_max` iso-parameter curves at every `u` across `rail1`'s interval.
+pub(crate) fn rails_match_surface_iso_v(
+    surface: &BSplineSurface,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let mut owned_surf;
+    let sur = if let Some(s) = surface.gw_nurb() {
+        s
+    } else {
+        owned_surf = surface.clone();
+        owned_surf.get_or_create_gw_nurb()?
+    };
+    let uv_domain = surface.natural_uv_domain();
+    let (v_min, v_max) = (uv_domain.min().y, uv_domain.max().y);
+    let iso_min = srf_tool::p1::extract_iso_crv(sur, v_min, NurbDirection::U)?;
+    let iso_max = srf_tool::p1::extract_iso_crv(sur, v_max, NurbDirection::U)?;
+    let r1_nurb = rail1.nurb_ref()?;
+    let r2_nurb = rail2.nurb_ref()?;
+    let ivl = rail1.natural_interval();
+    let r1_start = rail1.evaluate_point(ivl.min())?;
+    let r1_h = [r1_start.x, r1_start.y, r1_start.z, 1.0];
+    let (Some(s_min), Some(s_max)) = (
+        iso_min.cpts().first().copied().and_then(cpoint_homogeneous),
+        iso_max.cpts().first().copied().and_then(cpoint_homogeneous),
+    ) else {
+        return Ok(false);
+    };
+    let (iso1, iso2) = if homogeneous_point_dist(r1_h, s_min) <= homogeneous_point_dist(r1_h, s_max)
+    {
+        (&iso_min, &iso_max)
+    } else {
+        (&iso_max, &iso_min)
+    };
+    Ok(curves_match_param_within_tol(r1_nurb, iso1, approx_tol_3d)?
+        && curves_match_param_within_tol(r2_nurb, iso2, approx_tol_3d)?)
+}
+
+/// Whether `rail1` and `rail2` are proved to stay within `approx_tol_3d` of their linear
+/// chord parameterization across `rail1`'s entire interval, matching a degree-1 ruled surface
+/// reparameterized to `rail1`'s interval.
+fn rails_match_linear_param(
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    if !(ivl.length().is_finite() && ivl.length() > 0.0) {
+        return Ok(false);
+    }
+    let (r1_a, r1_b) = (
+        rail1.evaluate_point(ivl.min())?,
+        rail1.evaluate_point(ivl.max())?,
+    );
+    let (r2_a, r2_b) = (
+        rail2.evaluate_point(ivl.min())?,
+        rail2.evaluate_point(ivl.max())?,
+    );
+    let knots = vec![ivl.min(), ivl.min(), ivl.max(), ivl.max()];
+    let line1 = NurbCurve::new(
+        vec![CPoint::from_point(r1_a), CPoint::from_point(r1_b)],
+        1,
+        knots.clone(),
+    )?;
+    let line2 = NurbCurve::new(
+        vec![CPoint::from_point(r2_a), CPoint::from_point(r2_b)],
+        1,
+        knots,
+    )?;
+    Ok(
+        curves_match_param_within_tol(rail1.nurb_ref()?, &line1, approx_tol_3d)?
+            && curves_match_param_within_tol(rail2.nurb_ref()?, &line2, approx_tol_3d)?,
+    )
+}
+
+/// Whether `rail1` and `rail2` are proved to stay parameter-synchronized (within
+/// `approx_tol_3d`) with the rational surface of revolution built by
+/// [`BSplineSurface::create_surf_of_revolution`] and affinely reparameterized to `rail1`'s
+/// interval.
+///
+/// Cubic arc-length-parameterized rails traced on freeform/loft faces can pass `is_arc` while
+/// differing from a rational quadratic revolution's `u`-parameterization by orders of magnitude
+/// more than `approx_tol_3d`; taking the revolved shortcut in that case breaks rail trimming.
+fn rails_match_revolve_param(
+    k: &Kernel,
+    ref_frame: &Axis2Placement,
+    end_ang: f64,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    let p1 = rail1.evaluate_point(ivl.min())?;
+    let p2 = rail2.evaluate_point(ivl.min())?;
+    let second = if p1.distance(p2) > EFF_ZERO {
+        p2
+    } else {
+        p1 + ref_frame.z_axis()
+    };
+    let gen = BSplineCurve::create_line_segment(3, p1, second)?;
+    let mut surface = BSplineSurface::create_surf_of_revolution(
+        k,
+        &gen,
+        ref_frame.origin(),
+        ref_frame.z_axis(),
+        end_ang,
+        false,
+        None,
+    )?;
+    reparameterize_to_rail(&mut surface, rail1)?;
+    if p1.distance(p2) > EFF_ZERO {
+        rails_match_surface_iso_v(&surface, rail1, rail2, approx_tol_3d)
+    } else {
+        let uv_domain = surface.natural_uv_domain();
+        let v_min = uv_domain.min().y;
+        let sur = surface.get_or_create_gw_nurb()?;
+        let iso = srf_tool::p1::extract_iso_crv(sur, v_min, NurbDirection::U)?;
+        Ok(
+            curves_match_param_within_tol(rail1.nurb_ref()?, &iso, approx_tol_3d)?
+                && curves_match_param_within_tol(rail2.nurb_ref()?, &iso, approx_tol_3d)?,
+        )
+    }
 }
 
 /// Whether two lines' directions differ by more than `SM_EFF_ZERO_SQRT` (the sweep
@@ -4355,5 +4725,130 @@ mod tests {
                 .create_surface_from_curves(&k, &mut hc, &mut a, &mut b, 1e-6, false),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn circle_swept_or_revolved_rejects_out_of_sync_arc_parameterization() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let sweep_deg = 80.75_f64;
+        let tol = 4e-5;
+
+        // Coaxial rational quadratic arcs match `create_surf_of_revolution` parameterization.
+        let quad_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("quadratic arc")
+        };
+        let q_center = Curve::from(quad_arc(0.0, 24.08));
+        let q_r1 = quad_arc(0.0, 24.88);
+        let q_r2 = quad_arc(-0.8, 24.08);
+        let (_, revolve_quad, _) =
+            circle_swept_or_revolved(&k, &q_center, &q_r1, &q_r2, tol).expect("quad check");
+        assert!(
+            revolve_quad,
+            "coaxial rational quadratic arcs must keep the revolved shortcut"
+        );
+
+        // Joining two equal rational quadratic halves of the same 80.75-deg circle gives an
+        // exact circle (`is_arc` succeeds) whose two-span parameterization differs from the
+        // single-span rational revolution by ~0.16 >> tol at t = 0.34567; the revolved shortcut
+        // must be declined so the skinned surface stays parameter-synchronized with its rails.
+        let two_span_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            let a = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                0.5 * sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("first half arc");
+            let b = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.5 * sweep_deg,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("second half arc");
+            BSplineCurve::create_by_joining(&mut [a, b], None).expect("joined arc")
+        };
+        let mut c_center = Curve::from(two_span_arc(0.0, 24.08));
+        let mut c_r1 = two_span_arc(0.0, 24.88);
+        let mut c_r2 = two_span_arc(-0.8, 24.08);
+        let (_, revolve_two_span, arc_two_span) =
+            circle_swept_or_revolved(&k, &c_center, &c_r1, &c_r2, tol).expect("two-span check");
+        assert!(
+            arc_two_span.is_some(),
+            "two-span arc must still be recognized as an arc geometrically"
+        );
+        assert!(
+            !revolve_two_span,
+            "two-span arc must reject the single-span rational revolved shortcut"
+        );
+        let surf = CircularCrossSectionFsg::default()
+            .create_surface_from_curves(&k, &mut c_center, &mut c_r1, &mut c_r2, tol, false)
+            .expect("skinned fallback must succeed");
+        assert!(
+            rails_match_surface_iso_v(&surf, &c_r1, &c_r2, tol).expect("iso check"),
+            "skinned fallback must stay parameter-synchronized with both rails"
+        );
+    }
+
+    #[test]
+    fn whole_span_bernstein_sync_rejects_between_sample_excursion_and_accepts_within_bound() {
+        let tol = 4.0e-5;
+        // Exact cubic Bezier representation of `f(t) = t + A * t * (1 - t) * (t - 0.5)` on [0, 1].
+        // Expanding `t*(1-t)*(t-0.5)` in degree-3 Bernstein basis gives coefficients
+        // `[0, -1/6, 1/6, 0]`, and `t` gives `[0, 1/3, 2/3, 1]`.
+        // Peak deviation `|f(t) - t| = |A| / (12 * sqrt(3))` occurs at `t = 0.5 +/- 1/(2*sqrt(3))`
+        // (`t ~ 0.211325`), between knots at thirds, midpoints, and 0.34567.
+        let make_straight_cubic = |amp: f64, y: f64| {
+            let cpts = vec![
+                CPoint::from_point(p(0.0, y, 0.0)),
+                CPoint::from_point(p(1.0 / 3.0 - amp / 6.0, y, 0.0)),
+                CPoint::from_point(p(2.0 / 3.0 + amp / 6.0, y, 0.0)),
+                CPoint::from_point(p(1.0, y, 0.0)),
+            ];
+            let mut curve = BSplineCurve::from_nurb(
+                NurbCurve::new(cpts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+                    .expect("cubic nurb"),
+                3,
+                false,
+            );
+            curve
+                .insert_knots(&[1.0 / 3.0, 2.0 / 3.0])
+                .expect("knot insertion at thirds");
+            curve
+        };
+
+        // Peak error = (4e-5 / 0.047) / (12 * sqrt(3)) ~ 4.0947e-5 > 4e-5.
+        let over_amp = tol / 0.047;
+        let over1 = make_straight_cubic(over_amp, 0.0);
+        let over2 = make_straight_cubic(over_amp, 1.0);
+        assert!(
+            !rails_match_linear_param(&over1, &over2, tol).expect("over-tol check"),
+            "whole-span Bernstein bound must reject a cubic that exceeds tol between samples"
+        );
+
+        // Peak error = (4e-5 * 0.8) / (12 * sqrt(3)) * (12 * sqrt(3)) = 3.2e-5 < 4e-5 everywhere.
+        let under_amp = tol * 0.8 * 12.0 * 3.0_f64.sqrt();
+        let under1 = make_straight_cubic(under_amp, 0.0);
+        let under2 = make_straight_cubic(under_amp, 1.0);
+        assert!(
+            rails_match_linear_param(&under1, &under2, tol).expect("under-tol check"),
+            "whole-span Bernstein bound must accept a cubic proved within tol everywhere"
+        );
     }
 }

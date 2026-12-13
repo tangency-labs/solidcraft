@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
+use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
@@ -57,7 +57,7 @@ use crate::body::{finish, finish_proved, Body, Expect};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
-use crate::session::{run_on, run_taking, with_body};
+use crate::session::{read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, Result};
@@ -73,6 +73,10 @@ pub const MAX_PICKS: usize = 10_000;
 
 /// Why [`trim_by_dropped_curves`] refuses a curve the kernel's drop lands on no face.
 const CURVE_LANDS_NOWHERE: &str = "a curve drops onto no face of the body";
+
+/// Why [`trim_sheet`] refuses a point as near one region as another, as its
+/// [`Error::Unsupported`] carries it: a caller that words this refusal itself compares with it.
+pub const SHEET_PICK_ON_A_CUT: &str = "a point to keep is on the cut between regions";
 
 /// Why [`trim_by_dropped_curves`] refuses a point that picks no one region.
 const PICK_ON_A_CUT: &str =
@@ -413,9 +417,7 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
             .get(1)
             .is_some_and(|(_, second)| are_same_to_tol(*second, nearest, tolerance))
         {
-            return Err(Error::Unsupported(
-                "a point to keep is on the cut between regions",
-            ));
+            return Err(Error::Unsupported(SHEET_PICK_ON_A_CUT));
         }
         kept.push(r);
     }
@@ -716,7 +718,7 @@ pub fn remove_feature_with_crossing_patches(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, true)
+    remove_extended_feature(body, order, faces, true, None)
 }
 
 /// Remove a connected group of faces bounded by a single loop by extending their
@@ -733,7 +735,102 @@ pub fn remove_extending_neighbours(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, false)
+    remove_extended_feature(body, order, faces, false, None)
+}
+
+/// [`remove_extending_neighbours`] with the neighbours extended by `distance` (mm) instead of
+/// the automatic twice the loop's box size. A long loop around a small corner (a long round
+/// ending in a tangent chain) extends its neighbours far past where they meet, where a
+/// curved one can cross the others again and leave the patch open; a distance near the
+/// corner's size closes it.
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite and positive; as
+/// [`remove_extending_neighbours`] otherwise.
+pub fn remove_extending_neighbours_by(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+) -> Result<Option<(Body, History)>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    remove_extended_feature(body, order, faces, false, Some(distance))
+}
+
+/// [`remove_extending_neighbours`] (or [`remove_extending_neighbours_by`] with a `distance`)
+/// where a neighbour that runs a picked round on past one of its ends is capped across that
+/// end instead of extended ([`crate::round_end::round_end_caps`]): the round taken from the
+/// middle of a tangent chain of rounds, the next round running smoothly on from it into the
+/// gap. `None` without such a neighbour, as where the loop does not close.
+///
+/// # Errors
+/// As [`remove_extending_neighbours_by`].
+pub fn remove_extending_neighbours_capping_round_ends(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: Option<f64>,
+) -> Result<Option<(Body, History)>> {
+    if distance.is_some_and(|d| !(d.is_finite() && d > 0.0)) {
+        return Err(Error::Argument);
+    }
+    if faces.is_empty() || faces.len() > MAX_FACES {
+        return Err(Error::Argument);
+    }
+    let caps = crate::round_end::round_end_caps(body, order, faces)?;
+    if caps.is_empty() {
+        return Ok(None);
+    }
+    remove_extended_feature_capped(body, order, faces, false, distance, &caps)
+}
+
+/// [`remove_extending_neighbours`], and where solidcore's own distance leaves the patch open
+/// (a long round's loop extends a curved neighbour round past where it meets the others),
+/// [`remove_extending_neighbours_by`] a quarter, a sixteenth and a sixty-fourth of the body's
+/// size (the diagonal of its exact box). Where none closes it, the same again with
+/// [`remove_extending_neighbours_capping_round_ends`]: a neighbour that runs a picked round on
+/// past its end (the next round of a tangent chain, whose extension only touches the others)
+/// is capped across that end, so the round's sharp edge stops there in a flat face; a capped
+/// try that fails is followed by a shorter one, one that does not close ends the search. `None`
+/// where no try closes the loop; a try that fails is passed over like one that does not close.
+///
+/// # Errors
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
+pub fn remove_extending_neighbours_retrying(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+) -> Result<Option<(Body, History)>> {
+    let passed_over = |e: Error| match e {
+        Error::Cancelled => Err(e),
+        _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
+        _ => Ok(None),
+    };
+    if let Some(removed) = remove_extending_neighbours(body, order, faces).or_else(passed_over)? {
+        return Ok(Some(removed));
+    }
+    let shorter = read_body("remove_extending_neighbours_retrying", body, |k, b| {
+        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+    })?;
+    for d in shorter {
+        if let Some(removed) =
+            remove_extending_neighbours_by(body, order, faces, d).or_else(passed_over)?
+        {
+            return Ok(Some(removed));
+        }
+    }
+    for d in [None].into_iter().chain(shorter.map(Some)) {
+        match remove_extending_neighbours_capping_round_ends(body, order, faces, d) {
+            Ok(Some(removed)) => return Ok(Some(removed)),
+            // no round end to cap, or capped it does not close: a shorter distance changes
+            // neither
+            Ok(None) => return Ok(None),
+            Err(e) => passed_over(e).map(drop)?,
+        }
+    }
+    Ok(None)
 }
 
 fn remove_extended_feature(
@@ -741,11 +838,39 @@ fn remove_extended_feature(
     order: &Order,
     faces: &[usize],
     crossing_pair: bool,
+    distance: Option<f64>,
+) -> Result<Option<(Body, History)>> {
+    remove_extended_feature_capped(body, order, faces, crossing_pair, distance, &[])
+}
+
+/// `caps` name faces of `body` itself; they are capped in its copy.
+fn remove_extended_feature_capped(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    crossing_pair: bool,
+    distance: Option<f64>,
+    caps: &[EndCap],
 ) -> Result<Option<(Body, History)>> {
     if faces.is_empty() || faces.len() > MAX_FACES {
         return Err(Error::Argument);
     }
     let (result, mapped) = body.copy_with_order(order)?;
+    // the copy's face at the record index of each capped face
+    let caps = caps
+        .iter()
+        .map(|c| {
+            let i = order
+                .faces
+                .iter()
+                .position(|&f| f == c.face)
+                .ok_or(Error::Argument)?;
+            Ok(EndCap {
+                face: order::face(&mapped, i)?,
+                ..*c
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let picked = faces
         .iter()
         .map(|&i| order::face(&mapped, i))
@@ -782,6 +907,11 @@ fn remove_extended_feature(
             }) {
                 return Ok(false);
             }
+            if let Some(d) = distance {
+                executive.set_base_ext_dist(d);
+                executive.set_feature_ext_dist(d);
+            }
+            executive.set_end_caps(&caps);
             if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
             }

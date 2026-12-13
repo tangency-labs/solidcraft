@@ -305,6 +305,9 @@ fn offset_refused(
         OffsetFailure::WallsMeetAcross {
             distance, largest, ..
         } => OffsetRefusal::WallsMeetAcross { distance, largest },
+        OffsetFailure::BossInsetsPart {
+            distance, below, ..
+        } => OffsetRefusal::BossInsetsPart { distance, below },
         OffsetFailure::LoopsCross { crossing, .. } => OffsetRefusal::LoopsCross { crossing },
         OffsetFailure::DistanceUnresolved {
             distance,

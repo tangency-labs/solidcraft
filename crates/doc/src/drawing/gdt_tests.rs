@@ -27,6 +27,7 @@ fn drawing(paper: PaperSize) -> (Drawing, u64, IdSource) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     (d, view, ids)
 }

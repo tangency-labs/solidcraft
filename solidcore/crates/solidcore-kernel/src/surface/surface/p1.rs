@@ -307,6 +307,9 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<(Point3, Vec3, Vec3)> {
+    if let Some([point, du, dv]) = surface.first_partials(k, uv)? {
+        return Ok((point, du, dv));
+    }
     let m = surface.evaluate(k, uv, 1, 1, side_flags(u_side, v_side, true))?;
     Ok((
         at_checked(&m, 0, 0)?,

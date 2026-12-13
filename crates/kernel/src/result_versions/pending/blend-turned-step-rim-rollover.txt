@@ -1,0 +1,1 @@
+blend: a round wider than a step rolls over its rim however the step's cylinders are turned (solidcore#3683)

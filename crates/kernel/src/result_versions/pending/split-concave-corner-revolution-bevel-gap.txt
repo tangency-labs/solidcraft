@@ -1,0 +1,1 @@
+split: evaluate binormals inside the edge interval at composite curve kinks and classify short boundary edges between distinct vertices (#31041)

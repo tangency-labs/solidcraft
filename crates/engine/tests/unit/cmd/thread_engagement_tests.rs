@@ -244,3 +244,70 @@ fn linked_tapped_body_and_its_mirror_report_threads_in_inspect_holes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 10 mm plate with an M6 tapped hole at x = 50, mirrored across x = 25 so that the copy's hole
+/// lies on the z axis, and a right-hand M6 cap screw inserted at the origin, its axis along z, in
+/// the copy's hole; with `retap`, the copy's hole is tapped M6 right-hand (`solid.thread`) before
+/// the screw goes in. Returns the session, the screw's world name and the copy's.
+fn screw_in_a_mirrored_plate(retap: bool) -> (Session, String, String) {
+    use solidcraft_doc::thread_forms::ThreadHand;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [30, -15, -10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [50, 0, 0], "direction": [0, 0, -1], "thread": "M6"}));
+    let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+    let copy = mirrored["created_bodies"][0].as_str().unwrap_or_else(|| panic!("{mirrored}")).to_string();
+    let world = s.world_state().unwrap();
+    let tapped = world.threads.iter().find(|t| t.internal && t.body == copy).unwrap();
+    // The body mirror's image of a right-hand thread is left-hand (kept so by #30981's review).
+    assert_eq!(tapped.hand, ThreadHand::Left, "{tapped:?}");
+    let radius = tapped.radius;
+    drop(world);
+    if retap {
+        run(&mut s, "solid.thread", json!({"face": [radius, 0, -5], "designation": "M6", "hand": "right"}));
+    }
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20}));
+    let world = s.world_state().unwrap();
+    let screw = world.threads.iter().find(|t| !t.internal).unwrap();
+    assert_eq!(screw.hand, ThreadHand::Right, "{screw:?}");
+    let screw = screw.body.clone();
+    drop(world);
+    (s, screw, copy)
+}
+
+#[test]
+fn a_screw_in_a_mirrored_tapped_hole_says_the_hand_is_why() {
+    let (mut s, screw, copy) = screw_in_a_mirrored_plate(false);
+    // Still a collision, with or without `ignore_thread_engagement`: the hand is the reason.
+    for p in [json!({}), json!({"ignore_thread_engagement": true})] {
+        let i = run(&mut s, "inspect.interference", p.clone());
+        assert_eq!((i["count"].as_u64(), len(&i, "interferences")), (Some(1), 1), "{i}");
+        assert_eq!(i["interferences"][0]["intent"], "unintended", "{i}");
+        assert!(i.get("thread_engagements").is_none(), "{i}");
+        let mismatches = i["thread_hand_mismatches"].as_array().unwrap_or_else(|| panic!("{p}: {i}"));
+        assert_eq!(mismatches.len(), 1, "{i}");
+        let m = &mismatches[0];
+        assert_eq!((m["a"].as_str(), m["b"].as_str()), (Some(screw.as_str()), Some(copy.as_str())), "{i}");
+        assert!(m["designation"].as_str().unwrap().starts_with("M6"), "{i}");
+        assert_eq!((m["screw_hand"].as_str(), m["hole_hand"].as_str()), (Some("right"), Some("left")), "{i}");
+        let length = m["overlap_length_mm"].as_f64().unwrap();
+        assert!(length > 0.5 && length <= 10.0 + 1e-6, "the threads overlap within the plate's 10 mm: {i}");
+
+        let c = run(&mut s, "inspect.clearance", p);
+        assert_eq!(len(&c, "overlaps"), 1, "{c}");
+        assert!(c.get("thread_engagements").is_none(), "{c}");
+        assert_eq!(c["thread_hand_mismatches"], i["thread_hand_mismatches"], "both commands say it alike");
+    }
+}
+
+#[test]
+fn a_mirrored_hole_tapped_right_hand_again_engages_the_screw() {
+    let (mut s, screw, copy) = screw_in_a_mirrored_plate(true);
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!((i["count"].as_u64(), len(&i, "thread_engagements")), (Some(0), 1), "{i}");
+    let e = &i["thread_engagements"][0];
+    assert_eq!((e["a"].as_str(), e["b"].as_str()), (Some(screw.as_str()), Some(copy.as_str())), "{i}");
+    assert!(i.get("thread_hand_mismatches").is_none(), "an engagement is no mismatch: {i}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!((len(&c, "overlaps"), len(&c, "thread_engagements")), (1, 1), "{c}");
+    assert!(c.get("thread_hand_mismatches").is_none(), "{c}");
+}

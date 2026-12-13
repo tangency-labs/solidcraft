@@ -919,7 +919,9 @@ pub struct DrawingBoundsResult {
     pub sheet: Option<DrawingBox>,
     /// How many drawn entities the file has (lines, arcs, circles, ellipses, splines, conics and
     /// texts): about what the insert adds curves for, so a window can tell whether the sketch
-    /// takes the drawing as drawn.
+    /// takes the drawing as drawn. This includes text and points, which do not become curves,
+    /// and short edges that insertion may collapse when it welds endpoints. Placement, scale
+    /// and the insertion tolerance can therefore change the number of curves actually added.
     pub edges: usize,
     /// With `fit`: the smallest Simplify distance, mm on the drawing to 0.01, at which the insert
     /// adds it to a sketch without running out of points or curves: 0 when it fits as drawn.

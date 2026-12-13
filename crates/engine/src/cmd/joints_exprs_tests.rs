@@ -187,6 +187,26 @@ fn a_value_that_changes_unit_with_the_joint_type_drops_its_expression() {
     assert!(s.doc.assembly.joints.first().is_some_and(|j| j.exprs.is_empty()));
 }
 
+/// A limit typed as a number goes with a type change that changes its value's unit, as a limit
+/// typed as an expression does. A hinge held to 0..90 degrees made a slider kept 0..1.5708 as
+/// millimetres, and a slide of 10 mm stopped at 1.57 mm.
+#[test]
+fn a_limit_that_changes_unit_with_the_joint_type_goes() {
+    let mut s = cubes();
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Hinge"}));
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 90}));
+    let limit = |s: &Session| s.doc.assembly.joints.first().and_then(|j| j.limits.first().copied().flatten());
+    // A cylindrical joint's first value is an angle too: the limit stays.
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(limit(&s).is_some_and(|(lo, hi)| lo.abs() < 1e-12 && (hi - 90f64.to_radians()).abs() < 1e-9), "{:?}", limit(&s));
+    // A slider's is a distance: the limit goes, and the slide is not held.
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    assert_eq!(limit(&s), None);
+    let r = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 10}));
+    assert!(r["warnings"].is_null(), "{r}");
+    assert!(r["values"][0]["value"].as_f64().is_some_and(|v| (v - 10.0).abs() < 1e-9), "{r}");
+}
+
 #[test]
 fn text_that_names_no_parameter_is_kept_as_a_number() {
     let mut s = cubes();

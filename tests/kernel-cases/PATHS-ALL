@@ -7,11 +7,11 @@
 solidcore/**
 # The kernel: solidcore's wrapper and the schema 4 record bridge.
 crates/smlib/**
-# SolidCraft's mesher and its plan evaluator, moved into it (RFC 0003, item 1.1; within the line
-# above, named so the move is visible here).
+# SolidCraft's mesher and its plan evaluator, moved into solidcore (RFC 0003, item 1.1; the
+# evaluator since in solidcore-nurbs; within the line above, named so the move is visible here).
 solidcore/crates/solidcore-tess/src/mesher/**
-solidcore/crates/solidcore-kernel/src/eval/plan.rs
-solidcore/crates/solidcore-kernel/src/eval/plan/**
+solidcore/crates/solidcore-nurbs/src/plan.rs
+solidcore/crates/solidcore-nurbs/src/plan/**
 # The geometry every body is made of: B-rep record, curves, surfaces, meshes.
 crates/geom/**
 # The kernel's core, which every case goes through: bodies, extrude/revolve/primitives, booleans

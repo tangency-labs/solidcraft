@@ -30,6 +30,7 @@ fn held_checked<T>(
     check: impl FnOnce() -> Result<()>,
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<(Arc<dyn HeldBody>, T), BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),

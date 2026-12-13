@@ -1,0 +1,119 @@
+{
+  "case": "31237-offset-tilted-thread-fixed-cap",
+  "area": "shell",
+  "records": "31237-offset-tilted-thread-fixed-cap.bodies.json.gz",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": true
+    }
+  },
+  "calls": [
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "distance": -0.2,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "index": 3
+            },
+            {
+              "index": 4
+            },
+            {
+              "index": 5
+            },
+            {
+              "index": 6
+            },
+            {
+              "index": 7
+            },
+            {
+              "index": 8
+            },
+            {
+              "index": 9
+            },
+            {
+              "index": 11
+            },
+            {
+              "index": 12
+            },
+            {
+              "index": 13
+            },
+            {
+              "index": 14
+            },
+            {
+              "index": 15
+            },
+            {
+              "index": 16
+            },
+            {
+              "index": 17
+            },
+            {
+              "index": 18
+            },
+            {
+              "index": 19
+            },
+            {
+              "index": 20
+            },
+            {
+              "index": 21
+            },
+            {
+              "index": 22
+            },
+            {
+              "index": 23
+            },
+            {
+              "index": 24
+            },
+            {
+              "index": 25
+            },
+            {
+              "index": 26
+            }
+          ]
+        }
+      },
+      "outputs": [
+        "b2"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b2"
+    }
+  ],
+  "operation_expressible": true,
+  "sources": [
+    "tangency-labs/solidcraft#31237"
+  ],
+  "expressible": true,
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "valid_after_reimport": true,
+    "volume_mm3": 109974.66390279717,
+    "tolerance": {
+      "abs_mm": 589.107527410335
+    }
+  },
+  "what": "Inset the unrounded thread with its top plane fixed. The fixed shoulder contributes pi * 15^2 * 150 mm^3. Over the remaining 15.0 mm, the solid contains a cylinder of radius 8.44 mm and is contained by one of radius 9.81 mm. These radii bracket the inset or expanded thread lands and the cap-side minimum of the quarter round, with additional room for the stored placement error. Sum each cylindrical volume with the unchanged shoulder volume."
+}

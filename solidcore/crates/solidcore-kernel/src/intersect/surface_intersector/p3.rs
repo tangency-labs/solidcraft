@@ -130,13 +130,15 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::surface::implicit::AnalyticSupport::{self, Cylinder, Torus};
-use crate::surface::surface::p1::SurfaceSolveContext;
+use crate::surface::surface::p1::{LentSurfaceCache, SurfaceSolveContext};
 use crate::surface::surface::p2::surface_cache;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
+use crate::surface::surface_cache::p1::SurfaceCacheState;
 use crate::surface::surface_cache::{SolveModes, SurfaceCache};
 use crate::topology::ObjectHandle;
+use std::sync::Arc;
 
 use super::p1::{
     compute_curve_type, is_point_on_tsect_curve, IntersectionPointType, SrfIndex,
@@ -678,6 +680,11 @@ impl SurfaceIntersector<'_> {
                 }
             }
 
+            // (not upstream, #26359) the one copy of OtherSurface's cache that the solves
+            // of this surface's boundary curves read: nothing changes that cache while
+            // they run (the caches are only read below)
+            let mut lent = None;
+
             // for every TargetCurve - intersect ThisSurface->BoundaryCurves with
             // OtherSurface
             for (l_crv, tgt) in iso.curves.iter().enumerate() {
@@ -741,6 +748,7 @@ impl SurfaceIntersector<'_> {
                         &bsc_ivl,
                         self.this_approx_tol_3d,
                         queries,
+                        &mut lent,
                     )?
                 };
 
@@ -3029,9 +3037,12 @@ impl SolutionObject for SolveObject {
 
 /// The owning-face service of a trimmed cache for [`surface_global_curve_intersect`]'s
 /// solve, on its [`SolveObject`] handles: the cache (the surface's, renamed) and the
-/// caller's classifications of the cache's face.
+/// caller's classifications of the cache's face. With `lends`, a solve that only reads
+/// the cache is handed this one ([`LentSurfaceCache::Shared`]); a solve that changes its
+/// cache always gets a copy of its own.
 struct TrimmedFaceContext<'q, O> {
-    cache: SurfaceCache<SolveObject>,
+    cache: Arc<SurfaceCache<SolveObject>>,
+    lends: bool,
     face: O,
     queries: &'q dyn FaceQueries<O>,
 }
@@ -3045,11 +3056,36 @@ impl<O> core::fmt::Debug for TrimmedFaceContext<'_, O> {
 impl<O: Copy + PartialEq> SurfaceSolveContext<SolveObject> for TrimmedFaceContext<'_, O> {
     fn build_surface_cache(
         &mut self,
-        _: &Kernel,
+        k: &Kernel,
         _: &Surface,
         _: Option<SolveObject>,
     ) -> Result<SurfaceCache<SolveObject>> {
+        k.work_counters.add_boundary_solve_cache_copy();
         self.cache.map_handles(Ok)
+    }
+
+    fn lend_surface_cache(
+        &mut self,
+        k: &Kernel,
+        surface: &Surface,
+        handle: Option<SolveObject>,
+    ) -> Result<LentSurfaceCache<SolveObject>> {
+        if self.lends {
+            Ok(LentSurfaceCache::Shared(Arc::clone(&self.cache)))
+        } else {
+            self.build_surface_cache(k, surface, handle)
+                .map(LentSurfaceCache::Owned)
+        }
+    }
+
+    fn surface_cache_without_get_tree(
+        &mut self,
+        _: &Kernel,
+        _: &Surface,
+        _: Option<SolveObject>,
+    ) -> Result<SurfaceCacheState<SolveObject>> {
+        // the state bits of the copy `build_surface_cache` would make, read in place
+        self.cache.mapped_state(|object| object)
     }
 
     fn face_queries(&self) -> Option<&dyn FaceQueries<SolveObject>> {
@@ -3105,6 +3141,20 @@ impl<O: Copy + PartialEq> FaceQueries<SolveObject> for TrimmedFaceContext<'_, O>
 /// solves, so the solve then builds its own, in its own modes). The solve on the copy
 /// runs in `modes`. The solutions, `[t, u, v]` each (their objects and nodes are not
 /// kept).
+///
+/// `lent` is the copy the solves of one surface's boundary curves share (not upstream,
+/// #26359; the caller starts it empty for each surface and does not change `cache`
+/// meanwhile). Each solve took two copies of its own, each a pass over the surface's
+/// whole decomposition, where it only reads: the tree, line and point solves read the
+/// cache, and only the trace of a curve lying on the surface changes one. So when the
+/// cache is a face's trimmed one with its tree, reads leave it as it was
+/// ([`SurfaceCache::reads_leave_unchanged`]) and the surface reaches its face, the solve
+/// gets no cache of its own: it reads the shared copy through its context
+/// ([`TrimmedFaceContext`], [`LentSurfaceCache::Shared`]), which holds what a copy of its
+/// own would, and its trace, the last thing a solve does with a cache, asks the context
+/// for a copy (`build_surface_cache`, as a solve without cache does for a surface with a
+/// face). A plane keeps its own copies: its solve of a curve lying in it over some spans
+/// (#19912) goes on to the tree solve after the trace, on the cache the trace used.
 #[allow(clippy::too_many_arguments)]
 fn surface_global_curve_intersect<O: Copy + PartialEq>(
     k: &Kernel,
@@ -3116,39 +3166,74 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
     interval: &Extent1d,
     tol: f64,
     queries: Option<&dyn FaceQueries<O>>,
+    lent: &mut Option<Arc<SurfaceCache<SolveObject>>>,
 ) -> Result<Vec<Solution<()>>> {
     let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
     let curve_object = SolveObject::Curve(curve.natural_interval());
+    let copy = || -> Result<SurfaceCache<SolveObject>> {
+        k.work_counters.add_boundary_solve_cache_copy();
+        cache.map_handles(|_| Ok(surface_object))
+    };
     // a trimmed cache of a face's surface: the solve's point solves classify their
     // fast-drop solutions on that face (GlobalPointSolve -> pFace->PointClassify)
-    let face_context = match queries {
-        Some(queries) if cache.surface_handle().is_some() && cache.is_trimmed() => cache
-            .face()?
-            .map(|face| -> Result<TrimmedFaceContext<'_, O>> {
-                Ok(TrimmedFaceContext {
-                    cache: cache.map_handles(|_| Ok(surface_object))?,
-                    face,
-                    queries,
-                })
-            })
-            .transpose()?,
+    let face = match queries {
+        Some(queries) if cache.surface_handle().is_some() && cache.is_trimmed() => {
+            cache.face()?.map(|face| (face, queries))
+        }
         _ => None,
     };
-    let found = if let Some(mut face_context) = face_context {
-        let mut solve_cache = cache.map_handles(|_| Ok(surface_object))?;
-        surface.global_curve_intersect_from::<SolveObject>(
-            k,
-            [Some(curve_object), Some(surface_object)],
-            Some(&mut solve_cache),
-            Some(&mut face_context),
-            Some(modes),
-            domain,
-            curve,
-            interval,
-            tol,
-        )?
+    let found = if let Some((face, queries)) = face {
+        let lends = cache.tree().is_some()
+            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && surface.face()?.is_some()
+            && cache.reads_leave_unchanged()?;
+        if lends {
+            let shared = if let Some(shared) = lent {
+                Arc::clone(shared)
+            } else {
+                let shared = Arc::new(copy()?);
+                *lent = Some(Arc::clone(&shared));
+                shared
+            };
+            let mut face_context = TrimmedFaceContext {
+                cache: shared,
+                lends,
+                face,
+                queries,
+            };
+            surface.global_curve_intersect_from::<SolveObject>(
+                k,
+                [Some(curve_object), Some(surface_object)],
+                None,
+                Some(&mut face_context),
+                Some(modes),
+                domain,
+                curve,
+                interval,
+                tol,
+            )?
+        } else {
+            let mut face_context = TrimmedFaceContext {
+                cache: Arc::new(copy()?),
+                lends,
+                face,
+                queries,
+            };
+            let mut solve_cache = copy()?;
+            surface.global_curve_intersect_from::<SolveObject>(
+                k,
+                [Some(curve_object), Some(surface_object)],
+                Some(&mut solve_cache),
+                Some(&mut face_context),
+                Some(modes),
+                domain,
+                curve,
+                interval,
+                tol,
+            )?
+        }
     } else if cache.surface_handle().is_some() {
-        let mut solve_cache = cache.map_handles(|_| Ok(surface_object))?;
+        let mut solve_cache = copy()?;
         surface.global_curve_intersect_from::<SolveObject>(
             k,
             [Some(curve_object), Some(surface_object)],

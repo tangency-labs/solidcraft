@@ -1723,12 +1723,17 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
 
 /// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
 /// that no name or point finds any more is the one face its stem names now
-/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so.
+/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so. A name
+/// that flat faces of several bodies carry at the point, all on one plane, is that plane
+/// ([`crate::name_lookup::coplanar_level_face`]): both halves of a split keep the cut face's
+/// name (#31138).
 fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name: Some(n) } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
+                .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
             Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
         }

@@ -241,8 +241,93 @@ impl ToleranceSnapshot {
 /// Propagates cancellation and hard topology/kernel errors. Soft candidate failures are rolled
 /// back and recorded in [`PeriodicSeamHealed::refused_faces`].
 pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamHealed> {
+    let faces = b.face_list().to_vec();
+    heal_seams_of(k, b, &faces, Plans::All)
+}
+
+/// Moves the seam of each of `faces` that fails a seam or vertex-sector check (as
+/// [`heal_periodic_seams`] finds them) into the widest gap its boundary leaves round the turn,
+/// and nothing else: the face keeps its id, its edges and its vertices, and only its surface's
+/// parameterisation and its trims change ([`SeamHealKind::MovedSeam`]). A face with no such gap,
+/// or whose moved seam would not pass the checks or would grow a tolerance, is left as it was
+/// and listed in [`PeriodicSeamHealed::refused_faces`]. For an operation whose result names its
+/// faces and edges (a boolean, #4280): a seam is the surface's parameterisation, not a feature of
+/// the body, so moving it changes no point of the body.
+///
+/// # Errors
+/// As [`heal_periodic_seams`].
+pub fn move_seams_of(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<PeriodicSeamHealed> {
+    heal_seams_of(k, b, faces, Plans::MoveOnly)
+}
+
+/// Whether edge `e` runs along a seam of face `f`'s surface: in a periodic direction of the
+/// surface, every point sampled along the edge's trim on `f` lies within a hundredth of the
+/// period of the seam. Only such an edge can leave the face a seam problem that
+/// [`move_seams_of`] repairs (#4280); an edge that crosses the seam, as a hole's circle crosses a
+/// cylinder's, leaves none of its own. This reads the trims and asks nothing of the checks, so a
+/// boolean runs them only on the faces where they can find something.
+///
+/// # Errors
+/// A face or edge that is gone; the surface's domain.
+pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        if !surface.is_periodic(k, &domain, dir)? {
+            continue;
+        }
+        let (p_min, p_max) = dir_bounds(&domain, dir);
+        let period = (p_max - p_min).abs();
+        if !(period.is_finite() && period > 0.0) {
+            continue;
+        }
+        let near = 0.01 * period;
+        for &eu in &b.edge(e)?.edgeuses {
+            if eu1::face(b, eu)? != Some(f) {
+                continue;
+            }
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let ivl = trim.natural_interval();
+            let along = (0..=4).all(|s| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(s) / 4.0);
+                trim.evaluate_point(k, t).is_ok_and(|pt| {
+                    let c = if dir == SurfParamType::U { pt.x } else { pt.y };
+                    let d = (c - p_min).rem_euclid(period);
+                    d <= near || period - d <= near
+                })
+            });
+            if along {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Which repairs [`heal_seams_of`] may make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plans {
+    /// Every repair [`build_candidate_plans`] offers.
+    All,
+    /// Only a seam moved off the boundary ([`SeamHealKind::MovedSeam`]): no topology change.
+    MoveOnly,
+}
+
+fn heal_seams_of(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    plans: Plans,
+) -> Result<PeriodicSeamHealed> {
     let mut out = PeriodicSeamHealed::default();
-    let initial_faces = b.face_list().to_vec();
+    let initial_faces = faces.to_vec();
     let mut classify_cache = CurveOnClassifyCache::default();
     let mut detect_snap: Option<Brep> = None;
 
@@ -263,7 +348,15 @@ pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamH
 
         detect_snap = None;
         classify_cache = CurveOnClassifyCache::default();
-        match heal_face_seams(k, b, f, problem_dirs, &mut classify_cache, &mut detect_snap)? {
+        match heal_face_seams(
+            k,
+            b,
+            f,
+            problem_dirs,
+            plans,
+            &mut classify_cache,
+            &mut detect_snap,
+        )? {
             Ok((kind, created)) => {
                 detect_snap = None;
                 classify_cache = CurveOnClassifyCache::default();
@@ -433,11 +526,12 @@ fn heal_face_seams(
     b: &mut Brep,
     f: FaceId,
     problem_dirs: SurfParamType,
+    plans: Plans,
     cache: &mut CurveOnClassifyCache,
     detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
     let res = b.with_rollback(
-        |b| heal_face_seams_inner(k, b, f, problem_dirs, cache, detect_snap),
+        |b| heal_face_seams_inner(k, b, f, problem_dirs, plans, cache, detect_snap),
         |res| matches!(res, Ok(Ok(_))),
     );
     if matches!(res, Ok(Err(_))) {
@@ -452,6 +546,7 @@ fn heal_face_seams_inner(
     b: &mut Brep,
     f: FaceId,
     problem_dirs: SurfParamType,
+    plans: Plans,
     cache: &mut CurveOnClassifyCache,
     detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
@@ -484,7 +579,7 @@ fn heal_face_seams_inner(
             }
             *detect_snap = None;
             *cache = CurveOnClassifyCache::default();
-            match heal_face_direction(k, b, af, dir)? {
+            match heal_face_direction(k, b, af, dir, plans)? {
                 Ok((kind, new_faces)) => {
                     *detect_snap = None;
                     *cache = CurveOnClassifyCache::default();
@@ -509,8 +604,14 @@ fn heal_face_direction(
     b: &mut Brep,
     f: FaceId,
     dir: SurfParamType,
+    allowed: Plans,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
-    let plans = build_candidate_plans(k, b, f, dir)?;
+    let mut plans = build_candidate_plans(k, b, f, dir)?;
+    if allowed == Plans::MoveOnly {
+        plans.retain(|(kind, step)| {
+            *kind == SeamHealKind::MovedSeam && matches!(step, PlanStep::ReplaceSurface(_))
+        });
+    }
     if plans.is_empty() {
         return Ok(Err(SeamRefusal::NoClearPlacement));
     }

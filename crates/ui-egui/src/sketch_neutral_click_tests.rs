@@ -381,3 +381,38 @@ fn coincident_takes_an_included_3d_corner_as_itself() {
     assert_eq!(super::active_entity(&h.app, std::slice::from_ref(&node), "sketch.constraint.coincident"), Some((wire, false)));
     assert_eq!(super::active_entity(&h.app, &[node], "sketch.constraint.horizontal"), None);
 }
+
+/// #30208: the Coincident tool takes a drawn 3D line itself, not only its ends: picked with a
+/// corner added with Include 3D Geometry, in either order, both picks stand and the line passes
+/// through the corner.
+#[test]
+fn coincident_takes_a_3d_line_and_an_included_corner() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points": [[1, 1, 12], [60, 30, 15]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let link = h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap()["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let corner = {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        sk.wires[sk.link_wires(&link)[0]].id.clone()
+    };
+    let mut tool = super::Tool::for_command("sketch.constraint.coincident").unwrap();
+    for first in [&line, &corner] {
+        tool.picks = vec![first.clone()];
+        crate::sketch_tools::drop_gone_picks(&h.app, &mut tool);
+        assert_eq!(tool.picks, std::slice::from_ref(first), "the first pick stands until the second");
+    }
+    tool.picks = vec![line.clone(), corner];
+    assert!(super::run_pick(&mut h.app, &tool), "the constraint is made");
+    let sk = h.app.session.doc.sketch(sketch).unwrap();
+    let w = sk.wires.iter().find(|w| w.id == line).unwrap();
+    let (a, b) = (w.pts[0], w.pts[w.pts.len() - 1]);
+    let c = cad_values::Vec3::new(40.0, 20.0, 10.0);
+    let off = (c - a).cross(b - a).len() / (b - a).len();
+    assert!(off < 1e-6, "the corner is {off} mm off the line: {a:?} {b:?}");
+}

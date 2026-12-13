@@ -2303,6 +2303,16 @@ fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcr
     round_of(doc, st, o).map(|r| r.cylinder)
 }
 
+/// The radius of the round face a circle-centre origin names, found by that name alone (`None`:
+/// another snap, no name, or the named face is gone or neither a cylinder nor a cone). Unlike
+/// [`resolve_origin`], it never looks for a cylinder beside the named face.
+pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<f64> {
+    let Snap::CircleCenter { pick, face: Some(name), .. } = &o.snap else { return None };
+    let comp = component_of(doc, o.part()).ok()?;
+    // The end does not change the radius: none is looked for.
+    face::named_round(doc, st, comp, *pick, name, None).ok().flatten().map(|r| r.cylinder.radius)
+}
+
 /// Where a joint origin picked on the placement `path` (occurrence ids from the root) goes: the
 /// deepest occurrence of the path that [`occurrence_world`] places there (every occurrence above
 /// it is its component's first), and the occurrences below it, which the origin is `inside`. A

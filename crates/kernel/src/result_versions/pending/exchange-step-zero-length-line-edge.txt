@@ -1,0 +1,1 @@
+exchange: a STEP solid with a line edge of no length between two vertices at one point now imports as a closed solid, not surfaces (#31758)

@@ -45,6 +45,7 @@
 //! | [`OffsetFailure::TubeNotCertified`]    | `SM_ERR` (#13685, solidcore-native)       |
 //! | [`OffsetFailure::Unsound`]             | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::WallsMeetAcross`]     | `SM_ERR` (#18239, solidcore-native)       |
+//! | [`OffsetFailure::BossInsetsPart`]      | `SM_ERR` (#18284, solidcore-native)       |
 //! | [`OffsetFailure::WallsTouch`]          | `SM_ERR_OFFSET_WALLS_TOUCH` (fork a759622) |
 //! | the other causes of `offset_geometry_creation` ([`OffsetFailure::VertexCurveNotArc`] to [`OffsetFailure::VertexArcsNotOneSphere`]) | `SM_ERR` |
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
@@ -788,6 +789,21 @@ pub enum OffsetFailure {
         /// The largest wall that fits.
         largest: f64,
     },
+    /// Not upstream (solidcraft#18284): an inward shell of a closed solid with two bosses whose
+    /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
+    /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
+    /// or touch along one line: the reflex edge where the sides cross has no offset, and the
+    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
+    /// itself does not (the limit is open). Named only once the shell has been refused.
+    BossInsetsPart {
+        /// The side face of the first boss of the narrowest such pair.
+        face: FaceId,
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
+    },
     /// Loops of the offset of `face` touch without crossing, so the offset walls they
     /// come from meet there.
     WallsTouch {
@@ -919,6 +935,7 @@ impl OffsetFailure {
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
+            | Self::BossInsetsPart { face, .. }
             | Self::SeamOpened { face }
             | Self::SectionOrderLost {
                 faces: [face, _], ..
@@ -1193,6 +1210,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
                 true
@@ -1294,6 +1312,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
             | Self::Inconsistent(_)
@@ -1380,7 +1399,8 @@ impl OffsetFailure {
             | Self::VertexArcMissesPlane { .. }
             | Self::VertexArcsNotOneSphere
             | Self::VertexCurveNotArc
-            | Self::WallsMeetAcross { .. } => SM_ERR,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
             }
@@ -1446,7 +1466,8 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
-            | Self::WallsMeetAcross { .. } => ErrorKind::OffsetCollapses,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => ErrorKind::OffsetCollapses,
             Self::Defect { .. }
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
@@ -1683,6 +1704,16 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "the offset of face {} by {distance} vanishes: the wall reaches half the width \
                  between two opposite faces (the largest wall that fits is {largest})",
+                face.index()
+            ),
+            Self::BossInsetsPart {
+                face,
+                distance,
+                below,
+            } => write!(
+                f,
+                "the offset of face {} by {distance} leaves no edge where two bosses' sides \
+                 cross: their insets part there (a wall must be thinner than {below})",
                 face.index()
             ),
             Self::WallsTouch { face, contact } => {
@@ -2390,6 +2421,17 @@ mod tests {
                 false,
                 false,
                 true,
+            ),
+            (
+                O::BossInsetsPart {
+                    face,
+                    distance: 2.0,
+                    below: 1.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
             ),
             (O::BrepNotGiven, ErrorKind::InvalidInput, false, false, true),
             (
@@ -3183,6 +3225,7 @@ mod tests {
                 O::VertexCurveNotArc => "VertexCurveNotArc",
                 O::VertexNotGiven => "VertexNotGiven",
                 O::WallsMeetAcross { .. } => "WallsMeetAcross",
+                O::BossInsetsPart { .. } => "BossInsetsPart",
                 O::WallsTouch { .. } => "WallsTouch",
             }
         };

@@ -6,7 +6,8 @@
 //! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
 //! earlier round refused naming the size that builds, its sizing's work bounded
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
-//! side continued (owner 2026-12-06: overflow builds).
+//! side continued (owner 2026-12-06: overflow builds); a concave chamfer at least as wide as
+//! the floor it runs along, built flush with the continued outer wall (#24779).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -656,5 +657,241 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
             b.check(CheckLevel::All).unwrap().is_valid(),
             "r {r}: the rounded body is valid"
         );
+    }
+}
+
+/// SolidCraft #31107: an oversize concave round (`r = 50`) on a stepped cylinder pair whose
+/// vertical wall is 40 mm tall rolls its wall rail onto the sharp top circular rim (an edge
+/// support: a torus offset inward by its minor radius, collapsing onto the rim circle).
+/// Sizing the refused round through `fit_size::ball_touching` previously ran 2D global drops
+/// on the singular collapsed offset surface (~100+ s in `ci`, ~8-10 s in `--release` and
+/// thousands of polls). With the edge support's spine and normal fan evaluated in closed form:
+/// - the two-cylinder case is refused as `TooLarge` (`RailLeavesFace`) naming the exact
+///   farthest rim point `(12, 14) + 20 * (1, -14) / sqrt(197)` with few polls;
+/// - the box + two-cylinder case is refused as `TooLarge` (`CornerNotBuilt`) with few polls;
+/// - both leave the body unchanged.
+#[test]
+fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+
+    let smooth = 0.5 * std::f64::consts::PI / 180.0;
+
+    // 1. Two joined cylinders (short wide r=20 h=20, tall narrow r=10 h=60), fillet r=50.
+    {
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let body = boolean(c1, c2, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        // Measure the pre-session seam cleanup (`chain_off_short_seam_pieces`, run by
+        // `solidcore_ops::blend` before constructing `FilletSession`) separately so the
+        // poll budget bounds the oversize-round refusal (`FilletSession` + `fit_size`)
+        // rather than unrelated seam-join work on `c1`'s cylinder wall.
+        let seam_polls = {
+            let (mut k, mut copy) = kernel_copy(&body);
+            let picked_ids: Vec<_> = chain.members.iter().map(|&i| copy.edge_list()[i]).collect();
+            let seam_tok = cancel::CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(seam_tok.clone());
+            let sizes = vec![50.0; picked_ids.len()];
+            let _ = solidcore::blend::seam_pieces::chain_off_short_seam_pieces(
+                &mut k,
+                &mut copy,
+                &picked_ids,
+                &sizes,
+                &[],
+            )
+            .unwrap();
+            seam_tok.polls().unwrap()
+        };
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        let face_pt = match refused {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::RailLeavesFace),
+                face: Some(pt),
+                ..
+            }) => pt,
+            other => panic!("cyl+cyl: expected TooLarge(RailLeavesFace), got {other:?}"),
+        };
+        // Farthest point on c1's top rim (centre (12, 14), r = 20) from c2's axis (11, 28).
+        let d = det::sqrt(1.0 + 14.0 * 14.0);
+        let want = [12.0 + 20.0 / d, 14.0 - 280.0 / d, 20.0];
+        let err = det::sqrt(
+            (face_pt[0] - want[0]) * (face_pt[0] - want[0])
+                + (face_pt[1] - want[1]) * (face_pt[1] - want[1])
+                + (face_pt[2] - want[2]) * (face_pt[2] - want[2]),
+        );
+        assert!(
+            err < 1e-4,
+            "cyl+cyl rim point {face_pt:?} vs {want:?} (err {err})"
+        );
+        let polls = counted.polls().unwrap();
+        let refusal_polls = polls.saturating_sub(seam_polls);
+        assert!(
+            refusal_polls < 5_000,
+            "cyl+cyl refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
+        );
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+
+    // 2. Box + both cylinders joined (SolidCraft #31107 case 1), fillet r=50.
+    {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let u1 = boolean(bx, c2, BooleanOp::Union).unwrap().unwrap();
+        let body = boolean(u1, c1, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(RoomReason::CornerNotBuilt),
+                    ..
+                })
+            ),
+            "box+cyl1+cyl2: expected TooLarge(CornerNotBuilt), got {refused:?}"
+        );
+        let polls = counted.polls().unwrap();
+        assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+}
+
+/// A tube (radii 3 and 6, z from -10 to 0, revolved so its seam is away from the slot) with a
+/// slot x in [5, 7], z in [-4, 0] cut across it: the slot's floor z = -4 is the circle's
+/// segment past x = 5, 1 wide at y = 0, closing at |y| = sqrt(11).
+fn slotted_revolved_tube() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{revolve, Curve as Seg};
+    let pts = [
+        [0.0, 3.0, 0.0],
+        [0.0, 6.0, 0.0],
+        [0.0, 6.0, -10.0],
+        [0.0, 3.0, -10.0],
+    ];
+    let profile: Vec<Seg> = (0..4)
+        .map(|i| Seg::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 4],
+        })
+        .collect();
+    let tube = revolve(
+        &profile,
+        [0.0; 3],
+        [0.0, 0.0, -1.0],
+        std::f64::consts::TAU,
+        true,
+    )
+    .unwrap();
+    let slot = make_box([5.0, -8.0, -4.0], [2.0, 16.0, 5.0]).unwrap();
+    boolean(tube, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #24779: the slot's inner wall x = 5 meets its floor z = -4 in a concave edge; chamfered C
+/// at 45 degrees, the section at y adds C w - w^2 / 2 (the triangle of legs C, cut at the
+/// floor's width w = sqrt(36 - y^2) - 5 by the outer wall), so the chamfer adds
+/// int over |y| <= sqrt(11) of C min(C, w) - min(C, w)^2 / 2. With s = sqrt(36 - y^2), the
+/// antiderivative of (C + 5) s - 5 C - 30.5 + y^2 / 2 (that is C w - w^2 / 2) is
+/// F(y) = (C + 5) (y s + 36 asin(y / 6)) / 2 - (5 C + 30.5) y + y^3 / 6; for C >= 1 (w <= C
+/// everywhere: the floor is consumed) the chamfer adds 2 F(sqrt(11)), and for C < 1 it adds
+/// 2 (C^2 yc / 2 + F(sqrt(11)) - F(yc)), yc = sqrt(36 - (5 + C)^2) where w = C. The body is
+/// 270 pi less 4 (36 acos(5 / 6) - 5 sqrt(11)), the slot's cut. Before, every C from the
+/// floor's width (1) up was refused as a concave overflow; now the chamfer face runs out to
+/// the outer wall, continued, and replaces the floor (6 faces). Below the width it is built as
+/// before (7 faces). A hair under (0.99999) the floor left beside the chamfer is under 1e-5
+/// wide (|y| < yc = 0.011): the chamfer takes the floor's place as from 1 up (6 faces), its edge
+/// on the outer wall split where that sliver's two ends meet the floor's rim (14 edges and 10
+/// vertices, two more of each than from 1 up), its volume still the C < 1 form (the sliver's
+/// share is about 1e-12).
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let a = det::sqrt(11.0);
+    let base = 270.0 * pi - 4.0 * (36.0 * det::acos(5.0 / 6.0) - 5.0 * a);
+    let f = |y: f64, c: f64| {
+        let s = det::sqrt(36.0 - y * y);
+        (c + 5.0) * (y * s + 36.0 * det::asin(y / 6.0)) / 2.0 - (5.0 * c + 30.5) * y
+            + y * y * y / 6.0
+    };
+    let want = |c: f64| {
+        if c >= 1.0 {
+            base + 2.0 * f(a, c)
+        } else {
+            let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+            base + 2.0 * (c * c * yc / 2.0 + f(a, c) - f(yc, c))
+        }
+    };
+    let up = [0.0, 0.0, 1.0];
+    let at_45 = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+    for (c, faces) in [(0.5, 7), (0.9999, 7), (1.0, 6), (1.2, 6), (1.5, 6)] {
+        let b = slotted_revolved_tube();
+        let v0 = b.volume(1e-12).unwrap();
+        assert!((v0 - base).abs() < 1e-9, "{v0} vs {base}");
+        let e = edge_at(&b, [5.0, 0.0, -4.0]);
+        chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+        assert_eq!(b.counts().unwrap()[0], faces, "C {c}: faces");
+    }
+    // The equal-distance chamfer is the same face.
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    blend(&b, Blend::Chamfer, &[e], &[1.2], &[], Corners::Filled).unwrap();
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        (v - want(1.2)).abs() < 1e-9,
+        "blend C 1.2: {v} vs {}",
+        want(1.2)
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // A hair under the floor's width: the sliver of floor left is under 1e-5 wide, and the
+    // chamfer takes its place, its edge on the outer wall split at the sliver's two ends.
+    let c = 0.99999;
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+    let v = b.volume(1e-12).unwrap();
+    assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+    assert_eq!(b.counts().unwrap(), [6, 14, 10], "C {c}: counts");
+    let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+    for y in [-yc, yc] {
+        vertex_at(&b, [5.0 + c, y, -4.0]);
     }
 }

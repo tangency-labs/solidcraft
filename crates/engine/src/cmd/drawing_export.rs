@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Sheet", cr
         .doc_only()
         .contract(&PRINT_CONTRACT)
         .output(output_schema_for::<ExportResult>)
-        .params("path: a .pdf file → as drawing.export's for a pdf. The whole drawing as one vector PDF for printing, one page per sheet in the drawing's order, each page its sheet's paper size and asking a viewer to print it at actual size (PrintScaling None): drawing.export with format pdf and no sheets named. Its outside_sheet lists what lies outside any sheet, as drawing.export's does; the PDF is written all the same. The window opens it in the system's PDF viewer (a new tab in a browser) to print from there."),
+        .params("path: a .pdf file → as drawing.export's for a pdf. The drawing as one vector PDF for printing, one page per sheet in the drawing's order, each page its sheet's paper size and asking a viewer to print it at actual size (PrintScaling None): drawing.export with format pdf and the sheets not left out of printing (excluded.print, the sheet panel's Print this sheet). Refused when every sheet is left out. Its outside_sheet lists what lies outside any sheet, as drawing.export's does; the PDF is written all the same. The window opens it in the system's PDF viewer (a new tab in a browser) to print from there."),
 ];
 
 /// A document held for the reply, refused once it passes `limit` bytes: a larger one goes to a file.
@@ -151,11 +151,29 @@ fn chosen_sheets(d: &Drawing, request: &ExportParams) -> Result<Vec<u64>> {
     }
 }
 
-/// `drawing.print`: the whole drawing's PDF, as `drawing.export` writes it, asking a viewer to
-/// print it at actual size.
+/// The sheets Print puts in its PDF, as `drawing.export`'s `sheets`: every sheet not left out of
+/// printing (`Excluded::print`, the sheet panel's "Print this sheet"), in the drawing's order
+/// (#31807). None for a drawing with no sheet, which the export refuses in its own words.
+fn printed_sheets(s: &mut Session) -> Result<Option<Value>> {
+    let d = s.drawing(PRINT)?;
+    if d.sheets.is_empty() {
+        return Ok(None);
+    }
+    let printed: Vec<Value> = d.sheets.iter().filter(|sheet| !sheet.excluded.print).map(|sheet| Value::String(ids::encode(sheet.id))).collect();
+    if printed.is_empty() {
+        return Err(bad(PRINT, "every sheet is left out of printing: set a sheet to print, or write the sheets by name with drawing.export"));
+    }
+    Ok(Some(Value::Array(printed)))
+}
+
+/// `drawing.print`: the drawing's PDF, as `drawing.export` writes it for the sheets not left out
+/// of printing, asking a viewer to print it at actual size.
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PrintParams = crate::schema::read(PRINT, p)?;
     let mut params = serde_json::json!({"format": "pdf", "lines": request.lines, "line_colours": request.line_colours});
+    if let Some(sheets) = printed_sheets(s)? {
+        params["sheets"] = sheets;
+    }
     if let Some(path) = request.path {
         params["path"] = Value::String(path);
     }
@@ -171,11 +189,15 @@ pub struct PrintedPdf {
     pub outside_sheet: Vec<Finding>,
 }
 
-/// The open drawing's PDF for printing, every sheet a page, as `drawing.print` writes it: its bytes,
+/// The open drawing's PDF for printing, every printed sheet a page, as `drawing.print` writes it: its bytes,
 /// for the app to hand to a viewer, and what lies outside its sheets, as the command's reply says.
 pub fn print_pdf(s: &mut Session) -> Result<PrintedPdf> {
     let mut bytes = Vec::new();
-    let outside_sheet = export_reply(s, &serde_json::json!({"format": "pdf"}), Some(&mut bytes), true)?.outside_sheet;
+    let mut params = serde_json::json!({"format": "pdf"});
+    if let Some(sheets) = printed_sheets(s)? {
+        params["sheets"] = sheets;
+    }
+    let outside_sheet = export_reply(s, &params, Some(&mut bytes), true)?.outside_sheet;
     Ok(PrintedPdf { bytes, outside_sheet })
 }
 

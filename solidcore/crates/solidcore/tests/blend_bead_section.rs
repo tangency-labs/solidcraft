@@ -5997,12 +5997,12 @@ mod corners {
     /// Round an outside corner, a wall leaning within the fit tolerance. One wall leans
     /// 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
     /// floor's normal through the root, within the fit tolerance (0.01 mm): the corner is
-    /// built with no notice and no cut, the part unchanged. With a convex arc of 2.5 the beads
-    /// are refused by the convex gate as they are built: the leaning wall's joint is not the
-    /// planar bead's straight edge between two planes, so the arc is gated
-    /// ([`WeldGap::ConvexNotProved`]) as on any support where its bound is not proved (at
-    /// every sagitta from 0.5 to 2.5 and at a lean of 0.0015 too, swept on the PC, 30 Nov).
-    /// Between square walls a sagitta of 2.5 is built.
+    /// built with no notice and no cut, the part unchanged. Both walls are planes (the sweep
+    /// makes the wall along x, whose lines are oblique to it, its exact plane, #31191), so
+    /// each joint is the planar bead's straight edge between two planes, whose convex arc is
+    /// not gated: a convex arc of 2.5 is built as between square walls, sound. With the wall
+    /// along x written as a flat B-spline surface its joint is not that edge, and the arc is
+    /// gated ([`WeldGap::ConvexNotProved`]) as on any support where its bound is not proved.
     #[test]
     fn a_wall_leaning_within_the_fit_tolerance_builds_flat_round_an_outside_corner() {
         let sizes = [ChamferSize::Distances([L; 2]); 2];
@@ -6020,9 +6020,16 @@ mod corners {
             panic!("the flat beads round the leaning wall: {e:?}");
         }
         assert!(smb(&k, &part) == before, "the part changed");
+        // sound, the part unchanged
+        let (_, notices) = beads_sized(&mut k, &mut part, &edges, &sizes, 2.5);
+        assert!(notices.is_empty(), "{notices:?}");
+        let mut k = kernel();
+        let mut part = outside_leaning_spline_wall(&mut k, 0.0012, 0.0);
+        let edges = joints(&k, &part, 90.0, false);
+        let before = smb(&k, &part);
         let err = weld_bead_body(&mut k, &mut part, &edges, &sizes, 2.5, &[], &[], SQUARE)
             .err()
-            .unwrap_or_else(|| panic!("the convex beads round the leaning wall were built"));
+            .unwrap_or_else(|| panic!("the convex beads beside the B-spline wall were built"));
         assert!(smb(&k, &part) == before, "the part changed");
         assert_not_built(&err, WeldGap::ConvexNotProved);
     }

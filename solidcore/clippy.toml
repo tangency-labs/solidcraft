@@ -7,8 +7,8 @@ allow-indexing-slicing-in-tests = true
 doc-valid-idents = ["SMLib", "NLib", "NVIDIA", "SolidCraft", "OpenUSD", "..", ]
 
 # Transcendental functions call the platform's C libm, whose last bits differ between Apple's
-# libm, glibc, the MSVC CRT and wasm32. Every crate calls solidcore::math::det instead, so one
-# pinned libm there can give every platform the same bits (#13866). Only det.rs calls them.
+# libm, glibc, the MSVC CRT and wasm32. Every crate calls solidcore::math::det instead, which calls
+# the pure-Rust libm crate and gives every platform the same bits (#13866).
 disallowed-methods = [
     { path = "f64::sin", reason = "the platform's libm: call solidcore::math::det::sin (crates/cad-geom/src/det.rs, re-exported as solidcore::math::det)" },
     { path = "f64::cos", reason = "the platform's libm: call solidcore::math::det::cos (crates/cad-geom/src/det.rs, re-exported as solidcore::math::det)" },
