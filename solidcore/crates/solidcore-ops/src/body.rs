@@ -104,17 +104,13 @@ pub(crate) struct RayCache {
 }
 
 /// A point classifier of a body's B-rep and the zone tolerance it classifies at, with the
-/// kernel settings and the "Certify geometry" mode they were made under (#11615): made by the
-/// first classification and used by the next ones while the B-rep is unchanged ([`BodyGuard`]
-/// drops it on any mutable access) and the settings and the mode are the same. A
-/// classification with certification off may keep sampled trims in the classifier's copy, so
-/// one made with it on must not read them. On a block with modelled threads each call made a
+/// kernel settings they were made under (#11615): made by the first classification and used
+/// by the next ones while the B-rep is unchanged ([`BodyGuard`] drops it on any mutable
+/// access) and the settings are the same. On a block with modelled threads each call made a
 /// copy of the B-rep and its search trees again, 5 to 9 ms a call and nine calls a hole.
 #[derive(Debug)]
 pub(crate) struct LocateCache {
     settings: Settings,
-    /// `Kernel::certify_geometry` when it was made.
-    certify: bool,
     /// The zone tolerance the points are classified at.
     pub(crate) tol: f64,
     /// The classifier, with its own copy of the B-rep.
@@ -122,8 +118,8 @@ pub(crate) struct LocateCache {
 }
 
 impl LocateCache {
-    /// The kept classifier of `b` in `slot` when it was made under `k`'s settings and
-    /// certification mode, else a new one at `tol` (the kept one dropped).
+    /// The kept classifier of `b` in `slot` when it was made under `k`'s settings, else a new
+    /// one at `tol` (the kept one dropped).
     ///
     /// # Errors
     /// Those of the classifier's copy; the slot is then left empty.
@@ -133,11 +129,8 @@ impl LocateCache {
         b: &Brep,
         tol: impl FnOnce() -> f64,
     ) -> solidcore::Result<&'c mut LocateCache> {
-        let (settings, certify) = (Settings::of(k), k.certify_geometry);
-        if slot
-            .as_ref()
-            .is_some_and(|kept| kept.settings != settings || kept.certify != certify)
-        {
+        let settings = Settings::of(k);
+        if slot.as_ref().is_some_and(|kept| kept.settings != settings) {
             *slot = None;
         }
         if slot.is_none() {
@@ -145,7 +138,6 @@ impl LocateCache {
             LOCATE_BUILDS.with(|c| c.set(c.get() + 1));
             *slot = Some(Box::new(LocateCache {
                 settings,
-                certify,
                 tol: tol(),
                 classifier: solidcore::query::brep::OwnedBrepClassifier::of_brep(b)?,
             }));
