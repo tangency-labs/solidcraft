@@ -5176,7 +5176,7 @@ fn dialog_sketch_selection_labels_translate_and_keep_identifiers() {
         (Sel::Profile { sketch, index: 1 }, "Panel · profile 2", "Panel · Profil 2"),
         (Sel::SketchMidpoint { id: "l7".into() }, "Midpoint · l7", "Mittelpunkt · l7"),
         (Sel::ExternalSketchCurve { sketch, id: "l7".into() }, "Panel · curve l7", "Panel · Kurve l7"),
-        (Sel::SketchConstraint { id: "k3".into() }, "Constraint k3", "Bedingung k3"),
+        (Sel::SketchConstraint { id: "k3".into() }, "Constraint k3", "Abhängigkeit k3"),
     ] {
         for (language, expected) in [("en", english), ("de", german)] {
             let _language = solidcraft_ui_text::scope(language);
