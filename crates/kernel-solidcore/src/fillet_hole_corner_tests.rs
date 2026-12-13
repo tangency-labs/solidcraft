@@ -1,10 +1,10 @@
 //! Rounds picked together with a window corner whose floor has a hole coming up under the round.
 
-use solidcore_record::Vec3;
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::{
     Body, BoolOp, FilletTurn,
-    build::{box_solid, cylinder},
+    build::{box_solid, cylinder, extrude},
     fillet, fillet_removing, measure,
     ops::boolean,
 };
@@ -15,6 +15,18 @@ use crate::{
 fn plate_with_hole_by_a_corner() -> Body {
     let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 20.0, 120.0)).unwrap();
     let window = box_solid(Vec3::new(40.0, -1.0, 25.0), Vec3::new(170.0, 21.0, 100.0)).unwrap();
+    let framed = boolean(&plate, &window, BoolOp::Cut).unwrap().unwrap();
+    let bore = cylinder(Vec3::new(45.54, 10.0, -1.0), Vec3::Z, 3.4, 27.0).unwrap();
+    boolean(&framed, &bore, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// The same plate and hole with the window's left side leaning inward from (40, 25) to (60, 100),
+/// so the corner over the hole at (40, 25) is acute (~75 deg).
+fn plate_with_hole_by_an_acute_corner() -> Body {
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 20.0, 120.0)).unwrap();
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let outline = [Vec2::new(40.0, 25.0), Vec2::new(170.0, 25.0), Vec2::new(170.0, 100.0), Vec2::new(60.0, 100.0)];
+    let window = extrude(&xz, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], -21.0, 1.0).unwrap().pop().unwrap();
     let framed = boolean(&plate, &window, BoolOp::Cut).unwrap().unwrap();
     let bore = cylinder(Vec3::new(45.54, 10.0, -1.0), Vec3::Z, 3.4, 27.0).unwrap();
     boolean(&framed, &bore, BoolOp::Cut).unwrap().unwrap()
@@ -101,4 +113,70 @@ fn cancelled_retry_returns_cancelled_not_original_refusal() {
     // Ordinary failure without cancellation still keeps SMLib's refusal (80 mm exceeds the 75 mm window height).
     let err = fillet_removing(&body, &picks, 80.0, FilletTurn::Mitre).expect_err("oversized fillet must fail");
     assert!(!err.to_string().contains("cancelled"), "ordinary refusal should not look cancelled: {err}");
+}
+
+/// The corner over the hole picked together with a far outer edge of the plate builds cleanly
+/// (the convex outer edge rounds first, then the corner over the hole through the carried-face
+/// fallback), with a net volume change equal to the corner's own plus that outer edge's round alone.
+#[test]
+fn corner_over_hole_with_far_outer_edge_builds_as_each_alone() {
+    let body = plate_with_hole_by_a_corner();
+    let r = 16.0;
+    let by_hole = Vec3::new(40.0, 5.0, 25.0);
+    let far_outer = Vec3::new(200.0, 10.0, 120.0);
+    let before = measure(&body).unwrap().volume;
+
+    let (hole_alone, gone) = fillet_removing(&body, &[by_hole], r, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty());
+    let hole_delta = measure(&hole_alone).unwrap().volume - before;
+
+    let (outer_alone, gone) = fillet_removing(&body, &[far_outer], r, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty());
+    let outer_delta = measure(&outer_alone).unwrap().volume - before;
+    let whole = (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 20.0;
+    assert!((outer_delta + whole).abs() < 1e-6 * before, "outer_delta {outer_delta}, expected -{whole}");
+
+    let picks = [by_hole, far_outer];
+    assert!(fillet(&body, &picks, r).is_err(), "SMLib refuses them together");
+    let (out, gone) = fillet_removing(&body, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("far outer: {e}"));
+    assert!(gone.is_empty(), "far outer: {gone:?}");
+    assert!(out.validity().is_empty(), "far outer: {:?}", out.validity());
+    let m = measure(&out).unwrap();
+    let added = m.volume - before;
+    let expected = hole_delta + outer_delta;
+    assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "far outer: added {added}, expected {expected}");
+}
+
+/// A leaning-side window (acute corner over the hole) picked together with another corner builds
+/// cleanly with an added volume equal to the sum of what each corner adds alone.
+#[test]
+fn acute_corner_over_hole_picked_with_another_corner_builds_as_each_alone() {
+    let body = plate_with_hole_by_an_acute_corner();
+    let r = 16.0;
+    let by_hole = Vec3::new(40.0, 5.0, 25.0);
+    let other = Vec3::new(170.0, 5.0, 25.0);
+    let before = measure(&body).unwrap().volume;
+
+    let (hole_alone, gone) = fillet_removing(&body, &[by_hole], r, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty());
+    assert!(hole_alone.validity().is_empty(), "acute alone: {:?}", hole_alone.validity());
+    let hole_delta = measure(&hole_alone).unwrap().volume - before;
+    let theta = cad_geom::det::atan2(75.0, 20.0);
+    let acute_whole = (1.0 / cad_geom::det::tan(theta / 2.0) - (std::f64::consts::PI - theta) / 2.0) * r * r * 20.0;
+    assert!(hole_delta > 0.5 * acute_whole && hole_delta < acute_whole - 1.0, "acute: {hole_delta} of {acute_whole}");
+
+    let (other_alone, gone) = fillet_removing(&body, &[other], r, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty());
+    assert!(other_alone.validity().is_empty(), "other alone: {:?}", other_alone.validity());
+    let other_delta = measure(&other_alone).unwrap().volume - before;
+
+    let picks = [by_hole, other];
+    assert!(fillet(&body, &picks, r).is_err(), "SMLib refuses acute corner and other together");
+    let (out, gone) = fillet_removing(&body, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("acute: {e}"));
+    assert!(gone.is_empty(), "acute: {gone:?}");
+    assert!(out.validity().is_empty(), "acute: {:?}", out.validity());
+    let m = measure(&out).unwrap();
+    let added = m.volume - before;
+    let expected = hole_delta + other_delta;
+    assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "acute: added {added}, expected {expected}");
 }
