@@ -1,0 +1,1 @@
+offset: a round Move Face or Offset Face puts back on a surface creased in both U and V is split both ways, so each face lies on a smooth piece (#31814)
