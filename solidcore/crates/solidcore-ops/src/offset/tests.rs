@@ -2701,6 +2701,8 @@ fn a_planar_cap_with_narrow_arms_moves_inward() {
 #[test]
 fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
     use crate::sweep::{revolve, Curve};
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::face::p2::surface;
 
     all_fixes();
     let (height, inset) = (20.0, 0.02);
@@ -2737,8 +2739,17 @@ fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
         .unwrap();
     // At t = 1/2 the meridian is at (r, z) = (9.5, 19.5).
     let rim_point = [-9.5, 0.0, 19.5];
-    let (before, o) = body.to_record().unwrap();
-    let rim_kind = std::mem::discriminant(&before.faces[through(&body, &o, rim_point)].surface);
+    let rim_has_kind = |body: &Body, order: &Order, check: fn(&SurfaceKind) -> bool| {
+        let rim = order.faces[through(body, order, rim_point)];
+        surface(&body.lock(), rim)
+            .unwrap()
+            .is_some_and(|s| check(s.kind()))
+    };
+    let o = order(&body);
+    assert!(rim_has_kind(&body, &o, |kind| matches!(
+        kind,
+        SurfaceKind::SurfOfRevolution(_)
+    )));
     let cut = through(&body, &o, [0.0, 0.0, height / 2.0]);
     offset_faces(&body, &o, &[cut], -inset).unwrap();
 
@@ -2747,10 +2758,10 @@ fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
     assert_eq!(body.counts().unwrap(), [5, 9, 6]);
     assert!(body.is_manifold_solid().unwrap());
     body.check_solid().unwrap();
-    assert_eq!(
-        std::mem::discriminant(&record.faces[through(&body, &o, rim_point)].surface),
-        rim_kind
-    );
+    assert!(rim_has_kind(&body, &o, |kind| matches!(
+        kind,
+        SurfaceKind::BSpline(_)
+    )));
     assert_offset_plane(
         &body,
         &o,
@@ -2828,6 +2839,7 @@ fn a_planar_cut_across_an_exact_round_has_certified_reach() {
     .unwrap();
     assert!(reach.apart.is_empty(), "{reach:?}");
     assert_eq!(reach.crossing.len(), 2, "{reach:?}");
+    assert!(reach.reach.is_finite() && reach.reach >= inset, "{reach:?}");
     assert!(
         (inset..=inset + b.tolerance()).contains(&reach.shift),
         "{reach:?}"
