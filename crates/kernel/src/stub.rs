@@ -10,6 +10,8 @@ pub mod assemble;
 pub mod bead;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's DXF geometry: every path refused, no check passed.
+pub(crate) mod dxf;
 /// The stub build's exact face and edge reads, each refused.
 pub mod eval_geometry;
 /// The stub build's Forms maths, each call refused or unanswered.

@@ -125,7 +125,6 @@ pub use exchange::{step_brep_with_forms, step_string};
 pub use solidcraft_kernel_api::import_records::{
     MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH, MAX_BODIES as IMPORT_MAX_BODIES, MAX_VISITS as IMPORT_MAX_VISITS,
 };
-#[cfg(feature = "solidcore")]
 pub mod dxf;
 /// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
 #[cfg(feature = "backend-occt")]
