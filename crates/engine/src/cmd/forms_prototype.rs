@@ -2178,7 +2178,7 @@ mod tests {
                         let names = crate::doc::naming::face_names(body);
                         let index = names.iter().position(|name| name.starts_with(&format!("F{id}:")))?;
                         let at = crate::doc::naming::face_spot(body, index)?.point;
-                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()) })
+                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()), body: None })
                     })
                     .unwrap()
             };

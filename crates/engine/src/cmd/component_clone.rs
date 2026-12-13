@@ -232,13 +232,22 @@ impl SourceModel<'_> {
         }
     }
 
-    fn created_body_names(&self, id: u64) -> Option<Vec<String>> {
+    /// The bodies feature `id` made: with `kept`, the material a cut that keeps what it removes
+    /// kept (named in its `kept_names`), else the others (named in its `body_names`).
+    fn created_body_names(&self, id: u64, kept: bool) -> Option<Vec<String>> {
         match self {
-            SourceModel::Live(model) => {
-                model.result(id).map(|result| result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect())
-            }
-            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.created_bodies.clone()),
+            SourceModel::Live(model) => model
+                .result(id)
+                .map(|result| result.state.bodies.iter().filter(|b| b.feature == id && b.kept_removed == kept).map(|b| b.name.clone()).collect()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| if kept { r.kept_bodies.clone() } else { r.created_bodies.clone() }),
         }
+    }
+
+    /// Every body feature `id` made, the kept material of a cut included.
+    fn all_created_body_names(&self, id: u64) -> Option<Vec<String>> {
+        let mut names = self.created_body_names(id, false)?;
+        names.extend(self.created_body_names(id, true).unwrap_or_default());
+        Some(names)
     }
 
     fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
@@ -515,7 +524,22 @@ pub(super) fn paste(
     parent: u64,
     params: &Value,
 ) -> Result<Value> {
-    let (scratch, out) = build(s, &Source::of(s), component, source_occurrence, transform, parent, None, params)?;
+    // An edited Combine needs the part as it was just before the Combine. Only the
+    // source ends there. Keep the full destination for names, folders and later features.
+    let mut origin = Source::of(s);
+    let mut before;
+    // Only Combine runs its input copies with the marker immediately before the
+    // edited feature. A Move that copies a component still needs the whole history.
+    if let Some(at) = s.doc.marker
+        && let Some(id) = s.redefining
+        && s.doc.features.get(at).is_some_and(|f| f.id == id && f.suppressed)
+    {
+        before = (*s.doc).clone();
+        before.features.truncate(at);
+        before.marker = None;
+        origin.doc = &before;
+    }
+    let (scratch, out) = build(s, &origin, component, source_occurrence, transform, parent, None, params)?;
     s.accept_computed(scratch)?;
     Ok(out)
 }
@@ -825,6 +849,12 @@ fn build_to(
     let mut used_components: BTreeSet<String> = s.doc.components.iter().map(|c| c.name.clone()).collect();
     let mut used_features: BTreeSet<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
     let mut used_bodies: BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    // Bodies made later are absent from the rolled-back model but still own their names.
+    if let Some(at) = s.doc.marker {
+        for f in s.doc.features.iter().skip(at) {
+            used_bodies.extend(f.body_names.iter().chain(&f.kept_names).cloned());
+        }
+    }
     let mut new_ids = Vec::new();
     let mut frozen = Vec::new();
     // Allocate definitions, discarding their automatic placeholder occurrence except root.
@@ -908,8 +938,19 @@ fn build_to(
     let mut outputs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    // The material a cut that keeps what it removes kept, named apart from the bodies it makes.
+    let mut kept: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
-        if let Some(created) = origin.model.created_body_names(f.id) {
+        // Its names as the material has them, and the names stored past them for more pieces.
+        let made = origin.model.created_body_names(f.id, true).unwrap_or_default();
+        let names = f.kept_names_pinned(&made).unwrap_or_else(|| f.kept_names.clone());
+        for name in names.iter().filter(|name| !name.is_empty()) {
+            bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
+        }
+        if !names.is_empty() {
+            kept.insert(f.id, names);
+        }
+        if let Some(created) = origin.model.created_body_names(f.id, false) {
             for name in &created {
                 bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
             }
@@ -1132,7 +1173,7 @@ fn build_to(
         names.insert(f.name.clone(), name);
         new_ids.push(id);
         if origin.model.result_is_active(f.id) {
-            for name in origin.model.created_body_names(f.id).into_iter().flatten() {
+            for name in origin.model.all_created_body_names(f.id).into_iter().flatten() {
                 externally_removed.remove(&name);
                 live_in_scratch.insert(name);
             }
@@ -1266,6 +1307,17 @@ fn build_to(
             *body = Some(BodyName(name));
         }
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        // The copy's kept material takes the names the copied features after it use (#29393).
+        if let Some(names) = kept.get(&old.id) {
+            f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
+        }
+        // The copy asks for its own bodies' names: asking for its source's, it took them from the
+        // source wherever a configuration suppresses the source and not the copy.
+        for name in f.requested_body_names.iter_mut().chain(&mut f.requested_kept_names) {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)
@@ -1811,9 +1863,11 @@ fn build_to(
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects
     // against that same evaluation's source prefix, not older shared B-rep pointers.
-    if scratch.doc.features.get(..s.doc.features.len()) != Some(s.doc.features.as_slice())
-        || scratch.doc.params.get(..s.doc.params.len()) != Some(s.doc.params.as_slice())
-    {
+    // A copy normally goes at the end. When inserted at a Combine, check the original
+    // history on both sides of the inserted features.
+    let at = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
+    let original = scratch.doc.features.iter().take(at).chain(scratch.doc.features.iter().skip(at + new_ids.len()));
+    if original.ne(&s.doc.features) || scratch.doc.params.get(..s.doc.params.len()) != Some(s.doc.params.as_slice()) {
         return Err(bad(CMD, "copy would change original feature history or parameters"));
     }
     let original_state = new_ids.first().map(|id| scratch.model.state_before(*id)).unwrap_or_else(|| copied.clone());
