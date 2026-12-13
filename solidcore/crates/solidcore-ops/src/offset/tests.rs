@@ -1600,8 +1600,13 @@ fn radial_hole_off_seam(off: f64, quarter: bool) -> Body {
 /// π·100·20 − ∫ over the r 2 disc of (√(100 − y²) − 6).
 ///
 /// The shell adds the same faces, edges and vertices to the body as to its quarter-turn twin
-/// where the outside is turned back to its seam (the hole across the seam line keeps the
-/// mouth split there, as the body has it). Where the hole touches the seam, the turn back
+/// where the outside is turned back to its seam. The hole across the seam line keeps the
+/// mouth split there, as the body has it; that face is not turned (its hole crosses the
+/// seam), so its offset has its loops: the inner side's seam crosses the grown mouth as the
+/// outside's crosses the mouth, and the shell adds the twin's faces, edges and vertices plus
+/// the [0, 3, 2] that crossing adds to the body (#29698: before, a curve of that offset face
+/// had its far end, 3.6 away, pulled onto a gap at its other end, and the shell came out
+/// with only the twin's). Where the hole touches the seam, the turn back
 /// fails the loop check and the outside keeps the turned seam, its mouth one inner loop as on
 /// the twin: that shell has the twin's faces, edges and vertices.
 #[test]
@@ -1645,9 +1650,13 @@ fn a_cylinder_with_a_radial_hole_a_hair_off_its_seam_shells_to_its_closed_form()
         } else {
             let added =
                 |a: &[usize; 3], b: &[usize; 3]| [0, 1, 2].map(|i| a[i] as i64 - b[i] as i64);
+            // what the seam across the mouth adds to the body (none 1e-3 off the seam line),
+            // which the offset of the outside keeps on the inside
+            let across = added(input, twin_input);
+            let twin_added = added(twin, twin_input);
             assert_eq!(
                 added(shelled, input),
-                added(twin, twin_input),
+                [0, 1, 2].map(|i| twin_added[i] + across[i]),
                 "off {off}: the faces, edges and vertices the shell adds"
             );
         }
@@ -3463,6 +3472,50 @@ fn the_top_moves_out() {
     let o = order(&b);
     offset_faces(&b, &o, &[top(&b, &o)], 2.0).unwrap();
     assert!(rel(volume(&b), ABC + 2.0 * 600.0) < 1e-9);
+}
+
+/// #29698: a drum r 20 from z = 0 to 60 with a 4.8 mm cube on its top, turned 45 degrees
+/// about z so one corner points out along x, that corner 1e-5 past the rim, on it or 1e-5
+/// inside it (the boolean makes the corner and the rim one vertex). The top moves by each
+/// of the issue's moves, 2.4, 0.1 and -1: the drum to z = 60 + d and the cube's part above
+/// it, 4.8 - d high (its sides reach down to the new top when it moves in). The corner's
+/// part outside the rim is a sliver of at most 2.4 * (1e-5)^2 mm^3, under the bound.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test body, not ops geometry
+fn the_top_moves_out_beside_a_square_pads_corner_at_the_rim() {
+    all_fixes();
+    let (s, c) = det::sin_cos(PI / 4.0);
+    for (past, d) in [1e-5, 0.0, -1e-5]
+        .into_iter()
+        .flat_map(|past| [2.4, 0.1, -1.0].map(|d| (past, d)))
+    {
+        // the cube's centre, 2.4 * sqrt(2) inside its corner
+        let x = 20.0 + past - 2.4 * 2.0_f64.sqrt();
+        let b = turned_cylinder([0.0; 3], 20.0, 60.0);
+        let pad = make_box([x - 2.4, -2.4, 60.0], [4.8, 4.8, 4.8]).unwrap();
+        pad.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x - c * x, -s * x, 0.0, 1.0],
+        ])
+        .unwrap();
+        let b = crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 60.0).abs() < 1e-9 && (bx.max().z - 60.0).abs() < 1e-9 && bx.min().x < 0.0
+        });
+        offset_faces(&b, &o, &[top], d).unwrap_or_else(|e| panic!("{past}, {d}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{past}, {d}");
+        let want = PI * 400.0 * (60.0 + d) + 4.8 * 4.8 * (4.8 - d);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{past}, {d}: {} vs {want}",
+            volume(&b)
+        );
+    }
 }
 
 /// A 60 x 20 plate 5 thick (x from -30 to 30, y from -20 to 0) with a bump on its side
