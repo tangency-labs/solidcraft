@@ -58,6 +58,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::extend::{Continuity, SideExtension};
 use crate::surface::side::BoxSide;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -92,6 +93,44 @@ pub const GROWTH: f64 = 1.0 + REACH;
 /// sides of the box it crosses: a curve bulging past a side between two samples by less than
 /// its sag there, `(L / 32)^2 / (8 r)` for a curve `L` long curving at radius `r`, is missed.
 const SAMPLES: u32 = 32;
+
+/// A proved bound on how far `piece` (a moved edge's piece, [`offset_by_pieces`]) strays from `s`
+/// over `dom` ([`curve_surface_gap_bound_within`], held to `tol`: past it, infinite), or `None`
+/// where it is not enclosed: a kernel that skips its proofs ("Certify geometry" off), a
+/// procedural blend (its net, which the bound reads, only approximates the definition it
+/// evaluates by), a surface with no net the bound takes, or a piece the bisection cannot
+/// close. Each `None` is counted ([`Kernel::moved_edges_unproved`]).
+fn moved_edge_gap(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    piece: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let mut own = s;
+    while let SurfaceKind::OffsetSurface(o) = own.kind() {
+        own = o.base_surface();
+    }
+    let gap = if k.uncertified() || matches!(own.kind(), SurfaceKind::ProceduralBlend(_)) {
+        None
+    } else {
+        let span = piece.natural_interval();
+        curve_surface_gap_bound_within(
+            k,
+            s,
+            dom,
+            piece,
+            [span.min(), span.max()],
+            GAP_BOUND_FLOOR * tol,
+            [tol, tol],
+            true,
+        )?
+    };
+    if gap.is_none() {
+        k.work_counters.add_moved_edge_unproved();
+    }
+    Ok(gap)
+}
 
 /// The fraction of the tolerance below which the proved bound on a moved edge's distance from
 /// its surface stops tightening ([`offset_by_pieces`]: the bound is held to the tolerance, so a
@@ -141,7 +180,7 @@ impl Trim {
 ///   that never meets the moved edge within [`REACH`] times the distance (parallel to it, or at
 ///   a shallow angle), neighbours that meet the moved edge the wrong way round, a grown trim
 ///   that crosses the face's own outline, runs past the surface's continuation, or that the
-///   kernel's check refuses; a moved edge not proved within the body's tolerance of the
+///   kernel's check refuses; a moved edge proved farther than the body's tolerance from the
 ///   surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
@@ -610,10 +649,10 @@ fn corner(
 
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
 /// within a tenth of `tol` (measured at each span's middle and quarter points against the
-/// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece proved within
-/// `tol` of `s` over its whole length ([`curve_surface_gap_bound_within`]: the face is built
-/// again from it, so a piece off the surface between the points measured, or one whose gap is
-/// not enclosed, is refused): piece by piece between the curve's knots where it is at most once
+/// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
+/// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
+/// face is built again from it, so a piece proved off the surface between the points measured
+/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between the curve's knots where it is at most once
 /// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
 /// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
 /// across a jump in the curve's second derivative), joined end to end on the curve's own
@@ -678,21 +717,11 @@ fn offset_by_pieces(
         };
         // the face is built again from this curve: proved within the tolerance of the surface
         // all along, not only where it was measured (a bump of the surface between the
-        // stations and the points read leaves an interpolant through them off it there)
-        let span = piece.natural_interval();
-        let gap = curve_surface_gap_bound_within(
-            k,
-            s,
-            dom,
-            piece,
-            [span.min(), span.max()],
-            GAP_BOUND_FLOOR * tol,
-            [tol, tol],
-            true,
-        )?;
-        if !gap.is_some_and(|g| g <= tol) {
+        // stations and the points read leaves an interpolant through them off it there);
+        // where the gap cannot be enclosed, taken on the measured gaps as before
+        if moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
             return Err(unsupported(
-                "a moved edge not proved within the body's tolerance of the surface",
+                "a moved edge proved farther than the body's tolerance from the surface",
             ));
         }
         pieces.push(piece.clone());
@@ -1940,6 +1969,8 @@ mod tests {
         let moved = offset_by_pieces(&k, &flat, &dom, &edge, &ivl, 2.0, Side::Left, TOL).unwrap();
         let p = moved.evaluate_point(&k, 0.52125).unwrap();
         assert!(p.distance(Point3::new(8.34, 7.0, 0.0)) <= 1e-9, "{p:?}");
+        // its gap was enclosed (proved), not taken on the measured gaps alone
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
 
         let bumped = narrow_bump_sheet(1e-4);
         let dom = bumped.natural_uv_domain_with_nurb(&k).unwrap();
