@@ -984,6 +984,11 @@ impl HeldBody for Loopback {
         Some(Ok(Arc::new(Loopback { body })))
     }
 
+    fn transformed(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's transform of its own body, with its history over it.
+        Some(crate::ops::transform_matrix(&self.body, matrix).map(LoopbackKernel::hold_made).map_err(BackendError::from))
+    }
+
     fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
         // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
         Some(crate::validation::validity(&self.body).map_err(BackendError::from))
@@ -1407,6 +1412,25 @@ mod tests {
             assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
+    /// as solidcore's transform of its own body, with a history over the held body that checks.
+    /// A drilled box mirrored across x = 0 and scaled by 2 along z.
+    #[test]
+    fn a_held_body_mirrored_or_scaled_is_its_kernels() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let stretch = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, m) in [("mirror", mirror), ("stretch", stretch)] {
+            let want = crate::ops::transform_matrix(&drilled, m).unwrap();
+            let held = hold(drilled.clone());
+            let made = held.held_body().unwrap().transformed(m).unwrap().unwrap();
+            let given = crate::adopt::made_of(made, &[&held]).unwrap();
+            assert_eq!(given.record(), want.record(), "{what}");
+            assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
+        }
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
