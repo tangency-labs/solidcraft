@@ -563,8 +563,12 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     // Only a refusal asks the heals below, so no selection healed above changes. A refusal
     // for the cone's overlap has had the cone run already.
     let overlap = matches!(&refused, KernelError::Invalid(m) if m.ends_with(CONE_OVERLAP));
-    if !overlap && let Ok(Some(healed)) = guard("delete face", || heal_by_cone(body, faces)) {
-        return Ok(healed);
+    if !overlap {
+        match guard("delete face", || heal_by_cone(body, faces)) {
+            Ok(Some(healed)) => return Ok(healed),
+            Err(e) if stopped() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
     }
     if let Ok(Some(healed)) = guard("delete face", || heal_by_flat_cap(body, faces)) {
         return Ok(healed);
@@ -934,10 +938,11 @@ fn stopped() -> bool {
 /// (the edit's first operand) as it was; an edge unless its history takes it whole from one edge
 /// of `input` with the same curve, interval, tolerance, number of uses and end vertices. An
 /// unchanged edge between faces whose surfaces the edit keeps passes the check again. The whole
-/// check where `result` has no history to say which. A check that cannot run is the error why,
-/// never a pass.
+/// check where `result` has no history to say which. A check that cannot run, or does not run
+/// because SMLib refuses `result` ([`crate::validation::Checked::gate`]), is the error why, never
+/// a pass.
 fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validation::CheckFailure>> {
-    let Some(history) = result.history() else { return crate::validation::failing_check(result) };
+    let Some(history) = result.history() else { return crate::validation::failing_check(result)?.gate() };
     let (before, after) = (input.record(), result.record());
     let mut faces: BTreeSet<usize> = history
         .faces
@@ -966,7 +971,7 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)?.gate()? {
         return Ok(Some(failure));
     }
     crossing_loop(result, &faces)
@@ -1134,8 +1139,8 @@ const CONE_OVERLAP: &str = "the chamfer's cone would run on into other material 
 enum ConeRun {
     /// Not a wall (and its floor) or a pin's top under a chamfer's cone, or the plug cannot be made.
     Not,
-    /// That shape, but the plug is not all air or the union fails its check: the cone would run
-    /// on into other material of the part. Main's extension of the neighbours would overlap it.
+    /// That shape, but the plug is not all air: the cone would run on into other material of the
+    /// part. Main's extension of the neighbours would overlap it.
     Blocked,
     Healed(Box<Body>),
 }
@@ -1158,8 +1163,10 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
 /// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
 /// So it takes some picks that heal plain too (a blind hole's wall with its floor gives the same
 /// shape; a post's top gives one cone face where the extension leaves two), and it refuses what
-/// the extension would heal wrongly, a pin's tip run on into an overhang. [`ConeRun::Not`] where
-/// the selection is not that shape, or the boolean fails.
+/// the extension would heal wrongly, a pin's tip run on into an overhang. [`ConeRun::Blocked`]
+/// only where the plug overlaps the rest of the part; [`ConeRun::Not`] where the selection is
+/// not that shape, or the boolean fails, or its check fails or cannot run, so the plain heals
+/// go on as before. A stopped revolve, boolean or check is passed on as the stop.
 fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -1232,20 +1239,38 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(ConeRun::Not) };
     let outline: Vec<Vec2> = p.profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
     let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
-    let Ok(Some(tool)) = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) else {
-        return Ok(ConeRun::Not);
+    let tool = match crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) {
+        Ok(Some(tool)) => tool,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(ConeRun::Not),
     };
-    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Union) else { return Ok(ConeRun::Not) };
+    let result = match crate::boolean(body, &tool, crate::BoolOp::Union) {
+        Ok(Some(result)) => result,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(ConeRun::Not),
+    };
     // The plug must be all air: where it reaches other material of the part (a pin's tip under
-    // an overhang), the union would join them.
-    let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
+    // an overhang), the union would join them and add less than the plug.
+    let volume = |b: &Body| match b.measured_volume() {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+    };
+    let (Some(before), Some(after), Some(plug_volume)) = (volume(body)?, volume(&result)?, volume(&tool)?) else {
         return Ok(ConeRun::Not);
     };
-    if ((after - before) - plug_volume).abs() > 1e-4 * plug_volume + 1e-8 * before {
+    let added = after - before;
+    let slack = 1e-6 * plug_volume + 1e-9 * before;
+    if added < plug_volume - slack {
         return Ok(ConeRun::Blocked);
     }
-    if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(ConeRun::Blocked);
+    if added > plug_volume + slack {
+        return Ok(ConeRun::Not);
+    }
+    match checked_locally(body, &result) {
+        Ok(None) => {}
+        Err(e) if stopped() => return Err(e),
+        Ok(Some(_)) | Err(_) => return Ok(ConeRun::Not),
     }
     // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
     let tool_rec = crate::native::brep_record(&tool)?;
@@ -2298,7 +2323,7 @@ mod tests {
         for radius in [6.0, 12.0] {
             assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
         }
-        assert!(crate::failing_check(&healed).unwrap().is_none());
+        assert!(crate::failing_check(&healed).unwrap().passed());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
         assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
@@ -2752,7 +2777,7 @@ mod tests {
         let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
-        assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
+        assert!(crate::failing_check(&back).unwrap().passed(), "{:?}", crate::failing_check(&back));
         let want = 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0;
         assert!((volume(&back) - want).abs() < 1e-9 * want, "{} against {want}", volume(&back));
     }
@@ -2855,7 +2880,7 @@ mod tests {
         assert!((pocketed.volume_at(1e-8).unwrap() - pocket_plate_volume()).abs() < 1e-6, "{}", pocketed.volume_at(1e-8).unwrap());
         let round = pocket_round(&pocketed, 3.0, 17.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
             let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
@@ -2893,7 +2918,7 @@ mod tests {
         let pocketed = plate_with_a_pocket();
         let round = pocket_round(&pocketed, 3.0, 3.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         assert_eq!(healed.face_count() + 1, pocketed.face_count());
         let want = pocket_plate_volume() - (4.0 - std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
@@ -2964,6 +2989,21 @@ mod tests {
         assert!(delete_faces(&pocketed, &round).is_ok());
     }
 
+    /// The pocket round at (3, 3), which heals when SMLib's check of the heal runs and passes, is
+    /// refused where SMLib's check does not run on the healed part (SMLib refuses it): a heal
+    /// nobody checked is never kept as if it passed, and the wedge it then tries is not kept
+    /// either, for the same reason.
+    #[test]
+    fn a_planar_heal_smlib_does_not_check_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = crate::validation::with_check_refused(|| delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("SMLib's check did not run") && why.contains("refused for a test"), "{why}");
+        assert!(delete_faces(&pocketed, &round).is_ok(), "checked, the heal is kept as before");
+    }
+
     /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
     /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
     /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
@@ -3024,7 +3064,7 @@ mod tests {
     fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
         let bracket = rounded_bracket(10.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
     }
@@ -3047,7 +3087,7 @@ mod tests {
     fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
@@ -3330,6 +3370,42 @@ mod tests {
         sound(&pointed);
     }
 
+    /// A cone heal that fails its check where nothing overlaps the plug (here the loop check
+    /// cannot run, the first time it is asked) is no overlap: the pick heals as it did before,
+    /// by extending the neighbours, not with the cone's refusal.
+    #[test]
+    fn a_cone_whose_check_fails_without_an_overlap_leaves_the_plain_extension() {
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let chamfered = chamfer(&post, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let top = faces_where(&chamfered, |p| (p.z - 30.0).abs() < 1e-6);
+        assert_eq!(top.len(), 1, "{top:?}");
+        let rec = crate::native::brep_record(&chamfered).unwrap();
+        let del: std::collections::BTreeSet<usize> = top.iter().copied().collect();
+        let extended = super::heal_extending_curved(&chamfered, &rec, &del).unwrap().unwrap();
+        let pointed = delete_faces(&chamfered, &top).unwrap();
+        let same = |a: &crate::Body, b: &crate::Body| {
+            let (va, vb) = (a.volume_at(1e-3).unwrap(), b.volume_at(1e-3).unwrap());
+            a.face_count() == b.face_count() && (va - vb).abs() < 1e-6 * va
+        };
+        assert!(!same(&pointed, &extended));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let first_fails = move || {
+            calls.set(calls.get() + 1);
+            (calls.get() == 1).then(|| crate::KernelError::Failed("the loop check could not run".into()))
+        };
+        let back = with_loop_check_error(first_fails, || delete_faces(&chamfered, &top)).unwrap();
+        assert!(same(&back, &extended));
+    }
+
+    /// A stop at any check of the cone run on a pin's top is the run's answer, never "not that
+    /// shape".
+    #[test]
+    fn a_stop_during_the_cone_run_on_a_pin_is_not_a_refusal() {
+        let chamfered = chamfered_pin();
+        let top = faces_where(&chamfered, |p| (p.z - 15.0).abs() < 1e-6);
+        a_stop_is_never_no_heal(|| super::heal_by_cone(&chamfered, &top));
+    }
+
     /// The chamfered pin under an overhang of the same part, 3 over its top or 1 (the tip's apex
     /// is 4 over the top, its middle too in the roof for the second): the tip would run into it,
     /// so the refusal stands. The neighbours extended alone would leave the tip inside the roof.
@@ -3433,6 +3509,76 @@ mod tests {
         assert_eq!(top.len(), 1, "{top:?}");
         let outcome = |r: crate::Result<crate::Body>| r.map(|b| (b.face_count(), b.volume_at(1e-3).unwrap())).map_err(|e| e.to_string());
         assert_eq!(outcome(delete_faces(&chamfered, &top)), outcome(super::heal_selection(&chamfered, &top)));
+    }
+
+    /// The cone heal's result is checked like any other: where the loop check of the plug's
+    /// result cannot run, the plain refusal stands, and where it is stopped the stop is the answer.
+    #[test]
+    fn a_cone_heal_whose_loop_check_cannot_run_is_refused_and_a_stop_is_passed_on() {
+        let chamfered = chamfered_hole(10.0);
+        let wall = cylinder_faces(&chamfered);
+        let plain = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
+        assert!(plain.contains(NO_ROUND), "{plain}");
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&chamfered, &wall)).unwrap_err();
+        assert_eq!(err.to_string(), plain);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stopping = || {
+            if let Some(s) = solidcraft_smlib::stop::current() {
+                s.stop();
+            }
+            Some(crate::KernelError::Failed("cancelled".into()))
+        };
+        let err = stop.within(|| with_loop_check_error(stopping, || delete_faces(&chamfered, &wall))).unwrap_err();
+        assert!(stop.is_stopped());
+        assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
+    }
+
+    /// `heal` stopped after 1, 2, ... checks for a stop, until it finishes: it either gives the
+    /// heal or the stop as an error, never `None` (no heal), which would leave the refusal.
+    fn a_stop_is_never_no_heal(heal: impl Fn() -> crate::Result<Option<crate::Body>>) {
+        let mut polls = 1_u64;
+        let mut stopped_in_the_heal = 0;
+        loop {
+            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, &heal);
+            match (answer, spent) {
+                (Ok(Some(_)), false) => break,
+                (Ok(None), _) => panic!("stopped at check {polls}: no heal, as if it had failed"),
+                (Err(_), true) => stopped_in_the_heal += 1,
+                (Ok(Some(_)), true) => {}
+                (Err(e), false) => panic!("failed without a stop: {e}"),
+            }
+            polls = polls + 1 + polls / 8;
+        }
+        assert!(stopped_in_the_heal > 0);
+    }
+
+    /// A stop at any check of the cone heal (its revolve, its boolean, its checks) is the heal's
+    /// answer: it is not read as the plug failing, which would leave the plain refusal.
+    #[test]
+    fn a_stop_during_the_cone_heal_is_not_a_refusal() {
+        let chamfered = chamfered_hole(10.0);
+        let wall = cylinder_faces(&chamfered);
+        a_stop_is_never_no_heal(|| super::heal_by_cone(&chamfered, &wall));
+    }
+
+    /// A hole in a 10 mm plate whose chamfered wall is deleted, with a block floating in the hole
+    /// where the plug would go (its points the heal tests are clear of it): the union would not
+    /// add the plug's whole volume, so the plug is not all air and the plain refusal stands.
+    #[test]
+    fn a_plug_that_reaches_other_material_keeps_the_plain_refusal() {
+        let chamfered = chamfered_hole(10.0);
+        let block = box_solid(Vec3::new(19.0, 7.0, 2.0), Vec3::new(21.0, 9.0, 4.0)).unwrap();
+        let blocked = boolean(&chamfered, &block, BoolOp::Union).unwrap().unwrap();
+        let wall = cylinder_faces(&blocked);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let (volume, faces) = (blocked.volume_at(1e-3).unwrap(), blocked.face_count());
+        let plain = super::heal_selection(&blocked, &wall).unwrap_err().to_string();
+        assert!(plain.contains(NO_ROUND), "{plain}");
+        let err = delete_faces(&blocked, &wall).unwrap_err().to_string();
+        assert_eq!(err, plain);
+        assert_eq!((blocked.volume_at(1e-3).unwrap(), blocked.face_count()), (volume, faces));
+        // without the block the same pick runs the cone on
+        assert!(delete_faces(&chamfered, &cylinder_faces(&chamfered)).is_ok());
     }
 
     /// The control: a rectangular pocket with its rim chamfered. Its walls are planes, so no cone

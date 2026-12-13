@@ -1175,6 +1175,65 @@ thread_local! {
     /// Test counters: asks of [`Params::values`] (each was a `param_values()` before) and evaluations.
     pub(crate) static PARAM_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PARAM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test counter: joint origins on a part's bodies looked up and not found.
+    pub(crate) static FAILED_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// While a capture step solves its joints ([`keep_failures`]): the digest of what a failed
+    /// origin lookup reads of the design besides the model ([`lookup_digest`]).
+    static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Whether the solves on this thread may keep their failed lookups with the model states.
+    static KEEP_FAILURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets the solves on this thread keep the origins they fail to find with the model state they
+/// read ([`ModelState::origin_failures`]), until the guard is dropped. Only for states no one
+/// changes in place: a capture step's, which the evaluation holds shared.
+pub(crate) fn keep_failures() -> KeepFailures {
+    KeepFailures(KEEP_FAILURES.replace(true))
+}
+
+/// The guard [`keep_failures`] returns.
+pub(crate) struct KeepFailures(bool);
+
+impl Drop for KeepFailures {
+    fn drop(&mut self) {
+        KEEP_FAILURES.set(self.0);
+    }
+}
+
+/// Puts back the failure scope a solve found when it ends.
+struct FailureScope(Option<u64>);
+
+impl Drop for FailureScope {
+    fn drop(&mut self) {
+        FAILURE_SCOPE.set(self.0);
+    }
+}
+
+/// What a failed origin lookup reads of `doc` besides the model and the origin's own key: the
+/// component of each occurrence and feature, the bodies moved to other components and their
+/// offsets, and the linked components (`face::named_face` looks on the whole model for a name its
+/// component lacks).
+fn lookup_digest(doc: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for o in &doc.occurrences {
+        (o.id, o.component).hash(&mut h);
+    }
+    for f in &doc.features {
+        (f.id, f.component).hash(&mut h);
+    }
+    doc.body_components.hash(&mut h);
+    for (name, m) in &doc.body_offsets {
+        name.hash(&mut h);
+        m.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
+    }
+    for (c, link) in &doc.links {
+        (c, link.feature).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A design's parameter values, worked out the first time an expression names one and kept for
@@ -1976,7 +2035,25 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Ok(found);
         }
-        let made = resolve_snap(doc, st, o, side, params)?;
+        // A failure depends on every body of the model (a name its component lacks is looked
+        // for on all of them): a capture step's solve keeps it with this very model.
+        let scope = FAILURE_SCOPE.get();
+        if let (Some(scope), Some((key, _))) = (scope, &kept)
+            && let Some(failed) = st.origin_failures.get(key, scope)
+        {
+            return Err(failed);
+        }
+        let made = match resolve_snap(doc, st, o, side, params) {
+            Ok(made) => made,
+            Err(e) => {
+                #[cfg(test)]
+                FAILED_LOOKUPS.with(|n| n.set(n.get() + 1));
+                if let (Some(scope), Some((key, _))) = (scope, kept) {
+                    st.origin_failures.put(key, scope, e.clone());
+                }
+                return Err(e);
+            }
+        };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
             st.origin_frames.put(key, made, bodies);
@@ -4137,6 +4214,7 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
 pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
     let active = doc.active_assembly();
     let doc = &*active;
+    let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
     match placed::expand(doc, st) {
