@@ -1043,6 +1043,31 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        // solidcore's exact distances on its own body; ids are its record's indices.
+        let near = self.body.face_distances_near(solidcore_record::Vec3::from(point), reach);
+        Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+    }
+
+    fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        // solidcore's certified test on the two bodies it holds.
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
+    }
+
+    fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        // solidcore's exact nearest point on its own body; ids are its record's indices.
+        let (Some(faces), Some(edges)) = (LoopbackKernel::indices(faces), LoopbackKernel::indices(edges)) else {
+            return Some(Err(BackendError::Invalid("a face or edge id past the body's".into())));
+        };
+        let to = if edges.is_empty() { crate::Members::Faces(&faces) } else { crate::Members::Edges(&edges) };
+        Some(match crate::distance::point_closest(solidcore_record::Vec3::from(point), &self.body, to) {
+            Ok(found) => Ok(found.map(|d| (d.to.into(), d.distance))),
+            Err(crate::KernelError::Failed(why)) if why.contains("found no closest point") => Ok(None),
+            Err(e) => Err(BackendError::from(e)),
+        })
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1334,6 +1359,59 @@ mod tests {
         assert_eq!(joined.face_count(), 6);
         assert_eq!(joined.record(), want.record());
         assert!(matches!(joined.kernel_history(Some(&[&held])), Some(Ok(_))), "a history over the split box");
+    }
+
+    /// The face a point lies on, and the faces near it, are found on a held body by its kernel's
+    /// distances ([`HeldBody::face_distances`]), as solidcore finds them on its own body, with no
+    /// record made: a drilled box, at a corner, on its top, on the hole's wall and off the body.
+    #[test]
+    fn a_held_bodys_faces_at_a_point_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 15.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(50.0, 50.0, 50.0)] {
+            assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
+            assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
+            assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The nearest point of a held body's faces or edges to a point is its kernel's
+    /// ([`HeldBody::closest_to_point`]), the same as solidcore's on its own body, with no record
+    /// made: a drilled box's hole wall and one of its edges, from inside the hole and outside.
+    #[test]
+    fn a_held_bodys_nearest_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..drilled.face_count()).find(|&f| drilled.planar_face(f).is_none()).unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(5.0, 5.0, 12.0), Vec3::new(-4.0, 5.0, 12.0), Vec3::new(12.0, 25.0, 35.0)] {
+            for to in [crate::Members::Faces(&[wall]), crate::Members::Edges(&[0, 3])] {
+                let want = crate::distance::point_closest(p, &drilled, to).unwrap().unwrap();
+                let given = crate::distance::point_closest(p, &held, to).unwrap().unwrap();
+                assert_eq!((given.to, given.distance.to_bits()), (want.to, want.distance.to_bits()), "{p:?}");
+            }
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether two held bodies overlap is their kernel's certified answer
+    /// ([`HeldBody::interiors_disjoint`]), the same as solidcore's on its own bodies, with no
+    /// record made: a box against a block overlapping it, one touching it flush, and one apart.
+    #[test]
+    fn held_bodies_overlap_as_their_kernel_says_with_no_record() {
+        let block = |x: f64| crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+        let solid = boxed();
+        let held = hold(solid.clone());
+        for (what, other) in [("overlapping", block(8.0)), ("flush", block(10.0)), ("apart", block(20.0))] {
+            let want = crate::distance::interiors_disjoint(&solid, &other);
+            assert!(want.is_some(), "{what}: solidcore decides");
+            let held_other = hold(other);
+            assert_eq!(crate::distance::interiors_disjoint(&held, &held_other), want, "{what}");
+            assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
