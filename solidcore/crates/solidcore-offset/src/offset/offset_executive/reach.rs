@@ -4801,7 +4801,7 @@ mod tests {
     #[test]
     fn a_translated_rail_encloses_the_inserted_knot() {
         // The middle knot is inserted halfway between the two inner controls.
-        let bump = 2.0_f64.powi(-33);
+        let bump = det::powi(2.0, -33);
         let expected = 0.375 + 0.5 * bump;
         let interval = crate::geom::extent1d::Extent1d::from_raw(0.25, 0.75);
         let kernel = Kernel::default();
