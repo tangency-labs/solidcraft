@@ -1654,6 +1654,12 @@ impl ModelState {
         self.kept_separate.get(&feature).copied()
     }
 
+    /// The pieces join `feature` split off into bodies of their own, in the order its
+    /// `split_names` name them (#30840); empty when it split none off.
+    pub fn split_off(&self, feature: u64) -> &[String] {
+        self.split_off.get(&feature).map_or(&[], Vec::as_slice)
+    }
+
     /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
     pub fn grown_faces(&self, feature: u64) -> Option<&GrownFaces> {
         self.grown_pick.get(&feature)
@@ -1848,6 +1854,9 @@ pub struct ModelState {
     /// How the pieces a join split off into bodies of their own touched the others (by feature
     /// id), for its notice.
     kept_separate: BTreeMap<u64, KeptSeparate>,
+    /// The names of the pieces each join split off (by feature id), in the order its
+    /// `split_names` name them, so a rename of one finds the join that names it.
+    split_off: BTreeMap<u64, Vec<String>>,
     /// The faces each Delete Face deleted beyond its pick (by feature id), for its notice and the
     /// dialog's highlight.
     grown_pick: BTreeMap<u64, GrownFaces>,
@@ -2045,6 +2054,7 @@ impl ModelState {
             fitted,
             tapered,
             kept_separate,
+            split_off,
             grown_pick,
             pattern_left_out,
             pattern_body_layouts,
@@ -2080,6 +2090,7 @@ impl ModelState {
             fitted: fitted.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
+            split_off: split_off.clone(),
             grown_pick: grown_pick.clone(),
             pattern_left_out: pattern_left_out.clone(),
             pattern_body_layouts: pattern_body_layouts.clone(),
@@ -3959,6 +3970,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved thickens that cut or join, in a design with placed components, met the targets at
+        // their modelled place rather than where they are shown (#31348): they rebuild once.
+        "thicken-cut-join-shown-31348".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Hole { to: Some(_), .. } | FeatureKind::Hole { to_ref: Some(_), .. }) {
         // Saved holes with a To Object, built before the depth search went on past a body whose
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
@@ -3973,6 +3991,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SplitFace { tool: None, sketch: Some(_), .. }) {
+        // Saved splits by a sketch predating its plane being read where it is shown, for a body
+        // of a moved part or a placed body, rebuild once.
+        "split-face-sketch-where-shown".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { face: None, .. }) {
         // Saved embosses with no picked face predating their profiles meeting a body of another,
@@ -4115,6 +4138,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && crate::project::sketch_curves_unnamed(doc, f.id)
     {
         "sketch-curves-unnamed".hash(&mut h);
+    }
+    // A stud's or standoff's length like `1 - w` reads its bare number in the design's unit,
+    // where it read millimetres before #30852: in a design in other units, a saved hole for such
+    // hardware rebuilds once, so the length its sheet keeps is read again and the open says so.
+    if vals.get(DESIGN_LEN).is_some_and(|v| v.v != 1.0)
+        && let FeatureKind::Hole { hardware: Some(hardware), .. } = &f.kind
+        && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
+    {
+        "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {
@@ -4726,6 +4758,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         keep_removed,
         kept_names,
         requested_kept_names: _,
+        split_names,
         profile_frame,
         plate_face_history,
         kind,
@@ -4760,6 +4793,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
+        && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && file == file_b
@@ -6226,6 +6260,8 @@ impl EvalKey {
         components: &ComponentDigests,
         feature_components: &FeatureComponents,
     ) -> EvalKey {
+        #[cfg(test)]
+        cost_tests::count_eval_key();
         // The set of another document would search this one's timeline for each body read: a
         // join reading many bodies would cost its timeline for each of them.
         let own;
@@ -7028,6 +7064,8 @@ struct ModelChange {
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
+    /// The names of the pieces a join split off.
+    split_off: Option<Vec<String>>,
     /// What a cut that split a body says about the pieces.
     cut_split: Option<String>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -7411,6 +7449,7 @@ impl ModelState {
             && self.fitted == before.fitted
             && self.tapered.keys().eq(before.tapered.keys())
             && self.kept_separate == before.kept_separate
+            && self.split_off == before.split_off
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
             && self.member_ends == before.member_ends
@@ -7464,6 +7503,7 @@ impl ModelState {
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
+            && others_same(&self.split_off, &before.split_off, feature)
             && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
@@ -7535,6 +7575,7 @@ impl ModelState {
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
+            split_off: self.split_off.get(&feature).cloned(),
             cut_split: self.cut_splits.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
@@ -7676,6 +7717,10 @@ impl ModelState {
         next.kept_separate.remove(&feature);
         if let Some(k) = change.kept_separate {
             next.kept_separate.insert(feature, k);
+        }
+        next.split_off.remove(&feature);
+        if let Some(names) = &change.split_off {
+            next.split_off.insert(feature, names.clone());
         }
         next.cut_splits.remove(&feature);
         if let Some(note) = &change.cut_split {
@@ -8638,13 +8683,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
             reads.placed_body(st, &t.body);
         }
-        // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
-        // (from its own) into the frame the target body is stored in, its offset included: moving
-        // the body, or the sketch's component, relative to this feature splits it again. Without
-        // a named body it splits the one nearest its faces, so every body's placement is read.
-        FeatureKind::SplitFace { body, tool: None, sketch: Some(sid), wires, .. }
-            if !wires.is_empty() || st.is_none_or(|st| sketch_splits_with_wires(st, sid.0)) =>
-        {
+        // Split Face by a sketch, flat or of 3D curves, moves the sketch (from its component's
+        // frame) and the direction (from this feature's) into the frame the target body is stored
+        // in, its offset included: moving the body, or the sketch's component, relative to this
+        // feature splits it again. Without a named body it splits the one nearest its faces, so
+        // every body's placement is read.
+        FeatureKind::SplitFace { body, tool: None, sketch: Some(sid), .. } => {
             match (st, body) {
                 (_, Some(name)) => reads.placed_body(st, name),
                 (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
@@ -8782,6 +8826,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 Some(st) => copied |= copy_frames_digest(doc, f, features, st, &mut reads, &mut h),
                 None => reads.all |= replayed_sources(doc, features).iter().any(|g| component_in(doc, f.component, g.component).is_some()),
             }
+        }
+        // A Thicken that cuts or joins also builds its slab where its surfaces are placed.
+        FeatureKind::Thicken { bodies, operation, .. } if *operation != Operation::NewBody => {
+            for body in bodies {
+                reads.placed_body(st, body);
+            }
+            reads.drawn_targets(st, f);
         }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),
@@ -13052,7 +13103,8 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
             return;
         }
     };
-    let length = hardware.length.as_ref().and_then(|e| doc.eval(e, Kind::Length).ok());
+    // Read as the hardware command checked it: a bare number beside a parameter in the design's unit.
+    let length = hardware.length.as_ref().and_then(|e| val(&evaluation_values(doc).0, e, Kind::Length).ok());
     // Only a sheet the feature cut is changed (copied, when another state shares it).
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i) else { continue };
@@ -14121,16 +14173,16 @@ fn apply_traced_with(
             let joined = join(state, tools, &target_idx)?;
             if f.touching == crate::Touching::Separate && !joined.all_apart {
                 let mut kept = None;
-                // The pieces split off take the names `body.rename` stored for them in this
-                // feature's `body_names` (#30840), in the order the bodies they came from are
-                // listed. A join makes no body of its own, so those slots are free; a body
-                // Pattern keeps its copies' names there, so its pieces are numbered only.
-                let stored: &[String] = if matches!(f.kind, FeatureKind::Pattern { .. }) { &[] } else { &f.body_names };
+                // The pieces split off take the names stored for them in this feature's
+                // `split_names` (#30840), in the order of the bodies they came from.
                 let mut names = joined.names;
                 names.sort_by_key(|n| state.bodies.iter().position(|b| b.name == *n));
-                let mut extra = 0usize;
+                let (mut extra, mut split) = (0usize, Vec::new());
                 for name in names {
-                    kept = kept.max(separate_touching(state, &name, stored, &mut extra)?);
+                    kept = kept.max(separate_touching(state, &name, &f.split_names, &mut extra, &mut split)?);
+                }
+                if !split.is_empty() {
+                    state.split_off.insert(f.id, split);
                 }
                 if let Some(k) = kept {
                     let most = state.kept_separate.entry(f.id).or_insert(k);
@@ -14638,9 +14690,15 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 /// the pieces split off touched, when any were (a sheet metal or mesh body keeps its pieces).
 ///
 /// The pieces split off take the names in `stored` from the place `extra` keeps, where one is
-/// set and free; they stay the pieces of the body's own feature, so one with no stored name
-/// follows a rename of the body.
-fn separate_touching(state: &mut ModelState, name: &str, stored: &[String], extra: &mut usize) -> Result<Option<KeptSeparate>> {
+/// set and free, and their names are added to `split`; they stay the pieces of the body's own
+/// feature, so one with no stored name follows a rename of the body.
+fn separate_touching(
+    state: &mut ModelState,
+    name: &str,
+    stored: &[String],
+    extra: &mut usize,
+    split: &mut Vec<String>,
+) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
     let n = mb.body.material_region_count();
@@ -14726,6 +14784,7 @@ fn separate_touching(state: &mut ModelState, name: &str, stored: &[String], extr
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
     let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
+    split.extend(named.iter().skip(1).map(|b| b.name.clone()));
     state.bodies.splice(i..=i, named);
     Ok(Some(most))
 }
@@ -31704,13 +31763,21 @@ fn eval_feature_kind(
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
+                    // The sketch's plane, and the direction (given in this feature's frame), in the
+                    // frame the target body is stored in, as for 3D curves above: a sketch drawn
+                    // where a moved part's face is shown splits it there.
+                    let inverse = crate::mat_inverse(&body_world(doc, &mb))
+                        .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+                    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+                    let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
+                    let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                     // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
                     // splines, ellipses and conics by their own swept spans), or with `loops` the curves
                     // joined end to end: a closed chain is not extended. A split saved before free-form
                     // curves split exactly keeps their drawn polylines.
                     let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
                         let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
-                        surface::curve_chains(ss, &ids)?
+                        surface::curve_chains(&ss, &ids)?
                     } else {
                         (0..ss.sketch.curves.len())
                             .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
@@ -31721,7 +31788,7 @@ fn eval_feature_kind(
                     if curves.is_empty() {
                         return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
                     }
-                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| d.0) }
+                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| crate::apply_vector(&along, d.0)) }
                 }
                 (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
             };
@@ -33891,8 +33958,9 @@ thread_local! {
 }
 
 /// Whether a feature joins, cuts or intersects with tools drawn in its own component's frame: a
-/// primitive, or a solid built from its sketches. (A combine's tools are bodies, each in its own
-/// frame; it moves them itself.)
+/// primitive, a solid built from its sketches, or a Thicken's slab, made from its surfaces where
+/// they are in its component. (A combine's tools are bodies, each in its own frame; it moves them
+/// itself.)
 fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
     match kind {
         FeatureKind::Form { definition, operation, .. } => definition.profile.is_some() || *operation != Operation::NewBody,
@@ -33907,7 +33975,8 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
-        | FeatureKind::Coil { operation, .. } => *operation != Operation::NewBody,
+        | FeatureKind::Coil { operation, .. }
+        | FeatureKind::Thicken { operation, .. } => *operation != Operation::NewBody,
         FeatureKind::CellGrid { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }

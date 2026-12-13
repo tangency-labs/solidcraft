@@ -8,8 +8,8 @@
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
 //! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
-//! [`step_brep_with_forms`]), [`form_maths`], [`hatch`], [`mesh_edit`], [`morph`], [`nets`],
-//! [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
+//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`mesh_edit`], [`morph`],
+//! [`nets`], [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
 //! [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
 //! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
 //! fillets and chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`],
@@ -111,6 +111,8 @@ pub mod dxf;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 pub mod form_maths;
+pub mod form_services;
+pub mod forms_view;
 pub mod hatch;
 pub mod held_kernel;
 pub mod history;

@@ -81,6 +81,8 @@ fn face_only_sketch(raw: &Value) -> Option<(String, BTreeSet<String>)> {
         return None;
     }
     let sketch: Sketch = serde_json::from_value(raw.clone()).ok()?;
+    // A whole number past the range reaches a point as written: refuse it before profiles are found.
+    sketch.validate_point_positions().ok()?;
     let mut links = sketch.links.iter().filter(|link| link.auto_face);
     let link = links.next()?;
     if links.next().is_some() || link.lost || link.frozen || link.kind != LinkKind::Project || !matches!(link.source, LinkSource::Face { .. }) {
@@ -140,6 +142,20 @@ mod tests {
         let once = v.clone();
         super::step(&mut v).unwrap();
         assert_eq!(v, once);
+    }
+
+    /// The sketch is judged before the design is validated, and a point written as a whole number
+    /// past the range (`18446744073709551615`) passes that check: finding its profiles overflowed.
+    #[test]
+    fn a_face_sketch_with_a_point_past_the_range_is_left_alone() {
+        for far in [json!(18446744073709551615u64), json!(-9223372036854775808i64), json!(10000000000u64)] {
+            let mut sketch = face_sketch(None);
+            sketch["sketch"]["points"][1]["pos"][0] = far.clone();
+            let mut v = json!({"features": [sketch, extrude(json!([["l4", "l2", "l1", "l3"]]))]});
+            let before = v.clone();
+            super::step(&mut v).unwrap();
+            assert_eq!(v, before, "{far}");
+        }
     }
 
     #[test]
