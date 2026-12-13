@@ -680,7 +680,7 @@ fn the_view_travels_both_ways() {
         fov: 0.0,
         up: UpAxis::Z,
         style: VisualStyle::Wireframe,
-        grid: Grid { shown: true, plane: GridPlane::Ground, follows_view: true },
+        grid: Grid { shown: true, plane: GridPlane::Ground, follows_view: true, bounds: Some([[0.0, 0.0, 0.0], [120.0, 30.0, 10.0]]) },
         unit: 0.001,
     };
     assert!(host.set_view(view).is_some());

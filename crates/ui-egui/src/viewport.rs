@@ -1072,7 +1072,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
 /// ground (#4214). The scene's radius is not the radius the picture frames, so the planes of the
 /// projection itself are the ones that count.
 fn picture_far(app: &SolveApp, cam: &Camera) -> f64 {
-    cam.clip_bounds(&solidcraft_engine::render::view_bounds(&scene_bounds(app))).1
+    cam.clip_bounds(&picture_bounds(app)).1
+}
+
+/// The box the picture keeps in view: its clipping planes come from it and the camera.
+pub(crate) fn picture_bounds(app: &SolveApp) -> solidcraft_viewport::vec::Bounds {
+    solidcraft_engine::render::view_bounds(&scene_bounds(app))
 }
 
 /// Sketches drawn in the viewport: the active one, and finished ones not yet used by a feature.

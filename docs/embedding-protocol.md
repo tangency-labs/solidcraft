@@ -411,13 +411,21 @@ in.
 | `fov` | the vertical field of view, radians; 0: orthographic, the view half as high as 0.4 × `distance` (both apps' cameras size an orthographic view so) | camera `fov`, perspective on or off | `Camera::fov`, `UiState::perspective` |
 | `up` | `Z` or `Y`: which axis is up | the design's up axis | Z (FieldCraft's models are Z up; a `Y` view is turned) |
 | `style` | `ShadedWithEdges`, `Shaded`, `Wireframe`, `ShadedWithHiddenEdges` | `ui.visual_style` | `Style::ShadedEdges`, `Shaded`, `Wireframe`; hidden edges drawn as `ShadedEdges` until FieldCraft has it |
-| `grid` | `{ shown, plane, follows_view }`: whether the workspace grid shows, the origin plane it was last drawn on (`Ground`, `Xz` facing a Front view, `Yz` facing a Right view), and whether it turns upright when the ground is seen edge-on | `show_grid`, the grid plane, Grid follows the view | drawn by the same rules (below) |
+| `grid` | `{ shown, plane, follows_view, bounds }`: whether the workspace grid shows, the origin plane it was last drawn on (`Ground`, `Xz` facing a Front view, `Yz` facing a Right view), whether it turns upright when the ground is seen edge-on, and the box the host's picture keeps in view (`[min, max]` in `unit`s, which with the camera gives its far plane) | `show_grid`, the grid plane, Grid follows the view, the picture's bounds | drawn by the same rules, faded out at the same distance (below) |
 | `unit` | metres per length unit | 0.001 | converts to metres |
 
 - Spacing, levels, fading and line weights of the grid are not sent: both apps compute them from
   the view with one set of rules, `solidcraft_viewport::grid` (`GridLayout::ground`, its pieces,
-  `grid_plane`), so the grid at a given view and zoom is the same grid in both. Its
-  colours come with the [look](#look) (the tokens' grid colours).
+  `grid_plane`), so the grid at a given view and zoom is the same grid in both. Where it fades
+  out depends on how far the picture reaches, which each app would work out from its own scene:
+  the host sends the box its picture keeps in view (`bounds`), and the guest takes its far plane
+  from that box and its camera as the host does, so the grid fades out at the same place after
+  an orbit in the guest too. Its colours come with the
+  [look](#look) (the tokens' grid colours).
+- Lines are as wide in both: SolidCraft gives a model's lines (its edges, 1.3 pixels; the grid's
+  lines) in physical pixels on every screen, and the guest draws the design's edges and the grid
+  the same way. A wireframe draws the edges in the text colour, a shaded view in the body edge
+  colour.
 - One view, owned by where the user works. The host sends `View` when the guest's viewport is about
   to show (on the switch to the guest's workspace, before the first frame it shows) and whenever
   the host changes the view while the guest's viewport shows (a command, a saved view). The guest
