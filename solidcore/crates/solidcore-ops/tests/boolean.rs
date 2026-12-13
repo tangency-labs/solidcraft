@@ -13004,14 +13004,50 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
 
     // All 7 far-from-origin corpus cases from #31833 (plus origin control).
     let cases: &[(&str, [f64; 3], f64, f64, BooleanOp)] = &[
-        ("origin dr=-2e-5 intersect", [0.0, 0.0, 0.0], -2e-5, 0.0, BooleanOp::Intersect),
-        ("far dr=-2e-5 intersect", far, -2e-5, 0.0, BooleanOp::Intersect),
-        ("far dr=+2e-5 intersect", far, 2e-5, 0.0, BooleanOp::Intersect),
-        ("far dr=-1e-5 intersect", far, -1e-5, 0.0, BooleanOp::Intersect),
-        ("far dr=+1e-5 intersect", far, 1e-5, 0.0, BooleanOp::Intersect),
+        (
+            "origin dr=-2e-5 intersect",
+            [0.0, 0.0, 0.0],
+            -2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=-2e-5 intersect",
+            far,
+            -2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=+2e-5 intersect",
+            far,
+            2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=-1e-5 intersect",
+            far,
+            -1e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=+1e-5 intersect",
+            far,
+            1e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
         ("far dr=-2e-5 cut", far, -2e-5, 0.0, BooleanOp::Subtract),
         ("far dr=+1e-5 cut", far, 1e-5, 0.0, BooleanOp::Subtract),
-        ("far dz=+1e-5 intersect", far, 0.0, 1e-5, BooleanOp::Intersect),
+        (
+            "far dz=+1e-5 intersect",
+            far,
+            0.0,
+            1e-5,
+            BooleanOp::Intersect,
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -13042,10 +13078,16 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
                         failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
                         continue;
                     }
+                    let want_solids = if matches!(op, BooleanOp::Subtract) && dr > 0.0 {
+                        // A larger cutting cylinder severs the smaller cylinder into two halves.
+                        2
+                    } else {
+                        1
+                    };
                     let solids = res.solid_count().unwrap();
-                    if solids != 1 {
+                    if solids != want_solids {
                         failures.push(format!(
-                            "{label} all_on={all_on}: expected 1 solid, got {solids}"
+                            "{label} all_on={all_on}: expected {want_solids} solid(s), got {solids}"
                         ));
                         continue;
                     }
