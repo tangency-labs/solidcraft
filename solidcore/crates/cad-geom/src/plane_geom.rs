@@ -206,6 +206,37 @@ pub fn flush_gap(
     gap.is_finite().then_some((gap, n))
 }
 
+/// The gap between a plane that runs on for ever (through `point`, facing the unit `normal`) and
+/// a set of points: 0 where the points lie on both sides of it, else the height of the nearest
+/// one. Returns the distance, the point on the plane under the nearest point, and that point
+/// (the two points are one where the gap is 0). `None` for no points or a point that isn't finite.
+pub fn gap_to_plane(
+    point: Vec3,
+    normal: Vec3,
+    points: impl IntoIterator<Item = Vec3>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let mut nearest: Option<(f64, Vec3)> = None;
+    let (mut below, mut above) = (false, false);
+    for v in points {
+        let h = (v - point).dot(normal);
+        if !h.is_finite() {
+            return None;
+        }
+        below |= h < 0.0;
+        above |= h > 0.0;
+        if nearest.is_none_or(|(best, _)| h.abs() < best.abs()) {
+            nearest = Some((h, v));
+        }
+    }
+    let (h, v) = nearest?;
+    let on_plane = v - normal * h;
+    if below && above {
+        Some((0.0, on_plane, on_plane))
+    } else {
+        Some((h.abs(), on_plane, v))
+    }
+}
+
 #[cfg(test)]
 mod flush_tests {
     use super::*;
@@ -311,5 +342,62 @@ mod outline_tests {
             "the outer circle's reach"
         );
         assert_eq!(FlatOutline::default().centre(), None);
+    }
+}
+
+#[cfg(test)]
+mod gap_to_plane_tests {
+    use super::*;
+
+    /// The XY plane drawn at the origin, and points far from it.
+    #[test]
+    fn a_plane_runs_on_for_ever_so_its_gap_is_the_height_of_the_nearest_point() {
+        let above = [Vec3::new(30.0, 40.0, 5.0), Vec3::new(40.0, 50.0, 15.0)];
+        let (d, on_plane, on_item) = gap_to_plane(Vec3::ZERO, Vec3::Z, above).expect("gap");
+        assert_eq!(d, 5.0);
+        assert_eq!(on_plane, Vec3::new(30.0, 40.0, 0.0));
+        assert_eq!(on_item, above[0]);
+        let below = [Vec3::new(1.0, 2.0, -7.0), Vec3::new(1.0, 2.0, -3.0)];
+        assert_eq!(
+            gap_to_plane(Vec3::ZERO, Vec3::Z, below).map(|g| g.0),
+            Some(3.0)
+        );
+        // A plane through (0, 0, 2) facing -Z: the same heights, mirrored.
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(
+            gap_to_plane(Vec3::new(0.0, 0.0, 2.0), normal, [Vec3::new(9.0, 9.0, 5.0)]).map(|g| g.0),
+            Some(3.0)
+        );
+    }
+
+    /// Points on both sides touch the plane: the gap is 0 and both points are one on the plane.
+    #[test]
+    fn points_on_both_sides_have_no_gap() {
+        let across = [
+            Vec3::new(30.0, 40.0, -5.0),
+            Vec3::new(30.0, 40.0, 2.0),
+            Vec3::new(30.0, 40.0, 5.0),
+        ];
+        let (d, a, b) = gap_to_plane(Vec3::ZERO, Vec3::Z, across).expect("gap");
+        assert_eq!(d, 0.0);
+        assert_eq!(a, b);
+        assert_eq!(a, Vec3::new(30.0, 40.0, 0.0));
+        // A point on the plane and the rest above it: touching.
+        assert_eq!(
+            gap_to_plane(
+                Vec3::ZERO,
+                Vec3::Z,
+                [Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 4.0)]
+            )
+            .map(|g| g.0),
+            Some(0.0)
+        );
+    }
+
+    /// No points, or one that isn't a number, gives no gap.
+    #[test]
+    fn nothing_to_measure_gives_no_gap() {
+        assert!(gap_to_plane(Vec3::ZERO, Vec3::Z, []).is_none());
+        assert!(gap_to_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none());
     }
 }

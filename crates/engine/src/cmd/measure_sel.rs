@@ -693,25 +693,10 @@ fn exact_min(a: &Shape, b: &Shape, anchor: Option<Vec3>, unbounded: (bool, bool)
 /// distance, the point on the plane and the point on the item.
 fn gap_to_datum_plane(plane: &Item, other: &Item) -> Option<(f64, Vec3, Vec3)> {
     let Shape::Plane { point, normal } = plane.shape else { return None };
-    let n = normal.vec();
-    let heights = |v: Vec3| (v - point).dot(n);
-    let mut nearest: Option<(f64, Vec3)> = None;
-    let (mut below, mut above) = (false, false);
-    let mut see = |v: Vec3| {
-        let h = heights(v);
-        below |= h < 0.0;
-        above |= h > 0.0;
-        if nearest.is_none_or(|(best, _)| h.abs() < best.abs()) {
-            nearest = Some((h, v));
-        }
-    };
     match &other.geo {
-        Geo::Points(p) => p.iter().for_each(|v| see(*v)),
-        Geo::Tris(t) => t.iter().flatten().for_each(|v| see(*v)),
+        Geo::Points(p) => cad_geom::plane_geom::gap_to_plane(point, normal.vec(), p.iter().copied()),
+        Geo::Tris(t) => cad_geom::plane_geom::gap_to_plane(point, normal.vec(), t.iter().flatten().copied()),
     }
-    let (h, v) = nearest?;
-    let on_plane = v - n * h;
-    if below && above { Some((0.0, on_plane, on_plane)) } else { Some((h.abs(), on_plane, v)) }
 }
 
 /// How short of a full turn a round item without an arc's ends may be and still be measured
