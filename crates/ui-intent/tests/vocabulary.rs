@@ -208,6 +208,10 @@ fn row_window_bounds_include_the_empty_window_at_the_end() {
 #[test]
 fn wire_schemas_cover_identity_intent_and_effect() {
     let schema = serde_json::to_value(node_schema()).unwrap();
+    let hints = &schema["$defs"]["Hints"]["properties"];
+    assert!(hints.get("availability").is_some() && hints.get("help").is_some());
+    let legacy: Hints = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(legacy, Hints::default());
     let node_id = &schema["$defs"]["NodeId"];
     assert_eq!(node_id["type"], "string");
     assert_eq!(node_id["maxLength"], MAX_ID_BYTES);

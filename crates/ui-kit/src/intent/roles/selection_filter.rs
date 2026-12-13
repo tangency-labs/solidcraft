@@ -17,15 +17,18 @@ fn entries(root: &Node) -> impl Iterator<Item = (&str, &Node)> {
         _ => &[],
     };
     children.iter().filter_map(|node| match &node.kind {
-        NodeKind::Action(action) if action.availability == Availability::Hidden => None,
+        _ if *super::super::text::availability(node) == Availability::Hidden => None,
         _ => Some((node.id.as_str().rsplit('/').next()?, node)),
     })
 }
 
 fn row(module: &Described, node: &Node, action: &Action, id: &str) -> Item {
     let mut item = Item::action(id, &resolve(&action.label), action.icon.as_ref().map_or("", |icon| &icon.0))
-        .off_because(reason(&action.availability))
+        .off_because(reason(super::super::text::availability(node)))
         .alias(&format!("intent:{}", node.id));
+    if item.tip.is_none() {
+        item.tip = node.hints.help.as_ref().map(resolve);
+    }
     item.checked = action.checked;
     item.activation = Some(std::sync::Arc::new(MenuActivation { node: node.id.clone(), instance: module.instance.clone() }));
     item
@@ -74,6 +77,8 @@ fn navigation(module: &Described) -> Vec<Item> {
             }
             NodeKind::Readout { label, value } if key == "pick_filters" => {
                 let mut submenu = Item::submenu(key, &resolve(label), "filter", std::mem::take(&mut filters)).alias("nav:selection:pick_filters");
+                submenu.tip = node.hints.help.as_ref().map(resolve);
+                submenu = submenu.off_because(reason(super::super::text::availability(node)));
                 submenu.keep_open = true;
                 submenu.shortcut = resolve(value);
                 rows.extend([Item::sep(), submenu]);

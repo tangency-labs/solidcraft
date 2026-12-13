@@ -18,7 +18,6 @@ crates/ui-egui/src/browser/point_clouds.rs::panel
 crates/ui-egui/src/browser_canvas.rs::panel
 crates/ui-egui/src/browser_prompts.rs::capture_prompt
 crates/ui-egui/src/canvas.rs::show
-crates/ui-egui/src/context_menu.rs::show_menu
 crates/ui-egui/src/context_menu.rs::show_rename
 crates/ui-egui/src/crash_ui.rs::show
 crates/ui-egui/src/delete.rs::show

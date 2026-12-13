@@ -250,6 +250,7 @@ impl SolveApp {
         let navigation_shown =
             |id: &ModuleId| id.as_str() == "navigation" && self.ui.show_navigation_bar && !self.home.open && painted(state.navigation_painted);
         let viewport_shown = |id: &ModuleId| match id.as_str() {
+            "context_menu" => self.viewport.context_menu.is_some(),
             "viewport_overlay" => !self.home.open && painted(state.overlay_painted),
             "notices" => self.home.open == state.notices_home && painted(state.notices_painted),
             _ => false,

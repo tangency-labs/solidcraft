@@ -804,3 +804,21 @@ fn the_host_can_supply_the_visible_table_window_after_scrolling() {
     let row = measured[&NodeId::new("test/row:500").unwrap()];
     assert!((0.0..1200.0).contains(&row.center().y));
 }
+
+#[test]
+fn menu_availability_and_help_apply_to_nested_nodes() {
+    let mut primary = action();
+    primary["action"]["shortcut"] = json!("A");
+    let d = description(json!({"menu":{"label":{"user":"Root"},"children":[
+        {"id":"test/split","kind":{"menu":{"label":{"user":"Split"},"children":[{"id":"test/split/edit","kind":primary}]}},"hints":{"help":{"user":"Edit this"}}},
+        {"id":"test/off","kind":{"menu":{"label":{"user":"Locked"},"children":[{"id":"test/off/a","kind":action()}]}},"hints":{"availability":{"disabled":{"user":"Select one"}}}},
+        {"id":"test/hidden","kind":action(),"hints":{"availability":"hidden"}}
+    ]}}));
+    let rows = crate::Menu::intent_rows(&d.instance, &d.root, |_, _| {});
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].submenu_action);
+    assert_eq!(rows[0].children[0].shortcut, "A");
+    assert_eq!(rows[0].tip.as_deref(), Some("Edit this"));
+    assert!(!rows[1].enabled);
+    assert_eq!(rows[1].tip.as_deref(), Some("Select one"));
+}

@@ -39,11 +39,22 @@ pub(super) fn label(node: &Node) -> String {
 }
 
 pub(super) fn availability(node: &Node) -> &Availability {
+    if let Some(state) = &node.hints.availability {
+        return state;
+    }
     match &node.kind {
         NodeKind::Action(action) => &action.availability,
         NodeKind::Value(value) => &value.availability,
         _ => &Availability::Enabled,
     }
+}
+
+pub(super) fn help(node: &Node) -> Option<&Text> {
+    node.hints.help.as_ref().or(match &node.kind {
+        NodeKind::Action(action) => action.help.as_ref(),
+        NodeKind::Value(value) => value.help.as_ref(),
+        _ => None,
+    })
 }
 
 pub(super) fn reason(state: &Availability) -> Option<String> {

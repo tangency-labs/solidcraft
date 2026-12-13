@@ -1,6 +1,6 @@
 use super::Presenter;
 use super::intent::*;
-use super::text::{availability, label, resolve};
+use super::text::{availability, help, label, resolve};
 use crate::BackingTooltipExt as _;
 use egui::Ui;
 
@@ -37,14 +37,14 @@ impl Presenter<'_> {
             if let Some(shortcut) = &action.shortcut {
                 n.set_keyboard_shortcut(shortcut.as_str());
             }
-            if let Some(help) = &action.help {
+            if let Some(help) = help(node) {
                 n.set_description(resolve(help));
             }
         });
-        if let Availability::Disabled(text) = &action.availability {
+        if let Availability::Disabled(text) = availability(node) {
             r.backing_on_disabled_hover_text(resolve(text));
         } else {
-            let tip = action.help.iter().map(resolve).chain(action.shortcut.iter().cloned()).collect::<Vec<_>>().join("\n");
+            let tip = help(node).into_iter().map(resolve).chain(action.shortcut.iter().cloned()).collect::<Vec<_>>().join("\n");
             if !tip.is_empty() {
                 r.backing_on_hover_text(tip);
             }

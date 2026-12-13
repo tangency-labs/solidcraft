@@ -1,6 +1,6 @@
 //! Classic command results keep the menu's shortcut column and matched-text highlighting.
 use super::super::text::resolve;
-use crate::MenuItem;
+use crate::{BackingTooltipExt as _, MenuItem};
 use egui::{Response, Ui};
 use solidcraft_ui_intent::{Action, ActionRef, Availability, Node, NodeKind, Row};
 
@@ -15,12 +15,15 @@ impl<'a> CommandRow<'a> {
     pub fn from_row(row: &'a Row) -> Option<Self> {
         let node = row.actions.first()?;
         let NodeKind::Action(action) = &node.kind else { return None };
+        if *super::super::text::availability(node) == Availability::Hidden {
+            return None;
+        }
         let ActionRef::Command { id, .. } = &action.action else { return None };
         Some(Self { node, command: id, action, row })
     }
 
     pub fn enabled(&self) -> bool {
-        self.action.availability == Availability::Enabled
+        *super::super::text::availability(self.node) == Availability::Enabled
     }
 
     pub fn has_ribbon_place(&self) -> bool {
@@ -47,6 +50,12 @@ impl<'a> CommandRow<'a> {
             })
             .inner;
         solidcraft_ui_registry::publish_target(&format!("search:command:{}", self.command), response.rect);
-        response
+        if let Some(why) = super::super::text::reason(super::super::text::availability(self.node)) {
+            response.backing_on_disabled_hover_text(why)
+        } else if let Some(help) = &self.node.hints.help {
+            response.backing_on_hover_text(resolve(help))
+        } else {
+            response
+        }
     }
 }

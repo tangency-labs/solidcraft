@@ -1,5 +1,5 @@
 //! Classic navigation presentation, including the registry names of its desktop menus.
-use super::super::text::resolve;
+use super::super::text::{availability, help, reason, resolve};
 use crate::nav_bar::{Menu, SlotView};
 use crate::{Item, MenuNumber};
 use solidcraft_ui_intent::*;
@@ -43,11 +43,11 @@ pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
         NodeKind::Action(a) => {
             view.name = resolve(&a.label);
             view.text.clone_from(&view.name);
-            view.tip = a.help.as_ref().map(resolve).unwrap_or_else(|| view.name.clone());
+            view.tip = help(node).map(resolve).unwrap_or_else(|| view.name.clone());
             view.icon = a.icon.as_ref().map_or("", |i| &i.0);
             view.key.clone_from(&a.shortcut);
             view.selected = a.pressed;
-            view.enabled = a.availability == Availability::Enabled;
+            view.enabled = *availability(node) == Availability::Enabled;
         }
         NodeKind::Menu { label, icon, .. } => {
             view.name = resolve(label);
@@ -66,9 +66,18 @@ pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
         }
         _ => {}
     }
+    if let Some(state) = &node.hints.availability {
+        view.enabled = *state == Availability::Enabled;
+    }
+    if let Some(tip) = reason(availability(node)).or_else(|| help(node).map(resolve)) {
+        view.tip = tip;
+    }
 }
 
 fn item(parent: &Node, node: &Node) -> Option<Item> {
+    if *availability(node) == Availability::Hidden {
+        return None;
+    }
     let id = key(node);
     let menu = key(parent);
     let mut row = match &node.kind {
@@ -79,10 +88,8 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
             item.selected = a.pressed && menu != "isolate";
             item.checked = a.checked;
             item.radio = a.checked.is_some() && matches!(menu, "visual_style" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate");
-            item.tip = a.help.as_ref().map(resolve);
-            item.enabled = a.availability == Availability::Enabled;
             if id == "translucent"
-                && let Availability::Disabled(reason) = &a.availability
+                && let Availability::Disabled(reason) = availability(node)
             {
                 item.shortcut = resolve(reason);
             }
@@ -94,11 +101,10 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
             item.shortcut = checked_label(node).or_else(|| menu_text(node, TextRole::Caption)).unwrap_or_default();
             item
         }
-        NodeKind::Value(ValueNode { label: Some(label), value: ValueData::Bool(on), availability, .. }) => {
+        NodeKind::Value(ValueNode { label: Some(label), value: ValueData::Bool(on), .. }) => {
             let mut item = Item::action(id, &resolve(label), if id == "agent_chat" { "agent_chat" } else { "select" });
             item.checked = Some(*on);
             item.selected = *on;
-            item.enabled = *availability == Availability::Enabled;
             item
         }
         NodeKind::Value(ValueNode {
@@ -114,6 +120,11 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         }
         _ => return None,
     };
+    let state = availability(node);
+    row.enabled = *state == Availability::Enabled;
+    if let Some(tip) = reason(state).or_else(|| help(node).map(resolve)) {
+        row.tip = Some(tip);
+    }
     let alias = match (menu, id) {
         ("selection_mode", _) => format!("nav:selection:{id}"),
         ("visual_style", "translucent") | ("isolate", _) => return Some(row),
