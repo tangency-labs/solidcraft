@@ -11265,7 +11265,12 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     assert_eq!(activated["result"]["document_id"], json!(doc_b), "{activated}");
     assert_eq!(activated["result"]["background"], true, "the reply must say the design was not brought to the front: {activated}");
     let note = activated["result"]["note"].as_str().unwrap_or_default();
-    assert!(note.contains("Follow tabs opened by the Assistant") && note.contains("component.insert_design"), "{activated}");
+    assert!(
+        note.contains("Follow tabs opened by the Assistant")
+            && note.contains("component.insert_design")
+            && note.contains("turn that setting on and then send document.activate again"),
+        "{activated}"
+    );
 
     // What the note announces: the insert needs the design on screen.
     let inserted = chat_tool(
@@ -11279,12 +11284,35 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     assert!(inserted["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{inserted}");
     assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 1, "nothing was inserted");
 
-    // Brought to the front, the reply stays as it was.
+    // Turning the setting on alone leaves the turn on the background tab: the insert is still
+    // refused until `document.activate` is sent again.
     app.preferences.agent_follow_opened_tabs = true;
+    let still_refused = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(still_refused["ok"], false, "{still_refused}");
+    assert!(still_refused["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{still_refused}");
+
+    // Re-activated with the setting on: brought to the front, plain reply, and the insert succeeds.
     let shown = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
     assert_eq!(shown["ok"], true, "{shown}");
     assert_eq!(app.session.document_id, doc_b);
     assert!(shown["result"].get("background").is_none() && shown["result"].get("note").is_none(), "{shown}");
+
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+    assert!(app.session.doc.features.len() > 1, "the part was inserted into the now-active design");
 
     ended(&script, "");
     frame(&mut app);
