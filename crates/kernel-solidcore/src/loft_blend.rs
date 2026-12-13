@@ -153,8 +153,13 @@ pub fn section_positions(body: &Body, edges: &[Vec3], leave: Vec3, stations: usi
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
-    let frames = railed::section_positions_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations)
-        .map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    let frames = railed::section_positions_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations).map_err(|e| match e {
+        // Say it in the app's words, as `section_frames` does, rather than name solidcore's routine.
+        solidcore_ops::Error::Refused { reason, .. } if reason.contains("leave direction") => {
+            KernelError::Invalid("the leave direction must be a finite vector".into())
+        }
+        e => crate::body::ops_failure("loft blend", e),
+    })?;
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
 }
