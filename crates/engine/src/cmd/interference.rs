@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
-use solidcraft_kernel::Body;
 use solidcraft_kernel::profile::KernelTimes;
+use solidcraft_kernel::{Body, KernelFormMask};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -210,6 +210,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let taken = |name: &String| is_subject(name) || in_against(name);
     let (meshes_left, bodies): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) =
         st.bodies.iter().filter(|b| taken(&b.name)).partition(|b| b.body.is_mesh());
+    // The kernel forms this call makes (the exact box of a body placed with a turn, the contact
+    // tests, the booleans) are let go when it returns, as inspect.clearance lets go of its own; a
+    // form a body held before stays.
+    let initial_forms: Vec<KernelFormMask> = bodies.iter().map(|b| b.body.kernel_forms_snapshot()).collect();
+    let _form_guard = super::clearance::KernelFormGuard { bodies: &bodies, initial: &initial_forms };
     // Each body's roles, for `against`.
     let roles: Vec<(bool, bool)> = bodies.iter().map(|b| (is_subject(&b.name), in_against(&b.name))).collect();
 
@@ -274,16 +279,20 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
+    // A body in several pairs is meshed for them once, not once per pair.
+    let contact = solidcraft_kernel::ContactMeshes::new(bodies.iter().map(|b| &b.body).collect(), &unknown);
     let mut need_exact = solidcraft_kernel::map_with_local_pools(&unknown, usize::MAX, |&(i, j)| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
             return Ok(true);
         };
         if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+            contact.skip(i, j);
             return Ok(false);
         }
-        a.body.meets(&b.body)
+        contact.meets(i, j)
     })
     .into_iter();
+    drop(contact);
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
@@ -464,14 +473,12 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     }
     timed.sort_by(|x, y| y.0.total_cmp(&x.0));
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
-    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked);
+    // one in a tapped hole of its size but of the other hand stays, with the hand as the reason.
     let mut thread_engagements = Vec::new();
-    let hits = super::thread_engagement::ThreadIndex::new(&st).sift(
-        hits,
-        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
-        ignore_engaged,
-        &mut thread_engagements,
-    );
+    let thread_index = super::thread_engagement::ThreadIndex::new(&st);
+    let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     // Each overlap says whether it is meant to be there; the pairs declared here (with a reason)
     // count from now on, here and in each step's delta.
     let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
@@ -486,6 +493,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
+        thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
         checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },
@@ -602,8 +610,9 @@ struct OverlapOps<FChecked, FUnchecked, FMeasure, FCheckedBounds, FUncheckedBoun
 /// Intersects `a` and `b` for overlap measurement (`inspect.clearance` and `inspect.interference`).
 ///
 /// 1. Runs the checked intersection (`Validation::EachStep`) on `(a, b)`, retrying `(b, a)` if the
-///    first order fails. A checked result is measured with `measure` and checked against
-///    `check_checked_bounds`.
+///    first order fails or gives a part `check_checked_bounds` refuses (a misread). A checked
+///    result is measured with `measure` and checked against `check_checked_bounds`; after a
+///    misread, an empty answer clears the pair only when the interiors are certified disjoint.
 /// 2. When both checked orders fail and `check_disjoint` is `true`, certifies whether the bodies'
 ///    interiors are disjoint (`solidcraft_kernel::interiors_disjoint`), returning
 ///    [`OverlapOutcome::Empty`] when certified.
@@ -691,37 +700,39 @@ where
     if (ops.is_cancelled)() {
         return OverlapOutcome::Unchecked { reason: "cancelled".into(), measure_distance: false };
     }
-    let finish_checked = |body: &T| match (ops.measure)(body) {
-        Ok(m) => {
-            if let Some(why) = (ops.check_checked_bounds)(&m) {
-                OverlapOutcome::Unchecked { reason: why, measure_distance: false }
-            } else {
-                OverlapOutcome::Measured(m)
-            }
-        }
-        Err(e) => OverlapOutcome::Unchecked { reason: e.to_string(), measure_distance: true },
+    let checked = |swapped| match (ops.run_checked)(swapped) {
+        Ok(None) => CheckedOrder::Empty,
+        Ok(Some(body)) => match (ops.measure)(&body) {
+            Ok(m) => match (ops.check_checked_bounds)(&m) {
+                Some(why) => CheckedOrder::Misread(why),
+                None => CheckedOrder::Overlap(m),
+            },
+            Err(e) => CheckedOrder::Unmeasured(e.to_string()),
+        },
+        Err(e) => CheckedOrder::Failed(e),
     };
-    let first_err = match (ops.run_checked)(false) {
-        Ok(None) => return OverlapOutcome::Empty,
-        Ok(Some(body)) => return finish_checked(&body),
-        Err(e) => e,
-    };
-    if (ops.is_cancelled)() {
-        return OverlapOutcome::Unchecked { reason: first_err.to_string(), measure_distance: false };
-    }
-    let second_err = match (ops.run_checked)(true) {
-        Ok(None) => return OverlapOutcome::Empty,
-        Ok(Some(body)) => return finish_checked(&body),
-        Err(e) => e,
+    // The caller's bounds check may skip parts under its noise floor (`accept_unchecked_volume`):
+    // after a misread, such a part was never checked and is no answer.
+    let counts_after_misread = |m: &solidcraft_kernel::MassMeasure| (ops.accept_unchecked_volume)(m.volume);
+    let unsettled = match run_both_orders(checked, counts_after_misread, &ops.is_cancelled) {
+        BothOrders::Empty => return OverlapOutcome::Empty,
+        BothOrders::Overlap(m) => return OverlapOutcome::Measured(m),
+        BothOrders::Unmeasured(reason) => return OverlapOutcome::Unchecked { reason, measure_distance: true },
+        BothOrders::Cancelled(reason) => return OverlapOutcome::Unchecked { reason, measure_distance: false },
+        BothOrders::Unsettled(u) => u,
     };
     if (ops.is_cancelled)() {
-        return OverlapOutcome::Unchecked { reason: first_err.to_string(), measure_distance: false };
+        return OverlapOutcome::Unchecked { reason: unsettled.reason(), measure_distance: false };
     }
     if (ops.is_disjoint)() {
         return OverlapOutcome::Empty;
     }
     match retry_reframed() {
-        super::clearance::ReframedIntersect::Empty => return OverlapOutcome::Empty,
+        // After a misread, an empty answer is one opinion against another: only a certified
+        // disjoint pair (checked above) clears it.
+        super::clearance::ReframedIntersect::Empty if unsettled.misread.is_none() => return OverlapOutcome::Empty,
+        super::clearance::ReframedIntersect::Empty => {}
+        super::clearance::ReframedIntersect::Overlap(m) if unsettled.misread.is_some() && !counts_after_misread(&m) => {}
         super::clearance::ReframedIntersect::Overlap(m) => {
             return if let Some(why) = (ops.check_checked_bounds)(&m) {
                 OverlapOutcome::Unchecked { reason: why, measure_distance: false }
@@ -730,12 +741,12 @@ where
             };
         }
         super::clearance::ReframedIntersect::Cancelled => {
-            return OverlapOutcome::Unchecked { reason: first_err.to_string(), measure_distance: false };
+            return OverlapOutcome::Unchecked { reason: unsettled.reason(), measure_distance: false };
         }
         super::clearance::ReframedIntersect::Failed => {}
     }
     match try_unchecked_fallback(
-        (&first_err, &second_err),
+        (unsettled.errs.0.as_ref(), unsettled.errs.1.as_ref()),
         ops.run_unchecked,
         ops.measure,
         ops.accept_unchecked_volume,
@@ -743,9 +754,96 @@ where
         &ops.is_cancelled,
     ) {
         UncheckedFallback::Measured(m) => OverlapOutcome::Measured(m),
-        UncheckedFallback::Cancelled => OverlapOutcome::Unchecked { reason: first_err.to_string(), measure_distance: false },
-        UncheckedFallback::NotRecovered => OverlapOutcome::Unchecked { reason: first_err.to_string(), measure_distance: !(ops.is_cancelled)() },
+        UncheckedFallback::Cancelled => OverlapOutcome::Unchecked { reason: unsettled.reason(), measure_distance: false },
+        UncheckedFallback::NotRecovered => {
+            OverlapOutcome::Unchecked { reason: unsettled.reason(), measure_distance: unsettled.misread.is_none() && !(ops.is_cancelled)() }
+        }
     }
+}
+
+/// One checked intersection order's answer, measured and checked against the pair's bounds.
+pub(crate) enum CheckedOrder {
+    /// No shared part.
+    Empty,
+    /// A shared part within the bounds.
+    Overlap(solidcraft_kernel::MassMeasure),
+    /// A shared part that cannot be the pair's (why): the boolean misread this order.
+    Misread(String),
+    /// A shared part that could not be measured (why).
+    Unmeasured(String),
+    /// The boolean failed.
+    Failed(solidcraft_kernel::KernelError),
+}
+
+/// What the two checked orders of [`run_both_orders`] settle.
+pub(crate) enum BothOrders {
+    Empty,
+    Overlap(solidcraft_kernel::MassMeasure),
+    Unmeasured(String),
+    /// Cancelled between the orders (the first order's reason).
+    Cancelled(String),
+    /// Neither order gave an answer that can be trusted.
+    Unsettled(UnsettledOrders),
+}
+
+/// Both checked orders failed or misread.
+pub(crate) struct UnsettledOrders {
+    /// The kernel error of each order that failed, `(a, b)` then `(b, a)`.
+    pub(crate) errs: (Option<solidcraft_kernel::KernelError>, Option<solidcraft_kernel::KernelError>),
+    /// Why the first misread order's part cannot be the pair's.
+    pub(crate) misread: Option<String>,
+}
+
+impl UnsettledOrders {
+    /// The reason reported when the pair stays unchecked: the misread first, as it says what went
+    /// wrong, else the first kernel error.
+    pub(crate) fn reason(&self) -> String {
+        match (&self.misread, &self.errs) {
+            (Some(why), _) => why.clone(),
+            (None, (Some(e), _) | (None, Some(e))) => e.to_string(),
+            (None, (None, None)) => "not checked: the boolean gave no answer for this pair".into(),
+        }
+    }
+}
+
+/// Runs the checked intersection in the order `(a, b)` (`checked(false)`), then `(b, a)` when the
+/// first fails or misreads. A misread does not end the pair: the other order may read it right.
+/// After a misread, an empty answer from the other order is not taken as clear (one opinion
+/// against another), nor is a part `counts_after_misread` refuses (one the caller's bounds check
+/// did not look at); the caller goes on with its other checks.
+pub(crate) fn run_both_orders(
+    checked: impl Fn(bool) -> CheckedOrder,
+    counts_after_misread: impl Fn(&solidcraft_kernel::MassMeasure) -> bool,
+    is_cancelled: impl Fn() -> bool,
+) -> BothOrders {
+    let mut misread = None;
+    let first = match checked(false) {
+        CheckedOrder::Empty => return BothOrders::Empty,
+        CheckedOrder::Overlap(m) => return BothOrders::Overlap(m),
+        CheckedOrder::Unmeasured(why) => return BothOrders::Unmeasured(why),
+        CheckedOrder::Misread(why) => {
+            misread = Some(why);
+            None
+        }
+        CheckedOrder::Failed(e) => Some(e),
+    };
+    if is_cancelled() {
+        return BothOrders::Cancelled(UnsettledOrders { errs: (first, None), misread }.reason());
+    }
+    let second = match checked(true) {
+        CheckedOrder::Empty if misread.is_none() => return BothOrders::Empty,
+        CheckedOrder::Overlap(m) if misread.is_none() || counts_after_misread(&m) => return BothOrders::Overlap(m),
+        CheckedOrder::Unmeasured(why) if misread.is_none() => return BothOrders::Unmeasured(why),
+        CheckedOrder::Empty | CheckedOrder::Overlap(_) | CheckedOrder::Unmeasured(_) => None,
+        CheckedOrder::Misread(why) => {
+            if misread.is_none() {
+                misread = Some(why);
+            }
+            None
+        }
+        CheckedOrder::Failed(e) => Some(e),
+    };
+    BothOrders::Unsettled(UnsettledOrders { errs: (first, second), misread })
 }
 
 /// Outcome of [`fallback_unchecked_overlap`].
@@ -761,11 +859,12 @@ pub(crate) enum UncheckedFallback {
 /// Retries whichever operand order(s) failed solely because SMLib's `CheckLevel::All` refused the
 /// temporary overlap solid (while both operands passed SMLib's check) under `Validation::Off`,
 /// accepting the measurement only when `accept_unchecked_volume` holds and
-/// [`unchecked_overlap_invalid`] certifies its volume, area, bounding box, and centroid.
+/// [`unchecked_overlap_invalid`] certifies its volume, area, bounding box, and centroid. An order
+/// without an error (`None`: it misread or answered empty) is not retried.
 pub(crate) fn fallback_unchecked_overlap(
     a: &Body,
     b: &Body,
-    errs: (&solidcraft_kernel::KernelError, &solidcraft_kernel::KernelError),
+    errs: (Option<&solidcraft_kernel::KernelError>, Option<&solidcraft_kernel::KernelError>),
     measure: impl Fn(&Body) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure>,
     accept_unchecked_volume: impl Fn(f64) -> bool,
     is_cancelled: impl Fn() -> bool,
@@ -789,15 +888,15 @@ pub(crate) fn fallback_unchecked_overlap(
 /// Shared implementation of the sanity-checked unchecked-overlap fallback used by both
 /// [`resolve_overlap_with`] and [`fallback_unchecked_overlap`].
 fn try_unchecked_fallback<T>(
-    (first_err, second_err): (&solidcraft_kernel::KernelError, &solidcraft_kernel::KernelError),
+    (first_err, second_err): (Option<&solidcraft_kernel::KernelError>, Option<&solidcraft_kernel::KernelError>),
     run_unchecked: impl Fn(bool) -> solidcraft_kernel::Result<Option<T>>,
     measure: impl Fn(&T) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure>,
     accept_unchecked_volume: impl Fn(f64) -> bool,
     check_unchecked_bounds: impl Fn(&solidcraft_kernel::MassMeasure) -> Option<String>,
     is_cancelled: impl Fn() -> bool,
 ) -> UncheckedFallback {
-    let orders =
-        [(false, solidcraft_kernel::is_result_only_check_refusal(first_err)), (true, solidcraft_kernel::is_result_only_check_refusal(second_err))];
+    let recoverable = |e: Option<&solidcraft_kernel::KernelError>| e.is_some_and(solidcraft_kernel::is_result_only_check_refusal);
+    let orders = [(false, recoverable(first_err)), (true, recoverable(second_err))];
     for (swapped, recoverable) in orders {
         if !recoverable {
             continue;

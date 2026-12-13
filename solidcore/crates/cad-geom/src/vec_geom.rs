@@ -285,6 +285,21 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
     )
 }
 
+/// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
+/// segments. `chord` (from the first point towards the last) stands in where an end segment has no
+/// length or there is none.
+pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
+    let first = match points {
+        [a, b, ..] => (*a - *b).normalized(),
+        _ => None,
+    };
+    let last = match points {
+        [.., a, b] => (*b - *a).normalized(),
+        _ => None,
+    };
+    (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
