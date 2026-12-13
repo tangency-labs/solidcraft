@@ -250,11 +250,14 @@ pub fn chain_continuation(
 /// chord `2 r sin(turn / 2)` between its edges, must be one the blend takes
 /// ([`is_radius_supported`]: eight times the body's tolerance, raised by one part in a
 /// million, as a chord of exactly that fails at some turns); a narrower round fails in the
-/// kernel, untyped or with no faces made. `turn` is the least turn at the kernel's
-/// stations along the edge (those of its tangency test): at least the least turn along it, so a round
-/// refused is within the tolerance where the faces turn least. An edge whose faces turn by
-/// no more than the blend's tangency angle there ([`edge::blend_edgeuse`]'s) is left to the
-/// blend, as is an edge without a blend edge use.
+/// kernel, untyped or with no faces made. The turns are taken at the kernel's stations along
+/// the edge (those of its tangency test). The chord is taken at the least of them, where the
+/// round is narrowest. How far the round reaches is taken at the greatest (#31046): a round
+/// changes the part wherever it reaches past the tolerance, so on an edge whose crease fades
+/// to tangent (where two rounds meet) a round that stands well off the crease at its sharp
+/// end is not refused for lying on the edge where the crease fades. The refusal names the
+/// least turn. An edge whose faces turn by no more than the blend's tangency angle somewhere
+/// ([`edge::blend_edgeuse`]'s) is left to the blend, as is an edge without a blend edge use.
 ///
 /// Its queries build the UV trim curves `e`'s edge uses lack and refit the edge's tolerance
 /// to them, so a caller that must leave a body as it is passes a copy (the session does).
@@ -278,7 +281,7 @@ pub fn round_too_small(
         .ok_or_else(|| SolidError::invalid_input(OP, "a blend edge use without its radial"))?;
     let interval = b.edge(e)?.interval;
     let options = BinormalOptions::default();
-    let mut turn = PI;
+    let (mut turn, mut widest) = (PI, 0.0_f64);
     for s in STATIONS {
         let t = interval.evaluate(s);
         let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
@@ -287,10 +290,11 @@ pub fn round_too_small(
         if here < turn {
             turn = here;
         }
+        widest = widest.max(here);
     }
     // the blend's tangency angle: faces within it are tangent ([`edge::blend_edgeuse`])
     let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
-    let reach = 1.0 / det::cos(0.5 * turn) - 1.0;
+    let reach = 1.0 / det::cos(0.5 * widest.max(turn)) - 1.0;
     if turn <= tangent || !(reach.is_finite() && reach > 0.0) {
         return Ok(None);
     }

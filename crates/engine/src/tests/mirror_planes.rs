@@ -135,3 +135,25 @@ fn mirror_a_hole_and_its_previous_mirror() {
     let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
     assert!((volume - (36000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{report}");
 }
+
+/// Refs #4937: mirror the boss across XZ, then mirror both features across YZ.
+/// The plate is 40 * 40 * 5 and the four disjoint bosses are each 5 * 5 * 5.
+#[test]
+fn mirror_of_a_mirrored_boss_makes_all_four_bosses() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Extrude2"], "plane": "XZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Extrude2", "Mirror1"], "plane": "YZ"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - (40.0 * 40.0 * 5.0 + 4.0 * 5.0 * 5.0 * 5.0)).abs() < 1e-6, "{measured}");
+}
