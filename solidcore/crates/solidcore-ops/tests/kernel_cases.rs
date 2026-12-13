@@ -1650,6 +1650,47 @@ fn run_case_with_records(
             None => diffs.push(format!("volume not measured (rig {v})")),
         }
     }
+    let expected = &e["expected"];
+    match (
+        expected.get("volume_increase_over"),
+        expected.get("volume_increase_upper_mm3"),
+    ) {
+        (None, None) => {}
+        (Some(Value::String(baseline_name)), Some(Value::Number(upper))) => {
+            let upper = upper.as_f64().ok_or_else(|| {
+                Stop::Fail("volume_increase_upper_mm3 must be finite and positive".into())
+            })?;
+            if !upper.is_finite() || upper <= 0.0 {
+                return Err(Stop::Fail(
+                    "volume_increase_upper_mm3 must be finite and positive".into(),
+                ));
+            }
+            let baseline = bodies
+                .get(baseline_name)
+                .ok_or_else(|| Stop::Fail(format!("no volume baseline body {baseline_name}")))?;
+            let baseline = measure(std::slice::from_ref(baseline), false, None)
+                .map_err(Stop::Fail)?
+                .volume
+                .ok_or_else(|| Stop::Fail(format!("volume not measured for {baseline_name}")))?;
+            match got.volume {
+                Some(volume) => {
+                    let increase = volume - baseline;
+                    if !(increase > 0.0 && increase <= upper) {
+                        diffs.push(format!(
+                        "volume increase {increase} over {baseline_name} must be positive and at most {upper} mm³"
+                    ));
+                    }
+                }
+                None => diffs.push("volume increase not measured".into()),
+            }
+        }
+        _ => {
+            return Err(Stop::Fail(
+                "volume_increase_over and volume_increase_upper_mm3 must be provided together"
+                    .into(),
+            ));
+        }
+    }
     if diffs.is_empty() {
         Ok(deviation)
     } else {
@@ -2124,6 +2165,57 @@ fn handled_refusal_case() -> Value {
         "expected": {"body_count": 1, "volume_mm3": 4.0 * std::f64::consts::PI / 3.0,
                      "tolerance": {"rel": 1e-9}}
     })
+}
+
+#[test]
+fn relative_volume_expectation_requires_a_positive_bounded_increase() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let baseline = solidcore_ops::make_box([0.0; 3], [10.0; 3])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let result = solidcore_ops::make_box([0.0; 3], [11.0, 10.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let mut records = serde_json::Map::new();
+    records.insert("baseline".into(), serde_json::to_value(baseline).unwrap());
+    records.insert("result".into(), serde_json::to_value(result).unwrap());
+    let mut e = serde_json::json!({
+        "bodies": {"baseline": {"trusted": true}, "result": {"trusted": true}},
+        "calls": [],
+        "result": [{"made": "result"}],
+        "expected": {
+            "body_count": 1,
+            "faces": 6,
+            "volume_increase_over": "baseline",
+            "volume_increase_upper_mm3": 100.0
+        }
+    });
+    let run = |e: &Value| run_case_with_records(e, || records.clone());
+
+    assert!(run(&e).unwrap().is_none());
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(0.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be finite and positive")));
+
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(99.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at most 99"))
+    );
+
+    e["result"] = serde_json::json!([{"made": "baseline"}]);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 0") && why.contains("must be positive"))
+    );
+
+    e["expected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_increase_upper_mm3");
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be provided together")));
 }
 
 #[test]

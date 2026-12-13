@@ -6125,6 +6125,9 @@ mod exporters {
         // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
         assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
