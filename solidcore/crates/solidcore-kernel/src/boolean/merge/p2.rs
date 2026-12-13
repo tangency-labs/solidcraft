@@ -119,8 +119,11 @@ use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{ClassObject, ClassObjectKind};
 use crate::kernel::Kernel;
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_basic::Curve as NlCurve;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{self as brep_p7, MakeFaceOptions};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
@@ -1132,6 +1135,20 @@ fn copy_uv_trim_curves_of_other_face(
         if relations.edges.primary(other_edge) != Some(new_edge) {
             continue;
         }
+        // An edge the other operand holds on this surface's seam stays on the side of the seam
+        // its face is on (tangency-labs/solidcraft#31802)
+        if !relations.copied_edges.contains(&new_edge) {
+            if let Some(seam) = trim_back_on_seam(k, brep, new_eu, new_face, trim)? {
+                eu::set_uv_trim_curve(
+                    brep,
+                    new_eu,
+                    eu::UvTrimCurveArg::New(Box::new(seam)),
+                    0.0,
+                    true,
+                    None,
+                )?;
+            }
+        }
         // On an analytic surface, only the other operand's own edges, which MergeEdge
         // copied: an edge the intersection made or related has the intersector's UV curve
         // on the other face, an approximation that can lie farther from the exact curve
@@ -1261,6 +1278,109 @@ fn copy_uv_trim_curves_of_other_face(
         )?;
     }
     Ok(())
+}
+
+/// Not upstream (tangency-labs/solidcraft#31802): the trim of `new_eu` on `new_face`, moved
+/// onto the side of the surface's seam that `trim`, the other operand's trim of the same edge,
+/// lies along, where the trim dropped from the edge's curve lies across the seam.
+///
+/// An intersection curve that touches the other operand's seam runs within tolerance of it for
+/// a short stretch, and there the other operand's edge is a piece of the seam (a ball whose pole
+/// lies on a round post's wall: the last few thousandths of a millimetre into the pole). The
+/// primary edge it merged with keeps the intersection's own curve, up to the tolerance beside
+/// the seam. Where that is across the seam from the face, the drop gives the parameter at the
+/// far end of the period, and the face's loop jumps by the period there and back. On the seam
+/// it is where the face had it, its other parameter (the one along the seam) that of the drop.
+///
+/// `None` where `trim` does not lie along a seam, where the dropped trim is on its side, and
+/// where the moved trim is not proved within the edge's tolerance of the edge at equal
+/// parameters ([`eu3::trim_same_parameter_deviation_bound`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the drop, the curve copies and the
+/// bound.
+fn trim_back_on_seam(
+    k: &Kernel,
+    brep: &mut Brep,
+    new_eu: EdgeuseId,
+    new_face: FaceId,
+    trim: &Curve,
+) -> Result<Option<Curve>> {
+    let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(held) = uv_net(trim)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let weight = |p: &CPoint| if p.w == NOW { 1.0 } else { p.w };
+    let along = |param, p: &CPoint| if param == SurfParamType::U { p.x } else { p.y } / weight(p);
+    let mut seam = None;
+    for (param, period) in [
+        (SurfParamType::U, domain.u_interval()),
+        (SurfParamType::V, domain.v_interval()),
+    ] {
+        for side in [period.min(), period.max()] {
+            if held.cpts().iter().all(|p| along(param, p) == side)
+                && surface.is_closed(k, &domain, param, None, false)?.0
+            {
+                seam = Some((param, side, 0.5 * (period.min() + period.max())));
+            }
+        }
+    }
+    let Some((param, side, middle)) = seam else {
+        return Ok(None);
+    };
+    // MakeFace attaches a trim only where it sorts an edge's uses; the others are dropped when
+    // first read, as here
+    let fetch = eu3::get_or_create_uv_trim_curve(k, brep, new_eu, false, false, true)?;
+    crate::error::ignored(fetch.status)?;
+    let Some(made) = eu::uv_trim_curve(brep, new_eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(mut moved) = uv_net(made)? else {
+        return Ok(None);
+    };
+    if moved
+        .cpts()
+        .iter()
+        .any(|p| (along(param, p) < middle) == (side < middle))
+    {
+        return Ok(None);
+    }
+    for p in moved.cpts_mut() {
+        let on_seam = side * weight(p);
+        if param == SurfParamType::U {
+            p.x = on_seam;
+        } else {
+            p.y = on_seam;
+        }
+    }
+    let moved = Curve::from(BSplineCurve::from_nurb(moved, 2, false));
+    let Some(e) = eu::edge(brep, new_eu)? else {
+        return Ok(None);
+    };
+    let tolerance = brep.edge(e)?.tolerance;
+    let gap = eu3::trim_same_parameter_deviation_bound(
+        k,
+        brep,
+        new_eu,
+        &moved,
+        tolerance,
+        [tolerance, tolerance],
+        Some(CARRY_PIECES),
+    )?;
+    Ok(gap.is_some_and(|g| g <= tolerance).then_some(moved))
+}
+
+/// The control net of a UV trim that is a B-spline or a line; `None` for any other.
+fn uv_net(trim: &Curve) -> Result<Option<NlCurve>> {
+    Ok(match trim.kind() {
+        CurveKind::BSpline(c) => Some(c.nurb_ref()?.clone()),
+        CurveKind::Line(c) => Some(c.base_with_nurb()?.nurb_ref()?.clone()),
+        _ => None,
+    })
 }
 
 // ---- merging added topology ------------------------------------------------------------
