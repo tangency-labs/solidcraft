@@ -789,9 +789,17 @@ fn reseeded(
     lk: usize,
     use_lk: usize,
 ) -> Result<Option<(Enclosure, Option<[bool; 2]>)>> {
-    let (Ok([xa, _, _]), Ok([xb, _, _])) = (solve_piece(k, d, at.s.lo), solve_piece(k, d, at.s.hi))
-    else {
-        return Ok(None);
+    // a stop the caller asked for (a cancel, the work budget spent) passes through, even as
+    // the cause of a station that did not solve; any other failed solve is no better guess
+    let (xa, xb) = match (solve_piece(k, d, at.s.lo), solve_piece(k, d, at.s.hi)) {
+        (Ok([xa, _, _]), Ok([xb, _, _])) => (xa, xb),
+        (Err(pair), _) | (_, Err(pair)) => {
+            let (now, _) = *pair;
+            return match stop_in(&now) {
+                Some(stop) => Err(stop),
+                None => Ok(None),
+            };
+        }
     };
     if xa == at.xa && xb == at.xb {
         return Ok(None);
@@ -817,10 +825,24 @@ fn reseeded(
         Ok(Some(e)) => Ok(Some((e, None))),
         Err(e) if is_foot_past_domain_end(&e) => Err(e),
         Err(e @ SolidError::Unsupported { .. }) => Err(e),
+        Err(e) if stop_in(&e).is_some() => Err(e),
         Ok(None) | Err(_) => {
             Ok(on_the_held_pieces(k, d, net, kk, piece, &at, lk)?.map(|(e, p)| (e, Some(p))))
         }
     }
+}
+
+/// The stop the caller asked for ([`SolidError::is_cancelled`]: a cancel, or the work budget
+/// spent) in `e` or its chain of causes, as it was raised; `None` where there is none.
+fn stop_in(e: &SolidError) -> Option<SolidError> {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.is_cancelled() {
+            return Some(x.clone());
+        }
+        at = x.cause();
+    }
+    None
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
