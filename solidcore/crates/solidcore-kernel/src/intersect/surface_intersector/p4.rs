@@ -3246,8 +3246,8 @@ mod tests {
         [Curve::from(segment.unwrap())]
     }
 
-    /// The trace of `points` ends at the foot `(0.6, 0.5, 0)` of the found curve's end
-    /// with the tangent `+x`, as a singular point, after the points `kept`.
+    /// The trace of `v` ends at the foot `(0.6, 0.5, 0)` of the found curve's end with
+    /// the tangent `+x`, as a singular point, after the points `kept`.
     fn assert_ends_on_the_line(v: &Junction<'_>, kept: &[TsectId]) {
         let points = v.si.curve_points.clone();
         assert_eq!(points.len(), kept.len() + 1);
