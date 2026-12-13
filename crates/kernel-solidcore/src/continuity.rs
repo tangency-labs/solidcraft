@@ -19,12 +19,14 @@
 //! [`crate::smooth_edges`] decides whether a join needs a *display* line; this module measures
 //! the join, and backs the engine's `inspect.continuity`.
 
+use cad_geom::det::DetMath;
 use serde::Serialize;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{SectionJet, normal_section};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::normal_section::{SectionJet, normal_section};
-use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Continuity;
@@ -207,11 +209,21 @@ pub struct ContinuityReport {
 /// must be an existing index. An empty list means every two-sided seam of the body, and a pick
 /// of an edge that is not a seam between two faces is refused, not guessed at.
 pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
-    body.require_brep("continuity")?;
+    // A body another kernel holds is checked without making its record: its picks are found
+    // from its kernel's topology and edge curves ([`held_pick_edges`]).
+    let held = body.held_body().is_some();
+    if held {
+        body.require_brep_query("continuity")?;
+    } else {
+        body.require_brep("continuity")?;
+    }
     if picks.len() > MAX_PICKS {
         return Err(KernelError::Invalid(format!("pick at most {MAX_PICKS} edges")));
     }
     crate::guard("continuity picks", || {
+        if held {
+            return held_pick_edges(body, picks);
+        }
         let Topology { record, adjacent, .. } = topology(body)?;
         if picks.is_empty() {
             return Ok((0..record.edges.len()).filter(|i| two_sided(&adjacent, *i)).collect());
@@ -233,6 +245,61 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         out.sort_unstable();
         Ok(out)
     })
+}
+
+/// [`pick_edges`] of a body another kernel holds, as solidcore finds them on the record, but from
+/// the body's topology and its kernel's edge curves ([`Body::edge_curve`]): no record is made
+/// when its kernel gives both.
+fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
+    let topology = body.topology();
+    if topology.face_count() > MAX_FACES {
+        return Err(KernelError::TooLarge(format!("the body has more than {MAX_FACES} faces")));
+    }
+    let edges = topology.edge_count();
+    if edges > MAX_EDGES {
+        return Err(KernelError::TooLarge(format!("the body has more than {MAX_EDGES} edges")));
+    }
+    let two_sided = |index: usize| index < edges && topology.edge_faces(index).len() == 2;
+    if picks.is_empty() {
+        return Ok((0..edges).filter(|&i| two_sided(i)).collect());
+    }
+    let reach = body.size() * 0.05 + 1e-6;
+    let curves: Vec<Option<crate::body::EdgeCurve>> = (0..edges).map(|i| body.edge_curve(i)).collect();
+    let mut out: Vec<usize> = Vec::new();
+    for pick in picks {
+        let index = match *pick {
+            EdgePick::Index(index) => index,
+            EdgePick::Point(p) => nearest_held_edge(&curves, p, reach)?,
+        };
+        if !two_sided(index) {
+            return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
+        }
+        if !out.contains(&index) {
+            out.push(index);
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// [`nearest_edge`] over edge curves a body's kernel gave ([`held_pick_edges`]): the same samples.
+fn nearest_held_edge(curves: &[Option<crate::body::EdgeCurve>], p: Vec3, reach: f64) -> Result<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (index, curve) in curves.iter().enumerate() {
+        let Some(curve) = curve else { continue };
+        let [t0, t1] = curve.interval();
+        for k in 0..=PICK_SAMPLES {
+            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
+            let d = q.dist(p);
+            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, index));
+            }
+        }
+    }
+    match best {
+        Some((d, index)) if d <= reach => Ok(index),
+        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
+    }
 }
 
 /// Sample the two-sided seams `edges` of `body` (indices in display-mesh order; empty: every
@@ -305,7 +372,7 @@ fn two_sided(adjacent: &[Vec<usize>], index: usize) -> bool {
 fn nearest_edge(edges: &[b::Edge], p: Vec3, reach: f64) -> Result<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (index, edge) in edges.iter().enumerate() {
-        let Ok(curve) = CurveEval::new(edge.parameters()) else { continue };
+        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let [t0, t1] = edge.interval;
         for k in 0..=PICK_SAMPLES {
             let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
@@ -362,7 +429,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
             continue;
         }
         budget -= samples;
-        let report = match (face(first), face(second), CurveEval::new(edge.parameters())) {
+        let report = match (face(first), face(second), ExactCurve::read(edge.parameters())) {
             (Some(a), Some(b), Ok(curve)) => seam(index, &curve, edge.interval, a, b, samples, tolerances),
             _ => None,
         };
@@ -377,7 +444,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
 /// One edge's worst gap, normal angle and jumps of curvature, its change and that change's rate.
 fn seam(
     index: usize,
-    curve: &CurveEval,
+    curve: &ExactCurve,
     [t0, t1]: [f64; 2],
     mut on_a: FaceSurface,
     mut on_b: FaceSurface,
@@ -439,7 +506,7 @@ fn station(at: Vec3, tangent: Vec3, on_a: &mut FaceSurface, on_b: &mut FaceSurfa
     };
     let [ka, ca, ra] = ja.values();
     let [kb, cb, rb] = jb.values();
-    Some([qa.dist(qb), na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees(), jump(0, ka, kb), jump(1, ca, cb), jump(2, ra, rb)])
+    Some([qa.dist(qb), na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees(), jump(0, ka, kb), jump(1, ca, cb), jump(2, ra, rb)])
 }
 
 /// The direction in which a face's curvature is read at a seam: across the edge, square to it,
@@ -459,7 +526,7 @@ fn keep(worst: &mut Option<SeamWorst>, value: f64, at: Vec3, edge_fraction: f64)
 /// A face's surface, kept over the stations of one edge so each search can start at the last
 /// answer (stations run along the edge, so the parameters move smoothly).
 struct FaceSurface {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     /// +1 where the natural normal points out of the material, −1 where it points in.
     side: f64,
     hint: Option<[f64; 2]>,
@@ -467,7 +534,7 @@ struct FaceSurface {
 
 impl FaceSurface {
     fn new(surface: &b::Surface, outward: bool) -> Option<Self> {
-        Some(Self { surface: SurfaceEval::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, hint: None })
+        Some(Self { surface: ExactSurface::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, hint: None })
     }
 
     /// The nearest point of the surface to `p`, the outward unit normal there and the

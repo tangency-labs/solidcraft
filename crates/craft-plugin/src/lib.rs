@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
-pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
@@ -85,9 +85,11 @@ mod schema_refs;
 pub mod swatches;
 pub mod ui;
 pub use input::FONT_KEY;
+pub use input::HOOK_CHOICES_KEY;
 pub use input::check_input;
 pub use input::check_input_field;
 pub use input::font_field;
+pub use input::hook_choices_field;
 pub use input::prepare_input;
 pub use input::strict_input_schema;
 
@@ -795,9 +797,19 @@ pub struct Entry {
     /// Whether this entry appears in the Model tab's default Plugins group. None follows slot placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<bool>,
+    /// `Some(false)`: the entry has no item in the Model tab's Plugins group or the Plugins menu, and
+    /// declares no slots. It stays a `<plugin>.<entry>` command for MCP, scripts and panels. None
+    /// and `Some(true)` follow slot placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ui: Option<bool>,
 }
 
 impl Entry {
+    /// An optional label for the Run button of a command entry.
+    pub fn submit_label(&self) -> Option<&str> {
+        self.input_schema.get("x-solidcraft-submit-label").and_then(Value::as_str).map(str::trim)
+    }
+
     /// Whether the entry's dialog may preview it: false when the root input schema says
     /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
     /// a file or a setting), so a preview has nothing to show.
@@ -859,6 +871,8 @@ struct DeclaredEntry {
     job: bool,
     #[serde(default)]
     model_group: Option<bool>,
+    #[serde(default)]
+    host_ui: Option<bool>,
 }
 impl From<EntryDeclaration> for Entry {
     fn from(value: EntryDeclaration) -> Self {
@@ -878,6 +892,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: Vec::new(),
                 job: false,
                 model_group: None,
+                host_ui: None,
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
@@ -906,6 +921,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: value.slots,
                 job: value.job,
                 model_group: value.model_group,
+                host_ui: value.host_ui,
             },
         }
     }
@@ -1118,6 +1134,17 @@ impl RuntimeManifest {
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
             }
+            if let Some(label) = entry.input_schema.get("x-solidcraft-submit-label")
+                && (entry.kind != EntryKind::Command
+                    || !label
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 60 && !text.chars().any(char::is_control)))
+            {
+                return Err(invalid(
+                    format!("{field}.x-solidcraft-submit-label"),
+                    "must be single-line text of 1 to 60 characters on a command entry",
+                ));
+            }
             if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
                 return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
             }
@@ -1133,6 +1160,12 @@ impl RuntimeManifest {
                 })
             {
                 return Err(invalid("runtime.entries.slots", "requires at most 16 named menu or ribbon slots"));
+            }
+            if entry.host_ui == Some(false) && !entry.slots.is_empty() {
+                return Err(invalid(
+                    format!("runtime.entries.{}.host_ui", entry.name),
+                    "an entry with \"host_ui\": false has no menu or ribbon item, so it declares no slots",
+                ));
             }
         }
         self.validate_ribbon_groups()?;
@@ -1213,6 +1246,12 @@ impl RuntimeManifest {
             for name in &group.entries {
                 if !self.entries.iter().any(|entry| entry.name == *name) {
                     return Err(invalid(format!("{field}.entries"), format!("unknown entry `{name}`; name an entry from runtime.entries")));
+                }
+                if self.entries.iter().any(|entry| entry.name == *name && entry.host_ui == Some(false)) {
+                    return Err(invalid(
+                        format!("{field}.entries"),
+                        format!("entry `{name}` has \"host_ui\": false, so it cannot be in a ribbon group"),
+                    ));
                 }
                 if !grouped.insert(name) {
                     return Err(invalid(
@@ -1455,6 +1494,7 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(&field, "selection and target inputs must be lists"));
             }
             font_field(property).map_err(|_| invalid(format!("{field}.{FONT_KEY}"), "must be true on a string property"))?;
+            hook_choices_field(property).map_err(|_| invalid(format!("{field}.{HOOK_CHOICES_KEY}"), input::HOOK_CHOICES_RULE))?;
             validate_list_inputs(property, &field)?;
         }
     }
@@ -1531,7 +1571,7 @@ pub fn parse_manifest_with_layouts(
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Manifest> {
     if text.len() > MAX_MANIFEST_BYTES {
-        return Err(HostError::LimitExceeded { limit: "manifest size exceeds 64 KiB".into() });
+        return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
     }
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on

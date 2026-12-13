@@ -1,0 +1,21 @@
+[package]
+name = "solidcore-forms"
+description = "solidcore's Forms layer: Catmull-Clark subdivision stencils, control cages, Match, pipe networks and the Form curve maths"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[features]
+profile = ["solidcore-kernel/profile"]
+
+[dependencies]
+# The parallel transport the pipe sweep shares with the frame maths, and the mirror plane
+# with its points.
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+cad-values = { version = "0.1.0", path = "../cad-values" }
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+
+[lints]
+workspace = true

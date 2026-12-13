@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.plugin.last_failure": "Plugin Last Failure",
+    "ui.plugin_run_failed": "The last run of {entry} failed: {error}"
+  },
+  "ar": {
+    "cmd.plugin.last_failure": "آخر إخفاق للإضافة",
+    "ui.plugin_run_failed": "أخفق آخر تشغيل لـ {entry}: {error}"
+  },
+  "de": {
+    "cmd.plugin.last_failure": "Letzter Plugin-Fehler",
+    "ui.plugin_run_failed": "Der letzte Lauf von {entry} ist fehlgeschlagen: {error}"
+  },
+  "he": {
+    "cmd.plugin.last_failure": "הכשל האחרון של התוסף",
+    "ui.plugin_run_failed": "ההפעלה האחרונה של {entry} נכשלה: {error}"
+  },
+  "ja": {
+    "cmd.plugin.last_failure": "プラグインの前回の失敗",
+    "ui.plugin_run_failed": "{entry} の前回の実行は失敗しました: {error}"
+  },
+  "ko": {
+    "cmd.plugin.last_failure": "플러그인의 마지막 실패",
+    "ui.plugin_run_failed": "{entry}의 마지막 실행이 실패했습니다: {error}"
+  },
+  "vi": {
+    "cmd.plugin.last_failure": "Lần thất bại gần nhất của plugin",
+    "ui.plugin_run_failed": "Lần chạy gần nhất của {entry} không thành công: {error}"
+  },
+  "zh": {
+    "cmd.plugin.last_failure": "插件上次失败",
+    "ui.plugin_run_failed": "{entry} 上次运行失败：{error}"
+  }
+}

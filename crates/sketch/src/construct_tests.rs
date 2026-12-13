@@ -2,6 +2,7 @@
 //! points that keep a degree of freedom, drag continuity, and hostile input. Deterministic
 //! (fixed LCG seeds), no timing.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -27,7 +28,7 @@ fn fan(rnd: &mut Lcg, k: usize, lo: f64, hi: f64, on: bool) -> (usize, usize) {
             .map(|i| {
                 let t = i as f64 / k as f64 * std::f64::consts::TAU;
                 let r = 30.0 + rnd.next() * 10.0;
-                sk.add_point(v(r * t.cos(), r * t.sin()), None).unwrap()
+                sk.add_point(v(r * t.det_cos(), r * t.det_sin()), None).unwrap()
             })
             .collect();
         let pos = |sk: &Sketch, i: usize| sk.points[ids[i]].pos;

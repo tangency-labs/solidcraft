@@ -1,10 +1,11 @@
 //! Edge welds: the cap along a line and along a line and an arc against their closed-form volumes,
-//! the flush mark, a corner wrapped round; and the weld on plates standing side by side: the cap
+//! the flush mark, a corner wrapped round or sharp, legs over a fold; and the weld on plates standing side by side: the cap
 //! read from the stack, a step and a gap within and beyond the tolerance, each refusal, the plates
 //! unchanged; the weld along a flush joint found between two plates (as on its picks, following the
 //! plates turned, moved and read back; an inside corner or a third part refused).
 
-use std::f64::consts::FRAC_PI_2;
+use cad_geom::det::DetMath;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use cad_values::Vec3;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
@@ -32,8 +33,8 @@ fn close(a: f64, b: f64, rel: f64, what: &str) {
 fn segment(w: f64, h: f64) -> f64 {
     let c = w / 2.0;
     let r = (c * c + h * h) / (2.0 * h);
-    let th = 2.0 * (c / r).asin();
-    r * r / 2.0 * (th - th.sin())
+    let th = 2.0 * (c / r).det_asin();
+    r * r / 2.0 * (th - th.det_sin())
 }
 
 fn plate(x0: f64, x1: f64, top: f64) -> Body {
@@ -101,6 +102,96 @@ fn a_cap_wraps_round_a_corner_with_a_notice() {
     let two = 2.0 * segment(6.0, 1.5) * 30.0;
     let v = volume(&e.body);
     assert!(v > two - 6.0 * 6.0 * 1.5 && v < two + segment(6.0, 1.5) * 3.0 * FRAC_PI_2, "{v} against {two}");
+}
+
+/// The first moment about the path of the outer half of a cap 6 wide: `o × z(o)` over its offsets.
+fn outer_moment(face: EdgeFace) -> f64 {
+    match face {
+        EdgeFace::Flush => FLUSH_MARK * 9.0 / 2.0,
+        EdgeFace::Convex { height: h } => {
+            let r = (9.0 + h * h) / (2.0 * h);
+            (r.det_powi(3) - (r * r - 9.0).det_powf(1.5)) / 3.0 - (r - h) * 9.0 / 2.0
+        }
+        EdgeFace::Concave { depth: d } => {
+            // the toes FLUSH_MARK + d high, the arc's centre above the dip
+            let r = (9.0 + d * d) / (2.0 * d);
+            (FLUSH_MARK + r) * 9.0 / 2.0 - (r.det_powi(3) - (r * r - 9.0).det_powf(1.5)) / 3.0
+        }
+        // the corner test takes the three plain faces; NaN fails any comparison
+        EdgeFace::Crowned { .. } => f64::NAN,
+    }
+}
+
+#[test]
+fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
+    // up +y, then turning right by `turn` (the outer side the left): at offset o each outer half
+    // runs on o × tan(turn / 2) to the mitre, so a sharp corner adds 2 tan(turn / 2) M where the
+    // wrap adds turn × M, M the outer half's first moment about the path
+    for face in [EdgeFace::Flush, EdgeFace::Convex { height: 1.5 }, EdgeFace::Concave { depth: 1.5 }] {
+        for (to, turn, square) in [([30.0, 30.0, 0.0], FRAC_PI_2, true), ([30.0, 60.0, 0.0], FRAC_PI_4, false)] {
+            let weld = EdgeWeld {
+                start: [0.0, 0.0, 0.0],
+                path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to }],
+                normal: [0.0, 0.0, 1.0],
+                across: vec![[-3.0, 3.0]],
+                face,
+            };
+            let wrap = edge_weld(&weld).unwrap();
+            let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
+            check(&sharp.body, "sharp corner");
+            assert_eq!(sharp.body.lumps().unwrap().len(), 1);
+            assert_eq!(sharp.notices, wrap.notices);
+            let more = (2.0 * (turn / 2.0).det_tan() - turn) * outer_moment(face);
+            close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
+            if square {
+                // the plates' square corner is covered sharp, not wrapped
+                let near = |b: &Body| !b.face_hits_by_ray([-2.9, 32.9, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty();
+                assert!(near(&sharp.body) && !near(&wrap.body));
+            }
+            if square && matches!(face, EdgeFace::Concave { .. }) {
+                // the inner sides meet at the mitre: past it the next piece's dip, not the first's toe
+                let top = |b: &Body| {
+                    b.face_hits_by_ray([2.0, 29.5, 10.0], [0.0, 0.0, -1.0]).unwrap().iter().fold(f64::NEG_INFINITY, |m, h| m.max(h.point[2]))
+                };
+                let want = 3.95 - (3.75_f64.det_powi(2) - 0.25).sqrt();
+                for b in [&sharp.body, &wrap.body] {
+                    close(top(b), want, 1e-6, "inner side at the mitre");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legs_over_a_fold_flow_round_it_or_stop_at_its_mitre() {
+    // a 12 wide flush cap along a block's top to its end at x 0, then down the end; and along a
+    // floor into a wall at x 40, then up the wall
+    let leg = |start: [f64; 3], to: [f64; 3], normal: [f64; 3]| EdgeWeld {
+        start,
+        path: vec![SeamPiece::Line { to }],
+        normal,
+        across: vec![[-6.0, 6.0]],
+        face: EdgeFace::Flush,
+    };
+    let over = [leg([40.0, 6.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 1.0]), leg([0.0, 6.0, 0.0], [0.0, 6.0, -40.0], [-1.0, 0.0, 0.0])];
+    let into = [leg([0.0, 6.0, 0.0], [40.0, 6.0, 0.0], [0.0, 0.0, 1.0]), leg([40.0, 6.0, 0.0], [40.0, 6.0, 40.0], [-1.0, 0.0, 0.0])];
+    let legs = 2.0 * 40.0 * 12.0 * FLUSH_MARK;
+    let square = 12.0 * FLUSH_MARK * FLUSH_MARK;
+    let flows = edge_weld_folded(&over, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
+    check(&flows.body, "flows round");
+    // the section turned a quarter about its foot: a quarter of a disc as high as the mark, 12 long
+    close(volume(&flows.body), legs + FRAC_PI_4 * square, 1e-6, "flows round");
+    assert_eq!(flows.body.lumps().unwrap().len(), 1);
+    // following the material, the legs' own corners mitre; the fold flows round the same
+    let material = edge_weld_folded(&over, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
+    close(volume(&material.body), legs + FRAC_PI_4 * square, 1e-6, "following the material");
+    // into a fold the legs stop at the mitre, the corner's square once
+    let inside = edge_weld_folded(&into, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
+    check(&inside.body, "into a fold");
+    close(volume(&inside.body), legs - square, 1e-6, "into a fold");
+    // legs that do not meet are refused
+    let apart = [over[0].clone(), leg([0.0, 6.0, -1.0], [0.0, 6.0, -40.0], [-1.0, 0.0, 0.0])];
+    assert!(matches!(edge_weld_folded(&apart, [EdgeEnd::Square; 2], EdgeCorner::Wrap), Err(EdgeRefusal::Invalid(_))));
 }
 
 #[test]
@@ -202,7 +293,7 @@ fn a_leaning_end_gives_a_notice() {
     // plate 2 turned 2 degrees about the y axis through the middle of its end
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
     let th = 2.0_f64.to_radians();
-    let (c, s) = (th.cos(), th.sin());
+    let (c, s) = (th.det_cos(), th.det_sin());
     let turn = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [4.5 - 4.5 * c, 0.0, 4.5 * s, 1.0]];
     let b = solidcraft_kernel::transform_matrix(&b, turn).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
@@ -331,6 +422,17 @@ fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
 }
 
+#[test]
+fn a_flush_joint_round_a_bend_is_refused() {
+    // T347: the weld's path is the run's straight chord, which round a bend would cut inside the
+    // seam: a flush joint carrying an arc is refused.
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let mut bend = found_at([&a, &b], [3.0, 15.0, 0.0]);
+    bend.arc = Some(solidcraft_kernel::RunArc { centre: [3.0, 15.0, -13.0], axis: [1.0, 0.0, 0.0], radius: 13.0, sweep: FRAC_PI_2 });
+    let got = edge_weld_found([&a, &b], &bend, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
+}
+
 /// T344: a concave face dips its depth in the middle and stands `FLUSH_MARK` thick there: along a
 /// line, along a line and an arc (its section is symmetric about the path, so Pappus holds), and
 /// round a corner, where it wraps as a convex cap does; a depth of zero is refused.
@@ -379,15 +481,21 @@ fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
     let wedge = mark * FLUSH_MARK / 2.0;
     close(shaped(EdgeFace::Flush, [EdgeEnd::Taper, EdgeEnd::Square]), mark * 30.0 - wedge, 1e-9, "one taper");
     close(shaped(EdgeFace::Flush, [EdgeEnd::Taper; 2]), mark * 30.0 - 2.0 * wedge, 1e-9, "two tapers");
-    close(shaped(EdgeFace::Flush, [EdgeEnd::Round; 2]), mark * 24.0 + std::f64::consts::PI * 9.0 * FLUSH_MARK, 1e-9, "two half discs");
-    // the segment 6 wide and 1.5 high turned a whole turn about its middle
-    let (c, h) = (3.0_f64, 1.5_f64);
-    let r = (c * c + h * h) / (2.0 * h);
-    let k = r - h;
-    let dome = 2.0 * std::f64::consts::PI / 3.0 * (r.powi(3) - k.powi(3)) - std::f64::consts::PI * k * c * c;
-    close(shaped(EdgeFace::Convex { height: h }, [EdgeEnd::Round; 2]), segment(6.0, h) * 24.0 + dome, 1e-9, "two rounded convex ends");
+    // a quarter round as long as the mark is thick: the square less the quarter disc, across 6
+    let fall = 6.0 * FLUSH_MARK * FLUSH_MARK * (1.0 - std::f64::consts::FRAC_PI_4);
+    close(shaped(EdgeFace::Flush, [EdgeEnd::Round; 2]), mark * 30.0 - 2.0 * fall, 1e-9, "two quarter-round falls");
+    // a rounded convex cap: less than square, more than tapered, its whole width to each end (a
+    // half round in plan would leave its corners bare)
+    let h = 1.5_f64;
+    let (tapered, rounded) =
+        (shaped(EdgeFace::Convex { height: h }, [EdgeEnd::Taper; 2]), shaped(EdgeFace::Convex { height: h }, [EdgeEnd::Round; 2]));
+    assert!(tapered < rounded && rounded < segment(6.0, h) * 30.0, "{tapered} < {rounded} < square");
+    let e = edge_weld_shaped(&straight([-3.0, 3.0], EdgeFace::Convex { height: h }), [EdgeEnd::Round; 2]).unwrap();
+    for x in [0.5, 5.5] {
+        assert!(!e.body.face_hits_by_ray([x, 29.99, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty(), "covered to the end at x {x}");
+    }
 
-    let short = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 5.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Flush) };
+    let short = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 5.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Convex { height: 3.0 }) };
     assert!(matches!(edge_weld_shaped(&short, [EdgeEnd::Round; 2]), Err(EdgeRefusal::EndTooShort { .. })));
     let arc = EdgeWeld {
         start: [0.0; 3],
@@ -398,17 +506,83 @@ fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
     };
     assert!(matches!(edge_weld_shaped(&arc, [EdgeEnd::Taper, EdgeEnd::Square]), Err(EdgeRefusal::Invalid(_))));
 
-    // a rounded end with no straight rest (a 6 wide cap on a line 3 long): the half round alone,
-    // half the segment's solid of revolution
-    let stub = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 3.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Convex { height: h }) };
-    let e = edge_weld_shaped(&stub, [EdgeEnd::Round, EdgeEnd::Square]).unwrap();
-    check(&e.body, "half round alone");
-    close(volume(&e.body), dome / 2.0, 1e-9, "half round alone");
+    // a rounded end needs a straight piece as long as the cap is high
+    let stub = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 1.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Convex { height: h }) };
+    assert!(matches!(edge_weld_shaped(&stub, [EdgeEnd::Round, EdgeEnd::Square]), Err(EdgeRefusal::EndTooShort { .. })));
 }
 
 /// #27530 review: a shaped end is cut from the piece at its end only. Along (0, 0) → (0, 30) →
 /// (1, 30) → (1, 0), a flush mark 0.4 wide, the rounded start's cutter reaches the return leg's
-/// end; that leg keeps its whole length: the weld loses the start's last 0.2 and gains a half disc.
+/// end; that leg keeps its whole length: the weld loses only the start's quarter-round fall.
+#[test]
+fn a_crowned_face_takes_its_height_and_its_bulge_or_dip_apart() {
+    let v = |face: EdgeFace| volume(&edge_weld(&straight([-3.0, 3.0], face)).unwrap().body);
+    // convex: sides 1 high, rising 1 more in the middle; a bulge as high as the face is the convex cap
+    close(v(EdgeFace::Crowned { height: 2.0, crown: 1.0 }), (6.0 + segment(6.0, 1.0)) * 30.0, 1e-9, "convex h 2 c 1");
+    close(v(EdgeFace::Crowned { height: 1.5, crown: 1.5 }), v(EdgeFace::Convex { height: 1.5 }), 1e-9, "c = h");
+    // concave: toes 1.5 high, dipping 1 to 0.5 in the middle; the concave face is one of these
+    close(v(EdgeFace::Crowned { height: 1.5, crown: -1.0 }), (6.0 * 1.5 - segment(6.0, 1.0)) * 30.0, 1e-9, "concave h 1.5 c 1");
+    close(v(EdgeFace::Crowned { height: 1.2, crown: -1.0 }), v(EdgeFace::Concave { depth: 1.0 }), 1e-9, "the concave face");
+    // flat-topped with no crown
+    close(v(EdgeFace::Crowned { height: 0.5, crown: 0.0 }), 6.0 * 0.5 * 30.0, 1e-9, "flat top");
+    // flat-topped below the flush mark: refused
+    assert!(matches!(edge_weld(&straight([-3.0, 3.0], EdgeFace::Crowned { height: 0.1, crown: 0.0 })), Err(EdgeRefusal::Invalid(_))));
+    // a bulge past the height, a dip past the mark: refused with what fits
+    for (face, fits) in [(EdgeFace::Crowned { height: 1.0, crown: 1.5 }, 1.0), (EdgeFace::Crowned { height: 1.0, crown: -0.9 }, 0.8)] {
+        match edge_weld(&straight([-3.0, 3.0], face)) {
+            Err(EdgeRefusal::CrownTooLarge { fits: f, .. }) => close(f, fits, 1e-9, "fits"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_width_asked_narrows_the_cap_on_the_joint_or_spans_the_stack_with_a_notice() {
+    let path = [SeamPiece::Line { to: [3.0, 30.0, 0.0] }];
+    let on = |a: &Body, b: &Body, gap: f64, width: f64| {
+        let plates = [EdgePlate { body: a, end: end(a, 1.5, 15.0) }, EdgePlate { body: b, end: end(b, 4.5 + gap, 15.0) }];
+        let asked = EdgeAsked { width: Some(width), ..EdgeAsked::default() };
+        edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &path, &asked, &WeldSettings::default(), Level::C)
+    };
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    // 2 wide on the joint at x 3, a quarter of that high
+    let e = on(&a, &b, 0.0, 2.0).unwrap();
+    check(&e.body, "narrow");
+    let bb = e.body.exact_bounds().unwrap();
+    assert!((bb.min.x - 2.0).abs() < 1e-6 && (bb.max.x - 4.0).abs() < 1e-6, "{bb:?}");
+    close(volume(&e.body), segment(2.0, 0.5) * 30.0, 1e-9, "narrow cap");
+    assert!(e.notices.is_empty(), "{:?}", e.notices);
+    // wider than the stack: the stack, with a notice; as wide as it: no notice
+    let e = on(&a, &b, 0.0, 10.0).unwrap();
+    close(volume(&e.body), segment(6.0, 1.5) * 30.0, 1e-9, "the stack");
+    assert!(
+        matches!(e.notices[..], [EdgeNotice::Wider { asked, spans }] if (asked - 10.0).abs() < 1e-9 && (spans - 6.0).abs() < 1e-9),
+        "{:?}",
+        e.notices
+    );
+    assert!(on(&a, &b, 0.0, 6.0).unwrap().notices.is_empty());
+    // no wider than the gap at the joint: refused
+    let c = plate(3.3, 6.3, 0.0);
+    match on(&a, &c, 0.3, 0.2) {
+        Err(EdgeRefusal::NarrowerThanGap { gap, .. }) => close(gap, 0.3, 1e-6, "the gap"),
+        other => panic!("{other:?}"),
+    }
+    // the joint moving from x 3 to x 5 along the path, the plates 0 to 8: a narrowed cap would
+    // leave it, refused; the whole stack still builds
+    let prism = |corners: [[f64; 2]; 4]| {
+        let ring: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| [x, y, -15.0]).collect();
+        profiles::extrude_curves(&closed(&ring), [0.0, 0.0, 1.0], 15.0, true).unwrap()
+    };
+    let (d, e) = (prism([[0.0, 0.0], [3.0, 0.0], [5.0, 30.0], [0.0, 30.0]]), prism([[3.0, 0.0], [8.0, 0.0], [8.0, 30.0], [5.0, 30.0]]));
+    let plates = [EdgePlate { body: &d, end: end(&d, 1.0, 15.0) }, EdgePlate { body: &e, end: end(&e, 7.0, 15.0) }];
+    let asked = |width: Option<f64>| EdgeAsked { width, ..EdgeAsked::default() };
+    match edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &path, &asked(Some(2.0)), &WeldSettings::default(), Level::C) {
+        Err(EdgeRefusal::JointMoves { by, piece: 0, .. }) => close(by, 2.0, 1e-6, "the joint moves"),
+        other => panic!("{other:?}"),
+    }
+    assert!(edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &path, &asked(None), &WeldSettings::default(), Level::C).is_ok());
+}
+
 #[test]
 fn a_shaped_end_never_cuts_another_piece_of_the_path() {
     let weld = EdgeWeld {
@@ -421,8 +595,8 @@ fn a_shaped_end_never_cuts_another_piece_of_the_path() {
     let square = volume(&edge_weld(&weld).unwrap().body);
     let e = edge_weld_shaped(&weld, [EdgeEnd::Round, EdgeEnd::Square]).unwrap();
     check(&e.body, "rounded start");
-    let half_disc = std::f64::consts::PI * 0.2 * 0.2 / 2.0 * FLUSH_MARK;
-    close(volume(&e.body), square - 0.4 * 0.2 * FLUSH_MARK + half_disc, 1e-9, "only the start shaped");
+    let fall = 0.4 * FLUSH_MARK * FLUSH_MARK * (1.0 - std::f64::consts::FRAC_PI_4);
+    close(volume(&e.body), square - fall, 1e-9, "only the start shaped");
 }
 
 /// #27530 review: a concave face deeper than half the cap's width would cross the cap's sides:

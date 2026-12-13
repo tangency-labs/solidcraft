@@ -38,8 +38,12 @@ pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
+pub use ops::Overflow;
+pub use ops::OverflowScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::overflow;
+pub use ops::overflow_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,15 +86,19 @@ pub enum Error {
     /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore builds its
     /// estimate once, at the blend's own rigor); else `size` is solidcore's estimate of the
     /// largest that fits, not shown to build, or 0 where that estimate was built and refused
-    /// (no size named).
-    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool },
+    /// (no size named). `below` preserves an open geometric bound independently of
+    /// whether a complete blend has been built at a smaller size.
+    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool, below: Option<f64> },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
     /// the least setback solidcore's fill takes, `at` the corner's point when solidcore gives
     /// it. `builds`: solidcore's fill is the corner, so a setback of `least` builds it; where
     /// another patch replaces it (a G2 corner), `least` is only what solidcore's corner needs,
     /// not a setback shown to build.
-    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
+    /// `rails_cross`: where the rounds' contact lines (rails) cross the corner's edges, the
+    /// farthest from it, when solidcore refused the setback as short of that (`RailsCross`); a
+    /// setback must reach past it.
+    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool, rails_cross: Option<f64> },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
     /// when solidcore names one, and a point of the face where the fold is proved, when it
@@ -204,7 +212,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a face's outline touches itself at ({x:.5}, {y:.5}, {z:.5}), where a corner of one of its loops lies on another, and the offset does not build walls that meet at a point; the kernel's failure: {detail}"
             ),
-            Error::TooLarge { size, kind, at, face, why, builds } => {
+            Error::TooLarge { size, kind, at, face, why, builds, below } => {
                 write!(f, "the blend is larger than its faces allow")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at the edge at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -219,17 +227,24 @@ impl std::fmt::Display for Error {
                     write!(f, "; it builds at a {} of {size}", kind.word())
                 } else if *size > 0.0 {
                     write!(f, "; the largest {} that fits is {size}", kind.word())
+                } else if let Some(limit) = below.filter(|v| v.is_finite() && *v > 0.0) {
+                    write!(f, "; the geometry limits the {} to {limit}; a smaller size may still fail at corners", kind.word())
                 } else {
                     Ok(())
                 }
             }
-            Error::SetbackTooShort { least, at, builds } => {
-                write!(f, "the setback is too short for the corner's fill")?;
+            Error::SetbackTooShort { least, at, builds, rails_cross } => {
+                match rails_cross {
+                    Some(cross) => write!(f, "the setback stops short of where the rounds' contact lines meet, {cross} from the corner")?,
+                    None => write!(f, "the setback is too short for the corner's fill")?,
+                }
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 if *builds {
                     write!(f, "; the smallest setback that builds is {least}")
+                } else if rails_cross.is_some() {
+                    write!(f, "; a setback must be more than that")
                 } else {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }

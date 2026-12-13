@@ -11,7 +11,8 @@
 //! flat (their volumes in closed form), a fill the groove cannot take refused with the size that
 //! builds; parts of different length, a gap that steps along the joint and a plate whose ends lean
 //! (both, or one with the other square) refused with the stretches that keep one section, each of
-//! which builds on its own; a wall whose runs never overlap refused as never whole; a wall with a
+//! which builds on its own, and parts of different length welded up to the shorter one's end with
+//! a note when the saved weld asks it (T208); a wall whose runs never overlap refused as never whole; a wall with a
 //! hole or a notch refused as interrupted; a square end read in two pieces and a stretch asked a
 //! hair past its ends still built as they should; two halves of one circle not taken for one
 //! section; a pick off the chain refused naming it; the fill's notes and refusals in weld words
@@ -24,6 +25,7 @@
 //! Ported from the second groove PR's first slice (solidcore `weld::groove::joint`, never pushed)
 //! onto ops reads, now through the kernel interface (#18500).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -70,7 +72,7 @@ fn facing(b: &Body, n: [f64; 3]) -> Vec<usize> {
 }
 
 fn unit(x: f64, y: f64) -> [f64; 3] {
-    let l = x.hypot(y);
+    let l = x.det_hypot(y);
     [x / l, y / l, 0.0]
 }
 
@@ -84,7 +86,7 @@ fn y_groove() -> ([Body; 2], [Vec<usize>; 2]) {
 
 /// [`y_groove`] with the right plate `length` long (the left one 120).
 fn y_groove_of(length: f64) -> ([Body; 2], [Vec<usize>; 2]) {
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 0.5 + 7.0 * t;
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, -7.0), (-top, 0.0)]);
     let right = swept_by(&Plane::XY, &[(top, 0.0), (0.5, -7.0), (0.5, -8.0), (40.0, -8.0), (40.0, 0.0)], length);
@@ -216,7 +218,7 @@ fn a_y_groove_runs_along_z_its_frame_towards_the_toe() {
     assert!(near(frame.x, [1.0, 0.0, 0.0]) && near(frame.y, [0.0, 1.0, 0.0]), "{frame:?}");
     assert!(near(Vec3::new(normal(&frame)[0], normal(&frame)[1], normal(&frame)[2]), [0.0, 0.0, 1.0]));
     // the origin: the middle of the left toe line
-    let top = 0.5 + 7.0 * 30.0_f64.to_radians().tan();
+    let top = 0.5 + 7.0 * 30.0_f64.to_radians().det_tan();
     assert!(within(frame.origin, [-top, 0.0, 60.0], points()), "{:?}", frame.origin);
     // the same frame again, and the parts only read
     let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
@@ -255,7 +257,7 @@ fn an_i_groove_takes_its_direction_from_a_wall_and_its_outer_face() {
 /// the right one, and the joint runs along the left plate.
 #[test]
 fn a_plate_a_little_off_straight_along_the_joint_has_the_other_wall_read_as_drifting() {
-    let (c, s) = (0.01_f64.cos(), 0.01_f64.sin());
+    let (c, s) = (0.01_f64.det_cos(), 0.01_f64.det_sin());
     let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, s), y: Vec3::new(0.0, 1.0, 0.0) };
     let left = swept(&tilted, &[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-1.0, 0.0)]);
     let right = plate(&[(1.0, 0.0), (1.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
@@ -324,7 +326,7 @@ fn a_right_outer_face_turned_back_45_degrees_or_more_is_refused_on_and_off_the_w
         let left = swept(&plane, &[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-1.0, 0.0)]);
         let lf = facing(&left, world(1.0, 0.0));
         for degrees in [40.0, 45.0, 50.0_f64] {
-            let (s, c) = degrees.to_radians().sin_cos();
+            let (s, c) = degrees.to_radians().det_sin_cos();
             // the 6 mm plate's toe at (1, 0), its top running 40 along (c, s)
             let bottom = (1.0 + 6.0 * s, -6.0 * c);
             let right = swept(&plane, &[(1.0, 0.0), bottom, (bottom.0 + 40.0 * c, bottom.1 + 40.0 * s), (1.0 + 40.0 * c, 40.0 * s)]);
@@ -447,7 +449,7 @@ fn faces_past_the_direction_search_s_budget_are_undecided() {
     let alpha = 0.9 * zone / (2.0 * 10.0 * 2.0_f64.sqrt());
     let plates: Vec<(Body, usize)> = (0..60)
         .map(|k| {
-            let (sin, cos) = (TAU * f64::from(k) / 60.0).sin_cos();
+            let (sin, cos) = (TAU * f64::from(k) / 60.0).det_sin_cos();
             let l = (1.0 + alpha * alpha).sqrt();
             let n = [cos / l, alpha / l, sin / l];
             let x = [-sin, 0.0, cos];
@@ -483,10 +485,10 @@ fn a_joint_off_the_world_axes_takes_its_plane_and_mirrors_within_the_allowance()
     let (ex, ey) = ([2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0], [-1.0 / r5, 2.0 / r5, 0.0]);
     let plane = Plane { origin: Vec3::new(3.0, -2.0, 7.0), x: Vec3::new(ex[0], ex[1], ex[2]), y: Vec3::new(ey[0], ey[1], ey[2]) };
     let world = |a: f64, b: f64| -> [f64; 3] {
-        let l = a.hypot(b);
+        let l = a.det_hypot(b);
         [(a * ex[0] + b * ey[0]) / l, (a * ex[1] + b * ey[1]) / l, (a * ex[2] + b * ey[2]) / l]
     };
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 0.5 + 7.0 * t;
     let left = swept(&plane, &[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, -7.0), (-top, 0.0)]);
     let right = swept(&plane, &[(top, 0.0), (0.5, -7.0), (0.5, -8.0), (40.0, -8.0), (40.0, 0.0)]);
@@ -528,7 +530,7 @@ fn a_y_groove_is_filled_flat_along_the_whole_joint() {
     let got = weld(&parts, &faces, &flat()).unwrap();
     // the groove's section: the V from the surface down to the root face, 1 wide, then the gap
     // between the root faces, 1 deep: (1 + (1 + 14 tan 30°)) / 2 · 7 + 1
-    let area = 8.0 + 49.0 * 30.0_f64.to_radians().tan();
+    let area = 8.0 + 49.0 * 30.0_f64.to_radians().det_tan();
     let volume = got.body.volume_at(1e-9).unwrap();
     assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{volume} != {}", 120.0 * area);
     assert!((got.fill.channel_depth - 8.0).abs() < 1e-9, "{:?}", got.fill);
@@ -573,9 +575,43 @@ fn parts_of_different_length_are_refused_with_the_stretch_they_share_which_build
     let got = weld(&parts, &faces, &flat()).unwrap_err();
     stretches_of(&got, &[(0.0, 100.0)]);
     assert!(got.to_string().contains("weld 0.00 to 100.00 mm"), "{got}");
-    let area = 8.0 + 49.0 * 30.0_f64.to_radians().tan();
+    let area = 8.0 + 49.0 * 30.0_f64.to_radians().det_tan();
     let volume = weld_over(&parts, &faces, 0.0, 100.0).unwrap().body.volume_at(1e-9).unwrap();
     assert!((volume - 100.0 * area).abs() <= 1e-6 * volume, "{volume} != {}", 100.0 * area);
+}
+
+/// T208: a right plate 100 long beside a left one 120 long is welded up to the right plate's end
+/// with a note naming 100 of 120 mm, in either order of the picks; plates of one length get no
+/// note, and a gap that steps along the joint (no part ends there) is still refused, with both
+/// walls of its stepped plate picked or one of them only.
+#[test]
+fn a_groove_weld_past_a_part_s_end_stops_there_with_a_note() {
+    let (parts, faces) = y_groove_of(100.0);
+    let area = 8.0 + 49.0 * 30.0_f64.to_radians().det_tan();
+    let (l, r) = (pick(&parts[0], &faces[0]), pick(&parts[1], &faces[1]));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = groove_weld_to_part_end(picks, &flat()).unwrap();
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - 100.0 * area).abs() <= 1e-6 * volume, "{volume} != {}", 100.0 * area);
+        let (lo, hi) = bounds(&got.body);
+        assert!(lo[2].abs() < 1e-6 && (hi[2] - 100.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        let notes = got.notes();
+        assert!(matches!(notes.as_slice(), [n] if n.text.contains("100.00 mm of the joint's 120.00 mm") && !n.warning), "{notes:?}");
+    }
+    let (parts, faces) = y_groove();
+    let got = groove_weld_to_part_end([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat()).unwrap();
+    assert!(!got.notes().iter().any(|n| n.text.contains("ends before")), "{:?}", got.notes());
+    let (parts, faces) = stepped_gap();
+    let got = groove_weld_to_part_end([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat()).unwrap_err();
+    stretches_of(&got, &[(0.0, 60.0), (60.0, 120.0)]);
+    // one of the left plate's two walls picked: its one stretch is where the picks run alongside,
+    // but the plate goes on past it, so it is no part's end (CodeRabbit on #27997)
+    for wall in &faces[0] {
+        let one = [*wall];
+        let got = groove_weld_to_part_end([&pick(&parts[0], &one), &pick(&parts[1], &faces[1])], &flat());
+        let Err(GrooveRefusal::SectionChanges { stretches }) = &got else { panic!("face {wall} alone: {:?}", got.map(|w| w.notes())) };
+        assert!(matches!(stretches.as_slice(), [s] if (s.to - s.from - 60.0).abs() < 1e-6), "{stretches:?}");
+    }
 }
 
 /// An I groove whose left plate's wall steps back 1 at z = 60 (a gap of 1, then 2) on 8 mm
@@ -615,7 +651,7 @@ fn a_gap_that_steps_along_the_joint_is_refused_with_its_two_stretches_each_of_wh
 /// with that stretch (not with none), and the stretch builds: the gap times 8 times its length.
 #[test]
 fn plate_ends_not_square_to_the_joint_give_the_stretch_where_the_groove_is_whole() {
-    let lean = 8.0 * 30.0_f64.to_radians().tan();
+    let lean = 8.0 * 30.0_f64.to_radians().det_tan();
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, 0.0)]);
     let along_x = Plane { origin: Vec3::new(0.5, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
     let right = swept_by(&along_x, &[(-8.0, lean), (0.0, 0.0), (0.0, 120.0), (-8.0, 120.0 - lean)], 39.5);
@@ -638,7 +674,7 @@ fn plate_ends_not_square_to_the_joint_give_the_stretch_where_the_groove_is_whole
 /// which builds.
 #[test]
 fn a_plate_with_one_end_square_reads_its_section_from_that_end() {
-    let lean = 8.0 * 30.0_f64.to_radians().tan();
+    let lean = 8.0 * 30.0_f64.to_radians().det_tan();
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, 0.0)]);
     let along_x = Plane { origin: Vec3::new(0.5, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
     let right = swept_by(&along_x, &[(-8.0, lean), (0.0, 0.0), (0.0, 120.0), (-8.0, 120.0)], 39.5);
@@ -647,6 +683,10 @@ fn a_plate_with_one_end_square_reads_its_section_from_that_end() {
     let (parts, faces) = ([left, right], [lf, rf]);
     let got = weld(&parts, &faces, &flat()).unwrap_err();
     stretches_of(&got, &[(lean, 120.0)]);
+    // the saved weld does not stop at the leaning end either: the plate reaches past where its
+    // wall is whole (T208 covers square ends only)
+    let saved = groove_weld_to_part_end([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], &flat()).unwrap_err();
+    stretches_of(&saved, &[(lean, 120.0)]);
     let built = weld_over(&parts, &faces, lean, 120.0).unwrap();
     let volume = built.body.volume_at(1e-9).unwrap();
     let want = 8.0 * (120.0 - lean);
@@ -1013,7 +1053,7 @@ fn a_tiny_rib_inside_the_mark_at_the_joint_s_end_leaves_no_seam_under_the_root()
 
 /// The Y groove of [`y_groove`] with the right plate `drop` lower (higher where negative).
 fn y_groove_dropped(drop: f64) -> ([Body; 2], [Vec<usize>; 2]) {
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 0.5 + 7.0 * t;
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, -7.0), (-top, 0.0)]);
     let right = plate(&[(top, -drop), (0.5, -7.0 - drop), (0.5, -8.0 - drop), (40.0, -8.0 - drop), (40.0, -drop)]);
@@ -1121,9 +1161,9 @@ fn square_ends_on_one_line_apart_are_not_a_step() {
 /// the joint (T203); at z its points stand `x / cos a + z tan a` along x. The plate and its groove
 /// faces (bevel, then root face).
 fn drafted_right(a: f64) -> (Body, Vec<usize>) {
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 0.5 + 7.0 * t;
-    let (c, s) = (a.cos(), a.sin());
+    let (c, s) = (a.det_cos(), a.det_sin());
     let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
     let pts: Vec<Vec2> = [(top, 0.0), (0.5, -7.0), (0.5, -8.0), (40.0, -8.0), (40.0, 0.0)].iter().map(|&(x, y)| Vec2::new(x, y)).collect();
     let prism = extrude_planar_regions(&tilted, &[Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() }], -10.0, 140.0).unwrap();
@@ -1142,18 +1182,18 @@ fn drafted_right(a: f64) -> (Body, Vec<usize>) {
 /// The groove section's area of [`y_groove`] with its right wall where [`drafted_right`] puts it at
 /// z: moved `x (1 / cos a - 1) + z tan a` along x at each point x of it.
 fn drafted_area(a: f64, z: f64) -> f64 {
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 0.5 + 7.0 * t;
     // ∫ x dy over the right wall: the bevel from x = top down to 0.5 over 7, the root face at 0.5 over 1
     let wall = 3.5 * (top + 0.5) + 0.5;
-    8.0 + 49.0 * t + (1.0 / a.cos() - 1.0) * wall + 8.0 * z * a.tan()
+    8.0 + 49.0 * t + (1.0 / a.det_cos() - 1.0) * wall + 8.0 * z * a.det_tan()
 }
 
 /// T203: a right plate whose bevel drifts 1.2 mm over the 120 (within the 1.6 mm of [`DRIFT`]) is
 /// built with one section, the one in the middle of the joint, with no notice.
 #[test]
 fn a_wall_drawn_with_a_draft_within_the_tolerance_is_built_with_one_section() {
-    let a = 0.01_f64.atan();
+    let a = 0.01_f64.det_atan();
     let ([left, _], [lf, _]) = y_groove();
     let (right, rf) = drafted_right(a);
     let got = weld(&[left, right], &[lf, rf], &flat()).unwrap();
@@ -1162,9 +1202,9 @@ fn a_wall_drawn_with_a_draft_within_the_tolerance_is_built_with_one_section() {
     let want = 120.0 * drafted_area(a, 60.0);
     assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
     let (lo, hi) = bounds(&got.body);
-    let top = 0.5 + 7.0 * 30.0_f64.to_radians().tan();
+    let top = 0.5 + 7.0 * 30.0_f64.to_radians().det_tan();
     assert!(lo[2].abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{lo:?} {hi:?}");
-    assert!((lo[0] + top).abs() < 1e-6 && (hi[0] - (top / a.cos() + 60.0 * a.tan())).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert!((lo[0] + top).abs() < 1e-6 && (hi[0] - (top / a.det_cos() + 60.0 * a.det_tan())).abs() < 1e-6, "{lo:?} {hi:?}");
 }
 
 /// T203, Q215: a bevel drifting 4 mm over the 120, past [`DRIFT`]: the weld is lofted between the
@@ -1172,7 +1212,7 @@ fn a_wall_drawn_with_a_draft_within_the_tolerance_is_built_with_one_section() {
 /// section grows evenly along the joint, so its volume is the middle section's times 120.
 #[test]
 fn a_wall_drifting_past_the_tolerance_is_lofted_end_to_end_with_a_notice() {
-    let a = (4.0_f64 / 120.0).atan();
+    let a = (4.0_f64 / 120.0).det_atan();
     let ([left, _], [lf, _]) = y_groove();
     let (right, rf) = drafted_right(a);
     let got = weld(&[left, right], &[lf, rf.clone()], &flat()).unwrap();
@@ -1183,8 +1223,8 @@ fn a_wall_drifting_past_the_tolerance_is_lofted_end_to_end_with_a_notice() {
     let want = 120.0 * drafted_area(a, 60.0);
     assert!((volume - want).abs() <= 1e-4 * want, "{volume} != {want}");
     let (_, hi) = bounds(&got.body);
-    let top = 0.5 + 7.0 * 30.0_f64.to_radians().tan();
-    assert!((hi[0] - (top / a.cos() + 120.0 * a.tan())).abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{hi:?}");
+    let top = 0.5 + 7.0 * 30.0_f64.to_radians().det_tan();
+    assert!((hi[0] - (top / a.det_cos() + 120.0 * a.det_tan())).abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{hi:?}");
 }
 
 /// T216: parts turned and moved together give the weld turned and moved with them (the same body
@@ -1214,10 +1254,10 @@ fn a_groove_weld_follows_its_parts_when_they_move() {
 
 /// A 60° V with no root face and a gap 4 on 8 mm plates, and each one's bevel.
 fn v_on_backing() -> ([Body; 2], [Vec<usize>; 2]) {
-    let top = 2.0 + 8.0 * 30.0_f64.to_radians().tan();
+    let top = 2.0 + 8.0 * 30.0_f64.to_radians().det_tan();
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-2.0, -8.0), (-top, 0.0)]);
     let right = plate(&[(top, 0.0), (2.0, -8.0), (40.0, -8.0), (40.0, 0.0)]);
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let faces = [facing(&left, unit(1.0, t)), facing(&right, unit(-1.0, t))];
     assert_eq!((faces[0].len(), faces[1].len()), (1, 1), "{faces:?}");
     ([left, right], faces)
@@ -1242,7 +1282,7 @@ fn a_groove_on_a_backing_strip_is_filled_through_to_it() {
     let (bar, face) = strip(-15.0, 15.0, 120.0);
     let got = on_backing(&parts, &faces, Backing { part: &bar, face }, &flat()).unwrap();
     let volume = got.body.volume_at(1e-9).unwrap();
-    let want = 120.0 * (32.0 + 64.0 * 30.0_f64.to_radians().tan());
+    let want = 120.0 * (32.0 + 64.0 * 30.0_f64.to_radians().det_tan());
     assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
     let inside = boolean(&got.body, &bar, BoolOp::Intersect).unwrap().map_or(0.0, |b| b.volume_at(1e-9).unwrap());
     assert!(inside <= 1e-6 * want, "{inside}");
@@ -1298,7 +1338,7 @@ fn a_backing_face_facing_away_or_curved_is_refused() {
 /// roots on the strip but its root at z = 120 off it: refused. A strip out to x = 10 takes it.
 #[test]
 fn a_backing_strip_under_a_drifting_root_at_only_one_end_is_refused() {
-    let a = (4.0_f64 / 120.0).atan();
+    let a = (4.0_f64 / 120.0).det_atan();
     let ([left, _], [lf, _]) = y_groove();
     let (right, rf) = drafted_right(a);
     let (parts, faces) = ([left, right], [lf, rf]);

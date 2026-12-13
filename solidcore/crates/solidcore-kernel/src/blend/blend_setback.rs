@@ -429,7 +429,7 @@ pub fn ease_surface_of(
     ramps: &[EaseRamp],
 ) -> Result<BSplineSurface> {
     let part = |s: &Surface| -> Result<BSplineSurface> {
-        Ok(crate::topology::brep::p3::with_nurb(k, s)?
+        Ok(nurb_form(k, s)?
             .ok_or_else(|| {
                 SolidError::blend(
                     OP,
@@ -1028,6 +1028,16 @@ pub struct Setbacks {
     pub least: Vec<f64>,
 }
 
+/// The setback just past rails that cross `least` along an edge from its corner: a millionth
+/// of `least` past it (of a unit, below one). A setback at the crossing leaves the rails
+/// crossing at their ends, with no corner region between them, and the corner's graph finds
+/// the crossing from the rails as traced, to their accuracy: one a millionth past it is the
+/// least to try for a corner refused as short of the crossing.
+#[must_use]
+pub fn past_crossing(least: f64) -> f64 {
+    least + 1.0e-6 * least.abs().max(1.0)
+}
+
 /// `SmBlendSetback::Distances`: each edge's setback, the owner's rule: the larger of `1.5 r`
 /// and its least setback plus `0.25 r`. Its least setback is the farthest along it, over its
 /// two faces, that its rail crosses the rail of the other edge on that face: a round between
@@ -1270,15 +1280,23 @@ fn xyz(h: &Hom) -> Vec3 {
 
 /// `sm_SbSecond`: the second derivatives `R_uu`, `R_uv`, `R_vv` (Euclidean) at `(u, v)`.
 fn second(net: &Net, u: f64, v: f64) -> Result<[Vec3; 3]> {
-    let (u0, u1, u2) = basis(net.p, u)?;
-    let (v0, v1, v2) = basis(net.q, v)?;
+    second_on(net, &basis(net.p, u)?, &basis(net.q, v)?)
+}
+
+/// A degree's [`basis`] (value, first and second derivatives) at one parameter.
+type Basis = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// [`second`] from the bases at `u` and `v` ([`basis`] of the net's degrees), so a caller
+/// asking at the same parameters again works them out once: the same values, so the same
+/// bits.
+fn second_on(net: &Net, (u0, u1, u2): &Basis, (v0, v1, v2): &Basis) -> Result<[Vec3; 3]> {
     // homogeneous derivatives: 0 value, 1 u, 2 v, 3 uu, 4 uv, 5 vv
     let mut h = [HOM_ZERO; 6];
     for i in 0..=net.p {
         for j in 0..=net.q {
             let a = el_ref(&net.pts, i * (net.q + 1) + j)?;
-            let (ui0, ui1, ui2) = (el(&u0, i)?, el(&u1, i)?, el(&u2, i)?);
-            let (vj0, vj1, vj2) = (el(&v0, j)?, el(&v1, j)?, el(&v2, j)?);
+            let (ui0, ui1, ui2) = (el(u0, i)?, el(u1, i)?, el(u2, i)?);
+            let (vj0, vj1, vj2) = (el(v0, j)?, el(v1, j)?, el(v2, j)?);
             let b = [
                 ui0 * vj0,
                 ui1 * vj0,
@@ -1367,7 +1385,7 @@ fn round_jets(
     };
     // Copy, then SM_CAST_PTR(SmBSplineSurface, pCopy) (NER): an analytic round's NURB, a
     // procedural blend's net
-    let mut s = crate::topology::brep::p3::with_nurb(kernel, round.surface)?
+    let mut s = nurb_form(kernel, round.surface)?
         .ok_or_else(|| {
             Refusal::from(
                 Failure::new(
@@ -2009,6 +2027,35 @@ const GW: [f64; 8] = [
     0.05061426814518813,
 ];
 
+/// [`basis`] at the quadrature's points [`GX`], per degree, worked out once a degree is
+/// asked: the energy rows of every net of a fill read the same bases.
+#[derive(Debug, Default)]
+struct GaussBases {
+    by_degree: Vec<Option<Vec<Basis>>>,
+}
+
+impl GaussBases {
+    /// Works out degree `p`'s bases where not yet.
+    fn ensure(&mut self, p: usize) -> Result<()> {
+        if self.by_degree.len() <= p {
+            self.by_degree.resize_with(p + 1, || None);
+        }
+        let slot = el_mut(&mut self.by_degree, p)?;
+        if slot.is_none() {
+            *slot = Some(GX.iter().map(|&t| basis(p, t)).collect::<Result<_>>()?);
+        }
+        Ok(())
+    }
+
+    /// Degree `p`'s bases, one per point of [`GX`] ([`Self::ensure`] first).
+    fn at(&self, p: usize) -> Result<&[Basis]> {
+        self.by_degree
+            .get(p)
+            .and_then(Option::as_deref)
+            .ok_or_else(past_table)
+    }
+}
+
 /// The solutions of `A x = b` ([`affine_solutions`]): `x = x0 + Z y`, the columns of `Z`
 /// (`n - rank` of them).
 struct Affine {
@@ -2370,6 +2417,16 @@ pub struct Probe {
     /// certificate holds by more than its own rounding bound, so that the same corner built
     /// afresh is certified too (the growth names its setback so).
     pub rounding_margin: bool,
+    /// With `fill`, between planes: only whether some degree is certified. The search
+    /// stops at the first degree that is (9, tried first, where it is) and gives back an
+    /// empty fill: the scale search's attempts read nothing else, and the fill at the
+    /// least degree is built once, where the setbacks are taken.
+    pub certify_only: bool,
+    /// With `fill`, between planes: the degrees below 9 are tried on a second thread while
+    /// 9 is (never on wasm), and taken in the same order as one at a time; dropped where 9
+    /// ends the search. The fill, its refusal and its work are the same; for a caller that
+    /// runs one fill at a time (not the scale search's workers).
+    pub lower_beside: bool,
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the
@@ -2406,6 +2463,29 @@ impl FillStats {
         self.qp_peak_rows_held = self.qp_peak_rows_held.max(work.peak_rows_held);
         self.qp_steps = self.qp_steps.saturating_add(work.steps);
     }
+}
+
+/// Whether two round surfaces have the same NURBS form, number for number (degrees, knots,
+/// points and weights): all a setback fill's rule takes of a round's surface
+/// ([`SetbackFill::holds`](crate::surface::procedural_blend::corner::SetbackFill::holds)).
+/// False where either has none.
+///
+/// # Errors
+/// Those of making a surface's NURBS form.
+pub fn same_nurb_form(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+    Ok(match (nurb_form(k, a)?, nurb_form(k, b)?) {
+        (Some(a), Some(b)) => crate::surface::procedural_blend::corner::same_form(&a, &b),
+        _ => false,
+    })
+}
+
+/// A round surface's NURBS form (the B-rep layer's `with_nurb`): this module's
+/// one way in to it.
+fn nurb_form<'a>(
+    k: &Kernel,
+    s: &'a Surface,
+) -> Result<Option<std::borrow::Cow<'a, BSplineSurface>>> {
+    crate::topology::brep::p3::with_nurb(k, s)
 }
 
 /// `SmBlendSetback::FillHoleProbe`: the G1 fill (order 1) probed as `probe` asks, or built

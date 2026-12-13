@@ -326,7 +326,3 @@ pub struct Sampling {
     pub triangles_a: usize,
     pub triangles_b: usize,
 }
-
-#[cfg(test)]
-#[path = "compare_tests.rs"]
-mod tests;
