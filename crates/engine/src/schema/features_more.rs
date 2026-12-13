@@ -90,8 +90,8 @@ pub struct RibParams {
     pub flip: Option<bool>,
     #[serde(default)]
     pub direction: Option<RibDirectionParam>,
-    /// True: the curves' open ends run on in their own direction until they meet the part, so
-    /// the wall reaches the face beyond them. Default: false.
+    /// For in_plane direction only: run the curves' open ends on until they meet the part.
+    /// Default: false. Normal direction ignores true and returns a warning.
     #[serde(default)]
     pub extend: Option<bool>,
     /// Default true: across the plane, the wall's side along its curves follows them exactly,
