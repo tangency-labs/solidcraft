@@ -31,6 +31,7 @@ pub(crate) mod cell_grid {
     #[path = "cell_grid_tests.rs"]
     mod tests;
 }
+mod chamfer_smooth_pick_tests;
 #[path = "."]
 pub(crate) mod component {
     #[path = "."]

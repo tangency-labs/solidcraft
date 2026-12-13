@@ -489,6 +489,34 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
 }
 
 #[test]
+fn legacy_certified_auto_projection_rebuilds_after_name_migration() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 20]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solvecraft/13");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let loaded = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, sketch } =
+        &loaded.feature(id).unwrap().kind
+    else {
+        panic!("certified face sketch")
+    };
+    assert!(!sketch.links.is_empty());
+    assert!(sketch.links.iter().all(|l| l.auto_face && l.face_name.as_deref() == Some(anchor.target.name.as_str())));
+    let mut reopened = Session::new(loaded);
+    // The cap's automatic circle survives a cold rebuild and remains usable as a profile.
+    run(&mut reopened, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "join"}));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    assert!(rel(volume(&mut reopened), PI * 100.0 * 25.0) < 5e-4);
+    let again = solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap();
+    assert!(rel(volume(&mut Session::new(again)), PI * 100.0 * 25.0) < 5e-4);
+}
+
+#[test]
 fn join_extrude_from_a_chamfered_top_face() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name":"height","expression":"20 mm"}));
@@ -1103,6 +1131,28 @@ fn join_of_two_overlapping_equal_spheres_is_not_refused() {
     let want = 2.0 * 4.0 / 3.0 * PI * r * r * r - PI * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
+}
+
+/// Refs #7112: the default cylinder cuts the upper half from a centred sphere.
+#[test]
+fn cylinder_cut_at_sphere_equator_leaves_a_valid_hemisphere() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"diameter": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "20 mm", "height": "20 mm", "operation": "cut"}));
+    // Cylinder radius 10 covers every sphere section above z=0. The lower half
+    // remains: V = (2/3) pi r^3, with centroid z = -3r/8.
+    let got = volume(&mut s);
+    let want = 2.0 * PI * 1000.0 / 3.0;
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.bbox.min.z + 10.0).abs() < 1e-6);
+    assert!(measured.bbox.max.z.abs() < 1e-6);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., -5.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., 5.)).unwrap(), solidcraft_kernel::PointClass::Outside);
 }
 
 /// Area two discs of radii `r1`, `r2` with centres `d` apart have in common.

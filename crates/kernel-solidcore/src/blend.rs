@@ -1339,10 +1339,24 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
-/// tangentially all along it, so a blend of it is refused (there is nothing to round).
+/// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
+/// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
+/// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    smooth_joins(body, &edges)
+    edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
+}
+
+/// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
+/// edge it cannot test is not, so the blend is tried and says why.
+fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, &[e]) {
+        Ok(smooth) => Ok(smooth.first() == Some(&true)),
+        Err(e) if stops(&e) => Err(crate::body::ops_failure("deciding which edges are smooth", e)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1357,10 +1371,10 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
 /// where the two tubes are tangent): the crease closes up there.
 /// Picks that find no edge are refused.
 pub fn tangent_chain(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let (rec, chain, picked) = picked_chain(body, picks)?;
+    let (chain, picked) = picked_chain(body, picks)?;
     let mut out = picks.to_vec();
     for e in chain.into_iter().skip(picked) {
-        out.push(edge_middle(&rec, e).ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?);
+        out.push(crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?);
     }
     Ok(out)
 }
@@ -1403,27 +1417,30 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
 /// as near to each, and on a copy rounding takes either (#16934). The middle is on the edge's own
 /// curve, at the middle of its parameter interval. Picks that find no edge are refused.
 pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let rec = Faces::of(body)?;
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    edges.into_iter().map(|e| edge_middle(&rec, e).ok_or_else(|| KernelError::Failed("a point on a picked edge".into()))).collect()
+    edges
+        .into_iter()
+        .map(|e| crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a picked edge".into())))
+        .collect()
 }
 
 /// [`tangent_chain`] as the record's edge indices (the display's edge indices,
 /// [`Body::edges`]): the edges `picks` take, each once, then the edges that continue them.
 /// For a caller that shows the chain: it needs no point looked up on a tessellated edge.
 pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
-    picked_chain(body, picks).map(|(_, chain, _)| chain)
+    picked_chain(body, picks).map(|(chain, _)| chain)
 }
 
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
 pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
-    let (rec, chain, _) = picked_chain(body, &[pick])?;
+    let (chain, _) = picked_chain(body, &[pick])?;
+    let topology = body.topology();
     let mut ends: Vec<(u32, usize)> = Vec::new();
     for e in &chain {
-        let edge = rec.rec.edges.get(*e).ok_or_else(|| KernelError::Failed("an edge of the chain".into()))?;
-        for v in edge.vertices {
+        let vertices = topology.edge_vertices(*e).ok_or_else(|| KernelError::Failed("an edge of the chain".into()))?;
+        for v in vertices {
             match ends.iter_mut().find(|(w, _)| *w == v) {
                 Some((_, n)) => *n += 1,
                 None => ends.push((v, 1)),
@@ -1442,7 +1459,11 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// runs past the end of, so its middle alone does not tell. Picks that find no edge are
 /// refused; a mesh body has no chain.
 pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
-    let (_, chain, picked) = picked_chain(body, picks)?;
+    let (chain, picked) = picked_chain(body, picks)?;
+    if chain.len() <= picked {
+        // Nothing beyond the picks: no edge to look along, and no form of the body asked for.
+        return Ok(Vec::new());
+    }
     let most = usize::try_from(solidcore_ops::EDGE_POINTS_MAX).unwrap_or(1);
     let per_edge = if per_edge == 0 { 1 } else { per_edge.min(most) };
     let Some(form) = body.ops_body() else {
@@ -1459,13 +1480,12 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
         .collect()
 }
 
-/// The body's record, the picked edges' tangent chain as its edge indices (the picked edges
-/// first, each once), and how many of those the picks took.
-fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Faces, Vec<usize>, usize)> {
+/// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
+/// once), and how many of those the picks took.
+fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
     if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
     }
-    let rec = Faces::of(body)?;
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
     for e in seeds {
@@ -1473,8 +1493,8 @@ fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Faces, Vec<usize>, usize
             picked.push(e);
         }
     }
-    let chain = chain_of(&rec, &picked, &hidden)?;
-    Ok((rec, chain, picked.len()))
+    let chain = chain_of(body, &picked, &hidden)?;
+    Ok((chain, picked.len()))
 }
 
 /// Faces meeting at an angle (radians) below this meet tangentially, a smooth edge with nothing
@@ -1491,7 +1511,7 @@ fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
 
 /// The point halfway along record edge `e` of `body`, if it has one.
 pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
-    edge_middle(&Faces::of(body).ok()?, e)
+    crate::curvature_comb::edge_middle(body, e).ok().flatten()
 }
 
 /// How far from a face's surface a point may lie for its normal there.
@@ -1517,21 +1537,17 @@ pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
 /// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
 /// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
 /// stops the work.
-fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+pub(crate) fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
     if edges.is_empty() {
         return Ok(Vec::new());
     }
+    // A body another kernel holds: its kernel's exact answer, when it gives one, so no record of
+    // it is made.
+    if let Some(given) = body.held_edges_within(edges, angle) {
+        return Ok(given);
+    }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
-    let stops = |e: &solidcore_ops::Error| {
-        matches!(
-            e,
-            solidcore_ops::Error::Reentered
-                | solidcore_ops::Error::Cancelled
-                | solidcore_ops::Error::OutOfFuel { .. }
-                | solidcore_ops::Error::Argument
-        )
-    };
     let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
     match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
         Ok(all) => Ok(all),
@@ -1549,6 +1565,15 @@ fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<b
     }
 }
 
+/// Whether solidcore's failure stops the work (a cancel, a spent budget, a bad argument), rather
+/// than leaving one edge undecided.
+fn stops(e: &solidcore_ops::Error) -> bool {
+    matches!(
+        e,
+        solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } | solidcore_ops::Error::Argument
+    )
+}
+
 /// [`smooth_joins`] of the one edge `e`.
 #[cfg(test)]
 fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
@@ -1560,12 +1585,23 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 /// passes over. The walk is solidcore's ([`solidcore_ops::tangent_chain_with`]): edges continue
 /// within [`solidcraft_geom::TANGENT_CHAIN`], an edge is smooth within [`TANGENT`], and a chain
 /// stops where the crease of two curved faces closes.
-fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
+fn chain_of(body: &Body, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
-    let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
+    // A body another kernel holds: its kernel's walk, when it gives one, so no record of it is made.
+    let asked = solidcraft_kernel_api::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    if let Some(given) = body.held_tangent_chain(seeds, &passed_over, asked) {
+        return Ok(given);
+    }
+    chain_walk(body, seeds, &passed_over, asked)
+}
+
+/// solidcore's walk of the tangent chain of `seeds` on `body` ([`chain_of`]), `passed_over` the
+/// edges a pick passed over: what the loopback kernel answers for a body it holds.
+pub(crate) fn chain_walk(body: &Body, seeds: &[usize], passed_over: &[usize], asked: solidcraft_kernel_api::ChainAngles) -> Result<Vec<usize>> {
+    let angles = solidcore_ops::ChainAngles { join: asked.join, smooth: asked.smooth, stop_where_creases_close: asked.stop_where_creases_close };
+    let form = body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
-    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
+    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
 }
@@ -1716,13 +1752,52 @@ pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Opti
 pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
     let rec = Faces::of(body)?;
     let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
+    Ok(groups_apart(edges, ends, closes))
+}
+
+/// [`closing_groups`] over the picked `edges`, each edge's end vertices from `ends`, and
+/// `closes(a, b, v)` whether the creases of edges `a` and `b` both close at their vertex `v`.
+/// Picks go in different groups only where two of them meet so: where none do (most blends:
+/// a hole's rims, a plate's outline), the answer is `None` without [`groups_of_runs`]' pass
+/// over every pair of picks and of runs.
+fn groups_apart(edges: &[usize], ends: impl Fn(usize) -> Option<[u32; 2]>, closes: impl Fn(usize, usize, u32) -> bool) -> Option<Vec<Vec<usize>>> {
+    if !picks_meet_closing(edges, &ends, &closes) {
+        return None;
+    }
+    groups_of_runs(edges, &ends, &closes)
+}
+
+/// Whether two different edges of `edges` end at one vertex where both their creases close
+/// (`closes`), the only picks [`groups_of_runs`] keeps apart. Each edge is listed at its end
+/// vertices, and only edges listed at the same vertex are asked.
+fn picks_meet_closing(edges: &[usize], ends: &impl Fn(usize) -> Option<[u32; 2]>, closes: &impl Fn(usize, usize, u32) -> bool) -> bool {
+    let mut at: Vec<(u32, usize)> = Vec::new();
+    for &e in edges {
+        if let Some([v, w]) = ends(e) {
+            at.push((v, e));
+            if w != v {
+                at.push((w, e));
+            }
+        }
+    }
+    at.sort_unstable();
+    at.dedup();
+    at.chunk_by(|x, y| x.0 == y.0).any(|meet| meet.iter().enumerate().any(|(k, &(v, a))| meet.iter().skip(k + 1).any(|&(_, b)| closes(a, b, v))))
+}
+
+/// [`closing_groups`]' grouping, every pick asked against every other ([`groups_apart`]).
+fn groups_of_runs(
+    edges: &[usize],
+    ends: &impl Fn(usize) -> Option<[u32; 2]>,
+    closes: &impl Fn(usize, usize, u32) -> bool,
+) -> Option<Vec<Vec<usize>>> {
     let shared = |a: usize, b: usize| -> Vec<u32> {
         match (ends(a), ends(b)) {
             (Some(va), Some(vb)) => va.iter().copied().filter(|v| vb.contains(v)).collect(),
             _ => Vec::new(),
         }
     };
-    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
     // each pick's run: picks the same edge as another, or meeting it where the crease is open
     let mut run: Vec<usize> = (0..edges.len()).collect();
     let find = |run: &Vec<usize>, mut i: usize| {
@@ -1762,9 +1837,9 @@ pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<
     let group: Vec<usize> = roots.iter().map(|root| run_group.iter().find(|(r, _)| r == root).map_or(0, |&(_, g)| g)).collect();
     let count = group.iter().copied().max().map_or(0, |m| m + 1);
     if count < 2 {
-        return Ok(None);
+        return None;
     }
-    Ok(Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect()))
+    Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect())
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180° inside the body):
@@ -1793,14 +1868,14 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
 /// tangent chain cut short may be the cause ([`with_continuation`]). A walk that fails names
 /// nothing.
 fn continued_into(body: &Body, edges: &[usize], hidden: &[bool]) -> Option<Vec3> {
-    let rec = Faces::of(body).ok()?;
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
         if !seeds.contains(&e) {
             seeds.push(e);
         }
     }
-    chain_of(&rec, &seeds, hidden).ok()?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next))
+    let next = *chain_of(body, &seeds, hidden).ok()?.get(seeds.len())?;
+    crate::curvature_comb::edge_middle(body, next).ok().flatten()
 }
 
 /// A blend's failure `e` on exactly `edges` of `body` (the record's edges the picks took),
@@ -3169,7 +3244,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false, below: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true, rails_cross: None },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
@@ -3852,7 +3927,7 @@ mod tests {
     fn a_chain_runs_on_into_a_curvature_rounds_end_curve() {
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
         let rounded = fillet_g2(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
-        let (_, chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
+        let (chain, picked) = picked_chain(&rounded, &[Vec3::new(40.0, 15.0, 20.0)]).unwrap();
         assert_eq!(picked, 1);
         assert!(chain.len() >= 2, "the side edge runs on into the round's end curve: {chain:?}");
         let form = rounded.ops_body().unwrap();
@@ -3880,7 +3955,8 @@ mod tests {
             ("plate and boss", &plate, vec![Vec3::new(26.796894836538296, -10.5, -12.0)], 0),
         ];
         for (name, body, picks, expected) in cases {
-            let (rec, chain, _) = picked_chain(body, &picks).unwrap();
+            let (chain, _) = picked_chain(body, &picks).unwrap();
+            let rec = Faces::of(body).unwrap();
             let (seeds, hidden) = crate::blend_smlib::picked_edges(body, &picks).unwrap();
             let mut unique: Vec<usize> = Vec::new();
             for e in seeds {
@@ -3909,7 +3985,7 @@ mod tests {
             seed_sets.extend(lateral.iter().filter(|&&b| b != a).map(|&b| vec![a, b]));
         }
         for seeds in seed_sets {
-            let chain = chain_of(&rec, &seeds, &none).unwrap();
+            let chain = chain_of(&pyramid, &seeds, &none).unwrap();
             assert_eq!(chain, chain_by_scan(&rec, &seeds, &none), "pyramid from {seeds:?}: the chain changed");
             let at_apex = chain.iter().skip(seeds.len()).take_while(|&&e| rec.rec.edges[e].vertices.contains(&apex)).count();
             most_at_apex = most_at_apex.max(at_apex);
@@ -5048,3 +5124,80 @@ mod tests {
 #[cfg(test)]
 #[path = "curvecorner_tests.rs"]
 mod corner_tests;
+
+#[cfg(test)]
+mod closing_group_tests {
+    use super::{groups_apart, groups_of_runs};
+    use std::cell::Cell;
+
+    /// A small pseudo-random generator, the same numbers on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Picks of edges with random ends (some closed, some unknown), creases that close at random
+    /// vertices and edges between the same faces at random: the quick answer is the full
+    /// pass's, and both ways part picks into groups often enough to tell.
+    #[test]
+    fn grouping_without_the_pass_over_pairs_gives_the_same_groups() {
+        let mut rng = Lcg(7);
+        let (mut parted, mut quick) = (0, 0);
+        for _ in 0..20_000 {
+            let (n_edges, n_vertices) = (2 + rng.below(9) as usize, 1 + rng.below(6) as u32);
+            let ends: Vec<Option<[u32; 2]>> = (0..n_edges)
+                .map(|_| (rng.below(8) != 0).then(|| [rng.below(n_vertices.into()) as u32, rng.below(n_vertices.into()) as u32]))
+                .collect();
+            let closing: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_vertices).map(|_| rng.below(2) == 0).collect()).collect();
+            let same: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_edges).map(|_| rng.below(3) != 0).collect()).collect();
+            let edges: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n_edges as u64) as usize).collect();
+            let end = |e: usize| ends.get(e).copied().flatten();
+            let at = |e: usize, v: u32| closing.get(e).and_then(|c| c.get(v as usize)).copied().unwrap_or(false);
+            // between the same faces both ways round, as `same_faces` is
+            let between = |a: usize, b: usize| same.get(a.min(b)).and_then(|s| s.get(a.max(b))).copied().unwrap_or(false);
+            let closes = |a: usize, b: usize, v: u32| between(a, b) && at(a, v) && at(b, v);
+            let full = groups_of_runs(&edges, &end, &closes);
+            let fast = groups_apart(&edges, end, closes);
+            assert_eq!(fast, full, "edges {edges:?}, ends {ends:?}, closing {closing:?}");
+            parted += usize::from(full.is_some());
+            quick += usize::from(fast.is_none());
+        }
+        assert!(parted > 1000 && quick > 1000, "{parted} parted, {quick} in one group");
+    }
+
+    /// Two halves of a mitre's ellipse, ending at both vertices where their creases close: two
+    /// groups either way.
+    #[test]
+    fn halves_meeting_where_their_creases_close_stay_apart() {
+        let ends = |e: usize| [Some([0, 1]), Some([1, 0])].get(e).copied().flatten();
+        let closes = |_: usize, _: usize, _: u32| true;
+        assert_eq!(groups_apart(&[0, 1], ends, closes), Some(vec![vec![0], vec![1]]));
+        assert_eq!(groups_of_runs(&[0, 1], &ends, &closes), Some(vec![vec![0], vec![1]]));
+    }
+
+    /// 300 picks that meet nowhere (a plate's hole rims): no group, the edges' ends read once
+    /// each and no crease asked, where the full pass reads them for every pair of picks.
+    #[test]
+    fn picks_that_meet_nowhere_skip_the_pass_over_pairs() {
+        let n = 300;
+        let edges: Vec<usize> = (0..n).collect();
+        let (reads, asks) = (Cell::new(0usize), Cell::new(0usize));
+        let ends = |e: usize| {
+            reads.set(reads.get() + 1);
+            let v = u32::try_from(e).ok()? * 2;
+            Some([v, v + 1])
+        };
+        let closes = |_: usize, _: usize, _: u32| {
+            asks.set(asks.get() + 1);
+            true
+        };
+        assert_eq!(groups_apart(&edges, ends, closes), None);
+        assert_eq!((reads.get(), asks.get()), (n, 0));
+        reads.set(0);
+        assert_eq!(groups_of_runs(&edges, &ends, &closes), None);
+        assert!(reads.get() >= n * (n - 1), "{} reads", reads.get());
+    }
+}
