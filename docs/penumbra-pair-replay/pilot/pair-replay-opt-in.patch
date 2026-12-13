@@ -1,0 +1,83 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -697,6 +697,7 @@
+     odd: wgpu::BindGroup,
+     primary: wgpu::ComputePipeline,
+     intersect: wgpu::ComputePipeline,
++    replay: Option<wgpu::ComputePipeline>,
+     shade: wgpu::ComputePipeline,
+     shadow: wgpu::ComputePipeline,
+     sum: wgpu::ComputePipeline,
+@@ -941,6 +942,7 @@
+         let primary = pipe("primary");
+         super::film::stage_stamp("pipe-intersect");
+         let intersect = pipe("intersect");
++        let replay=(retained_crossing && std::env::var("SOLIDCRAFT_PRIVATE_PAIR_REPLAY").as_deref()==Ok("1")).then(||pipe("replay_intersect"));
+         super::film::stage_stamp("pipe-shade");
+         let shade = pipe("shade");
+         super::film::stage_stamp("pipe-shadow");
+@@ -962,6 +964,7 @@
+             odd,
+             primary,
+             intersect,
++            replay,
+             shade,
+             shadow,
+             sum,
+@@ -1013,6 +1016,12 @@
+             pass.set_pipeline(pipeline);
+             pass.set_bind_group(0, group, &[]);
+             pass.dispatch_workgroups(block_count, 1, 1);
++            if std::ptr::eq(pipeline, &self.intersect) {
++                if let Some(replay)=&self.replay {
++                    pass.set_pipeline(replay);
++                    pass.dispatch_workgroups(block_count, 1, 1);
++                }
++            }
+         };
+         let queue = &self.gpu.queue;
+         queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+--- a/crates/gpu/src/wavefront/retained_crossing.rs
++++ b/crates/gpu/src/wavefront/retained_crossing.rs
+@@ -143,5 +143,41 @@
+         if node.count==0u {continue;}
+ "#)?;
+     }
++    if std::env::var("SOLIDCRAFT_PRIVATE_PAIR_REPLAY").as_deref()==Ok("1") {
++        split(&mut s)?;
++    }
+     Ok(s)
+ }
++
++fn split(s: &mut String) -> Result<()> {
++    let a=s.find("fn trace_filtered(").ok_or("missing trace")?;
++    let b=s[a..].find("// A retained closed shell").ok_or("missing end")?+a;
++    let mut trace=s[a..b].to_owned();
++    replace_once(&mut trace,"fn trace_filtered(","fn fast_filtered(")?;
++    replace_once(&mut trace,"let order=mixed_compare(old,t,o,d,origin_low);",
++        "let order=fast_compare(old,t,o,d,origin_low); if order==4u {return Hit(end,MISS,REPLAY);} ")?;
++    let a=s.find("fn intersect(").ok_or("missing intersect")?;
++    let b=s[a..].find("// Compensated F32 pairs").ok_or("missing intersect end")?+a;
++    let mut fast=s[a..b].to_owned();
++    let mut replay=fast.clone();
++    let read="let i=incoming.ids[id.x]; var ray=rays[i];";
++    replace_once(&mut replay, "fn intersect(", "fn replay_intersect(")?;
++    replace_once(&mut replay,read,
++        "let i=incoming.ids[id.x]; var ray=rays[i]; if (ray.state.w&REPLAY)==0u {return;} ray.state.w&=~REPLAY;")?;
++    replace_once(&mut fast,"var h=trace_filtered(","var h=fast_filtered(")?;
++    replace_once(&mut fast,"let paired_tie=(h.error&MIXED_TIE)!=0u;",
++        "if h.error==REPLAY {rays[i].state.w|=REPLAY;return;} let paired_tie=(h.error&MIXED_TIE)!=0u;")?;
++    replace_once(&mut fast,"let order=mixed_compare(old,shell,ray.o.xyz,ray.d.xyz,low);",
++        "let order=fast_compare(old,shell,ray.o.xyz,ray.d.xyz,low); if order==4u {rays[i].state.w|=REPLAY;return;}")?;
++    s.replace_range(a..b,&fast);
++    s.push_str(r#"
++const REPLAY:u32=0x40000000u;
++fn fast_compare(first:Triangle,second:Triangle,o:vec3<f32>,d:vec3<f32>,lo:vec3<f32>)->u32 {
++    return 4u;
++}
++"#);
++    s.push_str(&trace);
++    s.push_str("\n@compute @workgroup_size(64)\n");
++    s.push_str(&replay);
++    Ok(())
++}
