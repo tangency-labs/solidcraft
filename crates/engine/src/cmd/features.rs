@@ -1508,6 +1508,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
+    // With the history rolled back, a name a feature after the marker gives its body is numbered
+    // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
+    // the name and the later features that name it, and the later body would be renamed.
+    let later = super::clipboard::later_body_names(s);
+    if !later.is_empty() {
+        let state = s.model.state();
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
+            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            taken.push(n.clone());
+        }
+    }
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
