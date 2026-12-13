@@ -969,3 +969,85 @@ fn a_batch_that_only_reads_is_answered_beside_the_window() {
         assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
     }
 }
+
+/// With a motion preview active (`drag_preview`), `inspect.center_of_mass` and
+/// `assembly.mass_properties` sent alone read the parts where the preview shows them, matching the
+/// window.
+#[test]
+fn center_of_mass_sent_alone_reflects_motion_preview() {
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+
+    let before = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    let occ = h.app.session.doc.occurrences.last().cloned().expect("moving occurrence");
+    let mut moved = occ.transform;
+    moved[3][0] += 50.0;
+    h.app.session.drag_preview =
+        Some(solidcraft_engine::DragPreview { design: std::sync::Arc::clone(&h.app.session.doc), moves: [(occ.id, moved)].into_iter().collect() });
+    let here_com = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    assert_ne!(untimed(&here_com), untimed(&before), "preview shifted the centre of mass");
+
+    for command in ["inspect.center_of_mass", "assembly.mass_properties"] {
+        let request = json!({"command": command, "params": {}});
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
+
+/// When the first reading of a batch fails on the copy, `ReadAnswers::compute` and the ahead
+/// evaluation after it stop right there without running later steps, and the window produces the
+/// same failure reply as a synchronous run.
+#[test]
+fn a_batch_whose_first_reading_fails_stops_copy_work_and_matches_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.center_of_mass", json!({"bodies": ["NoSuchBody"]})),
+        step("inspect.clearance", clearance.clone()),
+        step("solid.box", json!({"length": 5, "width": 5, "height": 5})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["command"], json!("inspect.center_of_mass"), "{beside}");
+
+    // Neither `ReadAnswers::compute` nor `ahead.evaluate_counting` ran step 1 on the copy, so the
+    // shared clearance pair cache stayed cold.
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    let tested = here["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {here}");
+    assert_eq!(here["pairs_reused"].as_u64(), Some(0), "copy must not have measured pairs after step 0 failed: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc);
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len());
+}

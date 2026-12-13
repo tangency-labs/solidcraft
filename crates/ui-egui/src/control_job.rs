@@ -332,7 +332,7 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
-    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability") {
+    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties") {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -801,12 +801,13 @@ fn evaluate_ahead_for(
         (answers, copy, reads)
     });
     let rx = spawn(scope, progress_of(ticket), move || {
+        let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
-            answers.compute(&mut copy, &reads, &counting.now);
+            ok = answers.compute(&mut copy, &reads, &counting.now);
             counting.before.store(reads.len(), Ordering::Relaxed);
             counting.now.store(0, Ordering::Relaxed);
         }
-        if !commands.is_empty() {
+        if ok && !commands.is_empty() {
             let _ = ahead.evaluate_counting(&commands, &counting.now);
         }
         None
@@ -1206,9 +1207,8 @@ pub(crate) struct ReadAnswers {
     doc: Arc<solidcraft_engine::doc::Document>,
     /// The design's revision then, which a tab switch moves on ([`ControlJob::view_changed`]).
     revision: std::sync::atomic::AtomicU64,
-    /// Each reading's command id, its parameters and its answer (`None`: the copy could not
-    /// answer it, the window computes it).
-    answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Option<Value>)>>,
+    /// Each reading's command id, its parameters and its answer.
+    answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Value)>>,
 }
 
 impl ReadAnswers {
@@ -1217,17 +1217,23 @@ impl ReadAnswers {
     }
 
     /// Run `reads` on `copy` in turn (`step`: the one running, from 1), keeping the answers of
-    /// those answered ahead.
-    fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) {
+    /// those answered ahead. Stops at the first reading that fails, returning `false` so the
+    /// remaining steps and any ahead evaluation after them stay for the window.
+    fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) -> bool {
         for (i, (command, params)) in reads.iter().enumerate() {
             step.store(i + 1, Ordering::Relaxed);
-            let answer = copy.execute(command, params).ok();
-            if let Some(id) = spec_id(command).filter(|id| answered_ahead(id))
-                && let Ok(mut answers) = self.answers.lock()
-            {
-                answers.push_back((id.to_string(), params.clone(), answer));
+            match copy.execute(command, params) {
+                Ok(answer) => {
+                    if let Some(id) = spec_id(command).filter(|id| answered_ahead(id))
+                        && let Ok(mut answers) = self.answers.lock()
+                    {
+                        answers.push_back((id.to_string(), params.clone(), answer));
+                    }
+                }
+                Err(_) => return false,
             }
         }
+        true
     }
 
     /// The answer computed ahead for the reading `id` (as registered) with `params`, when it is
@@ -1245,7 +1251,7 @@ impl ReadAnswers {
             && session.drag_preview.is_none();
         let next = answers.front().is_some_and(|(next, given, _)| next == id && given == params);
         if same && next {
-            answers.pop_front().and_then(|(_, _, answer)| answer)
+            answers.pop_front().map(|(_, _, answer)| answer)
         } else {
             answers.clear();
             None
@@ -2833,7 +2839,7 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "inspect.machinability"] {
+        for read in ["model.edges", "model.faces", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }
