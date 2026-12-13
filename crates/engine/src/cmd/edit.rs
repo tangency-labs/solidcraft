@@ -4781,14 +4781,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
     // names, and so does an edit that sends the same points (#31498). A point the edit moved is
-    // the edit's own pick.
+    // the edit's own pick, and so is every point of an edit that names another body.
     if let FeatureKind::SheetFlange { edges: stored, body, .. } = &old.kind
         && cid == "sheet.flange"
+        && let named = params.get("body").and_then(Value::as_str).map(str::to_owned)
+        && named.as_deref().is_none_or(|named| body.as_ref().is_none_or(|b| b.0 == named))
         && let Some(sent) = params.get_mut("edges").and_then(Value::as_array_mut)
     {
-        let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| body.as_ref().is_none_or(|n| n.0 == b.name)).collect();
+        let within = named.as_deref().or(body.as_ref().map(|b| b.0.as_str()));
+        let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| within.is_none_or(|n| n == b.name)).collect();
         for ((item, e), name) in sent.iter_mut().zip(stored).zip(&old.edge_names) {
-            let point = if item.is_array() { Some(&mut *item) } else { item.get_mut("point") };
+            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}.
+            let point = if item.get("point").is_some() { item.get_mut("point") } else { Some(&mut *item) };
             let Some(point) = point.filter(|p| crate::params::vec3(p).is_some_and(|p| p.dist(e.point.0) < 1e-9)) else { continue };
             if name.is_empty() {
                 continue;

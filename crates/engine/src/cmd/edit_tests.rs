@@ -2568,7 +2568,8 @@ fn redefining_a_segmented_flange_keeps_a_named_height_on_its_stretch() {
 /// width parameter W changed to 80, which moves those edges from y = ±25 to ±40: the rebuild finds
 /// them by name. Its window sends the edges back at the points they were picked at, and the edit
 /// was refused ("no free edge of the sheet lies at (0.000, -25.000, 2.500)"). The edit finds the
-/// edges where they are now: the flange is 25 high, on the edges at y = ±40.
+/// edges where they are now, whether a point comes as [x, y, z] or {x, y, z}: the flange is 25
+/// high, on the edges at y = ±40.
 #[test]
 fn redefining_an_edge_flange_after_its_edges_moved_finds_them_where_they_are() {
     let mut s = Session::default();
@@ -2589,7 +2590,7 @@ fn redefining_an_edge_flange_after_its_edges_moved_finds_them_where_they_are() {
         &mut s,
         "timeline.redefine",
         json!({"feature":"Lips","command":"sheet.flange","params":{
-            "flip":false,"type":"edge","angle":"90 deg","edges":edges,"height":"25 mm","position":"inside"}}),
+            "flip":false,"type":"edge","angle":"90 deg","edges":[{"x":0,"y":-25,"z":2.5},[0, 25, 2.5]],"height":"25 mm","position":"inside"}}),
     );
     let f = s.doc.find_feature("Lips").unwrap();
     let solidcraft_doc::FeatureKind::SheetFlange { edges, height, .. } = &f.kind else { panic!("{:?}", f.kind) };
