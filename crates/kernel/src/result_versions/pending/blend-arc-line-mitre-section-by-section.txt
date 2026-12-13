@@ -1,0 +1,1 @@
+blend: rounds along a line and an arc that meet just off tangent are mitred section by section, so a chain through them builds where its result was refused as not a closed solid (#30357)

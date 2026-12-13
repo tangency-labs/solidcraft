@@ -1,4 +1,4 @@
-use crate::tests::{w23_add_parts_list, w23_assert_table_on_paper};
+use crate::tests::{id_of, sheet_of, w23_add_parts_list, w23_assert_table_on_paper};
 use cad_values::Vec2;
 use solidcraft_derive::json;
 
@@ -32,14 +32,6 @@ fn assembly() -> Session {
     s.execute("occurrence.copy", &json!({"component": "Bolt", "translate": [0, 50, 0]})).unwrap();
     s.execute("drawing.create", &json!({})).unwrap();
     s
-}
-
-fn sheet_of(s: &Session) -> String {
-    ids::encode(s.drawing("test").unwrap().sheets[0].id)
-}
-
-fn id_of(reply: &Value) -> u64 {
-    ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 
 fn inspected(s: &mut Session, id: u64) -> Value {
@@ -1063,8 +1055,10 @@ fn the_open_assembly_sheet_follows_a_deleted_holder() {
     assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
 }
 
+/// Unlike the explicit refresh above, this covers automatic refresh without
+/// `drawing.update`, a stale deferred view until refreshed, and dimension state.
 #[test]
-fn w23_open_sheet_tables_balloons_and_dimensions() {
+fn the_open_assembly_sheet_tracks_dimensions_in_both_update_modes() {
     for deferred in [false, true] {
         let (mut s, named) = crate::tests::w23_assembly_sheet();
         let first = named["first_holder"];
