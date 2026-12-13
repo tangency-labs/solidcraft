@@ -1737,3 +1737,52 @@ fn pair_cache_bench() {
     println!("| exact checks (booleans), repeated call | {} | {} | {} |", cold.1, warm.1, speedup(cold.1 as f64, warm.1 as f64));
     println!("| time in ms, repeated call (indicative) | {old_ms:.1} | {again_ms:.1} | {} |", speedup(old_ms, again_ms));
 }
+
+/// Two 8 mm plates 2 mm apart with `n` Ø6.6 holes on a 20 mm grid six wide, and a Ø6 pin through
+/// each hole pair: `2 n` pairs whose boxes meet, every one clear by its contact test.
+fn pinned_plates(n: u32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 10], "operation": "new", "body_name": "P2"}));
+    for k in 0..n {
+        let (x, y) = (10.0 + 20.0 * f64::from(k % 6), 10.0 + 20.0 * f64::from(k / 6));
+        run(&mut s, "solid.cylinder", json!({"radius": 3.3, "height": 22, "base": [x, y, -2], "operation": "cut", "targets": ["P1", "P2"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, y, -6], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    s
+}
+
+/// Pins through two plates, each plate in a pair with every pin: answered as the old handler
+/// answers, every pair cleared by its contact test.
+#[test]
+fn pins_through_plates_answer_as_the_old_handler_does() {
+    let mut s = pinned_plates(6);
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (12, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+}
+
+/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
+/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
+/// with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn contact_meshes_bench() {
+    let mut s = pinned_plates(30);
+    s.world_state().unwrap();
+    solidcraft_profile::set_enabled(true);
+    let mark = solidcraft_profile::mark();
+    let t = std::time::Instant::now();
+    let (v, (contacts, checks)) = cost(&mut s, &json!({}));
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let rep = mark.report();
+    let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    println!(
+        "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
+        v["pairs_candidate"],
+        count("mesh"),
+        count("mesh_plan")
+    );
+}
