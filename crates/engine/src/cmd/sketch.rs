@@ -7380,7 +7380,9 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({
             "status": solved.report.status,
             "dof": solved.report.shown_dof(),
+            "planar_dof": solved.report.dof,
             "failing": solved.report.failing,
+            "wires_solve": Value::Null,
             "profiles": profiles,
         }));
     }

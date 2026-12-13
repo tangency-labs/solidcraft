@@ -110,8 +110,8 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody,
-    Validity,
+    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, RunOnColumn,
+    StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,

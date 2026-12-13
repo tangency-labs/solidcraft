@@ -114,6 +114,7 @@ drawing_align_views	false
 drawing_auto_balloon	false
 drawing_balloon	false
 drawing_base_view	false
+drawing_centre_line	false
 drawing_centre_mark	false
 drawing_chamfer_note	false
 drawing_check	false
