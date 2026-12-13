@@ -4026,6 +4026,99 @@ mod tests {
         assert!((areas[0] - areas[1]).abs() < areas[0] * 1e-6, "spline one way {} vs the other {}", areas[0], areas[1]);
     }
 
+    /// A 10 mm box in a part moved 7 mm along x, drawn at x -7…3 so that it is shown at x 0…10.
+    /// Its top edge along y = 0 lofted to a root sketch line 30 away on the same level (x 0…10,
+    /// y = -30, z = 10) is the flat 10 × 30 strip between them, 300, as in one component: the edge
+    /// is found where it is shown (where it is drawn, it lies 2 mm from the pick and is refused).
+    /// A sweep of a root circle (radius 1, on YZ at the origin) along the box's bottom edge on
+    /// y = 0 is the tube along x 0…10, 2 π · 10 in area.
+    #[test]
+    fn surface_loft_and_sweep_follow_edges_of_a_body_in_a_placed_component() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Lid"}));
+        run(&mut s, "sketch.create", json!({"plane": "Lid", "name": "Flat"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -30], [10, -30]], "ids": ["along"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.create", json!({"name": "BoxPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-7, 0, 0], "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [7, 0, 0]}));
+        // The loft comes first, so the sweep's result is not in its input.
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"body": "Box", "edges": [[5, 0, 10]]}, {"sketch": "Flat", "curves": ["along"]}], "body_name": "Strip"}),
+        );
+        run(&mut s, "surface.sweep", json!({"sketch": "Prof", "path_body": "Box", "path_edges": [[5, 0, 0]], "body_name": "Tube"}));
+        let tube = 2.0 * std::f64::consts::PI * 10.0;
+        let check = |s: &Session| {
+            assert!((area(s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "{}", area(s, "Strip"));
+            let bb = bbox(s, "Strip");
+            assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6 && (bb.min.y + 30.0).abs() < 1e-6 && bb.max.y.abs() < 1e-6, "{bb:?}");
+            assert!((area(s, "Tube") - tube).abs() < tube * 1e-3, "{} vs {tube}", area(s, "Tube"));
+            let bb = bbox(s, "Tube");
+            assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "{bb:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        // Moving the part 3 mm further along x after both are built moves the edges they follow
+        // (the picks still lie on them): the strip now runs from the edge at x 3…13 to the line at
+        // x 0…10, a flat parallelogram of the same 300. The tube's circle stays where it is drawn
+        // and is carried along the 10 mm edge, so its place does not show the move.
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [3, 0, 0]}));
+        assert!((area(&s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "{}", area(&s, "Strip"));
+        let bb = bbox(&s, "Strip");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 13.0).abs() < 1e-6, "the strip follows the moved edge: {bb:?}");
+        assert!((area(&s, "Tube") - tube).abs() < tube * 1e-3, "{} vs {tube}", area(&s, "Tube"));
+        // The kept model is the one a fresh evaluation makes, with no cache.
+        let mut fresh = solidcraft_doc::Model::new();
+        fresh.no_cache = true;
+        fresh.evaluate(&s.doc);
+        for name in ["Strip", "Tube"] {
+            let bb = |st: &solidcraft_doc::ModelState| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().bbox;
+            let (kept, made) = (bb(&s.model.state()), bb(&fresh.state()));
+            let near = |a: cad_values::Vec3, b: cad_values::Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs()) < 1e-9;
+            assert!(near(kept.min, made.min) && near(kept.max, made.max), "{name}: kept {kept:?}, fresh {made:?}");
+        }
+        // Moved 10 mm more, the edges (now at x 13…23) leave both picks: the loft and the sweep
+        // look for them where the box is now shown and ask for them to be picked again.
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [10, 0, 0]}));
+        for name in ["SurfaceLoft1", "SurfaceSweep1"] {
+            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+            assert!(error.contains("no edge near a picked point"), "{name} reads where the box is shown now: {error}");
+        }
+    }
+
+    /// `sweep-loft-moved-part-0.63.0.sc`: the sweep and the loft of
+    /// `surface_loft_and_sweep_follow_edges_of_a_body_in_a_placed_component`, made before the
+    /// box's part was moved 7 mm along x and saved by SolidCraft 0.63.0, which followed the
+    /// box's edges where they are modelled: the tube and the strip at x 0…10, away from the box
+    /// shown at x 7…17. It opens showing what it saved, and the rebuild beside the window, which
+    /// looks for the edges where the box is shown, says that both came out differently: the picks
+    /// lie 2 mm from the shown edges, so both now ask for the edges to be picked again. (Their
+    /// saved records name no kernel family, so another build's file evaluates them again.)
+    #[test]
+    fn a_sweep_and_loft_saved_by_0_63_on_a_box_in_a_placed_component_rebuild_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-loft-moved-part-0.63.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "shown as saved: {}", area(&s, "Strip"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Strip came out differently") && said.contains("Tube came out differently"), "{said}");
+        assert!((area(&s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "kept as saved: {}", area(&s, "Strip"));
+        // The picks were made where the box was before its part moved: the loft and the sweep
+        // now ask for the edges to be picked again where the box is shown.
+        for name in ["SurfaceLoft1", "SurfaceSweep1"] {
+            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+            assert!(error.contains("no edge near a picked point"), "{name}: {error}");
+        }
+    }
+
     /// Two planar sketch lines lofted G1 at both ends (#7383), drawn the same way or opposite
     /// ways: each gives the flat 10 wide strip between the two lines, not one that crosses itself.
     #[test]
