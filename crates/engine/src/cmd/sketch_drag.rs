@@ -693,6 +693,12 @@ impl Geometry {
     /// Did the step drive some arc's end through its start: the sweep jumped through 0 / a full
     /// turn, or ran from clear of them onto one? An arc already that close may still move.
     /// Measured on the arc's ends as they were before the step (a solve may swap them).
+    ///
+    /// A sweep that changed by half a turn is the arc mirrored across its chord (a quarter arc
+    /// read from its old ends now sweeps three quarters): it jumped as well. Solved exactly, that
+    /// change is exactly half a turn, so it is compared within `SWEEP_EPS`: compared with `>`
+    /// alone, whether a fillet may be dragged through to the other side of its corner hung on
+    /// the rounding the solve stopped at.
     fn sweep_wrapped(&self, sk: &Sketch) -> bool {
         let was = |q: usize| self.pos.get(q).copied();
         let now = |q: usize| sk.point(q);
@@ -700,7 +706,7 @@ impl Geometry {
         self.curves.iter().any(|(kind, _)| {
             let CurveKind::Arc { c, a, b } = *kind else { return false };
             let (Some(s0), Some(s1)) = (sweep(was(c), was(a), was(b)), sweep(now(c), now(a), now(b))) else { return false };
-            (s1 - s0).abs() > PI || (clear(s0) && !clear(s1))
+            (s1 - s0).abs() >= PI - SWEEP_EPS || (clear(s0) && !clear(s1))
         })
     }
 

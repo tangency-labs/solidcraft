@@ -1043,7 +1043,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 base_layer
             };
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     shaped.push(DxfEntity { layer: layer.into(), shape });
                 }
                 continue;
@@ -1128,7 +1128,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     entities.push(DxfEntity { layer: base_layer.into(), shape });
                 }
                 continue;
@@ -1192,7 +1192,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
 /// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
 /// scaled to the file's unit. A curve that ends where it starts goes as a closed path, so a whole
 /// ellipse can be one ELLIPSE.
-fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, scale: f64) -> Result<Vec<solidcraft_io::DxfShape>> {
+pub(super) fn curve_dxf_shapes(
+    cmd: &str,
+    sk: &Sketch,
+    i: usize,
+    style: solidcraft_io::DxfPathStyle,
+    scale: f64,
+) -> Result<Vec<solidcraft_io::DxfShape>> {
     let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
     match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => return Ok(vec![solidcraft_io::DxfShape::Line(pt(*a), pt(*b))]),
@@ -1207,7 +1213,7 @@ fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, s
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&segs), style)
     };
     let id = sk.curves.get(i).map_or("?", |c| c.id.as_str());
-    Ok(shapes.map_err(|e| EngineError::Other(format!("sketch.export_dxf: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
+    Ok(shapes.map_err(|e| EngineError::Other(format!("{cmd}: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
 }
 
 fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1920,6 +1926,34 @@ EOF
         // Every point the sketch draws it with lies on the ellipse.
         let worst = sk.polyline(0).iter().map(|p| ((p.x / 10.0).det_powi(2) + (p.y / 5.0).det_powi(2) - 1.0).abs()).fold(0.0, f64::max);
         assert!(worst < 1e-9, "{worst}");
+    }
+
+    /// Bounds count source geometry records, including text and edges collapsed by welding.
+    #[test]
+    fn dxf_block_ellipse_arcs_text_and_welded_lines_account_for_bounds() {
+        // A quarter ellipse needs one exact conic; a whole ellipse stays an ellipse.
+        // The isolated 0.00001 mm line collapses at the default 0.0001 mm weld tolerance.
+        let dxf = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPROFILE\n10\n0\n20\n0\n\
+             0\nELLIPSE\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nELLIPSE\n10\n30\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nLINE\n10\n50\n20\n0\n11\n50.00001\n21\n0\n\
+             0\nTEXT\n10\n60\n20\n0\n40\n2\n1\nNote\n\
+             0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+             0\nINSERT\n2\nPROFILE\n10\n7\n20\n9\n0\nENDSEC\n0\nEOF\n",
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::TAU,
+        );
+        let mut s = Session::default();
+        let bounds = s.execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).unwrap();
+        assert_eq!(bounds["edges"], 4);
+        let inserted = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert_eq!(inserted["curves"], 2);
+        assert_eq!(inserted["texts"], 1);
+        let state = s.model.state();
+        let sk = &state.sketch(inserted["sketch"].as_u64().unwrap()).unwrap().sketch;
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Conic { .. })));
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Ellipse { .. })));
     }
 
     const PLATE: &str =

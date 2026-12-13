@@ -1,5 +1,6 @@
 //! Points on a cylinder's wall, on `[x, y, z]` points.
 
+use crate::det::DetMath;
 use crate::vector::{add, dot, scaled, sub};
 
 /// The point on the wall of the cylinder of `radius` round the unit `axis` through `axis_point`,
@@ -64,6 +65,48 @@ pub fn ring_pad(r: f64, r_in: f64, w: f64, reach: f64, overlap: f64) -> f64 {
     let sag = r - (r_in * r_in - w * w).max(0.0).sqrt();
     let far = (r + (r_in * r_in - w * w).max(0.0).sqrt() - overlap).max(r);
     (reach * 2.5 + 2.0 + sag).min(far)
+}
+
+/// The box `[angle_low, angle_high, height_low, height_high]` round every curve that lies in the
+/// convex hull of `points` (a Bézier curve's control points with positive weights, a polyline's
+/// points), seen from the unit `axis` through `axis_point`: angles from `radial` towards
+/// `tangent` (unit, square to the axis and each other), on the turn about the angle `near`,
+/// heights along the axis from `axis_point`. Exact: the hull lies in the wedge between the
+/// points' least and greatest angles once that wedge is narrower than a half turn (a wedge that
+/// narrow is convex), and between their heights. `None` when the wedge is a half turn or wider,
+/// a point is on the axis (it has no angle), or a number is not finite.
+#[must_use]
+pub fn hull_round_axis(
+    points: &[[f64; 3]],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+    near: f64,
+) -> Option<[f64; 4]> {
+    let tau = std::f64::consts::TAU;
+    if points.is_empty() || !near.is_finite() {
+        return None;
+    }
+    let mut b = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for &p in points {
+        let v = sub(p, axis_point);
+        let h = dot(v, axis);
+        let off = sub(v, scaled(axis, h));
+        let len = dot(off, off).sqrt();
+        if !(len > 0.0 && len.is_finite() && h.is_finite()) {
+            return None;
+        }
+        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
+        let a = near + (a - tau * (a / tau).round());
+        b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
+    }
+    (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
 #[cfg(test)]
@@ -133,5 +176,38 @@ mod tests {
         // A wide reach is cut at the far side, 30 + sqrt(784 - 100) - 0.2.
         let far = 30.0 + 684.0_f64.sqrt() - 0.2;
         assert!((ring_pad(30.0, 28.0, 10.0, 100.0, 0.2) - far).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_hull_is_boxed_by_its_points_angles_and_heights() {
+        let (x, y, o) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        // Points at 0, 45 and 90 degrees round z, heights 1 to 3: the wedge from 0 to a quarter.
+        let pts = [[2.0, 0.0, 1.0], [3.0, 3.0, 3.0], [0.0, 5.0, 2.0]];
+        let b = hull_round_axis(&pts, o, Z, x, y, 0.0).unwrap();
+        assert!(
+            b[0].abs() < 1e-15 && (b[1] - quarter).abs() < 1e-15 && b[2] == 1.0 && b[3] == 3.0,
+            "{b:?}"
+        );
+        // Taken on the turn about `near`: a whole turn on, the box is a turn on.
+        let tau = std::f64::consts::TAU;
+        let c = hull_round_axis(&pts, o, Z, x, y, tau).unwrap();
+        assert!(
+            (c[0] - tau).abs() < 1e-12 && (c[1] - tau - quarter).abs() < 1e-12,
+            "{c:?}"
+        );
+        // Across the angle pi: one wedge about pi, not split there.
+        let back = [[-1.0, 0.1, 0.0], [-1.0, -0.1, 0.0]];
+        let d = hull_round_axis(&back, o, Z, x, y, std::f64::consts::PI).unwrap();
+        assert!(
+            d[0] < std::f64::consts::PI && d[1] > std::f64::consts::PI && d[1] - d[0] < 0.3,
+            "{d:?}"
+        );
+        // A wedge of a half turn or more, a point on the axis, no points or a NaN: no box.
+        assert!(hull_round_axis(&[[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], o, Z, x, y, 0.0).is_none());
+        assert!(hull_round_axis(&[[1.0, 0.0, 0.0], [0.0, 0.0, 4.0]], o, Z, x, y, 0.0).is_none());
+        assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
+        assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
+        assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
     }
 }
