@@ -1139,12 +1139,16 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let tube = solidcraft_kernel::boolean(&block([380.0, 520.0, 10.0], [440.0, 560.0, 90.0]), &block([385.0, 525.0, 9.0], [435.0, 555.0, 91.0]), BoolOp::Cut)
         .unwrap()
         .unwrap();
-    let foot = tube
-        .edge_faces_and_points()
-        .iter()
-        .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 10.0).abs() < 1e-9 && (q.y - 520.0).abs() < 1e-9))
-        .unwrap();
-    let parts = [("Box section on plate: plate", &plate), ("Box section on plate: tube 60x40x5", &tube)];
+    // the outside foot edge on the side at y = 520, x = 440, y = 560 or x = 380
+    let foot_at = |on: fn([f64; 3]) -> f64, at: f64| {
+        tube.edge_faces_and_points()
+            .iter()
+            .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 10.0).abs() < 1e-9 && (on([q.x, q.y, q.z]) - at).abs() < 1e-9))
+            .unwrap()
+    };
+    let foot = foot_at(|q| q[1], 520.0);
+    let (tube_name, plate_name) = ("Box section on plate: tube 60x40x5", "Box section on plate: plate");
+    let parts = [(plate_name, &plate), (tube_name, &tube)];
     // legs 3·√2: a triangle of area 9 along the foot's 200 mm outline, and each corner that
     // triangle turned a quarter turn about the corner edge (Pappus); mitred (pg2, asked in the
     // panel), each bead run on past the corner and cut on the bisector: ∫₀ᶻ u(z − u) du = z³/6
@@ -1152,14 +1156,32 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let z = 3.0 * std::f64::consts::SQRT_2;
     let open = 9.0 * 200.0;
     let (wrapped, mitred) = (open + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2, open + 4.0 * z.powi(3) / 3.0);
-    for (corners, want) in [("", wrapped), ("mitred", mitred)] {
-        let line = vec![edge_pick("Box section on plate: tube 60x40x5", foot, [410.0, 520.0, 10.0])];
-        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
-            (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
-        });
-        let bodies = built(&s, &[parts[1], parts[0]]);
-        let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
-        assert!(bodies.len() == 1 && (v - want).abs() < 2e-3 * want, "{corners:?}: {} bodies, {v} against {want} (open corners {open})", bodies.len());
+    // (pg2) every way of picking it: A the foot edge once, B each side's foot edge, C the tube's
+    // side and the plate's top; in the file's order (plate first) and the other
+    let a = vec![edge_pick(tube_name, foot, [410.0, 520.0, 10.0])];
+    let b = vec![
+        edge_pick(tube_name, foot, [410.0, 520.0, 10.0]),
+        edge_pick(tube_name, foot_at(|q| q[0], 440.0), [440.0, 540.0, 10.0]),
+        edge_pick(tube_name, foot_at(|q| q[1], 560.0), [410.0, 560.0, 10.0]),
+        edge_pick(tube_name, foot_at(|q| q[0], 380.0), [380.0, 540.0, 10.0]),
+    ];
+    let (side, top) = ([410.0, 520.0, 50.0], [410.0, 510.0, 10.0]);
+    let c = vec![face(tube_name, face_at(&tube, [0.0, -1.0, 0.0], side), side), face(plate_name, face_at(&plate, UP, top), top)];
+    for (how, line) in [("A edge once", a), ("B each side's edge", b), ("C faces", c)] {
+        for (order, parts) in [("plate first", parts), ("tube first", [parts[1], parts[0]])] {
+            for (corners, want) in [("", wrapped), ("mitred", mitred)] {
+                let s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
+                    (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
+                });
+                let bodies = built(&s, &parts);
+                let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+                assert!(
+                    bodies.len() == 1 && (v - want).abs() < 2e-3 * want,
+                    "{how}, {order}, {corners:?}: {} bodies, {v} against {want} (open corners {open})",
+                    bodies.len()
+                );
+            }
+        }
     }
 }
 

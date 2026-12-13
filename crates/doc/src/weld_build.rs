@@ -1373,7 +1373,8 @@ fn around_foot(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
 }
 
 /// A fillet's joints all around ([`around_foot`] for each joint picked, each joint once), where
-/// that names more joints than were picked; `None` otherwise.
+/// a pick runs round a foot (every side of it picked too: pg2, built as one bead so its corners
+/// wrap, not a prism a side); `None` otherwise.
 fn around_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletPick>> {
     let line = picked(s, "line", parts).ok()?;
     let (picks, _) = fillet_joints(&line, parts);
@@ -1386,8 +1387,11 @@ fn around_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
     };
     let mut seen = Vec::new();
     let mut out = Vec::new();
+    let mut round = false;
     for pick in &picks {
-        for joint in around_foot(pick, parts).unwrap_or_else(|| vec![*pick]) {
+        let foot = around_foot(pick, parts);
+        round |= foot.is_some();
+        for joint in foot.unwrap_or_else(|| vec![*pick]) {
             let k = key(&joint);
             if k.is_none() || !seen.contains(&k) {
                 seen.push(k);
@@ -1395,7 +1399,7 @@ fn around_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<FilletP
             }
         }
     }
-    (out.len() > picks.len()).then_some(out)
+    round.then_some(out)
 }
 
 /// A fillet's size: the one it is given by (`size_by_leg`: z, else a), the other one when only it
