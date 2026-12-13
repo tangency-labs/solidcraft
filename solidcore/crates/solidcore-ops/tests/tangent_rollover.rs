@@ -6391,3 +6391,54 @@ fn a_top_round_rolling_onto_an_earlier_foot_round_before_its_end_builds() {
         }
     }
 }
+
+// A tab joined to a rounded disc, with the two inside corners rounded first.
+// The last round meets those rounds beyond the ends of their curved seams.
+// In a radial section the ball centre is r above the tab and 5+r from
+// the rim's section centre (25, 1.5). At each seam the old ball centre
+// projects to x = +/-11 and lies twice as far along the same radius.
+#[test]
+fn tab_on_rounded_rim_blends_to_both_tangent_side_rounds() {
+    use solidcore_ops::tangent_chain;
+    fixes();
+    let disc = make_cylinder([0.0, 0.0, -6.5], 30.0, 13.0).unwrap();
+    let round = |body: &Body, pts: &[[f64; 3]], radius| {
+        let picks: Vec<_> = pts.iter().map(|&p| edge_at(body, p)).collect();
+        let edges = tangent_chain(body, None, &picks, &[], PI / 90.0)
+            .unwrap()
+            .members;
+        if pts.len() == 1 {
+            assert_eq!(edges.len(), 1);
+        }
+        blend(body, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap();
+    };
+    round(&disc, &[[-30.0, 0.0, 6.5], [-30.0, 0.0, -6.5]], 5.0);
+    let tab = make_box([-6.0, 27.0, -2.6], [12.0, 12.0, 5.2]).unwrap();
+    let b = boolean(disc, tab, BooleanOp::Union).unwrap().unwrap();
+    let y = (30.0_f64.powi(2) - 6.0_f64.powi(2)).sqrt();
+    round(&b, &[[6.0, y, 0.0], [-6.0, y, 0.0]], 5.0);
+    let before = b.volume(1e-9).unwrap();
+    let root = 25.0 + (25.0_f64 - 1.1 * 1.1).sqrt();
+    let order = b.to_record().unwrap().1;
+    let (back, _) = b.copy_with_order(&order).unwrap();
+    for (body, sign, r) in [(b, 1.0, 2.0), (back, -1.0, 0.2)] {
+        round(&body, &[[0.0, root, sign * 2.6]], r);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        assert!(body.volume(1e-9).unwrap() > before);
+        let record = body.to_record().unwrap().0;
+        let dz = 5.0 * (1.1 + r) / (5.0 + r);
+        let rho = 25.0 + (25.0 - dz * dz).sqrt();
+        let x = 11.0 * rho / (2.0 * rho - 25.0);
+        let y = (rho * rho - x * x).sqrt();
+        for end in [-x, x] {
+            assert!(
+                record.vertices.iter().any(|v| {
+                    let [a, b, c] = v.point;
+                    (a - end).hypot(b - y).hypot(c - sign * (1.5 + dz)) <= record.tolerance
+                }),
+                "missing end of R{r} at x={end}"
+            );
+        }
+    }
+}
