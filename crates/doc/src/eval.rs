@@ -8520,8 +8520,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         FeatureKind::SurfaceLoft { sections, rails, .. } => {
             for sec in sections {
-                if sec.body.is_none() {
-                    read_mapped_sketch(&mut reads, sec.sketch.0);
+                match &sec.body {
+                    // A section's edges are taken where the body is shown from the loft's part,
+                    // as the sweep's path edges above are.
+                    Some(body) => reads.placed_body(st, body),
+                    None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
             for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
