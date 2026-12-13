@@ -436,7 +436,6 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 /// How often [`Shared::wait_until`] wakes to poll its caller's stop condition.
 const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-
 struct Shared {
     /// The run's number: names its row in the operations panel while it runs, so a later check
     /// of the same import is not taken for this one.

@@ -154,7 +154,9 @@ pub use solidcraft_kernel_api::{
 };
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
-pub use solidcraft_kernel_api::{FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+pub use solidcraft_kernel_api::{
+    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.
