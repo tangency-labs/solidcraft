@@ -69,6 +69,10 @@ pub(crate) struct Held {
     /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
+    /// The point classifier the body's classifications build ([`LocateCache`]), kept for the
+    /// next while nothing has had the B-rep mutably; any mutable access drops it, as it drops
+    /// the ray cache ([`BodyGuard`]).
+    locate: Option<Box<LocateCache>>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -97,6 +101,56 @@ pub(crate) struct RayCache {
     faces: Box<KeptFaceCaches>,
     /// Each face's [`FaceInputs`] in that state, to tell which face caches a change leaves.
     inputs: BTreeMap<FaceId, FaceInputs>,
+}
+
+/// A point classifier of a body's B-rep and the zone tolerance it classifies at, with the
+/// kernel settings they were made under (#11615): made by the first classification and used
+/// by the next ones while the B-rep is unchanged ([`BodyGuard`] drops it on any mutable
+/// access) and the settings are the same. On a block with modelled threads each call made a
+/// copy of the B-rep and its search trees again, 5 to 9 ms a call and nine calls a hole.
+#[derive(Debug)]
+pub(crate) struct LocateCache {
+    settings: Settings,
+    /// The zone tolerance the points are classified at.
+    pub(crate) tol: f64,
+    /// The classifier, with its own copy of the B-rep.
+    pub(crate) classifier: solidcore::query::brep::OwnedBrepClassifier,
+}
+
+impl LocateCache {
+    /// The kept classifier of `b` in `slot` when it was made under `k`'s settings, else a new
+    /// one at `tol` (the kept one dropped).
+    ///
+    /// # Errors
+    /// Those of the classifier's copy; the slot is then left empty.
+    pub(crate) fn kept<'c>(
+        slot: &'c mut Option<Box<LocateCache>>,
+        k: &Kernel,
+        b: &Brep,
+        tol: impl FnOnce() -> f64,
+    ) -> solidcore::Result<&'c mut LocateCache> {
+        let settings = Settings::of(k);
+        if slot.as_ref().is_some_and(|kept| kept.settings != settings) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            #[cfg(test)]
+            LOCATE_BUILDS.with(|c| c.set(c.get() + 1));
+            *slot = Some(Box::new(LocateCache {
+                settings,
+                tol: tol(),
+                classifier: solidcore::query::brep::OwnedBrepClassifier::of_brep(b)?,
+            }));
+        }
+        slot.as_deref_mut()
+            .ok_or_else(|| SolidError::invalid_input("locate", "no classifier"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The classifiers [`LocateCache::kept`] made on this thread: tests count them.
+    pub(crate) static LOCATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What of a B-rep a face's surface cache build reads that a ray's solve may change: the body's
@@ -374,6 +428,7 @@ impl std::ops::DerefMut for BodyGuard<'_> {
         self.0.outward = None;
         self.0.primitive = None;
         self.0.rays = None;
+        self.0.locate = None;
         self.0.edits = self.0.edits.wrapping_add(1);
         &mut self.0.brep
     }
@@ -399,7 +454,17 @@ impl BodyGuard<'_> {
         held.outward = None;
         held.primitive = None;
         held.edits = held.edits.wrapping_add(1);
+        // a ray's solve may make trims or raise tolerances: the classifier's copy is older
+        held.locate = None;
         (&mut held.brep, &mut held.rays)
+    }
+
+    /// The B-rep to read for a point classification, with the slot of the classifier the
+    /// body keeps for it ([`LocateCache`]): the B-rep is only read, so the proof and the
+    /// template stay (#11615).
+    pub(crate) fn for_locate(&mut self) -> (&Brep, &mut Option<Box<LocateCache>>) {
+        let held = &mut *self.0;
+        (&held.brep, &mut held.locate)
     }
 
     /// The B-rep for an edit that takes the body's proof and template with it
@@ -408,6 +473,7 @@ impl BodyGuard<'_> {
     pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
         let held = &mut *self.0;
         held.rays = None;
+        held.locate = None;
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
@@ -474,6 +540,7 @@ impl Body {
             primitive: None,
             trusted_record: false,
             rays: None,
+            locate: None,
             edits: 0,
         }))
     }
@@ -489,6 +556,7 @@ impl Body {
             primitive: Some(t),
             trusted_record: false,
             rays: None,
+            locate: None,
             edits: 0,
         }))
     }
@@ -531,6 +599,7 @@ impl Body {
             primitive: held.primitive.take(),
         };
         held.rays = None;
+        held.locate = None;
         held.edits = held.edits.wrapping_add(1);
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
@@ -544,6 +613,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
+        held.locate = None;
         held.edits = held.edits.wrapping_add(1);
     }
 
@@ -561,6 +631,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
+        held.locate = None;
         held.edits = held.edits.wrapping_add(1);
         true
     }
@@ -647,6 +718,7 @@ impl Body {
             primitive,
             trusted_record,
             rays: None,
+            locate: None,
             edits: 0,
         }));
         Ok((copy, edits))

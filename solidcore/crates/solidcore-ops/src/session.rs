@@ -1213,6 +1213,36 @@ pub(crate) fn read_held<T: Answer>(
     run_on(call, &[("brep", body)], |k| read_locked(body, |b| f(k, b)))
 }
 
+/// [`read_body`] for a point classification: `f` gets, beside the B-rep, the slot of the
+/// classifier the body keeps ([`crate::body::LocateCache`], #11615). The B-rep is only read, so
+/// the body's proof stays; a panic drops the kept classifier.
+///
+/// # Errors
+/// As [`read_body`].
+pub(crate) fn read_body_locate<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(
+        &mut Kernel,
+        &Brep,
+        &mut Option<Box<crate::body::LocateCache>>,
+    ) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, slot) = b.for_locate();
+        let r = catch_unwind(AssertUnwindSafe(|| f(k, brep, slot)));
+        if r.is_err() {
+            *slot = None;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
 /// Reads a body within a running kernel call. Release the unchanged body before sending
 /// a panic on to the session, so a failed read does not poison the input.
 pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard<'_>) -> T) -> T {
