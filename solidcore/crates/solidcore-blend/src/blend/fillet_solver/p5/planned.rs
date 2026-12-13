@@ -15,11 +15,51 @@ use super::{
     FilletVertexType, OffsetSurface, OffsetSurfaceSlot, PointClassType, Recovery, Result,
     SolidError, Solver, SurfaceId, TsectPnt, VertexId, OP,
 };
-use crate::blend::fillet_executive::session::support_plan::{EndPlan, Section};
+use crate::blend::fillet_executive::session::support_plan::{EndEvent, EndPlan, Section};
 use crate::blend::fillet_geom::p1::FilStatus;
+use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::math::Point3;
 use crate::topology::EdgeId;
+
+/// How the last piece of a planned end ends. The caller of the pieces supplies it: the pieces
+/// are the same whatever stands at the end of their chain.
+pub(in crate::blend::fillet_solver) struct LastPieceEnd {
+    /// The section the last piece is built up to.
+    far: Section,
+    /// By side, where the last piece's rails end: their vertices are placed there as
+    /// `Precomputed`, each on the edge its rail stops at.
+    rail_ends: [EndEvent; 2],
+}
+
+impl LastPieceEnd {
+    /// The end of `plan`'s last piece at an End: the rails end at the plan's end events (Q on
+    /// the fixed face, R on the side), and the piece is built up to the section a radius past
+    /// the bound (the rail ends lie before it), where the end face cuts it. `None` for a plan
+    /// without a transfer, which has no pieces.
+    ///
+    /// # Errors
+    ///
+    /// A solver without the offset surface of the side that transfers.
+    pub(in crate::blend::fillet_solver) fn of_end(
+        solver: &FilletSolver,
+        plan: &EndPlan,
+    ) -> Result<Option<Self>> {
+        let Some(first) = plan.transfers.first() else {
+            return Ok(None);
+        };
+        let radius = offset_required(solver.surface(first.side)?)?
+            .surface
+            .offset_distance()
+            .abs();
+        let mut far = plan.bound;
+        far.centre += far.normal * radius;
+        Ok(Some(Self {
+            far,
+            rail_ends: plan.end_events,
+        }))
+    }
+}
 
 impl Recovery<'_> {
     /// Rail `rail`'s vertex at its end (`at_end`) or its start.
@@ -44,7 +84,7 @@ impl Recovery<'_> {
     /// Makes the pieces of `plan`, the plan of the solver's end at its vertex `end` (the
     /// rails run from vertex 0 to vertex 1). The end is at vertex 0 or 1 by the order the edges
     /// were picked in, so both are built: the same chain picked the other way round has its
-    /// planned end at the rails' start.
+    /// planned end at the rails' start. `last` is how the last piece ends.
     ///
     /// # Errors
     ///
@@ -56,6 +96,7 @@ impl Recovery<'_> {
         &mut self,
         end: usize,
         plan: &EndPlan,
+        last: &LastPieceEnd,
     ) -> Result<()> {
         let k = self.k;
         let n = plan.transfers.len();
@@ -148,7 +189,6 @@ impl Recovery<'_> {
         let mut distance = offset_required(self.solver.solver().surface(side)?)?
             .surface
             .offset_distance();
-        let radius = distance.abs();
         let mut orientation = self.solver.solver().orientation(side)?;
         let mut supports: Vec<Option<(OffsetSurface, f64)>> = vec![None];
         for (transfer, &piece) in plan.transfers.iter().zip(pieces.iter().skip(1)) {
@@ -216,7 +256,7 @@ impl Recovery<'_> {
                 *get_mut(&mut self.solver.solver_mut().orientations, side)? = *orient;
             }
             // in walk order: the seam before the piece, the seam after it and, on the last
-            // piece, the section a radius past the bound (the rail ends lie before it)
+            // piece, the section its end gives (the rail ends lie before it)
             let mut sections: Vec<TsectPnt> = Vec::new();
             for i in [j.wrapping_sub(1), j] {
                 let (Some(seam), Some(transfer)) = (seams.get(i), plan.transfers.get(i)) else {
@@ -229,7 +269,7 @@ impl Recovery<'_> {
                 sections.push(tsect);
             }
             if j == n {
-                sections.push(self.place_rail_ends(piece, plan, at_rail_end, radius, tol)?);
+                sections.push(self.end_last_piece(piece, last, at_rail_end, tol)?);
             }
             if !at_rail_end {
                 sections.reverse();
@@ -278,21 +318,18 @@ impl Recovery<'_> {
         Ok(())
     }
 
-    /// The end of a planned End on its last piece `piece`: the two rail ends placed at the
-    /// plan's end events (Q on the fixed face, R on the side), each on the edge of the end
-    /// face its rail stops at, and the section a `radius` past the bound, which the piece is
-    /// built up to (the rail ends lie before it). `at_rail_end` where the planned end is at
-    /// the rails' end. Apart from the pieces, so a chain that ends at a corner can have its
-    /// pieces without this end.
-    fn place_rail_ends(
+    /// Ends the last piece `piece` as `last` says: its two rail ends placed at `last`'s
+    /// events, and the section it is built up to, solved on its supports. `at_rail_end` where
+    /// the planned end is at the rails' end. In the last piece's build this comes after its
+    /// seam is placed and before its exact build and its trim.
+    fn end_last_piece(
         &mut self,
         piece: FilletGeomId,
-        plan: &EndPlan,
+        last: &LastPieceEnd,
         at_rail_end: bool,
-        radius: f64,
         tol: f64,
     ) -> Result<TsectPnt> {
-        for (which, event) in plan.end_events.iter().enumerate() {
+        for (which, event) in last.rail_ends.iter().enumerate() {
             let rail = self.rail_of(piece, which)?;
             let vertex = self.rail_vertex(rail, at_rail_end)?;
             let tsect = self.section_of(&event.section, at_rail_end)?;
@@ -301,9 +338,7 @@ impl Recovery<'_> {
             record.set_fillet_vertex_type(FilletVertexType::Precomputed);
             record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(event.edge)));
         }
-        let mut past = plan.bound;
-        past.centre += past.normal * radius;
-        self.section_of(&past, at_rail_end)
+        self.section_of(&last.far, at_rail_end)
     }
 
     /// The ball section `section` on the solver's supports as they are now, solved over their

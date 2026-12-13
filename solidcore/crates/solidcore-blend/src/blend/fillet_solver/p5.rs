@@ -421,6 +421,11 @@ impl FilletSolver {
                     "a planned end is at neither vertex of its solver's edge",
                 ));
             }
+            // the plan is an End's: its last piece ends at Q and R, a radius past the bound
+            let Some(last) = recovery::planned::LastPieceEnd::of_end(solver.solver(), &plan)?
+            else {
+                continue;
+            };
             context.with_split_corners(&mut |corners| {
                 recovery::Recovery {
                     solver,
@@ -430,7 +435,7 @@ impl FilletSolver {
                     corners,
                     ownership,
                 }
-                .apply_end_plan(end, &plan)
+                .apply_end_plan(end, &plan, &last)
             })?;
         }
         Ok(())
