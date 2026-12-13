@@ -4046,6 +4046,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-7, 0, 0], "body_name": "Box"}));
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [7, 0, 0]}));
+        // The loft comes first, so the sweep's result is not in its input.
         run(
             &mut s,
             "surface.loft",
@@ -4063,18 +4064,36 @@ mod tests {
         };
         check(&s);
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        // Moving the part 3 mm further along x after both are built moves the edges they follow
+        // (the picks still lie on them): the strip now runs from the edge at x 3…13 to the line at
+        // x 0…10, a flat parallelogram of the same 300. The tube's circle stays where it is drawn
+        // and is carried along the 10 mm edge, so its place does not show the move.
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [3, 0, 0]}));
+        assert!((area(&s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "{}", area(&s, "Strip"));
+        let bb = bbox(&s, "Strip");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 13.0).abs() < 1e-6, "the strip follows the moved edge: {bb:?}");
+        assert!((area(&s, "Tube") - tube).abs() < tube * 1e-3, "{} vs {tube}", area(&s, "Tube"));
+        // Moved 10 mm more, the edges (now at x 13…23) leave both picks: the loft and the sweep
+        // look for them where the box is now shown and ask for them to be picked again.
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [10, 0, 0]}));
+        for name in ["SurfaceLoft1", "SurfaceSweep1"] {
+            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+            assert!(error.contains("no edge near a picked point"), "{name} reads where the box is shown now: {error}");
+        }
     }
 
-    /// `loft-sweep-moved-part-0.62.0.sc`: the loft and the sweep of
+    /// `sweep-loft-moved-part-0.63.0.sc`: the sweep and the loft of
     /// `surface_loft_and_sweep_follow_edges_of_a_body_in_a_placed_component`, made before the
-    /// box's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which followed the
-    /// box's edges where they are modelled: the strip and the tube at x 0…10, away from the box
-    /// shown at x 7…17. It opens showing what it saved, and the rebuild beside the window,
-    /// which looks for the edges where the box is shown, says that both came out differently: the
-    /// picks lie 2 mm from the shown edges, so both now ask for the edges to be picked again.
+    /// box's part was moved 7 mm along x and saved by SolidCraft 0.63.0, which followed the
+    /// box's edges where they are modelled: the tube and the strip at x 0…10, away from the box
+    /// shown at x 7…17. It opens showing what it saved, and the rebuild beside the window, which
+    /// looks for the edges where the box is shown, says that both came out differently: the picks
+    /// lie 2 mm from the shown edges, so both now ask for the edges to be picked again. (Their
+    /// saved records name no kernel family, so another build's file evaluates them again.)
     #[test]
-    fn a_loft_and_sweep_saved_by_0_62_on_a_box_in_a_placed_component_rebuild_once() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-sweep-moved-part-0.62.0.sc");
+    fn a_sweep_and_loft_saved_by_0_63_on_a_box_in_a_placed_component_rebuild_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-loft-moved-part-0.63.0.sc");
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         assert!((area(&s, "Strip") - 300.0).abs() < 300.0 * 1e-6, "shown as saved: {}", area(&s, "Strip"));

@@ -4070,15 +4070,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // These paths can save SMLib bodies without a kernel result-family tag.
         "smlib-plane-record-21927".hash(&mut h);
     }
-    if (matches!(&f.kind, FeatureKind::SurfaceLoft { sections, .. } if sections.iter().any(|s| s.body.is_some()))
-        || matches!(f.kind, FeatureKind::SurfaceSweep { path_body: Some(_), .. }))
-        && !doc.occurrences.is_empty()
-    {
-        // Saved surface lofts and sweeps on a body's edges in a design with components, which
-        // followed the edges of a body of another, moved component where it is modelled rather
-        // than where it is shown, rebuild once.
-        "body-edges-shown-frame".hash(&mut h);
-    }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
     {
@@ -8472,8 +8463,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         FeatureKind::SurfaceLoft { sections, rails, .. } => {
             for sec in sections {
-                if sec.body.is_none() {
-                    read_mapped_sketch(&mut reads, sec.sketch.0);
+                match &sec.body {
+                    // A section's edges are taken where the body is shown from the loft's part,
+                    // as the sweep's path edges above are.
+                    Some(body) => reads.placed_body(st, body),
+                    None => read_mapped_sketch(&mut reads, sec.sketch.0),
                 }
             }
             for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
