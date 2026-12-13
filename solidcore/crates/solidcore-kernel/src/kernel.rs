@@ -2099,6 +2099,11 @@ impl CancelToken {
     }
 }
 
+/// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
+/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it.
+#[derive(Debug, Default)]
+pub struct MemoKeyText(pub(crate) RefCell<Option<(crate::curve::curve::p5::CurveMemoKey, String)>>);
+
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
@@ -2209,7 +2214,7 @@ pub struct Kernel {
     /// model check digests the same key for every edge. A [`RefCell`]: it is never borrowed
     /// across a computation, and the text is reused only for a key equal to it bit for bit,
     /// so a digest is the same bytes as formatting the key again.
-    pub(crate) memo_key_text: RefCell<Option<(crate::curve::curve::p5::CurveMemoKey, String)>>,
+    pub memo_key_text: MemoKeyText,
     /// Not upstream (check-once): the kernel's certificates, one store for every proof whose
     /// answer is a fact about content ([`crate::geom::certificates`]): a blend or offset face's
     /// record recertified, an offset net's distance from its offset. Each answer is kept by the
@@ -2420,7 +2425,7 @@ impl Kernel {
             check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
                 &k.check_memo.borrow().clean_digests(),
             )),
-            memo_key_text: RefCell::default(),
+            memo_key_text: MemoKeyText::default(),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
@@ -2551,7 +2556,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
-            memo_key_text: RefCell::default(),
+            memo_key_text: MemoKeyText::default(),
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),

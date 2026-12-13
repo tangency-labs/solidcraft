@@ -463,7 +463,7 @@ impl CurveMemoKey {
     /// bit for bit: the model check formats the same key for every edge it digests.
     pub(crate) fn write_debug(&self, k: &Kernel, d: &mut crate::geom::content::Digest) {
         use std::fmt::Write;
-        let mut last = k.memo_key_text.borrow_mut();
+        let mut last = k.memo_key_text.0.borrow_mut();
         if !last.as_ref().is_some_and(|(key, _)| key.same_bits(self)) {
             *last = Some((*self, format!("{self:?}")));
         }
