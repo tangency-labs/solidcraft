@@ -46,7 +46,6 @@ use solidcore::nurbs::srf_basic::Surface as NurbSurface;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
-use solidcore::surface::implicit::AnalyticSupport;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::sphere::Sphere;
 use solidcore::surface::surface::{Surface, SurfaceKind};
@@ -61,6 +60,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
+use solidcore_ops::face_surface::AnalyticSupport;
 use solidcore_ops::pcurve::drop_unsupported_knots;
 use solidcore_record::brep::approximation_tolerance;
 
@@ -2133,7 +2133,7 @@ fn same_cone(a: &Surface, b: &Surface) -> bool {
 
 /// The sphere, cone or torus of the arrays' own numbers (surface `j` of kind `ty`: its frame, radii
 /// and semi-angle) on the face's NURBS form, where the reader needs it and the kernel proves it
-/// (`AnalyticSupport::build_unless_found_stands`). `found` is what SMLib's test
+/// (`solidcore_ops::face_surface::label_unless_found_stands`). `found` is what SMLib's test
 /// ([`analytic_of_nurbs`]) worked back out of the form, from circles through three points of each
 /// iso curve. Where the form proves it, it is the face's surface as this reader has always made it,
 /// to the last bit, and this is `None`. A surface that shows only a short arc fixes those circles
@@ -2173,7 +2173,7 @@ fn surface_of_arrays(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineS
         }))
     };
     let Ok(Some(label)) = numbers() else { return Ok(None) };
-    label.build_unless_found_stands(k, nurbs, found).map_err(sc("AnalyticSupport::build_unless_found_stands"))
+    solidcore_ops::face_surface::label_unless_found_stands(k, &label, nurbs, found).map_err(sc("AnalyticSupport::build_unless_found_stands"))
 }
 
 fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
