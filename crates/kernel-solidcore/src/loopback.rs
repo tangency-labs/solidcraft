@@ -1022,6 +1022,22 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn merge_faces(&self, edges: &[u64]) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        // SMLib's join on its own body, as solidcore joins a body it holds; ids are its record's
+        // indices.
+        let Some(mut edges) = LoopbackKernel::indices(edges) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        edges.sort_unstable();
+        edges.dedup();
+        let merged = crate::body::planar_regularize::merge_edges(&self.body, &edges);
+        Some(
+            merged
+                .map(|m| m.map(|(body, h)| LoopbackKernel::hold_made(body.with_checked_history(Some(h), &crate::record::counts(&[&self.body])))))
+                .map_err(BackendError::from),
+        )
+    }
+
     fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
         // solidcore's exact distances on its own body; ids are its record's indices.
         let near = self.body.face_distances_near(solidcore_record::Vec3::from(point), reach);
@@ -1309,6 +1325,35 @@ mod tests {
         assert_eq!(given.volume.to_bits(), want.volume.to_bits());
         assert_eq!(given.area.to_bits(), want.area.to_bits());
         assert_eq!(given.centroid.map(f64::to_bits), [want.centroid.x, want.centroid.y, want.centroid.z].map(f64::to_bits));
+    }
+
+    /// Two faces of a held body on one plane are joined by its kernel ([`HeldBody::merge_faces`]),
+    /// as solidcore joins them on its own body: a box with one side split in two, joined back to
+    /// the box's six faces, with a history over the split box.
+    #[test]
+    fn a_held_bodys_faces_on_one_plane_are_joined_by_its_kernel() {
+        use solidcraft_geom::prelude::*;
+        let block = boxed();
+        let on_side = |b: &Body, f: usize| b.planar_face(f).is_some_and(|p| p.normal().dot(Vec3::X) > 0.999);
+        let side = (0..block.face_count()).find(|&f| on_side(&block, f)).unwrap();
+        let across = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 15.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&block, &[side], &crate::SplitTool::Plane(across)).unwrap();
+        assert_eq!(split.face_count(), 7);
+        let topology = split.topology();
+        let seam: Vec<usize> = (0..split.edge_count())
+            .filter(|&e| {
+                let faces: Vec<u32> = topology.edge_uses(e).into_iter().flatten().map(|u| u.face).collect();
+                faces.len() == 2 && faces.iter().all(|&f| on_side(&split, f as usize))
+            })
+            .collect();
+        assert_eq!(seam.len(), 1, "the split line");
+        let (want, _) = crate::body::planar_regularize::merge_edges(&split, &seam).unwrap().expect("solidcore joins them");
+        let held = hold(split);
+        let made = held.held_body().unwrap().merge_faces(&[seam[0] as u64]).unwrap().unwrap().expect("the loopback joins them");
+        let joined = Body::held(made);
+        assert_eq!(joined.face_count(), 6);
+        assert_eq!(joined.record(), want.record());
+        assert!(matches!(joined.kernel_history(Some(&[&held])), Some(Ok(_))), "a history over the split box");
     }
 
     /// The face a point lies on, and the faces near it, are found on a held body by its kernel's

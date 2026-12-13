@@ -58,6 +58,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -1268,6 +1269,7 @@ fn the_block_beside(others: &[(NamedView, [f64; 2])]) -> (Session, u64, Vec<u64>
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         ids.push(id);
     }
@@ -2118,15 +2120,86 @@ fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
     assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
 }
 
-/// A cone's base is the only flat face square to its height.
+/// #28319: a bar 100 mm long at its foot and 80 at its head, mitred at its right end (a profile on
+/// XY from (0, 0) to (100, 0), up the slant to (80, 20) and back to (0, 20), 20 deep along Z). Its
+/// left end is the only flat face square to its length, so a faces dimension can't bound it; the
+/// mitre's far corners do. From the top the mitre is seen edge-on and from the front face on, and
+/// both read 100 between corners. Its 20 mm width still reads between two flat faces.
 #[test]
-fn a_refused_overall_size_names_its_only_square_flat_face() {
+fn a_mitred_members_overall_length_reads_to_the_mitres_far_corner() {
+    let mitred = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [80, 20], [0, 20], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Member"}));
+        s
+    };
+    for named in [NamedView::Top, NamedView::Front] {
+        let (mut s, view) = drawn_from(mitred(), named);
+        let length = add(&mut s, view, json!({"overall": {"body": "Member", "direction": "horizontal"}}));
+        reads(&length, 100.0, "100.00");
+        assert!(length["record"]["kind"]["linear"].is_object(), "{named:?}: {length}");
+        assert_eq!(length["record"]["kind"]["linear"]["direction"], json!("horizontal"), "{named:?}: {length}");
+    }
+    let (mut s, view) = drawn_from(mitred(), NamedView::Top);
+    let width = add(&mut s, view, json!({"overall": {"body": "Member", "direction": "vertical"}}));
+    reads(&width, 20.0, "20.00");
+    assert!(width["record"]["kind"]["faces"].is_object(), "{width}");
+    // A frame of 40 x 40 x 3 tube mitred at its corners, on a 600 x 400 rectangle: each member's
+    // long points are shared with the member it meets, and still name its own corners.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube, "corner": "mitre"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let lengths: Vec<f64> = ["Rect Tube 40x40x3", "Rect Tube 40x40x3 (2)"]
+        .into_iter()
+        .flat_map(|body| ["horizontal", "vertical"].map(|direction| (body, direction)))
+        .filter_map(|(body, direction)| {
+            s.execute(ADD, &json!({"view": ids::encode(view), "kind": {"overall": {"body": body, "direction": direction}}})).ok()
+        })
+        .map(|reply| {
+            // Its corners are picked at one depth, so the length isn't foreshortened.
+            assert_eq!(reply["foreshortened"], json!(false), "{reply}");
+            reply["value"].as_f64().unwrap()
+        })
+        .collect();
+    assert!(lengths.iter().any(|v| (v - 640.0).abs() < 1e-6) && lengths.iter().any(|v| (v - 440.0).abs() < 1e-6), "{lengths:?}");
+    assert_eq!(lengths.len(), 4, "each member's length and depth: {lengths:?}");
+}
+
+/// A cone's height reads from its apex to its base (#28319): its base is its only flat face square
+/// to its height, and its apex is the corner at the other extreme, so it is a linear dimension. A
+/// dome (half a sphere) reads the same way, from its pole to its base.
+#[test]
+fn a_cones_overall_height_reads_from_its_apex_to_its_base() {
     let mut s = Session::default();
     run(&mut s, "solid.cone", json!({"radius": 10, "height": 16, "body_name": "Cone"}));
     let (mut s, view) = drawn_from_the_front(s);
-    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Cone", "direction": "vertical"}}}));
-    assert!(refusal.contains("only one flat face square to the view's height"), "{refusal}");
-    assert!(refusal.contains("(16.000 mm)"), "{refusal}");
+    let height = add(&mut s, view, json!({"overall": {"body": "Cone", "direction": "vertical"}}));
+    reads(&height, 16.0, "16.00");
+    assert_eq!(height["record"]["kind"]["linear"]["direction"], "vertical", "{height}");
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Dome"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 20, "operation": "cut", "targets": ["Dome"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    reads(&add(&mut s, view, json!({"overall": {"body": "Dome", "direction": "vertical"}})), 10.0, "10.00");
+}
+
+/// A rod turned 30° about Y has no flat face square to the front view's height, and its rims are
+/// rounds no overall supports, so its height is refused, saying why. A corner of a rim may be the
+/// extreme on one side, but not on both (#28319).
+#[test]
+fn a_refused_overall_size_says_no_flat_face_bounds_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Rod"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Rod", "direction": "vertical"}}}));
+    assert!(refusal.contains("no flat face square to the view's height"), "{refusal}");
 }
 
 /// An overall size of a round body is its diameter where no two flat faces bound it (#25951): a
@@ -4796,6 +4869,7 @@ fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
