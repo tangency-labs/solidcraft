@@ -1,0 +1,1 @@
+offset: a shell's or an offset's small whole circle far from the origin keeps its whole turn, where rounding could leave its ends short of one (#29879)

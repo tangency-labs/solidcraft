@@ -1454,6 +1454,47 @@ fn draft_chord_endpoints(
     Ok(((a - z).length() > tol).then_some([a, z]))
 }
 
+/// Exact cylindrical stock and the side of its flat to fill. Selected
+/// before editing, only for an unbroken cylindrical wall and two plain caps.
+struct DraftCylinderCompletion {
+    frame: crate::geom::axis2_placement::Axis2Placement,
+    radius: f64,
+    height: f64,
+    flat_out: crate::math::Vec3,
+}
+
+impl DraftCylinderCompletion {
+    fn add_missing_segment(
+        self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        chord_point: crate::math::Vec3,
+    ) -> Result<bool> {
+        use crate::boolean::api_brep::{boolean_union, boolean_with_options};
+        use crate::boolean::merge::MergeOptions;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::query::api_queries::brep_bounding_box;
+        use crate::topology::brep::planar_section::create_plane_from_bbox;
+        use crate::topology::brep::sheet::sheet_on;
+
+        let tol = b.tolerance();
+        let stock = create_cylinder_on(k, &self.frame, self.radius, self.height)?;
+        let bbox = brep_bounding_box(k, &stock, true)?;
+        let Some(tool) = create_plane_from_bbox(k, &bbox, chord_point, self.flat_out, tol)? else {
+            return Ok(false);
+        };
+        let (sheet, _) = sheet_on(k, tool, tol)?;
+        // Keep only stock on the removed side of the original flat. Union
+        // it onto the original, so its cap and wall ancestry can be carried.
+        let options = MergeOptions::new(false, false, false, false, false);
+        let segment =
+            boolean_with_options(k, stock, sheet, BooleanOperation::Slice, options)?.result;
+        *b = boolean_union(k, std::mem::take(b), segment)?;
+        Ok(true)
+    }
+}
+
 /// The topology required to restore the selected wall and its neutral chord after slicing.
 struct DraftRim {
     normal: crate::math::Vec3,
@@ -1461,6 +1502,7 @@ struct DraftRim {
     chord: EdgeId,
     cap: FaceId,
     ends: [crate::math::Vec3; 2],
+    completion: Option<DraftCylinderCompletion>,
 }
 
 /// Select the slice route before editing: one cap's cylinder section is entirely
@@ -1623,12 +1665,58 @@ fn draft_rim(
             return Ok(None);
         }
     }
+    // One continuous cylindrical skin and two simply bounded caps, with
+    // no other faces, define a plain cylinder clipped by the selected
+    // plane. The cap/axis and cylinder tests above certify its supports.
+    // Do not construct stock for a split skin, an internal bore, or other
+    // faces: those continue to use the existing feature-repair route.
+    let completion = if let (
+        [wall],
+        Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        },
+    ) = (walls.as_slice(), *reference)
+    {
+        if b.face_list()
+            .iter()
+            .all(|f| [face, *wall, first.0, second.0].contains(f))
+            && loops(b, first.0, false, None)?.len() == 1
+            && loops(b, second.0, false, None)?.len() == 1
+        {
+            let lo = (first.1 - origin).dot(axis);
+            let hi = (second.1 - origin).dot(axis);
+            let height = (hi - lo).abs();
+            let radial = old_out - axis * old_out.dot(axis);
+            if let Ok(x) = radial.unitize() {
+                (height > tol).then(|| DraftCylinderCompletion {
+                    frame: crate::geom::axis2_placement::Axis2Placement::new(
+                        origin + axis * lo.min(hi),
+                        x,
+                        axis.cross(x),
+                    ),
+                    radius,
+                    height,
+                    flat_out: old_out,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(neutral_chord.map(|(chord, ends)| DraftRim {
         normal,
         walls,
         chord,
         cap,
         ends,
+        completion,
     }))
 }
 
@@ -1660,6 +1748,7 @@ fn recut_drafted_flat(
         chord,
         cap,
         ends: [a, z],
+        completion,
     } = plan;
     let tol = b.tolerance();
     let chord_attributes = keep(b, EntityRef::Edge(chord));
@@ -1734,32 +1823,39 @@ fn recut_drafted_flat(
         groups.sort_unstable();
         Some(groups)
     };
-    let mut heal = FeatureExecutive::new(k, b)?;
-    let Some(index) = heal.add_feature(
-        k,
-        &[face],
-        RebuildBrepType::ExtendSurface,
-        RebuildBrepType::FromOtherBrep,
-    )?
-    else {
-        return Ok(false);
-    };
-    if !heal
-        .features()
-        .get(index)
-        .is_some_and(|f| f.loops.len() == 1 && f.faces.as_slice() == [face])
-        || !heal.do_defeature(k)?.is_empty()
-    {
-        return Ok(false);
+    let analytic_completion = completion.is_some();
+    if let Some(completion) = completion {
+        if !completion.add_missing_segment(k, b, a)? {
+            return Ok(false);
+        }
+    } else {
+        let mut heal = FeatureExecutive::new(k, b)?;
+        let Some(index) = heal.add_feature(
+            k,
+            &[face],
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )?
+        else {
+            return Ok(false);
+        };
+        if !heal
+            .features()
+            .get(index)
+            .is_some_and(|f| f.loops.len() == 1 && f.faces.as_slice() == [face])
+            || !heal.do_defeature(k)?.is_empty()
+        {
+            return Ok(false);
+        }
+        drop(heal);
+        let patches: Vec<_> = b
+            .face_list()
+            .iter()
+            .copied()
+            .filter(|f| !original.contains(f))
+            .collect();
+        remove_patch_rims(k, b, &original, &patches)?;
     }
-    drop(heal);
-    let patches: Vec<_> = b
-        .face_list()
-        .iter()
-        .copied()
-        .filter(|f| !original.contains(f))
-        .collect();
-    remove_patch_rims(k, b, &original, &patches)?;
     let Some(expected_groups) = carried_groups(b, None) else {
         return Ok(false);
     };
@@ -1880,6 +1976,9 @@ fn recut_drafted_flat(
         };
         definition.recertify(k, surface)?;
         surface.set_draft_definition(definition.clone());
+    }
+    if analytic_completion {
+        crate::topology::brep::seam_turn::store_exact_seam_curves(k, &mut result)?;
     }
     *b = result;
     Ok(true)
