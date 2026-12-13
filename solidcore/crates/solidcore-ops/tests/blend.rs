@@ -23789,3 +23789,177 @@ fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
     }
     all_fixes();
 }
+
+/// Regression test for #31631: rounding the foot edge of one of two overlapping cylindrical
+/// bosses on a plate must build validly across the full radius range (including the middle
+/// window where `trim_at_creases` previously failed to sew the blend into the body) and match
+/// the exact slice-integrated volume.
+#[test]
+fn issue_31631_round_foot_of_one_overlapping_boss() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions, EdgeOverflow};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let disc_union_area = |r1: f64, r2: f64, d: f64| -> f64 {
+        if d >= r1 + r2 {
+            return PI * (r1 * r1 + r2 * r2);
+        }
+        if d <= (r1 - r2).abs() {
+            let big = r1.max(r2);
+            return PI * big * big;
+        }
+        let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let a2 = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let overlap = r1 * r1 * a1 + r2 * r2 * a2
+            - 0.5
+                * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+                    .max(0.0)
+                    .sqrt();
+        PI * (r1 * r1 + r2 * r2) - overlap
+    };
+    let expected_added_volume = |r1: f64, r2: f64, d: f64, r: f64| -> f64 {
+        let base_area = disc_union_area(r1, r2, d);
+        let n = 128_u32;
+        let dh = r / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let h = f64::from(i) * dh;
+            let w = r - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+            let extra = disc_union_area(r1 + w, r2, d) - base_area;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += weight * extra;
+        }
+        sum * dh / 3.0
+    };
+
+    let build_bosses = |r1: f64, r2: f64, d: f64| -> Body {
+        const SEAM_ANGLE: f64 = 0.6131;
+        let cyl = |cx: f64, r: f64| {
+            let circle = Curve::Arc {
+                center: [cx, 0.0, 20.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                12.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 20.0]).unwrap();
+        let b1 = cyl(0.0, r1);
+        let b2 = cyl(-d, r2);
+        let p1 = boolean(plate, b1, BooleanOp::Union).unwrap().unwrap();
+        boolean(p1, b2, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let cases: &[(f64, f64, f64, &[f64])] = &[
+        (
+            9.0,
+            4.5,
+            13.0,
+            &[0.3, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.5, 2.0, 3.0],
+        ),
+        (10.0, 5.5, 14.5, &[0.4, 0.5, 0.6, 0.7]),
+        (10.0, 5.0, 14.0, &[0.3, 0.4, 0.5]),
+        (10.0, 5.0, 14.9, &[1.1, 1.19, 1.2, 1.5, 2.0, 2.5]),
+        (8.0, 8.0, 15.0, &[1.5, 1.8, 2.0, 2.5]),
+        (6.0, 6.0, 11.0, &[1.0, 1.1, 1.2, 1.5]),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+        for &(r1, r2, d, radii) in cases {
+            let base = build_bosses(r1, r2, d);
+            let base_vol = base.volume(1e-9).unwrap();
+            let mut prev_vol: Option<f64> = None;
+            for &r in radii {
+                let body = base.copy().unwrap();
+                let order = body.own_order();
+                let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+                let foot: Vec<usize> = (0..order.edges.len())
+                    .filter(|&e| {
+                        let s = &samples[e];
+                        !s.is_empty()
+                            && s.iter().all(|p| {
+                                (p[2] - 20.0).abs() < 1e-4 && (p[0].hypot(p[1]) - r1).abs() < 1e-4
+                            })
+                    })
+                    .collect();
+                assert!(
+                    !foot.is_empty(),
+                    "R1={r1} R2={r2} D={d}: expected foot edges on boss 1"
+                );
+                let options = BlendOptions {
+                    edge_overflow: EdgeOverflow::RollPast,
+                    ..BlendOptions::default()
+                };
+                let res = blend_ordered(
+                    &body,
+                    &order,
+                    Blend::Round,
+                    &foot,
+                    &[r],
+                    &[],
+                    Corners::Filled,
+                    options,
+                );
+                if let Err(e) = res {
+                    failures.push(format!(
+                        "R1={r1} R2={r2} D={d} r={r} all_on={all_on}: {e:?}"
+                    ));
+                    continue;
+                }
+                let check = body.check(CheckLevel::All).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "R1={r1} R2={r2} D={d} r={r} all_on={all_on} must be valid: {}",
+                    check.text
+                );
+                let vol = body.volume(1e-9).unwrap();
+                let added = vol - base_vol;
+                let expected = expected_added_volume(r1, r2, d, r);
+                assert!(
+                    (added - expected).abs() < 0.05,
+                    "R1={r1} R2={r2} D={d} r={r} all_on={all_on}: added volume {added:.6} != expected {expected:.6}"
+                );
+                if let Some(prev) = prev_vol {
+                    assert!(
+                        vol > prev,
+                        "R1={r1} R2={r2} D={d} r={r} all_on={all_on}: volume {vol:.6} must increase from {prev:.6}"
+                    );
+                }
+                prev_vol = Some(vol);
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
