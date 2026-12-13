@@ -372,7 +372,7 @@ pub(super) fn revolution_offset_within(
         .zip(profile_ends)
     {
         if *on {
-            if let Some((pole, n)) = smooth_pole_boundary(&ps, side)? {
+            if let Some((pole, n)) = smooth_pole_boundary(&ps, side, d, tol)? {
                 *slot = Some(pole + n * d);
             } else {
                 let (u, v) = if rev.swapped {

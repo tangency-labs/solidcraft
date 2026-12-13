@@ -82,10 +82,10 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
-    deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
-    mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
-    Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
+    add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3, deriv_v3_bounded,
+    div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3, mul3_bounded, restrict3,
+    rounded_up, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3, Bernstein2,
+    Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
 };
 
 const OP: &str = "offset::construction::sheets";
@@ -199,7 +199,65 @@ fn coordinates(c: CPoint, rational: bool) -> Result<(Vec3, f64)> {
     Ok((Vec3::new(c.x, c.y, c.z), c.w))
 }
 
-/// The Bezier patches of `s`, `[iu][iv]`, with the breakpoints they span.
+/// `2^k` for `-2044 <= k <= 2046`, as the product of two powers of two in the normal range,
+/// each exact.
+fn power_of_two_factors(k: i32) -> [f64; 2] {
+    let half = k / 2;
+    let factor = |e: i32| f64::from_bits(u64::try_from(1023 + e).unwrap_or(1023) << 52);
+    [factor(half), factor(k - half)]
+}
+
+/// (#28777 review) A weighted patch's homogeneous coordinates and weights scaled by the one
+/// power of two that brings its largest weight into `[1, 2)`. The patch is the same surface
+/// (homogeneous coordinates scale freely), and a power of two scales every number exactly
+/// unless it leaves the normal range; the regularity and error forms are products of up to
+/// four weights, so weights far from one (`2^-537`, `2^600`) would underflow or overflow in
+/// them and lose their digits. Each scaled number is scaled back and compared: a power of two
+/// that shrinks a number below the normal range drops its low bits, which the way back cannot
+/// restore, and one that overflows it is infinite.
+///
+/// # Errors
+///
+/// `InvalidInput` for a largest weight below the normal range, and for weights whose
+/// scaling would lose a digit of a coordinate or a weight.
+#[allow(clippy::type_complexity)]
+fn normalise_weights(
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    ws: Vec<f64>,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let largest = ws.iter().copied().fold(0.0, f64::max);
+    if !(largest >= f64::MIN_POSITIVE && largest.is_finite()) {
+        return Err(invalid("a weight outside the normal range"));
+    }
+    // the biased exponent of a normal number: `largest` in `[2^e, 2^(e + 1))`
+    let e = i32::try_from((largest.to_bits() >> 52) & 0x7ff).unwrap_or(0) - 1023;
+    if e == 0 {
+        return Ok((xs, ys, zs, ws));
+    }
+    let [down0, down1] = power_of_two_factors(-e);
+    let [up0, up1] = power_of_two_factors(e);
+    let scale = |v: Vec<f64>| -> Result<Vec<f64>> {
+        v.into_iter()
+            .map(|x| {
+                let scaled = x * down0 * down1;
+                if scaled * up0 * up1 == x {
+                    Ok(scaled)
+                } else {
+                    Err(invalid(
+                        "weights whose scaling into the normal range loses digits",
+                    ))
+                }
+            })
+            .collect()
+    };
+    Ok((scale(xs)?, scale(ys)?, scale(zs)?, scale(ws)?))
+}
+
+/// The Bezier patches of `s`, `[iu][iv]`, with the breakpoints they span; a weighted patch's
+/// homogeneous coordinates scaled so that its largest weight lies in `[1, 2)`
+/// ([`normalise_weights`]).
 fn patches(s: &Nurb) -> Result<Patches> {
     let (p, q) = s.degrees();
     let (ub, _) = breakpoints(s.u_knots(), p)?;
@@ -235,14 +293,15 @@ fn patches(s: &Nurb) -> Result<Patches> {
             if !positive(w0) || ws.iter().any(|&w| !positive(w)) {
                 return Err(invalid("a weight that is not positive"));
             }
-            let (xs, ys, zs) = if weighted {
-                (xs, ys, zs)
+            let (xs, ys, zs, ws) = if weighted {
+                normalise_weights(xs, ys, zs, ws)?
             } else {
                 let s = 1.0 / w0;
                 (
                     xs.iter().map(|x| x * s).collect(),
                     ys.iter().map(|x| x * s).collect(),
                     zs.iter().map(|x| x * s).collect(),
+                    ws,
                 )
             };
             let range = [
@@ -291,15 +350,8 @@ fn local(range: [f64; 4], u: f64, v: f64) -> (f64, f64) {
     )
 }
 
-/// The homogeneous first derivatives `A_u = P_u w - P w_u`, `A_v` of a patch (`P_u`,
-/// `P_v` for a non-rational one).
-fn homogeneous_tangents(patch: &Patch, b: &Binomials) -> Result<(Bernstein3, Bernstein3)> {
-    let (p, w) = bounded_patch(patch);
-    let (au, av) = homogeneous_tangents_bounded(&p, w.as_ref(), b)?;
-    Ok((unbounded3(au), unbounded3(av)))
-}
-
-/// [`homogeneous_tangents`] of the net `p` with weights `w`, with error bounds.
+/// The homogeneous first derivatives `A_u = P_u w - P w_u`, `A_v` of the net `p` with
+/// weights `w` (`P_u`, `P_v` for a non-rational one), with error bounds.
 fn homogeneous_tangents_bounded(
     p: &Bounded3,
     w: Option<&Bounded>,
@@ -417,6 +469,15 @@ fn bounded_patch(patch: &Patch) -> (Bounded3, Option<Bounded>) {
 ///
 /// `InvalidInput` for a weight that is not positive or a point that is not finite.
 fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
+    moved_by(patch, box_middle(patch)?)
+}
+
+/// The middle of the box of the patch's points ([`own_frame`]).
+///
+/// # Errors
+///
+/// `InvalidInput` for a weight that is not positive or a point that is not finite.
+fn box_middle(patch: &Patch) -> Result<Vec3> {
     let [px, py, pz] = &patch.p;
     let ws: Vec<f64> = match &patch.w {
         Some(w) => w.coefficients().to_vec(),
@@ -439,18 +500,35 @@ fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
             }
         }
     }
-    let moved = |c: &Bernstein2, k: usize| -> Result<Bounded> {
-        let mid = match (lo.get(k), hi.get(k)) {
-            (Some(&l), Some(&h)) => 0.5 * l + 0.5 * h,
-            _ => 0.0,
-        };
-        let coefficients = c
+    let mid = |k: usize| match (lo.get(k), hi.get(k)) {
+        (Some(&l), Some(&h)) => 0.5 * l + 0.5 * h,
+        _ => 0.0,
+    };
+    Ok(Vec3::new(mid(0), mid(1), mid(2)))
+}
+
+/// The patch moved by minus `c`, `P - c w` (`P - c` for a polynomial patch), each coefficient
+/// one fused multiply-add with its rounding ([`own_frame`], which takes `c` from the patch's
+/// own box). Two patches moved by the same `c` keep their difference: `(G - c omega) w -
+/// (P - c w) omega = G w - P omega`.
+///
+/// # Errors
+///
+/// Those of the Bernstein polynomials.
+fn moved_by(patch: &Patch, c: Vec3) -> Result<(Bounded3, Option<Bounded>)> {
+    let [px, py, pz] = &patch.p;
+    let ws: Vec<f64> = match &patch.w {
+        Some(w) => w.coefficients().to_vec(),
+        None => vec![1.0; px.coefficients().len()],
+    };
+    let moved = |f: &Bernstein2, mid: f64| -> Result<Bounded> {
+        let coefficients = f
             .coefficients()
             .iter()
             .zip(&ws)
             .map(|(&x, &w)| (-mid).mul_add(w, x))
             .collect();
-        let (du, dv) = c.degrees();
+        let (du, dv) = f.degrees();
         let f = Bernstein2::new(du, dv, coefficients)?;
         let size = f.max_abs_coefficient();
         let err = if size.is_finite() {
@@ -461,7 +539,7 @@ fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
         Ok(Bounded { f, err })
     };
     Ok((
-        [moved(px, 0)?, moved(py, 1)?, moved(pz, 2)?],
+        [moved(px, c.x)?, moved(py, c.y)?, moved(pz, c.z)?],
         patch.w.clone().map(Bounded::exact),
     ))
 }
@@ -521,10 +599,14 @@ impl PoleSide {
         }
     }
 
-    fn unmap_v1_scalar(self, f: &Bernstein2) -> Bernstein2 {
-        let g = if self.flip_v() { f.flip_v() } else { f.clone() };
-        if self.transpose() {
-            g.transpose_uv()
+    fn to_v1_bounded(self, f: &Bounded) -> Bounded {
+        let g = if self.transpose() {
+            f.transpose_uv()
+        } else {
+            f.clone()
+        };
+        if self.flip_v() {
+            g.flip_v()
         } else {
             g
         }
@@ -692,8 +774,19 @@ fn shift_and_zero_pole(patch: &Patch, side: PoleSide, pole: Vec3) -> Result<(Ber
 /// If every patch on the domain boundary `side` collapses to one smooth order-1 pole (all
 /// boundary points coincide at `pole` and all leaving tangent vectors across the whole
 /// boundary lie in one tangent plane), returns `Some((pole, unit_normal))` oriented with
-/// the surface normal (`S_u x S_v`).
-fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec3, Vec3)>> {
+/// the surface normal (`S_u x S_v`). The plane is asked of the normal itself, relative to its
+/// size (#28777 review): the limit normal along the boundary is that of the leaving tangents'
+/// `q_u x q`, which must stay within the angle `tol / |d|` of the common one
+/// ([`normal_turn_within`]), so that the offset of the boundary by `d` is the one point
+/// `pole + d n` to within `tol`. Tangents that deviate from a plane by no more than their
+/// rounding can still turn the normal far where they are nearly parallel.
+fn smooth_pole_boundary(
+    ps: &[Vec<Patch>],
+    side: PoleSide,
+    d: f64,
+    tol: f64,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let binomials = Binomials::new();
     let border: Vec<&Patch> = match side {
         PoleSide::U0 => ps.first().map(|r| r.iter().collect()).unwrap_or_default(),
         PoleSide::U1 => ps.last().map(|r| r.iter().collect()).unwrap_or_default(),
@@ -705,6 +798,7 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
     }
     let mut pole_ref: Option<Vec3> = None;
     let mut tangents: Vec<Vec3> = Vec::new();
+    let mut turns: Vec<([Bernstein2; 3], f64)> = Vec::new();
     let mut best_raw = Vec3::ZERO;
     let mut best_raw_len = 0.0_f64;
     for patch in border {
@@ -748,6 +842,27 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
             }
             tangents.push(v);
         }
+        // the limit normal's direction along the boundary: `q_u x q` on `v = 1` (a weighted
+        // patch's `(q_u w - q w_u) x q = w q_u x q`, `w > 0`), with its rounding
+        let qb: Bounded3 = q.clone().map(Bounded::exact);
+        let turn = cross_bounded(&deriv_u3_bounded(&qb), &qb, &binomials)?;
+        let mut rows: Vec<Bernstein2> = Vec::with_capacity(3);
+        let mut err = 0.0_f64;
+        for c in &turn {
+            let (dn, dvn) = c.f.degrees();
+            let row: Option<Vec<f64>> = (0..=dn)
+                .map(|i| c.f.coefficients().get(i * (dvn + 1) + dvn).copied())
+                .collect();
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            rows.push(Bernstein2::new(dn, 0, row)?);
+            err = err.max(c.err);
+        }
+        let Ok(rows) = <[Bernstein2; 3]>::try_from(rows) else {
+            return Ok(None);
+        };
+        turns.push((rows, err));
         // Orient with the widest/strongest patch's pole-midpoint normal (avoiding any
         // narrow extension span whose tangential derivative across the span is tiny).
         let q_pt = eval3(&q, 0.5, 1.0);
@@ -807,7 +922,78 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
     if align < 0.0 {
         n_hat = -n_hat;
     }
+    if !normal_turn_within(&turns, n_hat, d, tol) {
+        return Ok(None);
+    }
     Ok(Some((pole, n_hat)))
+}
+
+/// Whether the direction of every turn `N(u)` (a pole patch's `q_u x q` on its collapsed
+/// boundary, the limit normal's direction there, as polynomials in `u` with a bound `err` of
+/// their coefficients' rounding) stays within the angle `tol / |d|` of `n_hat`, all on one
+/// side of it. With `c = N . n_hat` and `e = N - c n_hat`, the angle is at most `|e| / c`
+/// where `c > 0`; on Bernstein coefficients, `c(u) >= min c_k` and `|e(u)| <= max |e_k|`, each
+/// coefficient within `sqrt 3 err` of the exact one, so `|d| (max |e_k| + r) <= tol (min c_k -
+/// r)` proves it (`r` that distance, each side widened for the comparison's rounding). A
+/// polynomial that fails on its coefficients alone is halved, as far as `2^8` pieces each: the
+/// coefficients of the pieces close in on the polynomial's values.
+fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol: f64) -> bool {
+    const DEPTH: usize = 8;
+    let slack = 1.0 + 8.0 * f64::EPSILON;
+    let coefficient = |t: &[Bernstein2; 3], k: usize| -> Option<Vec3> {
+        let [x, y, z] = t;
+        Some(Vec3::new(
+            *x.coefficients().get(k)?,
+            *y.coefficients().get(k)?,
+            *z.coefficients().get(k)?,
+        ))
+    };
+    // the side of `n_hat` the turns lie on: that of their largest part along it
+    let largest = turns
+        .iter()
+        .flat_map(|(t, _)| (0..t[0].coefficients().len()).filter_map(move |k| coefficient(t, k)))
+        .map(|n| n.dot(n_hat))
+        .fold(0.0_f64, |m, c| if c.abs() > m.abs() { c } else { m });
+    if !(largest.is_finite() && largest != 0.0) {
+        return false;
+    }
+    let sign = largest.signum();
+    let mut stack: Vec<([Bernstein2; 3], f64, usize)> =
+        turns.iter().map(|(t, err)| (t.clone(), *err, 0)).collect();
+    while let Some((t, err, depth)) = stack.pop() {
+        let r = 3.0_f64.sqrt() * err * slack;
+        let mut c_min = f64::INFINITY;
+        let mut e_max = 0.0_f64;
+        for k in 0..t[0].coefficients().len() {
+            let Some(n) = coefficient(&t, k) else {
+                return false;
+            };
+            let c = n.dot(n_hat);
+            c_min = c_min.min(sign * c);
+            e_max = e_max.max((n - c * n_hat).length());
+        }
+        let (c_low, e_high) = ((c_min - r) / slack, (e_max + r) * slack);
+        if !(c_low.is_finite() && e_high.is_finite()) {
+            return false;
+        }
+        if c_low > 0.0 && d.abs() * e_high * slack <= tol * c_low {
+            continue;
+        }
+        if depth >= DEPTH {
+            return false;
+        }
+        // a split at 1/2: `deg` levels that halve exactly and add with one rounding each
+        let deg = t[0].degrees().0;
+        let size = t
+            .iter()
+            .map(Bernstein2::max_abs_coefficient)
+            .fold(0.0_f64, f64::max);
+        let err = (err + gamma(deg.max(1)) * size) * slack + f64::MIN_POSITIVE;
+        let [(x0, x1), (y0, y1), (z0, z1)] = [&t[0], &t[1], &t[2]].map(|p| p.split_u(0.5));
+        stack.push(([x0, y0, z0], err, depth + 1));
+        stack.push(([x1, y1, z1], err, depth + 1));
+    }
+    true
 }
 
 /// (#28776) Whether the side `side` of the parameter box `uv_box` (`[u0, u1, v0, v1]`) of `s`
@@ -815,8 +1001,10 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
 /// that side, as deep as half the box's first span there, so that no patch of the strip has
 /// a second collapsed side (a single span holding both poles of a closed profile). The
 /// evidence is the net's own: the strip's boundary control points coincide to rounding and
-/// its leaving tangents lie in one plane. `Some((pole, unit_normal))`, the normal oriented
-/// with `S_u x S_v`; `None` where the side does not collapse so, or the box has no strip.
+/// its leaving tangents lie in one plane, the limit normal they give within the angle
+/// `tol / |d|` of one direction (so that the offset by `d` collapses there to one point within
+/// `tol`). `Some((pole, unit_normal))`, the normal oriented with `S_u x S_v`; `None` where the
+/// side does not collapse so, or the box has no strip.
 ///
 /// # Errors
 ///
@@ -825,6 +1013,8 @@ pub(crate) fn smooth_pole_on_side(
     s: &Nurb,
     uv_box: [f64; 4],
     side: PoleSide,
+    d: f64,
+    tol: f64,
 ) -> Result<Option<(Vec3, Vec3)>> {
     let [u0, u1, v0, v1] = uv_box;
     // half the way from a side of the box to the next knot inside it (or its other side)
@@ -849,7 +1039,7 @@ pub(crate) fn smooth_pole_on_side(
         PoleSide::U0 | PoleSide::U1 => vec![flat],
         PoleSide::V0 | PoleSide::V1 => flat.into_iter().map(|p| vec![p]).collect(),
     };
-    smooth_pole_boundary(&ps, side)
+    smooth_pole_boundary(&ps, side, d, tol)
 }
 
 /// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
@@ -1916,33 +2106,33 @@ fn interpolate(
 /// (#28775) `W (G - S)` for the net's patch `G = g / omega` and the base's `S = p / w`, with
 /// `W = w omega`, as polynomials: `g w - p omega`, each weight one where it is `None`. With
 /// both `None` it is `g - p`, and with `omega` `None` it is `g w - p`, the numbers the
-/// polynomial net's forms were always built from.
+/// polynomial net's forms were always built from. With error bounds (#28777 review).
 fn homogeneous_gap(
-    g: &Bernstein3,
-    omega: Option<&Bernstein2>,
-    p: &Bernstein3,
-    w: Option<&Bernstein2>,
+    g: &Bounded3,
+    omega: Option<&Bounded>,
+    p: &Bounded3,
+    w: Option<&Bounded>,
     b: &Binomials,
-) -> Result<Bernstein3> {
+) -> Result<Bounded3> {
     let gw = match w {
         None => None,
-        Some(w) => Some(mul3(g, w, b)?),
+        Some(w) => Some(mul3_bounded(g, w, b)?),
     };
     let po = match omega {
         None => None,
-        Some(o) => Some(mul3(p, o, b)?),
+        Some(o) => Some(mul3_bounded(p, o, b)?),
     };
-    sub3(gw.as_ref().unwrap_or(g), po.as_ref().unwrap_or(p), b)
+    sub3_bounded(gw.as_ref().unwrap_or(g), po.as_ref().unwrap_or(p), b)
 }
 
 /// (#28775) The weight `W = w omega` that [`homogeneous_gap`] scales the gap by: the base's
 /// `w` alone for a polynomial net (as before), the net's `omega` alone for a polynomial base,
-/// `None` where both are.
+/// `None` where both are. With its error bound.
 fn joint_weight(
-    w: Option<&Bernstein2>,
-    omega: Option<&Bernstein2>,
+    w: Option<&Bounded>,
+    omega: Option<&Bounded>,
     b: &Binomials,
-) -> Result<Option<Bernstein2>> {
+) -> Result<Option<Bounded>> {
     Ok(match (w, omega) {
         (None, None) => None,
         (Some(w), None) => Some(w.clone()),
@@ -1960,42 +2150,63 @@ fn net_point(g: &Patch, s: f64, t: f64) -> Vec3 {
     }
 }
 
-/// The polynomials whose coefficients bound the error of `G` on one patch.
+/// The polynomials whose coefficients bound the error of `G` on one patch, each as floating
+/// point computed it with a bound of its coefficients' rounding (#28777 review: every bound
+/// includes its rounding, below the normal range too, where a product's digits are lost).
 struct ErrorForms {
     /// `D'.D' - d^2 w^2`.
-    e: Bernstein2,
+    e: Bounded,
     /// `T`.
-    t: Bernstein2,
+    t: Bounded,
     /// `|A_u x A_v|^2`.
-    x2: Bernstein2,
+    x2: Bounded,
     /// `sign(d) D'.(A_u x A_v)`.
-    side: Bernstein2,
+    side: Bounded,
     /// `w`, or `None` for a non-rational patch.
-    w: Option<Bernstein2>,
+    w: Option<Bounded>,
 }
 
 impl ErrorForms {
     fn new(s: &Patch, g: &Patch, d: f64, b: &Binomials) -> Result<Self> {
-        let (au, av) = homogeneous_tangents(s, b)?;
-        let dn = homogeneous_gap(&g.p, g.w.as_ref(), &s.p, s.w.as_ref(), b)?;
-        let ww = joint_weight(s.w.as_ref(), g.w.as_ref(), b)?;
-        let ax = cross(&au, &av, b)?;
-        let dd = dot(&dn, &dn, b)?;
+        // both patches moved by the middle of the base's box, so the forms' rounding follows
+        // the patches' size and the gap, not their distance from the origin
+        let c = box_middle(s)?;
+        let (sp, sw) = moved_by(s, c)?;
+        let (gp, gw) = moved_by(g, c)?;
+        let (au, av) = homogeneous_tangents_bounded(&sp, sw.as_ref(), b)?;
+        let dn = homogeneous_gap(&gp, gw.as_ref(), &sp, sw.as_ref(), b)?;
+        let ww = joint_weight(sw.as_ref(), gw.as_ref(), b)?;
+        Self::of(&au, &av, &dn, ww, d.signum(), d, b)
+    }
+
+    /// The forms from the homogeneous tangents `au`, `av`, the homogeneous gap `dn` and its
+    /// weight `ww`, the side's sign `sign`.
+    fn of(
+        au: &Bounded3,
+        av: &Bounded3,
+        dn: &Bounded3,
+        ww: Option<Bounded>,
+        sign: f64,
+        d: f64,
+        b: &Binomials,
+    ) -> Result<Self> {
+        let ax = cross_bounded(au, av, b)?;
+        let dd = dot_bounded(dn, dn, b)?;
         let e = match &ww {
-            None => dd.add_scaled(&Bernstein2::constant(1.0), -d * d, b)?,
+            None => dd.add_scaled(&Bounded::exact(Bernstein2::constant(1.0)), -d * d, b)?,
             Some(w) => dd.add_scaled(&w.mul(w, b)?, -d * d, b)?,
         };
-        let ru = dot(&dn, &au, b)?;
-        let rv = dot(&dn, &av, b)?;
-        let t = dot(&av, &av, b)?
+        let ru = dot_bounded(dn, au, b)?;
+        let rv = dot_bounded(dn, av, b)?;
+        let t = dot_bounded(av, av, b)?
             .mul(&ru.mul(&ru, b)?, b)?
-            .add_scaled(&dot(&au, &av, b)?.mul(&ru.mul(&rv, b)?, b)?, -2.0, b)?
-            .add(&dot(&au, &au, b)?.mul(&rv.mul(&rv, b)?, b)?, b)?;
+            .add_scaled(&dot_bounded(au, av, b)?.mul(&ru.mul(&rv, b)?, b)?, -2.0, b)?
+            .add(&dot_bounded(au, au, b)?.mul(&rv.mul(&rv, b)?, b)?, b)?;
         Ok(Self {
             e,
             t,
-            x2: dot(&ax, &ax, b)?,
-            side: dot(&dn, &ax, b)?.scale(d.signum()),
+            x2: dot_bounded(&ax, &ax, b)?,
+            side: dot_bounded(dn, &ax, b)?.scale(sign),
             w: ww,
         })
     }
@@ -2013,91 +2224,95 @@ impl ErrorForms {
         d: f64,
         b: &Binomials,
     ) -> Result<Option<Self>> {
-        let p_v1 = side.to_v1_vec(p_shifted);
-        let Some(q) = div_v1_3(&p_v1) else {
+        // the shift `P - pole w` is one fused multiply-add per coefficient, rounded once on its
+        // own value ([`shift_and_zero_pole`]; the collapsed side zeroed, as the pole is taken);
+        // canonicalising to `V1` only moves coefficients
+        let p_v1: Bounded3 = side.to_v1_vec(p_shifted).map(|f| {
+            let err = rounded_up(gamma(1) * f.max_abs_coefficient());
+            Bounded { f, err }
+        });
+        let Some(q) = div_v1_3_bounded(&p_v1) else {
             return Ok(None);
         };
-        let w_v1 = w_sub.map(|w| side.to_v1_scalar(w));
-        // `G - pole`, homogeneous with the net's weights where it has them
-        let [gx, gy, gz] = &g.p;
-        let one = Bernstein2::constant(1.0);
-        let gw = g.w.as_ref().unwrap_or(&one);
-        let g_shifted = [
-            gx.add_scaled(gw, -pole.x, b)?,
-            gy.add_scaled(gw, -pole.y, b)?,
-            gz.add_scaled(gw, -pole.z, b)?,
-        ];
-        let g_v1 = side.to_v1_vec(&g_shifted);
-        let gw_v1 = g.w.as_ref().map(|w| side.to_v1_scalar(w));
-        let l = Bernstein2::one_minus_v();
-        let qu = deriv_u3(&q);
-        let qv = deriv_v3(&q);
+        let w_v1 = w_sub.map(|w| Bounded::exact(side.to_v1_scalar(w)));
+        // `G - pole`, homogeneous with the net's weights where it has them, moved as the base
+        let (g_shifted, gw) = moved_by(g, pole)?;
+        let g_v1 = g_shifted.map(|f| side.to_v1_bounded(&f));
+        let gw_v1 = gw.as_ref().map(|w| side.to_v1_bounded(w));
+        let l = Bounded::exact(Bernstein2::one_minus_v());
+        let qu = deriv_u3_bounded(&q);
+        let qv = deriv_v3_bounded(&q);
         let (au_tilde, av) = match &w_v1 {
-            None => (qu, add3(&scale3(&q, -1.0), &mul3(&qv, &l, b)?, b)?),
+            None => (
+                qu,
+                add3_bounded(&scale3_bounded(&q, -1.0), &mul3_bounded(&qv, &l, b)?, b)?,
+            ),
             Some(w) => {
                 let wu = w.deriv_u();
                 let wv = w.deriv_v();
-                let au_t = sub3(&mul3(&qu, w, b)?, &mul3(&q, &wu, b)?, b)?;
-                let av_tail = sub3(&mul3(&qv, w, b)?, &mul3(&q, &wv, b)?, b)?;
-                let av_f = add3(&scale3(&mul3(&q, w, b)?, -1.0), &mul3(&av_tail, &l, b)?, b)?;
+                let au_t = sub3_bounded(&mul3_bounded(&qu, w, b)?, &mul3_bounded(&q, &wu, b)?, b)?;
+                let av_tail =
+                    sub3_bounded(&mul3_bounded(&qv, w, b)?, &mul3_bounded(&q, &wv, b)?, b)?;
+                let av_f = add3_bounded(
+                    &scale3_bounded(&mul3_bounded(&q, w, b)?, -1.0),
+                    &mul3_bounded(&av_tail, &l, b)?,
+                    b,
+                )?;
                 (au_t, av_f)
             }
         };
         let dn = homogeneous_gap(&g_v1, gw_v1.as_ref(), &p_v1, w_v1.as_ref(), b)?;
         let ww_v1 = joint_weight(w_v1.as_ref(), gw_v1.as_ref(), b)?;
-        let ax = cross(&au_tilde, &av, b)?;
-        let dd = dot(&dn, &dn, b)?;
-        let e = match &ww_v1 {
-            None => dd.add_scaled(&Bernstein2::constant(1.0), -d * d, b)?,
-            Some(w) => dd.add_scaled(&w.mul(w, b)?, -d * d, b)?,
-        };
-        let ru = dot(&dn, &au_tilde, b)?;
-        let rv = dot(&dn, &av, b)?;
-        let t = dot(&av, &av, b)?
-            .mul(&ru.mul(&ru, b)?, b)?
-            .add_scaled(&dot(&au_tilde, &av, b)?.mul(&ru.mul(&rv, b)?, b)?, -2.0, b)?
-            .add(&dot(&au_tilde, &au_tilde, b)?.mul(&rv.mul(&rv, b)?, b)?, b)?;
-        let x2 = dot(&ax, &ax, b)?;
-        let side_poly = dot(&dn, &ax, b)?.scale((d * side.normal_sign()).signum());
+        let sign = (d * side.normal_sign()).signum();
+        let forms = Self::of(&au_tilde, &av, &dn, ww_v1, sign, d, b)?;
+        let w_sub = w_sub.map(|w| Bounded::exact(w.clone()));
         Ok(Some(Self {
-            e: side.unmap_v1_scalar(&e),
-            t: side.unmap_v1_scalar(&t),
-            x2: side.unmap_v1_scalar(&x2),
-            side: side.unmap_v1_scalar(&side_poly),
-            w: joint_weight(w_sub, g.w.as_ref(), b)?,
+            e: side.unmap_v1_bounded(&forms.e),
+            t: side.unmap_v1_bounded(&forms.t),
+            x2: side.unmap_v1_bounded(&forms.x2),
+            side: side.unmap_v1_bounded(&forms.side),
+            w: joint_weight(w_sub.as_ref(), gw.as_ref(), b)?,
         }))
     }
 
     /// The certified bound on this patch (infinite where a denominator or the side is
     /// not certified, where a form is not finite, and where the bound is not a finite number).
-    /// Weights whose products overflow leave `inf - inf` in a form, a NaN its coefficients'
-    /// extremes pass over ([`Bernstein2::is_finite`]), or square past the range in the
-    /// denominators, which would read any numerator as zero; weights whose products underflow
-    /// divide `0 / 0`. None of them bounds anything.
+    /// Each form's coefficients are widened by their rounding bound: the numerators' largest
+    /// raised by it, the denominators' smallest lowered by it, and the bound's own few
+    /// operations rounded up ([`rounded_up`], which covers underflow too), so a product whose
+    /// digits were lost below the normal range bounds by its rounding, never by zero (#28777
+    /// review). Weights whose products overflow leave `inf - inf` in a form, a NaN its
+    /// coefficients' extremes pass over ([`Bounded::is_finite`]), or square past the range in
+    /// the denominators, which would read any numerator as zero. None of them bounds anything.
     fn bound(&self, d: f64) -> f64 {
         let forms_finite = [&self.e, &self.t, &self.x2, &self.side]
             .into_iter()
             .chain(self.w.as_ref())
-            .all(Bernstein2::is_finite);
+            .all(Bounded::is_finite);
         if !forms_finite {
             return f64::INFINITY;
         }
-        let wmin = self.w.as_ref().map_or(1.0, Bernstein2::min_coefficient);
-        let x2 = self.x2.min_coefficient();
-        if !positive(wmin) || !positive(x2) || !positive(self.side.min_coefficient()) {
+        // a positive `x` lowered past one rounding (absolute below the normal range)
+        let low = |x: f64| x * (1.0 - gamma(1)) - f64::MIN_POSITIVE;
+        let lowest = |f: &Bounded| low(f.f.min_coefficient() - f.err);
+        let wmin = self.w.as_ref().map_or(1.0, lowest);
+        let x2 = lowest(&self.x2);
+        if !positive(wmin) || !positive(x2) || !positive(lowest(&self.side)) {
             return f64::INFINITY;
         }
-        // the denominators themselves: finite forms whose weights square past the range divide
-        // by infinity, which would read any numerator as zero
-        let w2 = wmin * wmin;
-        let x2w2 = x2 * w2;
+        // the denominators, rounded down: finite forms whose weights square past the range
+        // divide by infinity, which would read any numerator as zero, and products below the
+        // normal range carry their absolute rounding
+        let w2 = low(wmin * wmin);
+        let x2w2 = low(x2 * w2);
         if !(positive(w2) && w2.is_finite() && positive(x2w2) && x2w2.is_finite()) {
             return f64::INFINITY;
         }
-        let e = self.e.max_abs_coefficient() / w2;
-        let tau2 = self.t.max_coefficient().max(0.0) / x2w2;
-        let tau = tau2.sqrt();
-        let bound = tau + (e + tau2) / d.abs();
+        let e = rounded_up(rounded_up(self.e.f.max_abs_coefficient() + self.e.err) / w2);
+        let t = rounded_up(self.t.f.max_coefficient() + self.t.err).max(0.0);
+        let tau2 = rounded_up(t / x2w2);
+        let tau = rounded_up(tau2.sqrt());
+        let bound = rounded_up(tau + rounded_up(rounded_up(e + tau2) / d.abs()));
         if bound.is_finite() {
             bound
         } else {
@@ -2107,20 +2322,14 @@ impl ErrorForms {
 
     /// The forms on the halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`)
     /// or of the second, each reparametrised to the unit square. One de Casteljau split of
-    /// each form gives both halves, the same numbers [`Bernstein2::restrict`] gives on each.
+    /// each form gives both halves, the same numbers [`Bernstein2::restrict`] gives on each,
+    /// with the split's rounding ([`Bounded::halves`]).
     fn halves(&self, along_u: bool) -> [Self; 2] {
-        let split = |p: &Bernstein2| {
-            if along_u {
-                p.split_u(0.5)
-            } else {
-                p.split_v(0.5)
-            }
-        };
-        let (e0, e1) = split(&self.e);
-        let (t0, t1) = split(&self.t);
-        let (x0, x1) = split(&self.x2);
-        let (s0, s1) = split(&self.side);
-        let (w0, w1) = match self.w.as_ref().map(split) {
+        let (e0, e1) = self.e.halves(along_u);
+        let (t0, t1) = self.t.halves(along_u);
+        let (x0, x1) = self.x2.halves(along_u);
+        let (s0, s1) = self.side.halves(along_u);
+        let (w0, w1) = match self.w.as_ref().map(|w| w.halves(along_u)) {
             Some((w0, w1)) => (Some(w0), Some(w1)),
             None => (None, None),
         };
@@ -2896,7 +3105,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     // the common tangent plane avoids narrow-span derivative noise and spline ringing.
     let mut pole_clamps: Vec<(PoleSide, Vec3)> = Vec::new();
     for side in [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1] {
-        if let Some((pole, n_apex)) = smooth_pole_boundary(&ps, side)? {
+        if let Some((pole, n_apex)) = smooth_pole_boundary(&ps, side, d, tol)? {
             pole_clamps.push((side, pole + n_apex * d));
         }
     }
@@ -5130,15 +5339,35 @@ mod tests {
         assert!((largest - 0.28).abs() < 1e-5, "{largest}");
     }
 
-    /// The forms restricted to `[u0, u1] x [v0, v1]`, each form by [`Bernstein2::restrict`] on
-    /// its own: the reference the split pieces are compared with.
-    fn restricted(f: &ErrorForms, [u0, u1, v0, v1]: [f64; 4]) -> ErrorForms {
+    /// The form restricted to `[u0, u1] x [v0, v1]` (a half or a quarter of the square) by
+    /// [`Bernstein2::restrict`], its error bound raised by the rounding of one de Casteljau
+    /// split per halved parameter, u first, each on the coefficients it splits.
+    fn restricted_form(f: &Bounded, [u0, u1, v0, v1]: [f64; 4]) -> Bounded {
+        let (du, dv) = f.f.degrees();
+        let mut err = f.err;
+        let mut parent = f.f.clone();
+        if u1 - u0 < 1.0 {
+            err = rounded_up(err + gamma(du) * parent.max_abs_coefficient());
+            parent = f.f.restrict(u0, u1, 0.0, 1.0);
+        }
+        if v1 - v0 < 1.0 {
+            err = rounded_up(err + gamma(dv) * parent.max_abs_coefficient());
+        }
+        Bounded {
+            f: f.f.restrict(u0, u1, v0, v1),
+            err,
+        }
+    }
+
+    /// The forms restricted to `[u0, u1] x [v0, v1]`, each form by [`restricted_form`] on its
+    /// own: the reference the split pieces are compared with.
+    fn restricted(f: &ErrorForms, piece: [f64; 4]) -> ErrorForms {
         ErrorForms {
-            e: f.e.restrict(u0, u1, v0, v1),
-            t: f.t.restrict(u0, u1, v0, v1),
-            x2: f.x2.restrict(u0, u1, v0, v1),
-            side: f.side.restrict(u0, u1, v0, v1),
-            w: f.w.as_ref().map(|w| w.restrict(u0, u1, v0, v1)),
+            e: restricted_form(&f.e, piece),
+            t: restricted_form(&f.t, piece),
+            x2: restricted_form(&f.x2, piece),
+            side: restricted_form(&f.side, piece),
+            w: f.w.as_ref().map(|w| restricted_form(w, piece)),
         }
     }
 
@@ -5355,14 +5584,18 @@ mod tests {
     }
 
     /// #28775 (review): a rational net whose weights are so small that their squares underflow
-    /// (`2^-600`, `2^-599`) or so large that they overflow (`2^512`, `2^513`) is refused, never
-    /// measured. Underflow leaves its error forms dividing `0 / 0`; overflow leaves `inf - inf`,
+    /// (`2^-600`, `2^-599`) or so large that they overflow (`2^512`, `2^513`) is never read as
+    /// a zero bound. Underflow left its error forms dividing `0 / 0`; overflow left `inf - inf`,
     /// a NaN coefficient that the coefficients' extremes pass over. Either read as a zero bound
-    /// accepted a net a whole unit off the offset. The net on the offset (`z = 1` over the plane
-    /// `z = 0`) is refused as well: its bound cannot be proved in these numbers, which says
-    /// nothing wrong about it.
+    /// accepted a net a whole unit off the offset. (#28777 review) The patches' weights are
+    /// scaled by a power of two into `[1, 2)`, exactly, so these nets are measured bit for bit
+    /// as the same nets with weights `1/2` and `1` are (weights that move the plane's points
+    /// along it, a shift the bound holds; a unit at least for the net a unit off). A net `0.001` below the
+    /// offset with weights `2^-537 (1 + 2^-50 i / 3)`, whose gap's square underflowed to zero
+    /// and read as a zero bound before (the weights were not one, so they were not divided
+    /// out), is measured at its gap's `2 * 0.001 - 0.001^2`.
     #[test]
-    fn a_net_whose_weights_underflow_or_overflow_is_refused_not_measured() {
+    fn a_net_whose_weights_underflow_or_overflow_is_measured_at_its_gap() {
         let k = Kernel::default();
         let identity = [(0.0, 1.0), (0.0, 1.0)];
         // the unit square as a bicubic net, its points a third apart, at height `z`
@@ -5385,15 +5618,27 @@ mod tests {
             Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap()
         };
         let s = square(0.0, &|_| NOW);
-        for e in [-600, 512] {
-            let weight = |i: usize| det::powi(2f64, e + i32::from(i % 2 == 1));
-            for z in [1.0, 2.0] {
-                match offset_net_bound(&k, &s, &square(z, &weight), identity, 1.0) {
-                    Ok(bound) => assert!(bound == f64::INFINITY, "2^{e}, z = {z}: bound {bound}"),
-                    Err(err) => panic!("2^{e}, z = {z}: {err}"),
-                }
+        let halves = |i: usize| if i % 2 == 1 { 1.0 } else { 0.5 };
+        for z in [1.0, 2.0] {
+            let reference = offset_net_bound(&k, &s, &square(z, &halves), identity, 1.0).unwrap();
+            assert!(reference.is_finite(), "z = {z}: bound {reference}");
+            if z == 2.0 {
+                assert!(reference >= 1.0, "z = 2: bound {reference}");
+            }
+            for e in [-600, 512] {
+                let weight = |i: usize| det::powi(2f64, e + i32::from(i % 2 == 1));
+                let bound = offset_net_bound(&k, &s, &square(z, &weight), identity, 1.0).unwrap();
+                assert_eq!(
+                    bound.to_bits(),
+                    reference.to_bits(),
+                    "2^{e}, z = {z}: {bound}"
+                );
             }
         }
+        let tiny = |i: usize| det::powi(2f64, -537) * (1.0 + det::powi(2f64, -50) * i as f64 / 3.0);
+        let below = offset_net_bound(&k, &s, &square(0.999, &tiny), identity, 1.0).unwrap();
+        let gap = 2.0 * 0.001 - 0.001 * 0.001;
+        assert!((below - gap).abs() < 1e-9, "bound {below}, gap {gap}");
     }
 
     /// #28775 (review): a form with a NaN coefficient bounds nothing. `f64::max` drops the NaN,
@@ -5401,7 +5646,7 @@ mod tests {
     /// with these forms. An infinite coefficient is refused the same way.
     #[test]
     fn error_forms_with_a_coefficient_not_finite_bound_nothing() {
-        let bilinear = |c: [f64; 4]| Bernstein2::new(1, 1, c.to_vec()).unwrap();
+        let bilinear = |c: [f64; 4]| Bounded::exact(Bernstein2::new(1, 1, c.to_vec()).unwrap());
         let forms = |e: f64, w: f64| ErrorForms {
             e: bilinear([e, 0.0, 0.0, 0.0]),
             t: bilinear([0.0625; 4]),
@@ -5409,7 +5654,12 @@ mod tests {
             side: bilinear([1.0; 4]),
             w: Some(bilinear([1.0, 1.0, 1.0, w])),
         };
-        assert_eq!(forms(0.0, 1.0).bound(1.0), 0.3125);
+        // `0.3125`, raised by the bound's own rounding (#28777 review)
+        let exact = forms(0.0, 1.0).bound(1.0);
+        assert!(
+            (0.3125..=0.3125 * (1.0 + 1e-14)).contains(&exact),
+            "{exact}"
+        );
         for (e, w) in [
             (f64::NAN, 1.0),
             (f64::INFINITY, 1.0),
@@ -6625,6 +6875,38 @@ mod tests {
             "{}",
             turned.bound
         );
+    }
+
+    /// #28777 (review): a pole is smooth only where its limit normal is one direction to within
+    /// `tol / |d|`, asked of the normal itself. `S(u, v) = v C(u)`, `C = (1, a u, a u^2)` with
+    /// `a = 2^-50`, collapses at `v = 0`; its leaving tangents `C(u)` lie within `a` of a plane,
+    /// far inside their rounding, yet its limit normal `C' x C / |..| = (-a u^2, 2 u, -1) / |..|`
+    /// turns by `atan 2` along the boundary: no smooth pole for an offset by 1. The fan `C = (1,
+    /// u, 0)`, whose normal is `-Z` all along, is one.
+    #[test]
+    fn a_pole_whose_normal_turns_is_not_smooth() {
+        let fan = |c: [(f64, f64, f64); 3]| {
+            let net = c
+                .iter()
+                .map(|&(x, y, z)| vec![CPoint::new(0.0, 0.0, 0.0, 1.0), CPoint::new(x, y, z, 1.0)])
+                .collect();
+            Nurb::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let a = det::powi(2.0, -50);
+        let turning = fan([(1.0, 0.0, 0.0), (1.0, 0.5 * a, 0.0), (1.0, a, a)]);
+        let flat = fan([(1.0, 0.0, 0.0), (1.0, 0.5, 0.0), (1.0, 1.0, 0.0)]);
+        let side = |s: &Nurb| smooth_pole_on_side(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0, 1.0, 1e-9);
+        assert!(side(&turning).unwrap().is_none());
+        let (pole, n) = side(&flat).unwrap().expect("a flat fan's pole is smooth");
+        assert_eq!(pole, Vec3::new(0.0, 0.0, 0.0));
+        assert!((n.z.abs() - 1.0).abs() < 1e-15, "{n:?}");
     }
 
     /// #28775 (review): the recognition's tolerance is the shape's own, not its distance from
