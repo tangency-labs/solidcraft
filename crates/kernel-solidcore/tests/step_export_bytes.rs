@@ -308,10 +308,17 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     let bytes = step_export_bodies(&[body], header).unwrap_or_else(|e| panic!("{name}: fixed input export: {e}"));
     // `discord-2026-10-30-fillet.scbrep` is still the 6ff467866 Linux capture (prior to #20422):
     // verify the STEP writer stays byte-identical on that record while `DIGESTS` pins the live
-    // post-#20422 Linux digest.
+    // digest (post-#20422, and since #28481 the same on every platform).
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "5545d4ee93431803", "{name}: fixed input export changed");
-        return Some("0cb877702d6d2640".to_string());
+        return Some("e277845d64c64e05".to_string());
+    }
+    // `torus_patch_and_rest.scbrep` is the record read before #28481: the writer stays
+    // byte-identical on it, while `DIGESTS` pins the live digest, whose export shares one direction
+    // fewer now that two of them round apart.
+    if name == "tests/step-regressions/torus_patch_and_rest.step" {
+        assert_eq!(digest(&bytes), "a82c8cbad7038460", "{name}: fixed input export changed");
+        return Some("021df09f0ee43427".to_string());
     }
     // `cylinder_rim_off_its_wall.scbrep` is the record read before solidcore#3508 covered its
     // vertices' gaps from their faces: the writer stays byte-identical on it, while `DIGESTS` pins
