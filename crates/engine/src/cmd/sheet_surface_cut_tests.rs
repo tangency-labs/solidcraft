@@ -116,10 +116,11 @@ fn a_through_all_notch_cuts_both_parallel_flanges() {
         assert_eq!(after["results"][1]["class"], "outside");
         let measure = run(s, "inspect.measure", json!({"bodies": ["Plate"]}));
         let body = &measure["bodies"][0];
-        // Each clipped corner adds one face, three edges and two net vertices.
-        assert_eq!(body["faces"], 28);
-        assert_eq!(body["edges"], 70);
-        assert_eq!(body["vertices"], 42);
+        // Both inside-position corners now close (30 faces, 68 edges, 40 vertices before the cut),
+        // and each clipped corner adds one face, three edges and two net vertices (V - E + F = 2).
+        assert_eq!(body["faces"], 32);
+        assert_eq!(body["edges"], 74);
+        assert_eq!(body["vertices"], 44);
         assert_eq!(body["kernel"]["shells"], 1);
     };
     check_folded(&mut s);

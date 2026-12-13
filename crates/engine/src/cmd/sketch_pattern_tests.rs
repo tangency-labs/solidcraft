@@ -1218,6 +1218,55 @@ fn a_patterns_spacing_dimension_follows_edits_and_goes_with_its_direction() {
     copies_at(&s, 0, [10.0, 20.0, 30.0], 0.0);
 }
 
+#[test]
+fn a_count_of_one_keeps_the_spacings_expression_and_a_driven_spacing() {
+    // Edited to 1, the dimension goes and the pattern keeps its expression for a later count.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "10", "unit": "mm"}));
+    run(&mut s, "sketch.circle.center", json!({"id": "seed", "center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "seed", "fixed": true}));
+    let p = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": 4, "spacing": "pitch", "dir": [1, 0]}));
+    let pattern = p["pattern"].as_str().unwrap().to_string();
+    let one = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 1}));
+    assert!(ids(&one["dimensions"]).is_empty(), "{one}");
+    let four = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 4}));
+    let [k] = <[String; 1]>::try_from(ids(&four["dimensions"])).unwrap();
+    let param = sketch(&s).constraints.iter().find(|c| c.id == k).and_then(|c| c.param.clone()).unwrap();
+    assert_eq!(s.doc.param(&param).map(|p| p.expr.as_str()), Some("pitch"));
+    run(&mut s, "parameters.change", json!({"name": "pitch", "expression": "12"}));
+    copies_at(&s, 0, [12.0, 24.0, 36.0], 0.0);
+
+    // A count a parameter takes to 1 keeps a driven spacing, which measures again with the copies.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "copies", "expression": "4", "unit": ""}));
+    run(&mut s, "sketch.circle.center", json!({"id": "seed", "center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "seed", "fixed": true}));
+    let p = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": "copies", "spacing": 10, "dir": [1, 0]}));
+    let [k] = <[String; 1]>::try_from(ids(&p["dimensions"])).unwrap();
+    let line = |s: &mut Session, points: Value, construction: bool| {
+        run(s, "sketch.line", json!({"points": points, "construction": construction}))["created"]["curves"][0].as_str().unwrap().to_string()
+    };
+    let bridge = line(&mut s, json!([[0, 0], [10, 0]]), true);
+    let width = line(&mut s, json!([[0, -10], [12, -10]]), false);
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": width}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{width}.start"), "fixed": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": [width], "type": "length", "value": 12}));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": bridge, "b": width}));
+    copies_at(&s, 0, [12.0, 24.0, 36.0], 0.0);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "copies", "expression": "1"}));
+    let state = s.world_state().unwrap();
+    assert!(state.sketch(1).unwrap().sketch.patterns[0].instances.is_empty());
+    run(&mut s, "parameters.change", json!({"name": "copies", "expression": "4"}));
+    let state = s.world_state().unwrap();
+    let sk = &state.sketch(1).unwrap().sketch;
+    let xs: Vec<f64> = sk.patterns[0].instances.iter().map(|i| point(sk, &format!("{}.center", i.curves[0])).x).collect();
+    assert!(xs.len() == 3 && xs.iter().zip([12.0, 24.0, 36.0]).all(|(x, want)| close(*x, want)), "{xs:?}");
+    let spacing = sk.constraints.iter().find(|c| c.id == k).unwrap();
+    assert!(spacing.driven && close(spacing.kind.value().unwrap(), 12.0), "{spacing:?}");
+}
+
 /// Checks every copy of the first pattern stands at its slot's steps of `sx` along x and `sy`
 /// along y, keeping the seed's radius.
 fn grid_at(s: &Session, sx: f64, sy: f64) {
