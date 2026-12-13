@@ -2412,7 +2412,6 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceSweep { .. }
         | FeatureKind::SurfaceLoft { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceExtend { .. }
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
@@ -2421,9 +2420,12 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         }
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
-        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceMatch { .. } | FeatureKind::SurfaceFair { .. } | FeatureKind::SurfaceMorph { .. } => {
-            Some(Family::Offset)
-        }
+        // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // Meshes read and remade, and parts repaired: bodies built from records.
         FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,

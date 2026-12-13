@@ -5119,6 +5119,59 @@ mod tests {
             other => panic!("expected TooLarge naming 34.9, got {other:?}"),
         }
     }
+
+    /// Part of #31631: rounding the foot of the larger of two overlapping `solid.cylinder` bosses
+    /// (with `cylinder`'s own default seam) builds across the 0.7–1.0 mm window and matches the
+    /// exact slice-integrated volume.
+    #[test]
+    fn issue_31631_overlapping_bosses_default_cylinder_seam() {
+        let disc_union_area = |r1: f64, r2: f64, d: f64| -> f64 {
+            let pi = std::f64::consts::PI;
+            let a1 = cad_geom::det::acos(((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).clamp(-1.0, 1.0));
+            let a2 = cad_geom::det::acos(((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).clamp(-1.0, 1.0));
+            let overlap = r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
+            pi * (r1 * r1 + r2 * r2) - overlap
+        };
+        let expected_added_volume = |r1: f64, r2: f64, d: f64, r: f64| -> f64 {
+            let base_area = disc_union_area(r1, r2, d);
+            // Substitute h = r * (1 - sin(theta)), w = r * (1 - cos(theta)) so the integrand is smooth.
+            let n = 128_u32;
+            let dt = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let theta = f64::from(i) * dt;
+                let c = cad_geom::det::cos(theta);
+                let w = r * (1.0 - c);
+                let extra = (disc_union_area(r1 + w, r2, d) - base_area) * r * c;
+                let weight = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += weight * extra;
+            }
+            sum * dt / 3.0
+        };
+
+        let plate = crate::box_solid(Vec3::new(-40.0, -40.0, 0.0), Vec3::new(40.0, 40.0, 20.0)).unwrap();
+        let b1 = crate::cylinder(Vec3::new(0.0, 0.0, 20.0), Vec3::Z, 9.0, 12.0).unwrap();
+        let b2 = crate::cylinder(Vec3::new(-13.0, 0.0, 20.0), Vec3::Z, 4.5, 12.0).unwrap();
+        let part = crate::boolean(&plate, &b1, crate::BoolOp::Union).unwrap().unwrap();
+        let part = crate::boolean(&part, &b2, crate::BoolOp::Union).unwrap().unwrap();
+        let base_vol = crate::measure(&part).unwrap().volume;
+
+        for r in [0.7, 0.8, 1.0] {
+            let rounded = fillet(&part, &[Vec3::new(9.0, 0.0, 20.0)], r).unwrap_or_else(|e| panic!("r={r} failed: {e}"));
+            assert!(rounded.validity().is_empty(), "r={r}: {:?}", rounded.validity());
+            let v = crate::validity(&rounded);
+            assert!(matches!(v.smlib, Some(crate::SmlibCheck::Valid)), "r={r}: {:?}", v.smlib);
+            let added = crate::measure(&rounded).unwrap().volume - base_vol;
+            let expected = expected_added_volume(9.0, 4.5, 13.0, r);
+            assert!((added - expected).abs() < 1e-3, "r={r}: added {added:.6} != expected {expected:.6}");
+        }
+    }
 }
 
 #[cfg(test)]
