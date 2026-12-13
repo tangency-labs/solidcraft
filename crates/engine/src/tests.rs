@@ -9172,6 +9172,26 @@ fn hole_to_a_slanted_cut_face_ends_where_its_axis_meets_it() {
     }
 }
 
+/// A Single hole at one sketch point To a round face that two bodies hold under one name: a
+/// Combine that keeps its round tool leaves the bar's hollow and the tool's side both named after
+/// the tool's face (#25379). The hole takes the face its axis enters, as it did before #31265,
+/// and ends where the axis meets it: 27 mm into the bar, removing pi 2.25 27 mm³. The lookup the
+/// To face of a split takes finds only flat faces, and refused this one.
+#[test]
+fn a_sketch_point_hole_to_a_round_face_a_kept_tool_shares_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 5, -5], "radius": 3, "height": 20, "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["p1"], "single": true, "diameter": 3, "to": [27, 5, 5]}));
+    let want = PI * 2.25 * 27.0;
+    assert!(rel(v0 - volume(&mut s), want) < 1e-3, "{} {want}", v0 - volume(&mut s));
+}
+
 /// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
 fn hole_reference_box() -> Session {
     let mut s = Session::default();
