@@ -3625,6 +3625,7 @@ mod tests {
     /// line so it uses the tangent from the arriving side at both ends.
     #[test]
     fn a_crossing_step_lands_on_a_smooth_surface_knot() {
+        use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
         let k = Kernel::default();
@@ -3661,6 +3662,12 @@ mod tests {
         )
         .expect("start");
         assert!(start.crv_deriv().x > 0.0);
+        let exactly_on_knot = [Point2::new(0.25, 0.5), Point2::new(0.25 / diagonal, 0.5)];
+        assert!(si
+            .crossing_at_smooth_knot(&k, &start, exactly_on_knot)
+            .expect("step ending on the line")
+            .is_some());
+
         let prev = si.alloc_point(start);
         let next = si.alloc_point(TsectPnt::new());
         let step = si.compute_next_point(&k, prev, 0.15, next).expect("step");
@@ -3670,6 +3677,41 @@ mod tests {
         assert!(end.crv_pos().distance(Vec3::new(0.25, 0.25, 0.0)) < 1e-12);
         let arriving = end.uv_deriv(SrfIndex::First);
         assert!((arriving.y - 2.0 * arriving.x).abs() < 1e-12);
+
+        si.trace_curve(&k, prev, &[])
+            .expect("trace across the line");
+        let mut curves = TsectCurves::default();
+        si.flush_curve(&k, &mut curves).expect("flush the trace");
+        assert_eq!(curves.curves_3d.len(), 1);
+        let uv = &curves.uv_curves[0][0];
+        let CurveKind::BSpline(spline) = uv.kind() else {
+            panic!("expected a B-spline trim");
+        };
+        let (knots, _) = spline.knots(None).expect("trim knots");
+        let stations: Vec<_> = knots
+            .into_iter()
+            .filter(|&t| {
+                uv.evaluate_point(&k, t)
+                    .expect("trim point")
+                    .distance(Vec3::new(0.25, 0.5, 0.0))
+                    < 1e-12
+            })
+            .collect();
+        let [station] = stations.as_slice() else {
+            panic!("expected one knot station, got {stations:?}");
+        };
+        let before = uv.evaluate(&k, *station, 1, false, false).unwrap()[1];
+        let after = uv.evaluate(&k, *station, 1, true, false).unwrap()[1];
+        assert!(before.x > 0.0 && after.x > 0.0);
+        assert!((before.y / before.x - 2.0).abs() < 1e-10);
+        assert!((after.y / after.x - 2.0 / 3.0).abs() < 1e-10);
+        assert!(
+            curves.curves_3d[0]
+                .evaluate_point(&k, *station)
+                .unwrap()
+                .distance(Vec3::new(0.25, 0.25, 0.0))
+                < 1e-12
+        );
     }
 
     #[test]
