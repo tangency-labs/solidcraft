@@ -575,13 +575,15 @@ fn graphics_api_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     }
 }
 
-/// The listed card (`adapters`: name and label) the saved one names: the same name first, else
-/// the same card under another graphics API's name ([`same_graphics_card`]).
+/// The listed card (`adapters`: name and label) the saved one names, in start-up's order: the
+/// same name, then the same name in another case, then the same card under another graphics
+/// API's name ([`same_graphics_card`]).
 pub(super) fn saved_graphics_card(adapters: &[(String, String)], saved: &str) -> Option<usize> {
     if saved.is_empty() {
         return None;
     }
-    adapters.iter().position(|(name, _)| name == saved).or_else(|| adapters.iter().position(|(name, _)| same_graphics_card(saved, name)))
+    let find = |matches: &dyn Fn(&str) -> bool| adapters.iter().position(|(name, _)| matches(name));
+    find(&|name| name == saved).or_else(|| find(&|name| name.eq_ignore_ascii_case(saved))).or_else(|| find(&|name| same_graphics_card(saved, name)))
 }
 
 /// The saved adapter picker retains validation, persistence and all fallback notices.

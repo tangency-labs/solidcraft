@@ -12190,6 +12190,14 @@ mod tests {
         assert_eq!(super::graphics::saved_graphics_card(&dx12, ""), None);
         let gl = vec![("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string())];
         assert_eq!(super::graphics::saved_graphics_card(&gl, "NVIDIA GeForce RTX 3080"), Some(0));
+        // Both names listed: the whole name in another case wins over the same card's other name,
+        // as start-up's choice does, so the list shows the card the window gets.
+        let both = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&both, "nvidia geforce rtx 3080/pcie/sse2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&both, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
 
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
