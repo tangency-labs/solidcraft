@@ -15,6 +15,8 @@ use std::collections::HashMap;
 fn bearing(kind: &str) -> (Harness, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // Joint handles are off by default; these reviews are of the handles themselves.
+    h.app.preferences.assembly_move_handles = true;
     h.app.run("component.create", json!({"name":"Housing","grounded":true})).unwrap();
     h.app.run("solid.box", json!({"length":80,"width":20,"height":80,"corner":[-40,0,0]})).unwrap();
     h.app.run("solid.cylinder", json!({"base":[0,0,40],"axis":[0,1,0],"radius":24,"height":20,"operation":"cut"})).unwrap();

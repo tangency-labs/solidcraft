@@ -131,8 +131,15 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 (`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
 rims, too.
 
-**Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
+Move**, **Move/Copy**, or right-click the selected face and choose **Move**: the Move/Copy panel
+opens on the part, the same as on a part no joint holds. A part that one joint holds to a fixed
+part moves only along that joint's free axes there. To swing or slide a jointed part by hand,
+drag it in Assemble mode, or drag a part that joints hold to something grounded anywhere.
+
+**Joint motion handles (off by default).** Turn on **Use joint motion handles for Move** under
+**Preferences → Tools → Assembly Move**, and Move shows handles for the joint's free axes
+instead of the panel. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
@@ -145,12 +152,9 @@ While dragging, a readout shows the actual distance or angle from the drag's sta
 including when a joint limit or contact stops the part. Distances use the design's display
 units. Rotation uses 10° steps near the ring; pull the pointer outside the dashed guide to
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
-Change both step sizes under **Preferences → Design → Assembly Move**. Each drag is one
+Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles.
-
-To use the previous Move panel, turn off **Use joint motion handles for assembly Move**
-in the same settings section.
+closes the handles. Turn the setting off again to go back to the Move/Copy panel.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as

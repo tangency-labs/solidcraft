@@ -191,7 +191,10 @@ impl Mode {
 /// A new selection or changed constraints must not leave handles for a stale part or pose.
 pub(crate) fn sync(app: &mut SolveApp) {
     if !app.preferences.assembly_move_handles {
-        close(app);
+        // The handles go. The warning that Move can't move a part is Move's answer with the
+        // handles off too (a grounded part), so it stays until it is dismissed.
+        end_drag(app);
+        app.viewport.joint_handles = None;
         return;
     }
     let Some(mut mode) = app.viewport.joint_handles.take() else { return };
@@ -828,9 +831,17 @@ mod tests {
     use crate::{scenario::Harness, test_support::play};
     use cad_geom::det::DetMath;
 
-    fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
+    /// A harness with joint handles turned on: they are off by default, and these tests are
+    /// about the handles themselves.
+    fn handles_on() -> Harness {
         let mut h = Harness::new();
         h.app.home.open = false;
+        h.app.preferences.assembly_move_handles = true;
+        h
+    }
+
+    fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
+        let mut h = handles_on();
         for (name, corner, size) in [("Base", [-5, -5, 0], [10, 10, 5]), ("Arm", [-3, -3, 5], [63, 6, 5])] {
             h.app.run("component.activate", json!({"component":"root"})).unwrap();
             h.app.run("component.create", json!({"name":name,"grounded":false})).unwrap();
@@ -1193,6 +1204,70 @@ mod tests {
         assert!(visible(&h.app));
     }
 
+    /// Joint handles are off in a new app and in preferences saved while they were on by default
+    /// (every such file says `true`); turned on since, they stay on.
+    #[test]
+    fn handles_start_off_and_saved_old_defaults_read_as_off_once() {
+        assert!(!SolveApp::new(Default::default(), Default::default()).preferences.assembly_move_handles);
+        assert!(!crate::prefs::lenient(&json!({})).assembly_move_handles);
+        // Saved before this default changed, on the strict read and on the one that drops a value
+        // it doesn't understand.
+        assert!(!crate::prefs::lenient(&json!({"assembly_move_handles": true})).assembly_move_handles);
+        assert!(!crate::prefs::lenient(&json!({"assembly_move_handles": true, "msaa": "lots"})).assembly_move_handles);
+        // Turned on since: kept across a save and a restart.
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        crate::prefs::set(&mut app, &json!({"assembly_move_handles": true})).unwrap();
+        let mut restored = SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(restored.preferences.assembly_move_handles);
+        assert!(
+            crate::prefs::lenient(&json!({"assembly_move_handles": true, "assembly_move_handles_migrated": true, "msaa": "lots"}))
+                .assembly_move_handles
+        );
+    }
+
+    /// Out of the box, Move on a jointed part opens Move/Copy from the ribbon's Move and Move/Copy,
+    /// the Browser row's Move/Copy and the view's Move, the same as on an unjointed part, and shows
+    /// no joint handles.
+    #[test]
+    fn move_opens_the_move_panel_on_a_jointed_part_by_default() {
+        for kind in ["revolute", "slider", "cylindrical"] {
+            let (mut h, _) = assembly(kind, Vec3::Z, false);
+            h.app.preferences.assembly_move_handles = SolveApp::new(Default::default(), Default::default()).preferences.assembly_move_handles;
+            assert!(!h.app.preferences.assembly_move_handles);
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            let selection = h.app.session.selection.clone();
+            // Move/Copy takes the selection into its own picks, so the placement is read first.
+            let selected = selected_path(&h.app).unwrap();
+            for entry in ["occurrence.move", "solid.move", "context", "viewport"] {
+                crate::dialogs::cancel(&mut h.app);
+                // Move/Copy on the ribbon reaches a part's placement when the part is selected
+                // whole, as from its Browser row.
+                h.app.session.selection = if entry == "solid.move" { vec![Sel::Occurrence { path: selected.clone() }] } else { selection.clone() };
+                h.frames(2);
+                if entry == "context" || entry == "viewport" {
+                    // The Browser row's Move/Copy, or Move on the selected face in the view.
+                    let (target, id) = if entry == "context" {
+                        (crate::context_menu::Target::Occurrence { path: selected.clone() }, "ui.moveOccurrence")
+                    } else {
+                        (crate::context_menu::Target::Viewport, "occurrence.move")
+                    };
+                    let item = crate::context_menu::items(&h.app, &target).into_iter().find(|item| item.id == id && item.enabled).unwrap();
+                    crate::context_menu::run_item(&mut h.app, &item, Pos2::ZERO);
+                } else {
+                    h.app.start(entry);
+                }
+                h.frames(2);
+                assert!(h.app.viewport.joint_handles.is_none(), "{kind} {entry}: no handles");
+                assert!(h.app.menu.joint_move_warning.is_none(), "{kind} {entry}: no handle warning");
+                assert!(crate::dialogs_move::moving(&h.app).is_some(), "{kind} {entry}: Move/Copy opens on the component");
+                assert_eq!(h.app.session.doc.to_json(), before, "{kind} {entry}: opening Move changes nothing");
+                assert_eq!(h.app.session.undo.len(), undo);
+            }
+        }
+    }
+
     #[test]
     fn tools_near_and_far_fields_edit_coarse_and_fine_without_ordering_them() {
         for theme in ["light", "dark"] {
@@ -1229,14 +1304,19 @@ mod tests {
             }
         }
         crate::prefs::set(&mut app, &json!({"joint_rotation_coarse":12.5,"joint_rotation_fine":0.25})).unwrap();
-        crate::prefs::set(&mut app, &json!({"assembly_move_handles":false})).unwrap();
+        crate::prefs::set(&mut app, &json!({"assembly_move_handles":true})).unwrap();
         let stored = serde_json::to_value(&app.preferences).unwrap();
         let read = crate::prefs::lenient(&stored);
         assert_eq!((read.joint_rotation_coarse, read.joint_rotation_fine), (12.5, 0.25));
-        assert!(!read.assembly_move_handles);
+        assert!(read.assembly_move_handles, "a saved choice to keep the handles stays on");
         let old = crate::prefs::lenient(&json!({}));
         assert_eq!((old.joint_rotation_coarse, old.joint_rotation_fine), (10., 0.1));
-        assert!(old.assembly_move_handles);
+        assert!(!old.assembly_move_handles, "handles are off unless turned on");
+        assert!(!crate::prefs::lenient(&json!({"assembly_move_handles":false})).assembly_move_handles);
+        for bad in [json!("yes"), json!(1), json!(null)] {
+            assert!(crate::prefs::set(&mut app, &json!({"assembly_move_handles":bad})).is_err(), "{bad}");
+        }
+        assert!(app.preferences.assembly_move_handles, "a refused value leaves the setting as it was");
         let invalid = crate::prefs::lenient(&json!({"joint_rotation_coarse":0,"joint_rotation_fine":-3}));
         assert_eq!((invalid.joint_rotation_coarse, invalid.joint_rotation_fine), (10., 0.1));
     }
@@ -1245,8 +1325,7 @@ mod tests {
     /// saying the part has no movable axis.
     #[test]
     fn blocked_move_names_a_conflicting_joint_of_the_part() {
-        let mut h = Harness::new();
-        h.app.home.open = false;
+        let mut h = handles_on();
         for (name, y) in [("Yellow", 0), ("Red", 300)] {
             h.app.run("component.activate", json!({"component":"root"})).unwrap();
             h.app.run("component.create", json!({"name":name,"grounded":false})).unwrap();
@@ -1288,6 +1367,56 @@ mod tests {
         h.frames(3);
         assert!(h.app.menu.joint_move_warning.is_none());
         assert!(visible(&h.app));
+    }
+
+    /// With the handles off (the default), Move on a part its joints don't let move changes
+    /// nothing: a rigid, a 0..0 limited or a parameter-driven joint opens Move/Copy, whose own joint
+    /// check decides, and a grounded part gets the same warning as with the handles on.
+    #[test]
+    fn with_handles_off_move_on_a_part_that_cannot_move_changes_nothing() {
+        for reason in ["rigid", "grounded", "limited", "parameter"] {
+            let (mut h, joint) = assembly(if reason == "rigid" { "rigid" } else { "revolute" }, Vec3::Z, false);
+            h.app.preferences.assembly_move_handles = false;
+            match reason {
+                "grounded" => {
+                    h.app.run("occurrence.ground", json!({"occurrence":"Arm:1","grounded":true})).unwrap();
+                }
+                "limited" => {
+                    h.app.run("joint.limits", json!({"joint":joint,"min":0,"max":0})).unwrap();
+                }
+                "parameter" => {
+                    h.app.run("parameters.add", json!({"name":"MoveAngle","expression":"0 deg"})).unwrap();
+                    h.app.run("joint.delete", json!({"joint":joint})).unwrap();
+                    let at = |name: &str| json!({"occurrence":name,"point":[0,0,5],"z":[0,0,1]});
+                    h.app
+                        .run("joint.create", json!({"type":"revolute","a":at("Base"),"b":at("Arm"),"flip":true,"angle":0,"values":["MoveAngle"]}))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            h.frames(3);
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            h.step(&json!({"click":{"handle":"tab:ASSEMBLE"}})).unwrap();
+            h.step(&json!({"click":{"handle":"button:occurrence.move"}})).unwrap();
+            h.frames(3);
+            assert!(h.app.viewport.joint_handles.is_none(), "{reason}: no handles");
+            if reason == "grounded" {
+                // It used to be cleared in the next frame while the handles were off, so Move
+                // seemed to do nothing.
+                assert!(h.app.menu.joint_move_warning.is_some(), "{reason}: the warning, as with the handles on");
+                assert!(crate::scenario::rect_of("dialog:window").is_some(), "{reason}: the warning is shown");
+                assert!(crate::dialogs_move::moving(&h.app).is_none());
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(2);
+                assert!(h.app.menu.joint_move_warning.is_none(), "{reason}: OK dismisses it");
+            } else {
+                assert!(h.app.menu.joint_move_warning.is_none(), "{reason}: no handle warning");
+                assert!(crate::dialogs_move::moving(&h.app).is_some(), "{reason}: Move/Copy opens and checks the joint itself");
+            }
+            assert_eq!(h.app.session.doc.to_json(), before, "{reason}: nothing moved");
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
     }
 
     #[test]
@@ -1390,8 +1519,7 @@ mod tests {
         let joint = json!({"type": "revolute", "name": "Hinge", "flip": true, "limits": [[-90, 90]], "a": origin("base"), "b": origin("arm")});
         design.execute("joint.create", &joint).unwrap();
         design.execute("file.save", &json!({"path": hinge_file})).unwrap();
-        let mut h = Harness::new();
-        h.app.home.open = false;
+        let mut h = handles_on();
         let one = h.app.run("component.insert_design", json!({"path": hinge_file, "flexible": true})).unwrap()["occurrence"].as_u64().unwrap();
         let again = json!({"path": hinge_file, "reuse": true, "translate": [0, 100, 0], "flexible": true});
         let two = h.app.run("component.insert_design", again).unwrap()["occurrence"].as_u64().unwrap();
