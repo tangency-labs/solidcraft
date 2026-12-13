@@ -1482,6 +1482,8 @@ fn searched_curves(sk: &Sketch) -> Vec<usize> {
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
+    // The islands this search finds or puts are not dropped for its later ones.
+    let since = if cached { island_cache::now() } else { 0 };
     let found: Vec<Arc<Island>> = groups
         .iter()
         .map(|group| {
@@ -1493,7 +1495,7 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
                 return hit;
             }
             let island = Arc::new(island_loops(sk, group, max_edges));
-            island_cache::put(key, &island);
+            island_cache::put(key, &island, since);
             island
         })
         .collect();
@@ -1853,6 +1855,10 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
 /// Island results by fingerprint, shared by every search (live drag frames, evaluation, the
 /// profile pickers). Bounded: past its limits, the islands used least recently are dropped one
 /// by one, so the ones every search still asks for (all but the dragged one) stay (#28649).
+/// A search never drops an island it has found or put itself for a later one: each search asks
+/// for the islands in the same order, so on a sketch with more islands than the cache holds,
+/// dropping the least recent would drop the very island the next frame asks for first, and no
+/// frame would find any. The first islands stay instead, and every frame finds them.
 mod island_cache {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1888,7 +1894,15 @@ mod island_cache {
             Some(Arc::clone(&entry.island))
         }
 
-        pub(super) fn put(&mut self, key: u128, island: &Arc<Island>) {
+        /// The clock: what is found or put after this reading is used by the search that read it.
+        pub(super) fn now(&self) -> u64 {
+            self.clock
+        }
+
+        /// Keeps `island` under `key`, dropping the islands used least recently to make room,
+        /// but none used since `since` (by the search that read [`Cache::now`] then): when only
+        /// those are left, `island` is not kept.
+        pub(super) fn put(&mut self, key: u128, island: &Arc<Island>, since: u64) {
             let weight = island_weight(island);
             if weight > MAX_WEIGHT {
                 return;
@@ -1898,6 +1912,9 @@ mod island_cache {
                 self.weight = self.weight.saturating_sub(old.weight);
             }
             while self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                if self.order.first_key_value().is_some_and(|(&used, _)| used > since) {
+                    return;
+                }
                 let Some((_, oldest)) = self.order.pop_first() else { break };
                 if let Some(old) = self.map.remove(&oldest) {
                     self.weight = self.weight.saturating_sub(old.weight);
@@ -1934,9 +1951,13 @@ mod island_cache {
         cache().lock().ok()?.get(key)
     }
 
-    pub(super) fn put(key: u128, island: &Arc<Island>) {
+    pub(super) fn now() -> u64 {
+        cache().lock().map_or(0, |c| c.now())
+    }
+
+    pub(super) fn put(key: u128, island: &Arc<Island>, since: u64) {
         if let Ok(mut c) = cache().lock() {
-            c.put(key, island);
+            c.put(key, island, since);
         }
     }
 }
@@ -6074,15 +6095,19 @@ mod tests {
         }
 
         trait IslandCache {
+            fn now(&self) -> u64;
             fn get(&mut self, key: u128) -> Option<Arc<Island>>;
-            fn put(&mut self, key: u128, island: &Arc<Island>);
+            fn put(&mut self, key: u128, island: &Arc<Island>, since: u64);
         }
 
         impl IslandCache for Emptied {
+            fn now(&self) -> u64 {
+                0
+            }
             fn get(&mut self, key: u128) -> Option<Arc<Island>> {
                 self.map.get(&key).cloned()
             }
-            fn put(&mut self, key: u128, island: &Arc<Island>) {
+            fn put(&mut self, key: u128, island: &Arc<Island>, _since: u64) {
                 let weight = island_weight(island);
                 if weight > MAX_WEIGHT {
                     return;
@@ -6098,16 +6123,20 @@ mod tests {
         }
 
         impl IslandCache for Cache {
+            fn now(&self) -> u64 {
+                Cache::now(self)
+            }
             fn get(&mut self, key: u128) -> Option<Arc<Island>> {
                 Cache::get(self, key)
             }
-            fn put(&mut self, key: u128, island: &Arc<Island>) {
-                Cache::put(self, key, island);
+            fn put(&mut self, key: u128, island: &Arc<Island>, since: u64) {
+                Cache::put(self, key, island, since);
             }
         }
 
         /// [`search`] through `cache`, counting the islands it computes.
         fn search_through(sk: &Sketch, cache: &mut impl IslandCache, computed: &mut usize) -> Vec<Profile> {
+            let since = cache.now();
             let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
                 .iter()
                 .map(|group| {
@@ -6117,7 +6146,7 @@ mod tests {
                     }
                     *computed += 1;
                     let island = Arc::new(island_loops(sk, group, MAX_EDGES));
-                    cache.put(key, &island);
+                    cache.put(key, &island, since);
                     island
                 })
                 .collect();
@@ -6126,11 +6155,12 @@ mod tests {
 
         /// Whether `cache` has `key`, checking that it answers `island`; puts it when not.
         fn ask(cache: &mut impl IslandCache, key: u128, island: &Arc<Island>) -> bool {
+            let since = cache.now();
             let hit = cache.get(key);
             if let Some(hit) = &hit {
                 assert!(Arc::ptr_eq(hit, island), "key {key}");
             } else {
-                cache.put(key, island);
+                cache.put(key, island, since);
             }
             hit.is_some()
         }
@@ -6215,23 +6245,82 @@ mod tests {
         fn the_island_cache_at_its_limits() {
             let light = island_of(8);
             let mut cache = Cache::default();
-            cache.put(1, &light);
-            cache.put(2, &island_of(MAX_WEIGHT + 2));
+            cache.put(1, &light, cache.now());
+            cache.put(2, &island_of(MAX_WEIGHT + 2), cache.now());
             assert!(cache.get(2).is_none());
-            cache.put(1, &light);
+            cache.put(1, &light, cache.now());
             assert_eq!(cache.len_and_weight(), (1, 8));
-            cache.put(3, &island_of(MAX_WEIGHT));
+            cache.put(3, &island_of(MAX_WEIGHT), cache.now());
             assert_eq!(cache.len_and_weight(), (1, MAX_WEIGHT));
             assert!(cache.get(1).is_none() && cache.get(3).is_some());
 
             let mut cache = Cache::default();
             for key in 0..MAX_ENTRIES as u128 {
-                cache.put(key, &light);
+                cache.put(key, &light, cache.now());
             }
             assert!(cache.get(0).is_some());
-            cache.put(u128::MAX, &light);
+            cache.put(u128::MAX, &light, cache.now());
             assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
             assert!(cache.get(0).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
+        }
+
+        /// What a search has found or put stays: an island that does not fit beside them, by
+        /// count or by weight, is not kept. The next search drops the least recent as before.
+        #[test]
+        fn the_island_cache_keeps_what_the_search_used() {
+            let light = island_of(8);
+            let mut cache = Cache::default();
+            let since = cache.now();
+            for key in 0..MAX_ENTRIES as u128 {
+                cache.put(key, &light, since);
+            }
+            cache.put(u128::MAX, &light, since);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(u128::MAX).is_none() && cache.get(0).is_some());
+            let since = cache.now();
+            assert!(cache.get(2).is_some());
+            cache.put(u128::MAX, &light, since);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(u128::MAX).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
+
+            let mut cache = Cache::default();
+            cache.put(1, &light, cache.now());
+            let since = cache.now();
+            assert!(cache.get(1).is_some());
+            cache.put(3, &island_of(MAX_WEIGHT), since);
+            assert!(cache.get(3).is_none() && cache.get(1).is_some());
+            cache.put(3, &island_of(MAX_WEIGHT), cache.now());
+            assert!(cache.get(3).is_some() && cache.get(1).is_none());
+        }
+
+        /// A drag on a sketch with more islands than the cache holds. Every search asks for the
+        /// islands in the same order, so dropping the one used least recently dropped, island
+        /// after island, the very one the next frame would ask for first: no frame found any.
+        /// Now the islands a search has used stay, and a frame computes only the moved circle
+        /// and the circles that never fitted, with the profiles of a search without the cache.
+        #[test]
+        fn a_drag_over_more_islands_than_the_cache_holds_finds_the_first_ones() {
+            let mut sk = Sketch::new();
+            let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
+            add(&mut sk, 0);
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES));
+            let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
+            let extra = 40;
+            for k in 1..fit + extra {
+                add(&mut sk, k);
+            }
+            assert_eq!(islands(&sk, &searched_curves(&sk)).len(), fit + extra);
+            let CurveKind::Circle { c: centre, .. } = sk.curves[0].kind else { panic!("a circle") };
+            let mut cache = Cache::default();
+            let mut computed = Vec::new();
+            for frame in 0..4_u32 {
+                sk.points[centre].pos.y = 5.0 * f64::from(frame);
+                let fresh = search(&sk, MAX_EDGES, true, false).profiles;
+                let mut count = 0;
+                assert_same(&search_through(&sk, &mut cache, &mut count), &fresh);
+                computed.push(count);
+            }
+            assert_eq!(computed, [fit + extra, extra + 1, extra + 1, extra + 1]);
         }
     }
 }
