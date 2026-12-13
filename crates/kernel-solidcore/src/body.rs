@@ -1432,6 +1432,14 @@ impl Body {
         }
     }
 
+    /// The exact area of face `face` (canonical index) to within `accuracy` as the kernel holding
+    /// the body answers ([`solidcraft_kernel_api::HeldBody::face_area`]): `Some(None)` when it
+    /// cannot tell, or the face is past the body's. `None` when no other kernel holds it, or it
+    /// gives no topology or no answer (an error or a panic is logged): the record answers then.
+    pub(crate) fn held_face_area(&self, face: usize, accuracy: f64) -> Option<Option<f64>> {
+        self.held_item_answer("face area", face, crate::topology::Numbering::face_id, |b, id| b.face_area(id, accuracy)).unwrap_or(Some(None))
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
