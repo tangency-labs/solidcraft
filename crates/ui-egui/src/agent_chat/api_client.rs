@@ -2094,7 +2094,7 @@ fn parse_usage_obj(u: &Value) -> Option<Usage> {
     let output_tokens =
         u.get("output_tokens").or_else(|| u.get("completion_tokens")).or_else(|| u.get("candidatesTokenCount")).and_then(Value::as_u64);
     let context_window = u.get("context_window").or_else(|| u.get("contextWindow")).or_else(|| u.get("max_tokens")).and_then(Value::as_u64);
-    let usage = Usage { input_tokens, output_tokens, context_window };
+    let usage = Usage { input_tokens, output_tokens, context_window, compact_window: None };
     (!usage.is_empty()).then_some(usage)
 }
 
@@ -5364,7 +5364,7 @@ mod tests {
         assert_eq!(reply.assistant["content"], "Hello world");
         assert_eq!(reply.assistant["reasoning_content"], "Plan first.");
         assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None, compact_window: None }));
     }
 
     /// `delta.reasoning_details` split over two chunks comes back as the one entry the
@@ -5431,7 +5431,7 @@ mod tests {
         assert_eq!(reply.assistant["content"][0]["signature"], "sig_abc");
         assert_eq!(reply.assistant["content"][1]["text"], "Measuring.");
         assert_eq!(reply.assistant["content"][2]["input"], json!({"unit": "mm"}));
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None, compact_window: None }));
     }
 
     #[test]
@@ -5450,7 +5450,7 @@ mod tests {
         let reply = reply.unwrap();
         assert!(reply.streamed);
         assert_eq!(emitted, vec![(true, "Thinking...".to_string()), (false, "All ".to_string()), (false, "done.".to_string())]);
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None, compact_window: None }));
         assert_eq!(reply.assistant["responses_output"][0]["content"][0]["text"], "All done.");
     }
 
@@ -5521,12 +5521,18 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec![(true, "Think".to_string()), (false, "Hi ".to_string()), (false, "there".to_string())]);
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         b.prompt(&[PromptPart::Text("second".into())]);
         let events = wait_for_turn(&mut b);
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: false, text } if text == "Fallback ok.")), "{events:?}");
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         let sent = seen.lock().unwrap();
         assert_eq!(sent[0]["stream"], true);

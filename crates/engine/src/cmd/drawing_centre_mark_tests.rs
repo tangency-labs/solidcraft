@@ -37,6 +37,7 @@ fn fixture() -> (Session, u64, usize) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -313,6 +314,7 @@ fn placed_hole() -> (Session, u64, u64, usize) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -517,6 +519,7 @@ fn plate(holes: &[[f64; 2]]) -> (Session, u64, Vec<usize>) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -626,6 +629,7 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
