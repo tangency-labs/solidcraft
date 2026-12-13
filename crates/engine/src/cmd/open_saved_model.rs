@@ -561,7 +561,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
         for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
-            match keep_body(&mut doc, body, *still_built, frozen) {
+            match keep_body(&mut doc, &before.doc, body, *still_built, frozen) {
                 Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
                 Err(e) => {
                     warnings.push(not_kept(&body.name, why, &e.to_string()));
@@ -654,8 +654,10 @@ struct Kept {
 
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
 /// does: a Remove feature for the rebuilt one (when `still_built`) and a base feature with its
-/// B-rep. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &Frozen) -> crate::Result<Kept> {
+/// B-rep. A body that had no material of its own took its copy seed's in `opened` (the design as
+/// it opened); the base feature makes it no copy any more, so that material becomes its own. All
+/// or nothing: on an error `doc` is as it was.
+fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, still_built: bool, frozen: &Frozen) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -693,6 +695,14 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
         map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
     }
     map.retain(|_, new| new.is_some());
+    if !opened.materials.contains_key(&body.name)
+        && let Some(material) = opened.resolved_body_material(&body.name)
+    {
+        next.materials.insert(body.name.clone(), material.to_string());
+        if opened.material_from_file(&body.name) {
+            next.file_materials.insert(body.name.clone(), material.to_string());
+        }
+    }
     *doc = next;
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
 }
