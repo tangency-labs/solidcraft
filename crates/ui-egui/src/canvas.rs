@@ -667,17 +667,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
     if matches!(d.kind, Kind::Move { .. }) {
-        // A handle dragged, or clicked with no drag, this frame.
-        let mut handled = false;
+        // A handle dragged this frame, and one let go or clicked with no drag.
+        let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
+                released = g.done;
                 crate::dialogs_move::drag(app, &mut d, g);
-                handled = true;
+                dragged = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives. A click on
                 // the ball or a plane square shows no value of its own, so leaves the keyboard.
-                handled = crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -685,8 +686,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        handled |= rotation.is_some_and(|(_, changed)| changed);
-        box_takes_keyboard(ui.ctx(), &mut d, handled);
+        dragged |= rotation.is_some_and(|(_, changed)| changed);
+        let handled = dragged || released;
+        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -733,8 +735,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && !app.preferences.sketch_move_classic
         && let Some((pivot, _)) = anchor(app, &d)
     {
-        // A handle dragged, or clicked with no drag, this frame.
-        let mut handled = false;
+        // A handle dragged this frame, and one let go or clicked with no drag.
+        let (mut dragged, mut released) = (false, false);
         // Picking comes first: a click picks sketch geometry even under a handle of the triad.
         let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         let unpicked = match &app.viewport.hover {
@@ -746,14 +748,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad_id = egui::Id::unique("sc_sketch_move_triad");
         if let Some(t) = sketch_move_triad(app, &d, pivot) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
+                released = g.done;
                 sketch_move_drag(app, &mut d, &t, g);
-                handled = true;
+                dragged = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                handled = crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         crate::gizmo::give_way(false);
-        box_takes_keyboard(ui.ctx(), &mut d, handled);
+        let handled = dragged || released;
+        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         let triad = sketch_move_triad(app, &d, pivot);
         let at = triad.as_ref().map_or(pivot, |t| t.center);
         let mut place = box_place(app, proj);
@@ -812,12 +816,21 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     crate::hole_place::marks(app, painter, proj);
 }
 
-/// A move's box keeps the keyboard for the value of the handle dragged or clicked (`handled`), so
-/// a number typed straight after edits that axis (#31989). The press on the handle queued giving
-/// the keyboard back to the field that had it before (X after a pick) once the pointer is idle:
-/// that is dropped. Without boxes in this view the form's field still gets it.
-fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, handled: bool) {
-    if handled && boxes_shown(ctx) && TOOL_WINDOW.get() {
+/// A move's box keeps the keyboard for the value of the handle dragged or clicked, so a number
+/// typed straight after edits that axis (#31989). The press on the handle queued giving the
+/// keyboard back to the field that had it before (X after a pick) once the pointer is idle; the
+/// box takes it at every frame of a drag instead. A handle let go where it was pressed (a click:
+/// the handle senses drags only, so its press starts one at once) or clicked with no drag
+/// (`released`) loses the keyboard to the click while the click is still handled, in a later pass
+/// of the frame, so the queued hand-back goes to the box. Without boxes in this view the form's
+/// field still gets it.
+fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, dragged: bool, released: bool) {
+    if !(boxes_shown(ctx) && TOOL_WINDOW.get()) {
+        return;
+    }
+    if released {
+        d.give_keyboard(egui::Id::unique("sc_canvas_value"));
+    } else if dragged {
         d.restore_value_focus = false;
     }
 }
