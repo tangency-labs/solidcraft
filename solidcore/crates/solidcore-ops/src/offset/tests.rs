@@ -13766,6 +13766,96 @@ fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
     }
 }
 
+/// #3639 through the app's +Z cylinder framing, rather than `make_cylinder`.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "angle conversion in a test fixture"
+)]
+fn app_framed_cylinder_flat_drafts_past_the_lower_rim() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    all_fixes();
+    let pick_edge = |b: &Body, o: &Order, p: Point3| {
+        let k = Kernel::default();
+        let brep = b.lock();
+        let picks: Vec<_> = o
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| {
+                edge_closest_point(&k, &brep, e, p)
+                    .is_ok_and(|hit| hit.closest.distance < 1e-8)
+                    .then_some(i)
+            })
+            .collect();
+        let [i] = picks.as_slice() else {
+            panic!("expected one edge at {p:?}; got {picks:?}");
+        };
+        *i
+    };
+    let z = [0.0, 0.0, 1.0];
+    let mut failed = Vec::new();
+    for (diameter, flat_y, degrees, expected) in [
+        (41.0, 11.0, 15.0_f64, 44_166.059_856),
+        (41.0, 11.0, 20.0, 45_053.297_035),
+        (40.0, 11.5, 20.0, 43_378.508_967),
+        (40.0, 13.0, 20.0, 44_083.693_718),
+    ] {
+        let cylinder = seamed_cylinder([0.0; 3], diameter / 2.0, 36.0);
+        let cutter = make_box([-30.0, flat_y, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().y - flat_y).abs() < 1e-8 && (bx.max().y - flat_y).abs() < 1e-8
+        });
+        let top = [
+            Point3::new(0.0, flat_y, 36.0),
+            Point3::new(0.0, -diameter / 2.0, 36.0),
+        ];
+        let inputs = top.map(|p| pick_edge(&b, &o, p));
+        let h = match recorded(&b, &o, Made::Local { moved: &[flat] }, || {
+            super::draft(
+                &b,
+                &o,
+                &[flat],
+                [0.0, 0.0, 36.0],
+                z,
+                z,
+                degrees.to_radians(),
+            )
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                failed.push(format!(
+                    "diameter {diameter}, flat {flat_y}, {degrees} degrees: {e}"
+                ));
+                continue;
+            }
+        };
+        assert!(b.is_manifold_solid().unwrap());
+        assert_eq!(b.solid_count().unwrap(), 1);
+        assert!(
+            h.faces.iter().any(|f| f.change == Change::Modified
+                && f.origins.as_slice() == [FaceOrigin::Face(flat)]),
+            "{h:?}"
+        );
+        let out = order(&b);
+        for (p, input) in top.into_iter().zip(inputs) {
+            let output = pick_edge(&b, &out, p);
+            assert_eq!(h.edges.get(output).unwrap().as_slice(), [input], "{p:?}");
+        }
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() <= 0.001,
+            "{diameter}/{flat_y}: {got} vs {expected}"
+        );
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// #3639. The flat face reaches the lower rim at atan((20.5 - 11) / 36).
 /// The reference volumes integrate the disk clipped by y <= 11 + (36 - z) * tan(angle),
 /// splitting the integral at the height where the plane is tangent to the cylinder.

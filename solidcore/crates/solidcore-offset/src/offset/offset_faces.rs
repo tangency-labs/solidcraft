@@ -1688,7 +1688,9 @@ fn draft_rim(
             let lo = (first.1 - origin).dot(axis);
             let hi = (second.1 - origin).dot(axis);
             let height = (hi - lo).abs();
-            let radial = old_out - axis * old_out.dot(axis);
+            // Put the temporary stock's seam on the kept side. The missing
+            // segment then contributes no seam of its own to the cylindrical wall.
+            let radial = axis * old_out.dot(axis) - old_out;
             if let Ok(x) = radial.unitize() {
                 (height > tol).then(|| DraftCylinderCompletion {
                     frame: crate::geom::axis2_placement::Axis2Placement::new(
