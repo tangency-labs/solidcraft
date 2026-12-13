@@ -8556,12 +8556,14 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
-    /// (solidcore#3710) Of two edge uses whose faces' new supports are two cylinders on
-    /// parallel axes that were tangent along the edge and now cross, the use of the face a
-    /// local operation keeps on its support, where the two meeting rulings are proved to lie
-    /// one on each side of the edge ([`reach::cylinders_cross_apart`]): the cut on that
-    /// face's side, where the moved face runs on past its old edge to meet it. `None` where
-    /// neither or both faces moved, or nothing is proved.
+    /// (solidcore#3710) Of two edge uses whose faces' supports were two cylinders on parallel
+    /// axes touching along the edge and whose new supports cross, the use of the face a local
+    /// operation keeps on its support, where the two new meeting rulings are proved to lie one
+    /// on each side of the edge ([`reach::cylinders_cross_apart`]): the cut on that face's
+    /// side, so the kept round is not continued past its old edge, and the moved one runs on
+    /// past its own to meet it. `None` where neither or both faces moved, nothing is proved, or
+    /// a step of the proof fails (the mate is then refused with its reason), but for a
+    /// cancelled or unported call.
     ///
     /// [`reach::cylinders_cross_apart`]: super::offset_executive::reach::cylinders_cross_apart
     fn kept_cylinder_use<O: ClassObject>(
@@ -8569,30 +8571,50 @@ impl OffsetGeometryCreation {
         brep: &mut impl OffsetBrep<O>,
         executive: &impl OffsetExecutive<O>,
         edge: O,
-        [first, second]: [O; 2],
-        [first_surface, second_surface]: [O; 2],
+        uses: [O; 2],
+        after: [O; 2],
     ) -> Result<Option<O>> {
-        let moved = |use_| {
-            brep.edgeuse_face(use_)
-                .map(|face| face.is_some_and(|f| executive.moves_face_surface(f)))
+        let mut proof = || -> Result<Option<O>> {
+            let [first, second] = uses;
+            let faces = [brep.edgeuse_face(first)?, brep.edgeuse_face(second)?];
+            let [Some(first_face), Some(second_face)] = faces else {
+                return Ok(None);
+            };
+            let kept = match (
+                executive.moves_face_surface(first_face),
+                executive.moves_face_surface(second_face),
+            ) {
+                (false, true) => first,
+                (true, false) => second,
+                _ => return Ok(None),
+            };
+            let (Some(first_before), Some(second_before)) = (
+                brep.face_surface(first_face)?,
+                brep.face_surface(second_face)?,
+            ) else {
+                return Ok(None);
+            };
+            let at = edgeuse_normalized_evaluate(k, brep, first, 0.5, false, false, true)?;
+            let across = brep.edgeuse_middle_binormal(k, kept)?;
+            let tolerance = brep.edge_tolerance(edge)?.max(brep.brep_tolerance(edge)?);
+            let apart = super::offset_executive::reach::cylinders_cross_apart(
+                k,
+                [
+                    surface_of(brep, first_before)?,
+                    surface_of(brep, second_before)?,
+                ],
+                [surface_of(brep, after[0])?, surface_of(brep, after[1])?],
+                at,
+                across,
+                tolerance,
+            )?;
+            Ok(apart.then_some(kept))
         };
-        let kept = match (moved(first)?, moved(second)?) {
-            (false, true) => first,
-            (true, false) => second,
-            _ => return Ok(None),
-        };
-        let at = edgeuse_normalized_evaluate(k, brep, first, 0.5, false, false, true)?;
-        let across = brep.edgeuse_middle_binormal(k, kept)?;
-        let tolerance = brep.edge_tolerance(edge)?.max(brep.brep_tolerance(edge)?);
-        let apart = super::offset_executive::reach::cylinders_cross_apart(
-            k,
-            surface_of(brep, first_surface)?,
-            surface_of(brep, second_surface)?,
-            at,
-            across,
-            tolerance,
-        )?;
-        Ok(apart.then_some(kept))
+        match proof() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            found => found,
+        }
     }
 
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
