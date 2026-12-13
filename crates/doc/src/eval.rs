@@ -3965,6 +3965,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once.
         "hole-to-depth-31265".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Hole { .. }) {
+        // Saved holes rebuild once (#31891): the run-on above the entry face now leaves out of
+        // the tools only the material of the bodies the hole cuts, where it read every body.
+        // Which bodies those are is the model's to say, not the document's, so every hole is
+        // rebuilt; a pattern or mirror of one follows it in the chain.
+        "hole-run-on-cut-31891".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
@@ -13957,6 +13964,41 @@ fn apply_traced_slotted(
     apply_traced_with(doc, state, f, tools, op, targets, &[], &[], seed_names, cut_slots)
 }
 
+/// The bodies, by index in `state`, that a boolean of `f` takes part in before its operation
+/// leaves any out (surfaces, meshes): `targets`, else `f`'s participants; every body but the
+/// envelopes for `["*"]`; `f`'s default scope when there are none. A named target an earlier
+/// Combine has since joined into its own target is that body now (#17807), which `note` adds to
+/// the feature's warning.
+fn boolean_targets(doc: &Document, state: &ModelState, f: &Feature, targets: &[String], note: bool) -> Result<Vec<usize>> {
+    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    if targets.len() == 1 && targets.first().is_some_and(|t| t == "*") {
+        return Ok((0..state.bodies.len()).filter(|i| state.bodies.get(*i).is_some_and(|b| !b.envelope)).collect());
+    }
+    if targets.is_empty() {
+        return Ok((0..state.bodies.len()).filter(|i| state.bodies.get(*i).is_some_and(|b| b.in_default_scope(f))).collect());
+    }
+    let mut v = Vec::new();
+    for t in targets {
+        let i = match named_target(doc, state, f, t) {
+            // A target an earlier Combine has since joined into its own target is that
+            // body now (#17807), as a Combine tool that is part of another body is.
+            Err(DocError::Unknown(_)) if let Some(base) = joined_into(doc, state, f, t) => {
+                if note {
+                    JOINED_TARGETS.with(|n| n.borrow_mut().push(format!("`{t}` is part of `{base}` now")));
+                }
+                let i = named_target(doc, state, f, base)?;
+                if v.contains(&i) {
+                    continue;
+                }
+                i
+            }
+            r => r?,
+        };
+        v.push(i);
+    }
+    Ok(v)
+}
+
 /// [`apply_traced`] with bodies that take part in the boolean besides the feature's targets:
 /// the body a Join extrude runs to (#6424), which joins with the tool. A pattern can also
 /// provide the name slots of the copies that make new bodies, including gaps for skips, and for
@@ -13979,30 +14021,7 @@ fn apply_traced_with(
     let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
     let all = targets.len() == 1 && targets.first().is_some_and(|t| t == "*");
     let named = !all && !targets.is_empty();
-    let mut target_idx: Vec<usize> = if all {
-        (0..state.bodies.len()).filter(|i| state.bodies.get(*i).is_some_and(|b| !b.envelope)).collect()
-    } else if targets.is_empty() {
-        (0..state.bodies.len()).filter(|i| state.bodies.get(*i).is_some_and(|b| b.in_default_scope(f))).collect()
-    } else {
-        let mut v = Vec::new();
-        for t in targets {
-            let i = match named_target(doc, state, f, t) {
-                // A target an earlier Combine has since joined into its own target is that
-                // body now (#17807), as a Combine tool that is part of another body is.
-                Err(DocError::Unknown(_)) if let Some(base) = joined_into(doc, state, f, t) => {
-                    JOINED_TARGETS.with(|n| n.borrow_mut().push(format!("`{t}` is part of `{base}` now")));
-                    let i = named_target(doc, state, f, base)?;
-                    if v.contains(&i) {
-                        continue;
-                    }
-                    i
-                }
-                r => r?,
-            };
-            v.push(i);
-        }
-        v
-    };
+    let mut target_idx = boolean_targets(doc, state, f, targets, true)?;
     // A surface body is no solid to join a solid tool with: the union of the two fails in the
     // kernel. A join that names no target leaves the surface bodies alone, Thicken's own source
     // among them (#12326), and joins the solids; with none it makes a new body. A named surface
@@ -18146,8 +18165,9 @@ fn hole_feature_tools(
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
     let shifts = hole_measure_shifts(doc, vals, st, f, spots, dir)?;
-    // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
-    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    // The bodies the hole cuts, as its cut reads them: the only ones a far-side seat can come out
+    // of (#17908), and the only material the run-on above the face leaves out of the tools.
+    let cut = hole_cut_names(doc, st, f, &[]);
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
     let to_at = hole_to_at(doc, vals, st, f)?;
     let mut tools = Vec::new();
@@ -24870,6 +24890,16 @@ fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
     st.bodies.iter().filter(|b| is_hole_target(f, b)).collect()
 }
 
+/// The names of the bodies a hole's cut takes material from, read as the cut reads them
+/// ([`boolean_targets`]): `targets`, else `f`'s participants (a target joined since into another
+/// body is that body), else `f`'s default scope. Empty, for every body, where they can't be named.
+fn hole_cut_names(doc: &Document, st: &ModelState, f: &Feature, targets: &[String]) -> Vec<String> {
+    match boolean_targets(doc, st, f, targets, false) {
+        Ok(found) => found.iter().filter_map(|&i| st.bodies.get(i)).map(|b| b.name.clone()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Whether hole `f` cuts body `b` ([`hole_targets`]).
 fn is_hole_target(f: &Feature, b: &ModelBody) -> bool {
     if f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*") {
@@ -27176,8 +27206,15 @@ fn replay_planned(
             let st: &ModelState = &shown;
             let to_at = hole_to_at(doc, vals, st, src)?;
             let mesh_scope = hole_mesh_scope(st, if targets.is_empty() { hole_drill_scope(f) } else { targets });
-            // The bodies the copies cut: the only ones a far-side seat can come out of (#17908).
-            let cut: Vec<String> = if targets.is_empty() { hole_targets(st, src).iter().map(|b| b.name.clone()).collect() } else { targets.to_vec() };
+            // The bodies the copies cut, as their cut reads them: their targets with each
+            // instance's own, else this pattern's or mirror's scope (`f`), never the source hole's.
+            // The only ones a far-side seat can come out of (#17908), and the only material the
+            // run-on above the face leaves out of the tools.
+            let cut_targets = match instance_targets(st, f.id, targets, placements) {
+                Some(per) => union_targets(targets, &per),
+                None => targets.to_vec(),
+            };
+            let cut = hole_cut_names(doc, st, f, &cut_targets);
             let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
             // Copies start where the original does (#11538).
             let from_inside = hole_from_inside(doc, src);
