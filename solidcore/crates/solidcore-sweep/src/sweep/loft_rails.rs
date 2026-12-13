@@ -73,8 +73,8 @@
 //! do not pair (counts, degrees, knots or weights differing by more than `1e-9` relative,
 //! SolidCraft's convention); two sections on top of each other; a rail not crossing a section's
 //! plane exactly once, or crossing it farther than the loft's tolerance from its curves; two
-//! rails at one point of a section; a rail through the stations' middle at some sections and
-//! not all, or two rails meeting
+//! rails at one point of a section; a rail through the stations' middle without guiding every
+//! section at its middle, or two rails meeting
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
 //!

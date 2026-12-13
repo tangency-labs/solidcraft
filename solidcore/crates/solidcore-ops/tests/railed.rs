@@ -316,9 +316,9 @@ fn a_rail_through_the_sections_middles_moves_them_along_it() {
     let area = body.area(1e-10).unwrap();
     let want = 200.0 * (5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0);
     assert!((area - want).abs() <= 1e-5 * want, "{area} against {want}");
-    // Through the middle of one section only is still refused.
-    let leaving = line([0.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
-    let refused = loft_rails(&sections, &[leaving], &how)
+    // A rail crossing the middle between the sections still has nothing to turn about there.
+    let crossing = line([-5.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
+    let refused = loft_rails(&sections, &[crossing], &how)
         .unwrap_err()
         .to_string();
     assert!(
