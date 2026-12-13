@@ -213,20 +213,11 @@ fn concave_reach(chord: f64, sagitta: f64, p: f64, height: f64) -> Option<f64> {
 pub use solidcore_weld_values::BeadFace;
 
 /// What solidcore reads of a bead's face ([`BeadFace`], `solidcore-weld-values`' plain value):
-/// whether it is flat, concave or convex somewhere, the face scaled, and its check.
+/// the face scaled, and its check.
 pub trait BeadFaceExt: Sized {
-    /// Whether every sagitta is 0: the face is the chord.
-    #[must_use]
-    fn is_flat(self) -> bool;
     /// The face with every sagitta times `k` (a bead's ramp shrinking it towards a tip).
     #[must_use]
     fn scaled(self, k: f64) -> Self;
-    /// Whether some part of the face is concave (a negative sagitta).
-    #[must_use]
-    fn any_concave(self) -> bool;
-    /// Whether some part of the face is convex (a positive sagitta).
-    #[must_use]
-    fn any_convex(self) -> bool;
     /// Whether every sagitta is finite.
     ///
     /// # Errors
@@ -236,27 +227,12 @@ pub trait BeadFaceExt: Sized {
 }
 
 impl BeadFaceExt for BeadFace {
-    /// Whether every sagitta is 0: the face is the chord.
-    fn is_flat(self) -> bool {
-        self.sagittas().iter().all(|&s| s == 0.0)
-    }
-
     /// The face with every sagitta times `k` (a bead's ramp shrinking it towards a tip).
     fn scaled(self, k: f64) -> Self {
         match self {
             Self::Arc(s) => Self::Arc(s * k),
             Self::Halves([a, b]) => Self::Halves([a * k, b * k]),
         }
-    }
-
-    /// Whether some part of the face is concave (a negative sagitta).
-    fn any_concave(self) -> bool {
-        self.sagittas().iter().any(|&s| s < 0.0)
-    }
-
-    /// Whether some part of the face is convex (a positive sagitta).
-    fn any_convex(self) -> bool {
-        self.sagittas().iter().any(|&s| s > 0.0)
     }
 
     /// Whether every sagitta is finite.

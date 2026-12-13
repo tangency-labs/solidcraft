@@ -145,6 +145,24 @@ impl BeadFace {
             Self::Halves(s) => s,
         }
     }
+
+    /// Whether every sagitta is 0: the face is the chord.
+    #[must_use]
+    pub fn is_flat(self) -> bool {
+        self.sagittas().iter().all(|&s| s == 0.0)
+    }
+
+    /// Whether some part of the face is concave (a negative sagitta).
+    #[must_use]
+    pub fn any_concave(self) -> bool {
+        self.sagittas().iter().any(|&s| s < 0.0)
+    }
+
+    /// Whether some part of the face is convex (a positive sagitta).
+    #[must_use]
+    pub fn any_convex(self) -> bool {
+        self.sagittas().iter().any(|&s| s > 0.0)
+    }
 }
 
 impl From<f64> for BeadFace {
