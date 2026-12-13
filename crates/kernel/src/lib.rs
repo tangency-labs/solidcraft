@@ -61,8 +61,9 @@ pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
-    HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
-    step_import_unchecked,
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, records_digest, records_from_bodies, records_import, records_import_shared,
+    records_import_shared_with_workers, records_noted, records_text, step_import, step_import_selection_shared, step_import_shared,
+    step_import_shared_with_workers, step_import_unchecked,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -74,6 +75,9 @@ pub use stub::path::{path_nearest, path_plane_normal};
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
+/// The stub build's checks of a feature's results, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
@@ -141,16 +145,25 @@ pub use solidcraft_kernel_api as api;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
-pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
+pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
+/// What a measurement of a body's seams is asked and answers, as values, in every build.
+pub use solidcraft_kernel_api::continuity::{
+    ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
+};
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+/// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
+/// same in every build.
+pub use solidcraft_kernel_api::heal_preference::{
+    HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
+};
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
-pub use solidcraft_kernel_api::validation::Validation;
+pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
@@ -160,6 +173,8 @@ pub use solidcraft_kernel_api::{
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{FileMaterial, ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+/// An import kept as records, its bodies and the cache of its digest, as values, in every build.
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.
