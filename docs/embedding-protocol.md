@@ -12,7 +12,7 @@ design and see its results on it. The app inside
 (the **guest**) is a separate process that runs its own code and draws its own interface. The app
 outside (the **host**) shows the guest's frames in a panel and sends it the mouse and the keyboard.
 
-Three rules shape the protocol:
+Five rules shape the protocol:
 
 1. **Pixels never travel through the channel.** The guest draws into GPU textures that both
    processes open. The channel only says which texture holds a finished frame.
@@ -35,6 +35,34 @@ host asks for them, a resize is answered by a frame that names it, features have
 versions). It does not speak Wayland itself. Wayland's libraries are Unix-only, and its
 texture-sharing extensions carry Linux buffers only, so each platform would need private
 extensions anyway. Each section names the Wayland interface it follows, for readers who know it.
+
+## What it looks like
+
+SolidCraft hosting FieldCraft, as version 1 runs it ([Version 1](#version-1-the-prototype)). The
+user designs a bracket in SolidCraft's Design workspace and picks Simulation from the Workspace
+menu.
+
+![SolidCraft's Design workspace: a bracket, 120 mm long, with a bolt hole and a rounded end, shaded with edges on the workspace grid, under SolidCraft's floating ribbon.](embedding-protocol/1-design.png)
+
+The Simulation workspace is FieldCraft, running in its own process. SolidCraft keeps its app bar,
+its menu and its workspace switcher; FieldCraft's tabs and buttons sit in SolidCraft's ribbon card
+(the `Ribbon` part, [Surfaces](#surfaces)), and the rest of FieldCraft (its browser, its viewport,
+its stages bar) fills the panel under it. FieldCraft has opened SolidCraft's design as its geometry
+([Design](#design)) and meshed it.
+
+![The Simulation workspace: SolidCraft's app bar and workspace switcher, FieldCraft's Geometry, Mesh, Materials and other tabs in SolidCraft's ribbon card, and below it FieldCraft's browser, view, Study card and stages bar, showing the bracket meshed in 9,406 tetrahedra from the same camera.](embedding-protocol/2-simulation.png)
+
+Back in Design, FieldCraft's results lie on SolidCraft's own view of the design: FieldCraft draws
+them from SolidCraft's camera into the `Layer3d` part ([3D layer](#3d-layer)) and SolidCraft
+composites it over its view, so they turn with the design as the user orbits.
+
+![SolidCraft's Design workspace again, the bracket coloured by FieldCraft's von Mises stress results, highest at the bolt hole, with FieldCraft's legend in the corner SolidCraft's controls leave free.](embedding-protocol/3-results-on-the-design.png)
+
+Both workspaces show one view of the design ([Shared view](#shared-view)): the same camera,
+projection, style and grid, and the same area of the window, so switching between them changes the
+tools and not the picture.
+
+![The same wireframe view of the bracket twice, side by side: on the left in SolidCraft's Design workspace, on the right in the Simulation workspace drawn by FieldCraft, with the same camera, the same grid and the bracket at the same place and size.](embedding-protocol/4-one-view.png)
 
 ## Transport
 
@@ -310,6 +338,8 @@ edge.
   does the same in one step and the popup is never drawn twice.
 - Version 1 gives the room to placed parts. The panel's popups stay inside the panel: the panel
   takes the host's whole view area, so they have room there already.
+
+![FieldCraft's Inspect menu, opened from its ribbon in SolidCraft's ribbon card, dropping below the card over FieldCraft's browser: Bodies, Centre of Selection, Feature Graph, Check Geometry, Check Surface and Tessellate.](embedding-protocol/5-ribbon-menu.png)
 
 ## Surfaces
 
@@ -788,6 +818,145 @@ either ProtocolError { message: String }
   show that it stopped and offer to start it again.
 - `ProtocolError` says what was wrong, for the log, and the sender closes the channel. Nothing
   unexpected is ignored silently.
+
+## Examples
+
+Version 1's code as SolidCraft and FieldCraft use it, shortened to the calls the protocol needs.
+
+### The host: SolidCraft
+
+`crates/ui-egui/src/embed_workspace.rs`. Opening FieldCraft starts it with a first guess of the
+panel's size; the panel tells it the real size on the first frame it shows.
+
+```rust
+let config = HostConfig {
+    width: 800,
+    height: 600,
+    pixels_per_point: ctx.pixels_per_point(),
+    dark_mode: ctx.global_style().visuals.dark_mode,
+    tool_sets: Vec::new(), // the guest's own default
+};
+let host = Host::spawn(Command::new(&program), &device, &queue, &adapter, config, move || ctx.request_repaint())?;
+// One panel for the guest's interface, and the two parts SolidCraft places on their own.
+let panel = GuestPanel::default();
+let ribbon = GuestPanel::part(Role::Ribbon);
+let layer = GuestPanel::part(Role::Layer3d);
+```
+
+Each frame of the Simulation workspace, the panel takes the area SolidCraft's own view takes, and
+the host says which part of it its floating cards leave uncovered:
+
+```rust
+let rect = ui.max_rect();
+let clear = uncovered(rect, &crate::shell::covered_rects(app)); // [x, y, width, height] in points
+host.set_clear(clear);                                          // sends `Resize` when it changed
+host.set_view(view_of(app));                                    // sends `View` when it changed
+panel.show(&mut child_ui, &mut host, &render_state);           // the frame, and the input to it
+ribbon.show(&mut ribbon_card_ui, &mut host, &render_state);    // the guest's tabs, in the ribbon card
+```
+
+In Design, the results go over SolidCraft's view, drawn from its camera; the host waits up to
+30 ms for the layer drawn from a camera that moved, so the results never trail an orbit:
+
+```rust
+let moved = host.set_camera(Camera { serial: 0, view, projection, reversed_z: false, clear });
+layer.place_layer(ui, &mut host, rect);
+if let Some(serial) = moved {
+    host.wait_for_frame(Surface::Part(Role::Layer3d), serial, LOCKSTEP_WAIT);
+}
+layer.paint_layer(ui, &host, &render_state, rect);
+```
+
+### The guest: FieldCraft
+
+`apps/fieldcraft/src/main.rs`. With `CRAFT_EMBED_CHANNEL` set, FieldCraft runs the same app it
+runs in its window, on craft-embed's runner, and lists what it speaks:
+
+```rust
+let options = craft_embed::eframe_guest::Options {
+    document: true,                                // the host's Save saves the model
+    parts: fieldcraft_ui_egui::embedded::parts(),  // Ribbon and Layer3d
+    commands: true,                                // the host runs FieldCraft's commands
+    design: true,                                  // the host's design is the geometry
+    view: true,                                    // one view of the design
+    ..
+};
+craft_embed::eframe_guest::run("FieldCraft", fieldcraft_ui_egui::embedded::tool_sets(), options, app)
+```
+
+The app draws each part where it would draw it in its window; while the host shows the part on
+its own, `surfaces::show` draws it there and returns true (`crates/ui-egui/src/toolbar.rs`):
+
+```rust
+let shown = craft_embed::surfaces::show(&ctx, Role::Ribbon, |ui| {
+    start = ribbon_body(app, ui, ui.max_rect(), labels, t, false);
+});
+if shown {
+    app.shell.cards = Vec::new(); // no ribbon card of its own in the panel
+}
+```
+
+The host's view and the part the host leaves uncovered are read the same way
+(`crates/ui-egui/src/embedded.rs`, `lib.rs`):
+
+```rust
+// take_host_view: the host's view, when it sent a new one.
+let Some(view) = craft_embed::view::take(ctx) else {
+    self.report_host_view(ctx); // the user's own change goes back: craft_embed::view::report
+    return;
+};
+self.cam.target = Vec3::new(x, y, z); // view.target × view.unit, in metres
+self.cam.yaw = view.yaw;
+self.cam.pitch = view.pitch;
+self.cam.distance = view.distance * view.unit;
+self.cam.fov = view.fov;
+self.ui.style = style_of(view.style);
+self.host_grid = Some((view.grid.shown, view.grid.follows_view, grid_plane_of(view.grid.plane)));
+
+// shell: the part of the panel the host leaves uncovered; panels and overlays keep inside it.
+self.shell.host = craft_embed::surfaces::clear(ui.ctx());
+```
+
+### On the wire
+
+A session as version 1 sends it, abridged, with illustrative sizes and numbers: each message is one JSON value, behind its length
+([Transport](#transport)); `guest` and `host` say who sends it. A test parses every line of this
+block (`crates/craft-embed/src/protocol.rs`, `the_examples_in_the_document_are_messages`).
+
+<!-- wire-examples -->
+```
+guest {"Hello":{"protocol":1,"app":"FieldCraft","tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"features":[["document",1],["surfaces",1],["layer3d",1],["commands",1],["design",1],["view",1]],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"Welcome":{"protocol":1,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"},"width":800,"height":600,"pixels_per_point":2.0,"dark_mode":true,"tool_sets":[]}}
+guest {"SurfaceSet":{"surface":"Panel","generation":1,"width":1024,"height":768,"textures":[{"VulkanOpaqueFd":{"allocation_size":3145728,"memory_type_index":1}},{"VulkanOpaqueFd":{"allocation_size":3145728,"memory_type_index":1}}]}}
+host  {"ToolSetsSet":{"enabled":["mesh","model","results"]}}
+host  {"PartPlaced":{"role":"Ribbon","width":2780,"height":176,"pixels_per_point":2.0,"room":[-52.0,-30.0,1600.0,1000.0]}}
+host  {"Resize":{"width":3200,"height":1840,"pixels_per_point":2.0,"clear":[0.0,96.0,1600.0,824.0]}}
+host  {"DesignOpened":{"serial":1,"path":"/home/me/bracket.solidcraft","name":"bracket","bodies":[]}}
+guest {"DesignTaken":{"serial":1}}
+host  {"View":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.75,"pitch":0.6,"roll":0.0,"distance":230.0,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
+guest "RequestFrame"
+host  {"DrawNext":{"time_ms":5120}}
+guest {"FrameReady":{"surface":"Panel","camera":0,"generation":1,"index":0,"width":3200,"height":1840}}
+guest {"FrameReady":{"surface":{"Part":"Ribbon"},"camera":0,"generation":1,"index":0,"width":2780,"height":176}}
+guest {"PopupsShown":{"role":"Ribbon","rect":[212.0,84.0,236.0,180.0]}}
+guest {"FrameReady":{"surface":{"Popups":"Ribbon"},"camera":0,"generation":1,"index":0,"width":472,"height":360}}
+guest {"PopupsShown":{"role":"Ribbon","rect":null}}
+host  {"Run":{"serial":1,"command":"engine.execute","params":{"command":"mesh.tet.generate","params":{"body":"Bracket","size":3}}}}
+guest {"Ran":{"serial":1,"result":{"Ok":{"elements":20154,"nodes":4630}}}}
+guest {"ViewChanged":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.0,"pitch":0.0,"roll":0.0,"distance":154.25,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
+host  {"Shown":{"shown":false}}
+host  {"PartPlaced":{"role":"Layer3d","width":3200,"height":1840,"pixels_per_point":2.0}}
+host  {"Camera":{"serial":1,"view":[[1.0,0.0,0.0,0.0],[0.0,0.0,-1.0,0.0],[0.0,1.0,0.0,0.0],[-60.0,-5.0,-154.25,1.0]],"projection":[[2.25,0.0,0.0,0.0],[0.0,4.0,0.0,0.0],[0.0,0.0,-1.0,-1.0],[0.0,0.0,-0.125,0.0]],"reversed_z":false,"clear":[8.0,104.0,1584.0,808.0]}}
+guest {"FrameReady":{"surface":{"Part":"Layer3d"},"camera":1,"generation":1,"index":0,"width":3200,"height":1840}}
+host  {"FrameRelease":{"surface":{"Part":"Layer3d"},"generation":1,"index":0}}
+host  {"Save":{"serial":1}}
+guest {"Saved":{"serial":1,"outcome":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}}
+host  "Close"
+guest "Goodbye"
+```
+
+`Ran` carries the command's reply as the guest's control channel gives it; the protocol does not
+look inside it.
 
 ## Version 1, the prototype
 
