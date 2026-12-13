@@ -242,12 +242,13 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
+    // Moves nothing within the model's tolerances: a flush align leaves rounding in `d`.
+    let moves_nothing = crate::cmd::sketch::face::same_place(&world_move, &IDENTITY);
     if capture {
         // An align that moves nothing captures the user's own pending moves only: a shown exploded
         // view's placement stays the view's.
-        let updates: Vec<_> =
-            updates.into_iter().filter(|(id, _, _)| world_move != IDENTITY || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
-        if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
+        let updates: Vec<_> = updates.into_iter().filter(|(id, _, _)| !moves_nothing || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
+        if !moves_nothing || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
             for (id, next, _) in updates {
                 s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
@@ -257,7 +258,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-    } else if world_move != IDENTITY {
+    } else if !moves_nothing {
         // Only an align that moves something is a move of the user's own: one that moves nothing
         // leaves the pending moves alone, so a shown exploded view's placement stays the view's.
         for (id, next, local_delta) in updates {

@@ -1382,6 +1382,48 @@ fn a_captured_align_that_leaves_a_shown_part_in_place_keeps_the_design() {
     assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "the view's placement is not captured: {}", min_x(&mut s, "B1"));
 }
 
+/// Aligns B, shown by the view at x 30, onto a turned plane through a point of B: in exact
+/// numbers B is already on it, and the move left is the rounding of the plane's normal.
+fn flush_align_onto_a_turned_plane(capture: bool) -> Session {
+    let mut s = spread_pair();
+    let b = occ(&s, "B");
+    let reply = run(
+        &mut s,
+        "occurrence.align",
+        json!({"occurrence": b, "from": [40.1, 10.3, 7.7], "to_plane": {"origin": [41.4, 6.4, 7.7], "normal": [3, 1, 2]}, "capture": capture}),
+    );
+    let moved = &reply["world_transform"];
+    println!("flush align world_transform {moved}");
+    let row = |r: usize| (0..4).map(|c| moved[r][c].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>();
+    assert!(row(3)[..3] != [0.0, 0.0, 0.0] && row(3)[..3].iter().all(|v| v.abs() < 1e-9), "premise: only rounding is left: {moved}");
+    s
+}
+
+/// With the view showing B, a flush align not captured whose move is only rounding keeps the
+/// placement the view's: Capture Position then leaves B at x 20 once assembled (#31065).
+#[test]
+fn a_flush_align_not_captured_with_a_rounding_residue_keeps_the_views_placement() {
+    let mut s = flush_align_onto_a_turned_plane(false);
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    let b = occ(&s, "B");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map_or([f64::NAN; 4], |o| o.transform[3]);
+    assert!(design[..3] == [0.0, 0.0, 0.0], "the design keeps B: {design:?}");
+    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-9, "B at x 20: {}", min_x(&mut s, "B1"));
+}
+
+/// With the view showing B, a captured flush align whose move is only rounding writes nothing of
+/// the view's into the design: B is at x 20 once assembled (#31065).
+#[test]
+fn a_captured_flush_align_with_a_rounding_residue_keeps_the_design() {
+    let mut s = flush_align_onto_a_turned_plane(true);
+    run(&mut s, "explode.show", json!({"view": null}));
+    let b = occ(&s, "B");
+    let design = s.doc.occurrences.iter().find(|o| o.id == b).map_or([f64::NAN; 4], |o| o.transform[3]);
+    assert!(design[..3] == [0.0, 0.0, 0.0], "the design keeps B: {design:?}");
+    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-9, "B at x 20: {}", min_x(&mut s, "B1"));
+}
+
 /// With A active and shown apart, a sketch on a face of B (which the view leaves alone) with
 /// `activate_part` is made in B: A is not where the sketch is made, so it is not refused, and
 /// nothing is captured (#31065).

@@ -390,7 +390,7 @@ fn shown_only(s: &Session, id: u64) -> bool {
 /// automatic exploded view leaves the part it does not move with a rounding residue, and a joint
 /// solve under a shown view works the view's entries out again with rounding (`joints.rs`, where
 /// a shown entry follows the part the solve moves) (#31065).
-fn same_place(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
+pub(crate) fn same_place(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
     a.iter().zip(b).enumerate().all(|(row, (a, b))| {
         let tolerance = if row == 3 { solidcraft_geom::LINEAR_TOL } else { solidcraft_doc::ROTATION_TOLERANCE };
         a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tolerance)
