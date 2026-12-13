@@ -3105,17 +3105,17 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if body.body.is_mesh() {
         return Err(bad(CMD, format!("`{name}` is a mesh body: parallel edges are found on solid bodies")));
     }
-    let rec = body.body.record();
-    if rec.edges.len() > 100_000 {
+    let edges = body.body.edge_count();
+    if edges > 100_000 {
         return Err(bad(CMD, "the body has more than 100,000 edges"));
     }
-    if index >= rec.edges.len() {
+    if index >= edges {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
-    let line = crate::kernel::edge_line(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let items: Vec<Sel> = (0..rec.edges.len())
+    let line = body.body.edge_line(index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
+    let items: Vec<Sel> = (0..edges)
         .filter_map(|i| {
-            let edge = crate::kernel::edge_line(rec, i)?;
+            let edge = body.body.edge_line(i)?;
             crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
                 body: name.clone(),
                 index: i,
@@ -4812,7 +4812,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             mark.clear();
         }
     }
-    trial.doc_mut().marker = Some(idx + 1);
+    // Combine may need independent copies of its inputs. Insert them before the slot
+    // that consumes them. The constructor continues after the slot once it has its inputs.
+    trial.doc_mut().marker = Some(if cid == "solid.combine" { idx } else { idx + 1 });
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
@@ -4848,7 +4850,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(parameters) = params.as_object_mut() {
         parameters.remove("name");
     }
-    trial.pattern_edit = Some(id);
+    trial.redefining = Some(id);
     // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
     // constructor only makes the feature (its picks are read from the model before it), instead
     // of also building a temporary copy that is thrown away (the round built twice per edit).
@@ -4861,7 +4863,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
-    trial.pattern_edit = None;
+    trial.redefining = None;
     let r = r?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).

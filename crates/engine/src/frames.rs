@@ -290,26 +290,35 @@ pub(crate) fn pending_pick_frame(s: &Session, p: Vec3) -> Option<Mat> {
     pending_frame_between(s, &f.active, &shown, &designed)
 }
 
-/// [`pending_pick_frame`] for a world point given in the air, on no body: it goes with `component`
-/// (the one whose sketch the feature extends or turns), from where the component is shown to where
-/// the design has it.
-fn pending_component_frame(s: &Session, component: u64) -> Option<Mat> {
-    if s.pending_moves.is_empty() || component == 0 {
+/// [`pending_pick_frame`] for a world point given in the air, on no body, or for a plane: it goes
+/// with the sketch the feature extends or turns, whose component is `owner`. Evaluation places
+/// that sketch through the lowest common ancestor of `owner` and the active component, which it
+/// takes where it is shown, and reads `owner` within it where the design has it. So the point goes
+/// `ancestor shown * owner designed within it * inverse(owner shown within it) * inverse(ancestor
+/// shown)`. `None` for a sketch of the active component and while no move is pending.
+fn pending_component_frame(s: &Session, owner: u64) -> Option<Mat> {
+    if s.pending_moves.is_empty() || owner == s.active_component {
         return None;
     }
-    let shown = s.placed_document().component_transform(component);
-    let designed = s.doc.component_transform(component);
-    pending_frame_between(s, &s.active_component_frame(), &shown, &designed)
+    let placed = s.placed_document();
+    let lca = placed.common_ancestor(s.active_component, owner);
+    let ancestor = if lca == s.active_component { s.active_component_frame() } else { crate::cmd::active_ancestor_frame(s, &placed, lca) };
+    let shown = placed.component_transform_in(owner, lca);
+    let designed = s.doc.component_transform_in(owner, lca);
+    let mul = solidcraft_doc::mat_mul;
+    let m = mul(&mul(&mul(&ancestor, &designed), &mat_inverse(&shown)?), &mat_inverse(&ancestor)?);
+    (!is_identity(&m)).then_some(m)
 }
 
-/// The component a sketch parameter (an id or a name) belongs to.
-fn sketch_component(s: &Session, key: &Value) -> Option<u64> {
-    let key = match key {
-        Value::String(k) => k.trim().to_string(),
-        Value::Number(n) => n.to_string(),
-        _ => return None,
-    };
-    crate::cmd::find_sketch(s, &key, "").ok().flatten().map(|f| f.component)
+/// The component of the sketch an extrude or a revolve with `params` takes its profile from, by
+/// the constructor's own rule ([`crate::cmd::feature_sketch`]: the one named, else the active,
+/// the just finished or the last one). `None` when the profile is a face.
+fn sketch_component(s: &Session, params: &Map<String, Value>) -> Option<u64> {
+    if ["face", "faces"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
+        return None;
+    }
+    let sketch = crate::cmd::feature_sketch(s, &Value::Object(params.clone()), "").ok()?;
+    s.doc.feature(sketch).map(|f| f.component)
 }
 
 /// `active shown * inverse(active designed) * designed * inverse(shown)`, `None` for the identity.
@@ -534,7 +543,7 @@ impl Mapper<'_> {
         // goes. A plane name stays: the command reads it in the active component.
         if let Some(plane) = v.get("plane").filter(|p| p.is_object()) {
             let moved = self.design_plane(plane);
-            let mapped = self.active_plane(moved.as_ref().unwrap_or(plane))?;
+            let mapped = self.active_plane(moved.as_ref().unwrap_or(plane)).or_else(|| moved.clone())?;
             let mut out = v.as_object()?.clone();
             out.insert("plane".into(), mapped);
             return Some(Value::Object(out));
@@ -563,16 +572,30 @@ impl Mapper<'_> {
             return None;
         }
         let mut out = o.clone();
-        if let Some(origin) = o.get("origin").and_then(vec3) {
-            out.insert("origin".into(), pt(apply_point(&design, origin)));
+        // A plane without an origin passes through the world's, which the design has elsewhere.
+        let origin = o.get("origin").cloned().unwrap_or_else(|| pt(Vec3::ZERO));
+        if let Some(origin) = self.designed_point(&origin) {
+            out.insert("origin".into(), origin);
         }
         for k in ["normal", "x_dir", "y_dir"] {
-            if let Some(d) = o.get(k).and_then(vec3) {
+            if let Some(d) = o.get(k).and_then(crate::params::vec3) {
                 out.insert(k.into(), pt(apply_vector(&design, d)));
             }
         }
         self.changed = true;
         Some(Value::Object(out))
+    }
+
+    /// A point in any form a plane's or an axis' origin takes (`[x, y, z]` or `{x, y, z}`, of
+    /// numbers or length expressions, which stay expressions), through [`Mapper::design`];
+    /// `None` when there is nothing to do or it is not a point.
+    fn designed_point(&mut self, v: &Value) -> Option<Value> {
+        let design = self.design?;
+        let xyz = xyz_array(v);
+        let v = xyz.as_ref().unwrap_or(v);
+        let Some(p) = vec3(v) else { return self.map_expr(&mat_inverse(&design)?, v, map_point_expr) };
+        self.changed = true;
+        Some(pt(apply_point(&design, p)))
     }
 
     /// [`K::SheetPoints`]: one point, or each point of a list.
@@ -990,6 +1013,13 @@ impl Mapper<'_> {
         let (sketch, first) = (self.f.sketch, self.first.take());
         self.f.sketch = self.f.active;
         self.here = true;
+        // An origin written `{x, y, z}` with length expressions maps as `[x, y, z]` does.
+        let normalized = v.get("origin").and_then(xyz_array).map(|origin| {
+            let mut plane = v.clone();
+            plane["origin"] = origin;
+            plane
+        });
+        let v = normalized.as_ref().unwrap_or(v);
         let expressed = v.get("origin").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
         let r = if expressed {
             // A sketch's plane has no normal; a plane a feature ends on may.
@@ -1953,7 +1983,7 @@ fn map_local_with_input(
     };
     let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design: None };
     if matches!(id, "solid.extrude" | "solid.revolve") {
-        m.design = obj.get("sketch").and_then(|k| sketch_component(s, k)).and_then(|c| pending_component_frame(s, c));
+        m.design = sketch_component(s, obj).and_then(|c| pending_component_frame(s, c));
     }
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
@@ -2113,10 +2143,7 @@ fn map_local_with_input(
                         // The sketch it turns about is read where the design has its part, not
                         // where the part is shown while its moves are not captured.
                         let pending = m.design;
-                        let origin = match (&pending, origin.as_ref().and_then(vec3)) {
-                            (Some(pending), Some(o)) => Some(pt(apply_point(pending, o))),
-                            _ => origin,
-                        };
+                        let origin = origin.map(|o| m.designed_point(&o).unwrap_or(o));
                         if let (Some(pending), Some(dir)) = (&pending, axis.get("dir").and_then(crate::params::vec3)) {
                             axis.insert("dir".into(), pt(apply_vector(pending, dir)));
                             m.changed = true;
@@ -2210,6 +2237,8 @@ fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'
         (Feature::Wedge { corner, .. }, "solid.wedge") => vec![("corner", point(corner))],
         (Feature::Cylinder { base, axis, .. }, "solid.cylinder") => vec![("base", point(base)), ("axis", point(axis))],
         (Feature::Coil { base, axis, .. }, "solid.coil") => vec![("base", point(base)), ("axis", point(axis))],
+        // A cell grid's anchor: a point of its component's space, as saved.
+        (Feature::CellGrid { anchor: Some(anchor), .. }, "solid.cell_grid") => vec![("anchor", point(anchor))],
         (Feature::Cone { base, axis, .. }, "solid.cone") => vec![("base", point(base)), ("axis", point(axis))],
         // A fold or jog given by two points, as saved in its sheet's frame.
         (Feature::SheetFold { curve: None, a, b, .. }, "sheet.fold") | (Feature::SheetJog { curve: None, a, b, .. }, "sheet.jog") => {
@@ -2236,7 +2265,8 @@ fn saved_references<'a>(kind: &'a solidcraft_doc::FeatureKind, cmd: &str) -> &'a
 /// Do two coordinate lists hold the same values (`0` and `0.0` and `"0"` alike, expressions
 /// by their text)?
 fn same_coordinates(a: &Value, b: &Value) -> bool {
-    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    // A bare number is millimetres, and a form shows it as `10 mm`: the same value.
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().strip_suffix("mm").unwrap_or(s).trim().parse::<f64>().ok()));
     match (a.as_array(), b.as_array()) {
         (Some(a), Some(b)) => {
             a.len() == b.len()
