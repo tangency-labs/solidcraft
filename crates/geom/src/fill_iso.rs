@@ -166,49 +166,6 @@ const GAUSS6: [(f64, f64); 6] = [
 /// The curve itself runs on [0, 1].
 pub type QuadCapPiece = ([f64; 2], crate::bspline::CurveN<4>);
 
-pub use solidcraft_kernel_services::form_fill::quad_cap::CapSupport;
-
-const CAP_MAX_PIECES: usize = solidcraft_kernel_services::form_fill::quad_cap::MAX_PIECES;
-
-/// A single G0 tensor cap for four explicit, ordered source sides. Its directed
-/// ranges and homogeneous source coefficients are transferred to the kernel;
-/// normalization, exact embedding and regularity qualification happen there.
-pub fn quad_cap(sides: [&[QuadCapPiece]; 4]) -> SplineResult<NurbsSurface> {
-    match quad_cap_support(sides)? {
-        CapSupport::Tensor(surface) => Ok(surface),
-        CapSupport::PlanarRim(_) => invalid("quad cap has no conservative regularity certificate"),
-    }
-}
-
-/// Certified support and the exact tensor boundary data for its four edges.
-pub fn quad_cap_support(sides: [&[QuadCapPiece]; 4]) -> SplineResult<CapSupport<NurbsSurface>> {
-    // Bound the data-only view allocation before constructing borrowed piece rows.
-    if sides.iter().any(|side| side.is_empty() || side.len() > CAP_MAX_PIECES) || sides.iter().map(|side| side.len()).sum::<usize>() > CAP_MAX_PIECES
-    {
-        return invalid("quad cap needs four complete bounded sides");
-    }
-    let sides = sides.map(|side| {
-        side.iter()
-            .map(|(range, curve)| solidcraft_kernel_services::form_fill::quad_cap::Piece {
-                range: *range,
-                degree: curve.degree,
-                knots: &curve.knots,
-                controls: &curve.ctrl,
-            })
-            .collect::<Vec<_>>()
-    });
-    let [bottom, right, top, left] = &sides;
-    let support = solidcraft_kernel_services::form_fill::quad_cap::support([bottom, right, top, left])
-        .map_err(|error| SplineError::Invalid(error.to_string()))?;
-    let surface = |tensor: solidcraft_kernel_services::form_fill::Tensor| {
-        let controls = tensor.controls.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect();
-        NurbsSurface::from_homogeneous(tensor.degree, tensor.knots, controls)
-    };
-    match support {
-        CapSupport::Tensor(tensor) => Ok(CapSupport::Tensor(surface(tensor)?)),
-        CapSupport::PlanarRim(tensor) => Ok(CapSupport::PlanarRim(surface(tensor)?)),
-    }
-}
 /// One edge of the loop: a B-spline from the loop's corner before it to the one after (the
 /// loop's direction), rational when it has weights.
 #[derive(Clone, Debug, PartialEq)]
@@ -1680,6 +1637,9 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
     let regularization =
         solidcore_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
+    // The free points are solved for as offsets from a point of the fill, so a fill far from
+    // the origin is the one near it moved (see [`least_squares`]).
+    let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
     for round in 0..rounds {
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {
@@ -1714,10 +1674,10 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
         }
         for (p, (patch, uv)) in spec.points.iter().zip(&located) {
             let Some(on) = quilt.patches.get(*patch) else { continue };
-            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p, 1.0);
+            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let solved = least_squares(&quilt, &rows, &energy, regularization)?;
+        let solved = least_squares(&quilt, &rows, &energy, regularization, origin)?;
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
@@ -1898,12 +1858,18 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
 /// patches' energy, the loop's rows held: the normal equations, solved by Cholesky.
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64) -> SplineResult<Vec<Vec3>> {
+///
+/// The points are taken as offsets from `origin`, a point of the fill: rows of a position give
+/// theirs from it, and the other rows (of derivatives) and the energy do not change when every
+/// point moves alike. Solved about the world origin instead, a fill a metre from it came out
+/// microns from the same fill near it, and millimetres off a kilometre out (the energy that
+/// decides the free points is weak against the rounding of coordinates that large).
+fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let slot = |p: usize, flat: usize| quilt.slots.get(p).and_then(|s| s.get(flat)).copied().flatten();
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
     let mut b = vec![0.0; dim];
-    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO);
+    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO) - origin;
     let mut condition_trace = 0.0;
     for r in rows {
         let mut unknown: Vec<(usize, f64)> = Vec::new();
@@ -1959,7 +1925,10 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
     }
     let x = a.solve(b)?;
     Ok((0..quilt.unknowns)
-        .map(|i| Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0)))
+        .map(|i| {
+            origin
+                + Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0))
+        })
         .collect())
 }
 

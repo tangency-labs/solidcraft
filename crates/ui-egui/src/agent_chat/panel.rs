@@ -1666,19 +1666,21 @@ fn format_tokens(n: u64) -> String {
 
 /// Compact token/context readout and detailed hover tooltip for the composer footer.
 #[cfg(not(target_arch = "wasm32"))]
-fn format_usage(usage: backend::Usage) -> (String, String) {
+pub(super) fn format_usage(usage: backend::Usage) -> (String, String) {
+    let effective_window = |win: u64| usage.compact_window.filter(|&c| c > 0 && c < win).unwrap_or(win);
     let short = match (usage.input_tokens, usage.output_tokens, usage.context_window) {
         (Some(inp), Some(out), Some(win)) if win > 0 => {
-            format!("{} / {} ({} out)", format_tokens(inp), format_tokens(win), format_tokens(out))
+            format!("{} / {} ({} out)", format_tokens(inp), format_tokens(effective_window(win)), format_tokens(out))
         }
         (Some(inp), None, Some(win)) if win > 0 => {
-            let pct = (inp.saturating_mul(100) / win).min(100);
-            format!("{} / {} ({pct}%)", format_tokens(inp), format_tokens(win))
+            let denom = effective_window(win);
+            let pct = (inp.saturating_mul(100) / denom).min(100);
+            format!("{} / {} ({pct}%)", format_tokens(inp), format_tokens(denom))
         }
         (Some(inp), Some(out), _) => format!("{} in · {} out", format_tokens(inp), format_tokens(out)),
         (Some(inp), None, _) => format!("{} in", format_tokens(inp)),
         (None, Some(out), _) => format!("{} out", format_tokens(out)),
-        (None, None, Some(win)) => format!("{} ctx", format_tokens(win)),
+        (None, None, Some(win)) => format!("{} ctx", format_tokens(effective_window(win))),
         (None, None, None) => String::new(),
     };
     let mut lines = Vec::new();
@@ -1689,7 +1691,12 @@ fn format_usage(usage: backend::Usage) -> (String, String) {
         lines.push(format!("Output tokens: {out}"));
     }
     if let Some(win) = usage.context_window {
-        lines.push(format!("Context window: {win}"));
+        if let Some(compact) = usage.compact_window.filter(|&c| c > 0 && c < win) {
+            lines.push(format!("Auto-compact window: {compact}"));
+            lines.push(format!("Model context window: {win}"));
+        } else {
+            lines.push(format!("Context window: {win}"));
+        }
     }
     (short, lines.join("\n"))
 }
