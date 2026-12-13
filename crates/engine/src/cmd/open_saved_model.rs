@@ -906,7 +906,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: mut rebuilt, realigned, differs, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, kept } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -931,7 +931,7 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
-        if let Some((mut doc, mut model, said)) = kept {
+        if let Some((mut doc, model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
             // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
@@ -942,10 +942,7 @@ impl Session {
                 self.set_doc(doc);
                 self.commit_design_token();
             }
-            model.set_validation(self.validation());
-            model.evaluate_shared(&self.doc);
-            self.model = model;
-            self.refresh();
+            self.take_model(model);
             if self.read_only && clean {
                 self.saved = self.doc.clone();
                 self.forget_dirty_answer();
@@ -958,10 +955,7 @@ impl Session {
         }
         // The rebuild's results become the model's (on the design as it is now: every result is
         // reused).
-        rebuilt.set_validation(self.validation());
-        rebuilt.evaluate_shared(&self.doc);
-        self.model = rebuilt;
-        self.refresh();
+        self.take_model(rebuilt);
         if self.read_only && clean {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
@@ -973,6 +967,18 @@ impl Session {
                 format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
             })
             .collect()
+    }
+
+    /// Make `model`, a rebuild's, the design's model, evaluated for the design as it is now by
+    /// the refresh alone, waiting for the checks of any feature it builds as the rebuild did. An
+    /// evaluation of its own before the refresh made two passes over the timeline on the
+    /// window's thread when the rebuild kept no placement-only proof (a construction axis, say).
+    fn take_model(&mut self, mut model: solidcraft_doc::Model) {
+        model.set_validation(self.validation());
+        self.model = model;
+        let background = std::mem::replace(&mut self.background_checks, false);
+        self.refresh();
+        self.background_checks = background;
     }
 }
 
