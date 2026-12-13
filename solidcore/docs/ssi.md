@@ -422,8 +422,9 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   the surface stays smooth and its parameter derivatives jump. The curve in space can stay
   smooth while its UV tangent changes abruptly. A Hermite span fitted across that line can
   give the UV trim a small radius of curvature. `compute_next_point` (`p3.rs`) intersects the
-  line's iso-curve with the other surface and tests the arriving span at that point. The
-  next span starts at the same point with the derivatives from the departing side.
+  line's iso-curve with the other surface. When the one-sided unit normals on each surface
+  agree to the kernel's numerical zero, the trace tests the arriving span at that point.
+  The next span starts at the same point with the derivatives from the departing side.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
