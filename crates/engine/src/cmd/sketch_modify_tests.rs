@@ -10127,3 +10127,42 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         points.iter().map(|p| p.pos).collect::<Vec<_>>()
     );
 }
+
+/// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
+/// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
+/// them is not.
+#[test]
+fn text_line_breaks_in_any_spelling_and_unprinted_characters_set_no_question_mark() {
+    let area = |words: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.text", json!({"text": words, "at": [0, 0], "height": 10}));
+        profiles(&s)
+    };
+    let lines = area("A\nB");
+    let one_line = area("AB");
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    for breaks in ["A\r\nB", "A\rB", "A\u{85}B", "A\u{b}B", "A\u{c}B", "A\u{2028}B", "A\u{2029}B"] {
+        assert_eq!(area(breaks), lines, "{breaks:?}");
+    }
+    for unprinted in ["A\u{feff}B", "A\u{2060}B", "A\u{fe0f}B", "\u{feff}AB"] {
+        assert_eq!(area(unprinted), one_line, "{unprinted:?}");
+    }
+    // Nothing else is left of a text that is only such characters.
+    let mut s = new_sketch();
+    for empty in ["\u{feff}", "\r\n", "\u{2060}\u{fe0f}"] {
+        let e = s.execute("sketch.text", &json!({"text": empty, "at": [0, 0]})).unwrap_err().to_string();
+        assert!(e.contains("must not be empty"), "{empty:?}: {e}");
+    }
+    // Editing a text, and a text built from a text parameter, read them the same way.
+    run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": 10}));
+    let link = s.doc.sketch(s.active_sketch.unwrap()).unwrap().links[0].id.clone();
+    run(&mut s, "sketch.edit_text", json!({"link": link, "text": "A\r\nB"}));
+    assert_eq!(profiles(&s), lines);
+    let mut p = Session::default();
+    run(&mut p, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": "AB"}));
+    run(&mut p, "sketch.create", json!({"plane": "XY"}));
+    run(&mut p, "sketch.text", json!({"text_expression": "lbl", "at": [0, 0], "height": 10}));
+    assert_eq!(profiles(&p), one_line);
+    run(&mut p, "parameters.change", json!({"name": "lbl", "expression": "A\r\nB"}));
+    assert_eq!(profiles(&p), lines);
+}
