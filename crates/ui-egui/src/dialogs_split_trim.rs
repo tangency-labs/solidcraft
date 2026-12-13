@@ -1,6 +1,6 @@
 //! The retained piece of a Split Body is chosen from the evaluated plane partition.
 use super::tool_body::{ToolBody, render};
-use super::{Dialog, Kind, plane_sel, plane_value, pt, sels};
+use super::{Dialog, Kind, plane_sel, plane_value, sels};
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, FACES, PLANES, SelInput};
 use crate::tool_form::Field;
@@ -16,7 +16,7 @@ pub(super) struct Draft {
     source: Option<(u64, Value)>,
     choices: Vec<(String, PlaneTrimPiece)>,
     choice: Option<PlaneTrimPiece>,
-    fixed_planes: Vec<(Sel, Value)>,
+    saved_planes: Vec<(Sel, usize)>,
 }
 
 fn plane_input(trim: bool) -> SelInput {
@@ -27,7 +27,10 @@ fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
     let Some(Sel::Body { name: body }) = sels(d, 0).first() else { return Err(tr!("ui.split_body.trim.body_required").to_string()) };
     let planes: Vec<_> = sels(d, 1)
         .iter()
-        .map(|sel| d.split_trim.fixed_planes.iter().find(|(pick, _)| pick == sel).map(|(_, p)| p.clone()).or_else(|| plane_value(s, Some(sel))))
+        .map(|sel| match d.split_trim.saved_planes.iter().find(|(pick, _)| pick == sel) {
+            Some((_, index)) => Some(json!({"saved_plane": index})),
+            None => plane_value(s, Some(sel)),
+        })
         .collect::<Option<_>>()
         .ok_or_else(|| tr!("ui.split_body.trim.planes_required").to_string())?;
     if planes.is_empty() || d.inputs.get(1).is_none_or(|input| input.label != PLANES_LABEL) {
@@ -143,43 +146,21 @@ pub(crate) fn pick_piece(app: &mut SolveApp, name: &str) -> bool {
     true
 }
 
-pub(super) fn restore(s: &Session, d: &mut Dialog, component: u64, trim: &PlaneTrim) {
+pub(super) fn restore(s: &Session, d: &mut Dialog, trim: &PlaneTrim) {
     d.kind = Kind::Split { sheet: 0, trim: true };
     let mut input = plane_input(true);
-    let frame = super::feature_frame(s, component);
     for (index, plane) in trim.planes.iter().enumerate() {
-        let fixed = match plane {
-            PlaneRef::Custom { plane } => Some(json!({
-                "origin": pt(solidcraft_engine::doc::apply_point(&frame, plane.origin)),
-                "x_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.x)),
-                "y_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.y))
-            })),
-            PlaneRef::Placed { origin, x_dir, y_dir } => {
-                let mut origin = origin.clone();
-                if !solidcraft_engine::doc::is_identity(&frame) {
-                    solidcraft_engine::doc::map_point_expr(&frame, &mut origin);
-                }
-                Some(json!({
-                    "origin": origin,
-                    "x_dir": pt(solidcraft_engine::doc::apply_vector(&frame, *x_dir)),
-                    "y_dir": pt(solidcraft_engine::doc::apply_vector(&frame, *y_dir))
-                }))
-            }
-            _ => None,
-        };
         let pick = match plane {
             PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key(), feature: None }),
-            _ if fixed.is_some() => {
-                Some(Sel::Plane { name: tr!("ui.split_body.trim.fixed_plane", number = &(index + 1).to_string()), feature: None })
-            }
-            _ => plane_sel(s, plane),
+            PlaneRef::Origin { .. } | PlaneRef::Construction { placement: None, .. } => plane_sel(s, plane),
+            _ => None,
         };
-        if let Some(pick) = pick {
-            if let Some(value) = fixed {
-                d.split_trim.fixed_planes.push((pick.clone(), value));
-            }
-            input.items.push(pick);
-        }
+        // Keep the original index with the row, even if an earlier row is removed.
+        input.items.push(pick.unwrap_or_else(|| {
+            let row = Sel::Plane { name: tr!("ui.split_body.trim.fixed_plane", number = &(index + 1).to_string()), feature: None };
+            d.split_trim.saved_planes.push((row.clone(), index));
+            row
+        }));
     }
     if let Some(tool) = d.inputs.get_mut(1) {
         d.mode_drafts.replace_pick(tool, input.label, input.accept);

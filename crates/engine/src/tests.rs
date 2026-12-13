@@ -6031,6 +6031,26 @@ fn split_body_redefine_resolves_the_active_components_split_name() {
 }
 
 #[test]
+fn split_body_saved_planes_only_refer_to_the_trim_being_edited() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+    let reuse = json!({"body": "Block", "trim_planes": [{"saved_plane": 0}]});
+    assert!(s.execute("solid.split_body", &reuse).is_err());
+    let trim = run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "Block", "trim_planes": [{"origin": [3,0,0], "normal": [1,0,0]}], "trim_piece": {"sides": [true]}}),
+    );
+    let before = s.doc.to_json();
+    for invalid in [json!({"saved_plane": 1}), json!({"saved_plane": -1}), json!({"saved_plane": 0, "normal": [1,0,0]})] {
+        let params = json!({"body": "Block", "trim_planes": [invalid]});
+        let edit = json!({"feature": trim["feature"], "command": "solid.split_body", "params": params});
+        assert!(s.execute("timeline.redefine", &edit).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
 fn split_body_plane_trim_resolves_world_planes_on_a_placed_part() {
     for edit_in_part in [false, true] {
         let mut s = Session::default();
@@ -6040,13 +6060,15 @@ fn split_body_plane_trim_resolves_world_planes_on_a_placed_part() {
         if edit_in_part {
             run(&mut s, "component.activate", json!({"component": component}));
         }
-        run(
+        let split = run(
             &mut s,
             "solid.split_body",
             json!({
                 "body": "Block", "trim_planes": [{"origin": [34, 0, 0], "normal": [1, 0, 0]}], "trim_piece": {"sides": [true]}
             }),
         );
+        let params = json!({"body": "Block", "trim_planes": [{"saved_plane": 0}], "trim_piece": {"sides": [true]}});
+        run(&mut s, "timeline.redefine", json!({"feature": split["feature"], "command": "solid.split_body", "params": params}));
         assert_eq!(body_components(&s), [("Block".to_string(), component)]);
         let world = s.world_state().unwrap();
         let bounds = world.body("Block").unwrap().mesh().bounds();

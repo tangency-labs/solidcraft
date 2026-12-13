@@ -519,7 +519,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
-            "trim_planes?: [planes] (one or more), trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
+            "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
+            "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -4874,7 +4875,7 @@ fn finish_pattern(
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
-    let previous = s.pattern_edit.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
+    let previous = s.redefining_feature.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
@@ -4956,7 +4957,7 @@ fn finish_pattern(
     // pattern made with a component placed moved or turned active: its feature goes into that
     // component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
-    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let edits_components = s.redefining_feature.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
     let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
@@ -6588,7 +6589,25 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if !(1..=solidcraft_doc::MAX_PLANE_TRIM_PLANES).contains(&planes.len()) {
             return Err(bad(cmd, format!("`trim_planes` needs 1 to {} planes", solidcraft_doc::MAX_PLANE_TRIM_PLANES)));
         }
-        let planes = planes.iter().map(|value| plane_param_named(s, Some(value), cmd, "trim_planes")).collect::<Result<Vec<_>>>()?;
+        let planes = planes
+            .iter()
+            .map(|value| {
+                let Some(index) = value.get("saved_plane") else { return plane_param_named(s, Some(value), cmd, "trim_planes") };
+                // The original reference is already in the feature's frame. Reusing it keeps
+                // expressions and dependencies even when the dialog cannot describe the plane.
+                let saved = s.redefining_feature.and_then(|id| s.doc.feature(id));
+                let Some(FeatureKind::Split { plane_trim: Some(trim), .. }) = saved.map(|f| &f.kind) else {
+                    return Err(bad(cmd, "`saved_plane` needs a plane trim being edited"));
+                };
+                index
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|_| value.as_object().is_some_and(|o| o.len() == 1))
+                    .and_then(|i| trim.planes.get(i))
+                    .cloned()
+                    .ok_or_else(|| bad(cmd, "give only `saved_plane` with a zero-based index into the edited trim's planes"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let keep_piece = trim_piece
             .map(|value| {
                 let piece: TrimPieceParams =

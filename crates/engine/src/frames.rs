@@ -2097,6 +2097,9 @@ fn map_local_with_input(
                             .iter()
                             .map(|plane| {
                                 let Some(fields) = plane.as_object() else { return plane.clone() };
+                                if fields.contains_key("saved_plane") {
+                                    return plane.clone();
+                                }
                                 let mut fields = fields.clone();
                                 fields.entry("origin").or_insert_with(|| pt(Vec3::ZERO));
                                 let explicit = Value::Object(fields);

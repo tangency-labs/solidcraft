@@ -84,7 +84,7 @@ pub struct SplitBodyParams {
     /// Ordered cutting planes for a plane trim. This is separate from the single
     /// `plane` input and the face and sketch tools.
     #[serde(default)]
-    pub trim_planes: Option<Vec<PlaneParam>>,
+    pub trim_planes: Option<Vec<TrimPlaneParam>>,
     /// The piece to keep. Omit it to split into all pieces for a preview.
     #[serde(default)]
     pub trim_piece: Option<TrimPieceParams>,
@@ -145,6 +145,17 @@ pub enum ToolSheet {
     Faces,
     /// Every face of the tool's surface body, exactly as it is.
     Body,
+}
+
+/// A new plane or the exact definition of a plane from the split being edited.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TrimPlaneParam {
+    /// Only in `timeline.redefine`: zero-based index in the original ordered list.
+    Saved {
+        saved_plane: usize,
+    },
+    Plane(PlaneParam),
 }
 
 /// One result of splitting a solid by the trim planes.

@@ -148,6 +148,9 @@ fn the_check_takes_what_the_schema_allows() {
     for (id, schema, p, takes) in [
         ("solid.split_body", &body, json!({"body": "B", "plane": "XY"}), true),
         ("solid.split_body", &body, json!({"body": "B", "plane": 3}), true),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": ["Mid", {"saved_plane": 0}]}), true),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": -1}]}), false),
+        ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": "0"}]}), false),
         (
             "solid.split_body",
             &body,
