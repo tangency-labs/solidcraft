@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "cad-mesh",
  "cad-values",
+ "libm",
  "serde",
  "solidcore-numerics",
 ]
@@ -6214,6 +6215,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "cad-values",
  "rayon",
  "serde",
  "solidcore-failure",
@@ -6247,6 +6249,8 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
 ]
 
@@ -6434,6 +6438,7 @@ dependencies = [
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
  "wat",
+ "zip",
 ]
 
 [[package]]
@@ -6487,6 +6492,7 @@ version = "0.63.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "dhat",
  "getrandom 0.2.17",
  "log",
  "serde",
@@ -6987,6 +6993,8 @@ name = "solidcraft-kernel-solidcore"
 version = "0.63.0"
 dependencies = [
  "cad-geom",
+ "dhat",
+ "flate2",
  "log",
  "occt-capi",
  "proptest",

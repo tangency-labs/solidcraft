@@ -493,6 +493,63 @@ fn a_move_split_by_frame_replies_with_its_first_features_name() {
     assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
 }
 
+/// A Move turning a part's block 10 deg about one of its top edges picked where the part is shown
+/// (#17974's turn), with the part, the root or another component active, the moves captured or
+/// not: the block turns about that edge, as it does in the part left where it was. With the root
+/// or another component active, the edge was found in the Move's own frame and the block turned
+/// about that place in its own frame, so it ended up turned about a line off to the side.
+#[test]
+fn a_move_about_an_edge_of_a_moved_and_turned_part_turns_about_that_edge() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let turn = |frame: &solidcraft_doc::Mat| {
+        let y = solidcraft_doc::apply_vector(frame, Vec3::Y);
+        json!({"bodies": ["Block"], "origin": shown(frame, 40.0, 0.0, 10.0), "axis": [y.x, y.y, y.z], "angle": "10 deg",
+            "about": {"edge": shown(frame, 40.0, 15.0, 10.0), "body": "Block"}})
+    };
+    let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+    run(&mut flat, "solid.move", turn(&frame));
+    let want = own_bounds(&flat, "Block");
+    // Turned about the edge at x = 40, z = 10, the block's far top edge lifts 40 sin 10 deg.
+    assert!((want.1.z - (10.0 + 40.0 * cad_geom::det::sin(10f64.to_radians()))).abs() < 1e-6, "{want:?}");
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        let reply = run(&mut s, "solid.move", turn(&frame));
+        let r = s.model.result(reply["feature"].as_u64().unwrap()).unwrap();
+        assert_eq!((r.error.clone(), r.warning.clone()), (None, None), "{placing:?}");
+        let got = own_bounds(&s, "Block");
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{placing:?}: {got:?}, want {want:?}");
+    }
+}
+
+/// A design saved by 0.62.0 with that Move, made with the root active, kept the block turned about
+/// the edge as found in the root's frame. Opened by a build that evaluates as the one that saved
+/// it (its saved model is checked by fingerprint, `Model::adopt`), the Move is made again rather
+/// than its saved result taken: the block is turned about the edge, as with the part active.
+#[test]
+fn a_saved_move_about_an_edge_of_a_moved_part_is_made_again_on_open() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+    let y = solidcraft_doc::apply_vector(&frame, Vec3::Y);
+    run(
+        &mut flat,
+        "solid.move",
+        json!({"bodies": ["Block"], "origin": shown(&frame, 40.0, 0.0, 10.0), "axis": [y.x, y.y, y.z], "angle": "10 deg",
+        "about": {"edge": shown(&frame, 40.0, 15.0, 10.0), "body": "Block"}}),
+    );
+    let want = own_bounds(&flat, "Block");
+    let bytes = include_bytes!("tests/fixtures/move-about-edge-of-moved-part-0.62.0.sc");
+    let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes[..])).unwrap();
+    let (saved, _) = reader.geometry_any_build().unwrap();
+    let doc = reader.read_document().unwrap();
+    let s = Session::opened(doc, Some(&saved));
+    let got = own_bounds(&s, "Block");
+    assert!(near(got.0, want.0) && near(got.1, want.1), "opened: {got:?}, want {want:?}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
@@ -2729,6 +2786,63 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
     }
 }
 
+/// Offset Curve in a sketch of a part moved and turned in the assembly, or of the root, with the
+/// face and the edge picked where the part is shown: the curve runs 5 mm in from the block's
+/// front top edge, across its 30 mm top, where the same picks put it on the part left where it
+/// was. The picks were read in the part's own frame and refused ("the face no longer exists").
+#[test]
+fn offset_curve_picks_on_a_moved_and_turned_part_are_read_where_it_is_shown() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+        let p = json!({"face": shown(&frame, 15.0, 10.0, 10.0), "from": {"edge": shown(&frame, 15.0, 0.0, 10.0)}, "distance": 5});
+        run(&mut s, "surface.offset_curve", p);
+        let sketch_frame = s.active_component_frame();
+        run(&mut s, "sketch.finish", json!({}));
+        let wires = run(&mut s, "sketch.inspect", json!({"sketch": "Mark"}))["wires"].clone();
+        let to_part = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&frame).unwrap(), &sketch_frame);
+        let mut ends: Vec<Vec3> = wires
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [w["start"].clone(), w["end"].clone()])
+            .map(|e| solidcraft_doc::apply_point(&to_part, Vec3::new(e[0].as_f64().unwrap(), e[1].as_f64().unwrap(), e[2].as_f64().unwrap())))
+            .collect();
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(ends.len() == 2 && near(ends[0], Vec3::new(0.0, 5.0, 10.0)) && near(ends[1], Vec3::new(30.0, 5.0, 10.0)), "{placing:?}: {ends:?}");
+    }
+}
+
+/// Offset Curve in a sketch of the root, on a part placed twice: Part:1 moved 100 along X, Part:2
+/// where the part was made. The face and the edge picked on Part:2, named by its body (`Block
+/// (Part:2)`), give the curve 5 mm in from that placement's front top edge, across its 30 mm top.
+#[test]
+fn offset_curve_on_a_named_further_placement_is_made_on_that_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "capture": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let body = "Block (Part:2)";
+    run(&mut s, "surface.offset_curve", json!({"face": [15, 10, 10], "body": body, "from": {"edge": [15, 0, 10], "body": body}, "distance": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wires = run(&mut s, "sketch.inspect", json!({"sketch": "Mark"}))["wires"].clone();
+    let mut ends: Vec<Vec3> = wires
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|w| [w["start"].clone(), w["end"].clone()])
+        .map(|e| Vec3::new(e[0].as_f64().unwrap(), e[1].as_f64().unwrap(), e[2].as_f64().unwrap()))
+        .collect();
+    ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert!(ends.len() == 2 && near(ends[0], Vec3::new(0.0, 5.0, 10.0)) && near(ends[1], Vec3::new(30.0, 5.0, 10.0)), "{ends:?}");
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
@@ -2862,4 +2976,44 @@ fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works
     let after = world_bbox(&s, "Body1");
     assert!(near(after.0, before.0 + Vec3::new(0.0, 0.0, 80.0)), "{after:?} from {before:?}");
     assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
+}
+
+/// A cut whose tool grows by 1 mm on one face picked on it, in a part moved and turned, with the
+/// part, the root or another component active, the moves captured or not: the 10 x 10 tool through
+/// the 30 x 20 x 10 block grows on its x = 20 face only, so the hole is 11 x 10 and the block keeps
+/// 6000 - 1100 = 4900 mm3, as in the part left where it was. The combine finds the face on its tools
+/// moved into its target's frame, and the pick stayed in the world (with the root active) or went
+/// into the active component's frame, so it was refused ("no tool face at"). Edit Feature gives the
+/// faces back where they are shown, and as saved.
+#[test]
+fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [10, 5, -5], "body_name": "Tool"}));
+    };
+    let cut = |at: Value| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": 1, "offset_faces": [at]});
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        run(&mut s, "solid.combine", cut(shown(&frame, 20.0, 10.0, 12.0)));
+        let v = body_volume(&s, "Block");
+        assert!((v - 4900.0).abs() < 1e-6, "{placing:?}: {v}");
+    }
+    let (mut s, frame) = turned_part(build, true, (Active::Part, true));
+    let made = run(&mut s, "solid.combine", cut(shown(&frame, 20.0, 10.0, 12.0)));
+    // Picked again on the tool's y = 15 face: the hole is 10 x 11.
+    let p = cut(shown(&frame, 15.0, 15.0, 12.0));
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.combine", "params": p}));
+    let v = body_volume(&s, "Block");
+    assert!((v - 4900.0).abs() < 1e-6, "picked again: {v}");
+    let Some(solidcraft_doc::FeatureKind::Combine { offset_faces, .. }) = made["feature"].as_u64().and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+    else {
+        panic!("no combine")
+    };
+    let saved: Vec<Vec3> = offset_faces.iter().map(|f| f.0).collect();
+    assert!(saved.iter().all(|&f| near(f, Vec3::new(15.0, 15.0, 12.0))), "{saved:?}");
+    // Given back as saved (as `timeline.inspect` reports it), the face stays the one it is.
+    let p = cut(json!([saved[0].x, saved[0].y, saved[0].z]));
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.combine", "params": p}));
+    let v = body_volume(&s, "Block");
+    assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }

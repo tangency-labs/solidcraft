@@ -414,11 +414,10 @@ fn bring_sheet_rules(
 
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
-/// name is taken.
-fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
+/// name is taken. `assigned`: each copy's name with the material its body is made of in `source`.
+pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)]) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
-    for (old, new) in bodies {
-        let Some(used) = source.materials.get(old) else { continue };
+    for (new, used) in assigned {
         let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
         let name = match brought.get(definition.name.as_str()) {
             Some(name) => name.clone(),
@@ -1267,6 +1266,13 @@ fn build_to(
             *body = Some(BodyName(name));
         }
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        // The copy asks for its own bodies' names: asking for its source's, it took them from the
+        // source wherever a configuration suppresses the source and not the copy.
+        for name in f.requested_body_names.iter_mut().chain(&mut f.requested_kept_names) {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)
@@ -1415,7 +1421,9 @@ fn build_to(
     }
     if origin.other_design {
         bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
-        bring_materials(&mut scratch, source, &bodies)?;
+        let assigned: Vec<(String, String)> =
+            bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
+        bring_materials(&mut scratch, source, &assigned)?;
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.

@@ -4,12 +4,12 @@
 //! ([`super::basis::basis_derivatives`]) and divide out the weight by Leibniz's rule (NURBS
 //! Book eq. 4.8 and 4.20); a revolution turns its profile's derivatives by the rotation's own.
 
-use crate::math::det;
+use cad_geom::det;
 use super::{EvalCurve, EvalSurface, affine, linear, onto_knots};
 use super::MAX_SPLINE_DEGREE;
 use super::basis::{basis_derivatives, binomial};
-use crate::eval::vec::VecExt as _;
-use crate::math::Vec3;
+use crate::plan::vec::VecExt as _;
+use cad_values::Vec3;
 
 /// The highest total order of [`Partials`].
 pub const MAX_PARTIAL_ORDER: usize = 4;
@@ -183,7 +183,7 @@ impl EvalCurve {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::math::det;
+    use cad_geom::det;
 use super::*;
 
     /// Within `tol`, relative to the larger length (at least 1).

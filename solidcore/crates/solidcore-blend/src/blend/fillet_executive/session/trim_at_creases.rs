@@ -1105,6 +1105,104 @@ fn pieces_in_face_to_ends(
     Ok(events)
 }
 
+/// Deletes detached pieces of a split round face that lie strictly in an extension beyond
+/// the blended edge's ends, separated from the real round by a deleted obstacle or gap piece.
+///
+/// When an extended fillet sheet passes completely through an adjoining wall or boss (for an
+/// adding blend) or across a gap into another wall (for a taking blend), the tail that
+/// re-emerges on the far side has the same in/out material class as the real fillet and would
+/// otherwise survive crease trimming as an unsewn island.
+#[allow(clippy::too_many_arguments)]
+fn prune_detached_extension_pieces(
+    k: &mut Kernel,
+    sheet: &mut Brep,
+    orig_domain: &crate::geom::extent2d::Extent2d,
+    kept_of_s: &[(FaceId, crate::geom::extent2d::Extent2d)],
+    blended_edge: EdgeId,
+    blended_curve: &Curve,
+    target: &Brep,
+    piece_round: &mut BTreeMap<FaceId, usize>,
+) -> Result<()> {
+    if kept_of_s.len() <= 1 || edge::is_closed(target, blended_edge)? {
+        return Ok(());
+    }
+    let Some(&(first_piece, _)) = kept_of_s.first() else {
+        return Ok(());
+    };
+    let surface = face::p2::surface(sheet, first_piece)?
+        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+        .clone_for_evaluation()?;
+    let ivl = blended_curve.natural_interval();
+    let p_start = blended_curve.evaluate_point(k, ivl.min())?;
+    let p_mid = blended_curve.evaluate_point(k, ivl.evaluate(0.5))?;
+    let p_end = blended_curve.evaluate_point(k, ivl.max())?;
+    let d_start =
+        surface.drop_point::<NoObject>(k, p_start, orig_domain, &DropPointOptions::default())?;
+    let d_mid =
+        surface.drop_point::<NoObject>(k, p_mid, orig_domain, &DropPointOptions::default())?;
+    let d_end =
+        surface.drop_point::<NoObject>(k, p_end, orig_domain, &DropPointOptions::default())?;
+    if !(d_start.success && d_mid.success && d_end.success) {
+        return Ok(());
+    }
+    let du_span = (orig_domain.max().x - orig_domain.min().x).abs();
+    let dv_span = (orig_domain.max().y - orig_domain.min().y).abs();
+    if !(du_span > 0.0 && dv_span > 0.0) {
+        return Ok(());
+    }
+    let u_travel = ((d_start.result_uv.x - d_mid.result_uv.x).abs()
+        + (d_mid.result_uv.x - d_end.result_uv.x).abs())
+        / du_span;
+    let v_travel = ((d_start.result_uv.y - d_mid.result_uv.y).abs()
+        + (d_mid.result_uv.y - d_end.result_uv.y).abs())
+        / dv_span;
+    let spine_is_u = u_travel >= v_travel;
+    let (s_start, s_mid, s_end) = if spine_is_u {
+        (d_start.result_uv.x, d_mid.result_uv.x, d_end.result_uv.x)
+    } else {
+        (d_start.result_uv.y, d_mid.result_uv.y, d_end.result_uv.y)
+    };
+    let (spine_lo, spine_hi) = (smos_min(s_start, s_end), smos_max(s_start, s_end));
+    let spine_len = spine_hi - spine_lo;
+    if !(spine_len > 0.0 && s_mid > spine_lo && s_mid < spine_hi) {
+        return Ok(());
+    }
+    let pad = 1.0e-6 * spine_len;
+    let mut keep: BTreeSet<FaceId> = BTreeSet::new();
+    for &(p, dom) in kept_of_s {
+        let (p_lo, p_hi) = if spine_is_u {
+            (dom.min().x, dom.max().x)
+        } else {
+            (dom.min().y, dom.max().y)
+        };
+        if p_hi >= spine_lo - pad && p_lo <= spine_hi + pad {
+            keep.insert(p);
+        }
+    }
+    if keep.is_empty() || keep.len() == kept_of_s.len() {
+        return Ok(());
+    }
+    // Retain any piece still edge-connected in `sheet` to a piece covering the blended edge.
+    let candidates: BTreeSet<FaceId> = kept_of_s.iter().map(|&(p, _)| p).collect();
+    let mut front: Vec<FaceId> = keep.iter().copied().collect();
+    while let Some(f) = front.pop() {
+        for e in face::p4::edges(sheet, f, None, false, None)? {
+            for nb in edge::faces(sheet, e, None)? {
+                if candidates.contains(&nb) && keep.insert(nb) {
+                    front.push(nb);
+                }
+            }
+        }
+    }
+    for &(p, _) in kept_of_s {
+        if !keep.contains(&p) {
+            with_kernel_callbacks(k, sheet, |k, b, env| delete(k, b, env, p))?;
+            piece_round.remove(&p);
+        }
+    }
+    Ok(())
+}
+
 /// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
 /// from a probe at least `clearance` from every edge of the piece, when its first probe
 /// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
@@ -2661,6 +2759,7 @@ impl FilletSession<'_> {
                     );
                 }
             }
+            let orig_domain = face::p2::uv_domain(&sheet, s)?;
             let mut new_faces = Vec::new();
             if !pieces.is_empty() {
                 split_sheet_edges_at_meets(k, &mut sheet, &meet_splits, tol)?;
@@ -2674,6 +2773,7 @@ impl FilletSession<'_> {
             // keep the pieces inside the target
             let mut all = vec![s];
             all.extend(new_faces);
+            let mut kept_of_s: Vec<(FaceId, crate::geom::extent2d::Extent2d)> = Vec::new();
             for p in all {
                 // a piece keeps the domain of the face it was split from: its own, from its
                 // trims
@@ -2747,6 +2847,25 @@ impl FilletSession<'_> {
                 } else if let Some(&i) = round_of.get(&s) {
                     kept_rounds.insert(i);
                     piece_round.insert(p, i);
+                    kept_of_s.push((p, domain));
+                }
+            }
+            if kept_of_s.len() > 1 {
+                if let Some(&i) = round_of.get(&s) {
+                    if let (Some(&blended_edge), Some(blended_curve)) =
+                        (blended_edges.get(i), blended_curves.get(i))
+                    {
+                        prune_detached_extension_pieces(
+                            k,
+                            &mut sheet,
+                            &orig_domain,
+                            &kept_of_s,
+                            blended_edge,
+                            blended_curve,
+                            self.objects.target,
+                            &mut piece_round,
+                        )?;
+                    }
                 }
             }
         }
@@ -2982,7 +3101,9 @@ impl FilletSession<'_> {
         // imprint, on its face or on the face beyond, and only one of its pieces keeps its
         // edge; which one follows the edge's direction. Every piece of a face's edges along
         // one of its imprint curves is that imprint, so the trim does not depend on which
-        // way the body's edges run.
+        // way the body's edges run. Require both endpoints and the midpoint to stay within
+        // `tol` and span along `c`, so a short transverse edge or near-tangent corner leg
+        // meeting `c` at one end is not misclassified as an imprint edge.
         for (faces, curves) in &imprints {
             for &g in faces {
                 for e in face::p4::edges(self.objects.target, g, None, false, None)? {
@@ -2992,15 +3113,41 @@ impl FilletSession<'_> {
                     let target = &*self.objects.target;
                     let curve = edge::curve(target, e)?
                         .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
-                    let mid = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+                    let ivl = edge::interval(target, e)?;
+                    let start = curve.evaluate_point(k, ivl.min())?;
+                    let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+                    let end = curve.evaluate_point(k, ivl.max())?;
+                    let chord = start.distance(end);
                     for c in curves {
-                        if matches!(
-                            drop_on(k, c, &c.natural_interval(), mid)?,
-                            Some((_, dist)) if dist <= tol
-                        ) {
-                            imprinted.insert(e);
-                            break;
+                        let c_ivl = c.natural_interval();
+                        let Some((t_start, d_start)) = drop_on(k, c, &c_ivl, start)? else {
+                            continue;
+                        };
+                        if d_start > tol {
+                            continue;
                         }
+                        let Some((_, d_mid)) = drop_on(k, c, &c_ivl, mid)? else {
+                            continue;
+                        };
+                        if d_mid > tol {
+                            continue;
+                        }
+                        let Some((t_end, d_end)) = drop_on(k, c, &c_ivl, end)? else {
+                            continue;
+                        };
+                        if d_end > tol {
+                            continue;
+                        }
+                        if chord > 0.0 {
+                            let proj_chord = c
+                                .evaluate_point(k, t_start)?
+                                .distance(c.evaluate_point(k, t_end)?);
+                            if proj_chord < 0.5 * chord {
+                                continue;
+                            }
+                        }
+                        imprinted.insert(e);
+                        break;
                     }
                 }
             }
