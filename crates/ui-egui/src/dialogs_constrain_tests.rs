@@ -155,6 +155,37 @@ fn two_faces_picked_make_a_mate() {
     assert!(crate::dialogs_assembly::world_preview(&app.session, &cmds, COLORS).is_some(), "the constraint is previewed on the placed model");
 }
 
+/// The Mate has its own centre-to-centre option: it is shown for a mate between two faces, off
+/// by default, and what it says goes to the command and stays on the mate; no other rule has one
+/// (#14939).
+#[test]
+fn a_mate_has_a_centre_to_centre_option() {
+    let mut app = plate_and_block();
+    picked(&mut app);
+    let (text, _) = shown(&mut app);
+    let option = tr!("constrain.center_faces");
+    assert!(text.iter().any(|t| t == &option), "{text:?}");
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!(c[0].1["center_faces"].as_bool(), Some(false), "{}", c[0].1);
+    // On: the command is told, and the mate keeps the option.
+    form(&mut app).center_faces = true;
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!((c[0].0.as_str(), c[0].1["center_faces"].as_bool()), ("assembly.constraint.create", Some(true)), "{}", c[0].1);
+    for (id, p) in c {
+        app.run(&id, p).unwrap();
+    }
+    let j = app.session.doc.assembly.joints.first().unwrap();
+    assert!(j.center_faces && !j.old_placement, "the mate keeps its option: {j:?}");
+    // Another rule has no such option to show.
+    let mut app = plate_and_block();
+    picked(&mut app);
+    form(&mut app).rule = Some(Constraint::Distance);
+    let (text, _) = shown(&mut app);
+    assert!(!text.iter().any(|t| t == &option), "{text:?}");
+}
+
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
 /// otherwise; it is drawn inside the dialog.
 #[test]

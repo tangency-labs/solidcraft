@@ -1091,6 +1091,8 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            old_placement: false,
+            center_faces: false,
             dynamics: Vec::new(),
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
@@ -1183,6 +1185,8 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            old_placement: false,
+            center_faces: false,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,

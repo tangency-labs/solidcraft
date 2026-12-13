@@ -35,6 +35,8 @@ pub struct ConstrainForm {
     pub angle: String,
     /// Turn the moving part over.
     pub flip: bool,
+    /// The Mate's own option: bring the two faces' centres together, as a Planar joint does.
+    pub center_faces: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -57,8 +59,8 @@ pub struct ConstrainForm {
 }
 
 /// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
-/// or the angle it was made with. The picks, the two parts, Flip and Center belong to the rule
-/// just made, so they are never reused.
+/// or the angle it was made with. The picks, the two parts, Flip, Center and a mate's centre
+/// option belong to the rule just made, so they are never reused.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recalled {
     rule: Constraint,
@@ -355,6 +357,7 @@ fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, activ
     f.offset = j.exprs.offset.clone().unwrap_or_else(|| format!("{} mm", crate::dialogs_coupling::trim(j.offset)));
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| format!("{} deg", crate::dialogs_coupling::trim(j.angle.to_degrees())));
     f.flip = false;
+    f.center_faces = j.center_faces;
     f.error = None;
     f.editing = Some((id, sides));
 }
@@ -399,6 +402,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+        // The Mate's own option; no other rule has faces to centre.
+        if f.rule == Some(Constraint::Mate) {
+            options.push(Field::toggle("center_faces", tr!("constrain.center_faces"), &mut f.center_faces).target("dialog:center_faces"));
+        }
     }
     host.show([Field::section("constrain_options", "Options", true, options)]);
     if was != (f.center, f.center_pair) {
@@ -530,6 +537,9 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
         Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = json!(f.offset.trim()),
         _ => {}
+    }
+    if rule == Constraint::Mate {
+        p["center_faces"] = json!(f.center_faces);
     }
     let id = if editing(f, inputs).is_some() { "assembly.constraint.edit" } else { "assembly.constraint.create" };
     Ok((id.into(), p))

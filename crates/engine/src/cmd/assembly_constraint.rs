@@ -26,7 +26,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis|center (a between-faces reference midway between two faces); a, b: references, as joint.create's \
          origins (a planar face or a datum plane for a plane, a round face, circle or axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
-         angle?: deg or an expression (needed for angle); flip?: turn b over; name? (default: the rule and a number, Mate1); quiet?. \
+         angle?: deg or an expression (needed for angle); flip?: turn b over; center_faces?: a mate between two planar faces: true brings the two faces' \
+         centres together, so b moves sideways as well as across the gap (off by default: b keeps its place in the plane); name? (default: the rule and a number, Mate1); quiet?. \
          Kept as a joint of the kind the rule needs (mate, flush and center planar, distance planar or point on plane, concentric cylindrical, \
          insert revolute, tangent line on plane, point on axis point on line), made where the parts are, so b moves no further than the \
          rule needs → joint, name, dof, conflicts, fixed as joint.create",
@@ -39,7 +40,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "constraint: id|name (a joint made with assembly.constraint.create); type?: a rule as assembly.constraint.create takes it \
              (the references it has must fit it; the gap carries over); offset?: the gap (mm or an expression); angle?: an angle \
              rule's angle; flip?: true turns b over (from the new rule's way after a type change, else from how it faces now); \
-             name?; suppressed?; quiet?. Changed as joint.edit changes a joint: its values start again where its parts are \
+             name?; suppressed?; quiet?; center_faces?: a mate between two planar faces: true brings the two faces' centres together, \
+             false leaves b where it is in the plane. Changed as joint.edit changes a joint: its values start again where its parts are \
              → conflicts, errors, dof, fixed as joint.edit",
         ),
 ];
@@ -142,6 +144,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let turn = bool_(p, "flip") == Some(true);
+    // A mate's centre-to-centre option: only a mate between two planar faces has faces to centre.
+    if bool_(p, "center_faces") == Some(true) && c.unwrap_or(was) != Constraint::Mate {
+        return Err(bad(cmd, "`center_faces` takes a mate between two planar faces"));
+    }
     let mut swap = false;
     if let Some(c) = c {
         let rule = kept(&s.model.state(), c, &j.a, &j.b, cmd)?;
@@ -161,6 +167,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     } else if turn {
         q.insert("flip".into(), json!(!j.flip));
     }
+    // The centre option places the mate again from where its parts are, as a change of rule does:
+    // the gap carries over.
+    if p.get("center_faces").is_some() && p.get("offset").is_none() {
+        q.insert("offset".into(), gap(&j));
+    }
     // The rule (and the side order it wants) is written first, so joint.edit restarts and keeps the
     // gap as this rule's joint. A refusal after this leaves the design as it was (the session's undo).
     if let Some(jj) = s.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id) {
@@ -168,6 +179,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             std::mem::swap(&mut jj.a, &mut jj.b);
         }
         jj.constraint = Some(c.unwrap_or(was));
+        // Turning the option on is a new choice for this mate: it stops keeping the placement it
+        // was saved with.
+        if let Some(v) = bool_(p, "center_faces") {
+            jj.center_faces = v;
+            if v {
+                jj.old_placement = false;
+            }
+        }
     }
     // As joint.edit changes a joint, keeping the rule just set through a change of kind.
     super::edit_joint(s, &Value::Object(q), false)
@@ -308,6 +327,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let flip = facing(s, &rule, &a, &b, bool_(p, "flip") == Some(true), cmd)?;
     check_round(s, c, &b, cmd)?;
+    // A mate's centre-to-centre option: only a mate between two planar faces has faces to centre.
+    if bool_(p, "center_faces") == Some(true) && c != Constraint::Mate {
+        return Err(bad(cmd, "`center_faces` takes a mate between two planar faces"));
+    }
     // The joint's own params: the kind and facing the rule needs, the rest as given.
     let mut q = p.clone();
     if let Some(m) = q.as_object_mut() {
@@ -334,5 +357,6 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`offset` must be finite"));
     }
     j.constraint = Some(c);
+    j.center_faces = bool_(p, "center_faces") == Some(true);
     add_joint(s, j, &q)
 }
