@@ -701,6 +701,89 @@ mod tests {
         }
     }
 
+    /// The edges a blend picks on a held body are grouped where they meet from its kernel's
+    /// topology, triangles and edge curves (no solidcore form behind it, unlike the loopback):
+    /// solidcore's groups on the same shape, with no record made.
+    #[test]
+    fn a_held_bodys_blend_edge_groups_read_its_kernel_with_no_record() {
+        #[derive(Debug)]
+        struct Grouped(Body);
+        impl HeldBody for Grouped {
+            fn backend(&self) -> BackendId {
+                BackendId("grouped")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+                let b = self.0.exact_bounds().ok()?;
+                Some([[b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]])
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((self.0.face_count(), self.0.edge_count()))
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.0.record())))
+            }
+            fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<solidcraft_kernel_api::HeldMesh, BackendError>> {
+                // Solidcore's triangles of the same shape; its ids are the record's indices.
+                let m = match self.0.mesh(&crate::MeshTolerance { chord, angle }) {
+                    Ok(m) => m,
+                    Err(e) => return Some(Err(BackendError::from(e))),
+                };
+                let p = |v: Vec3| [v.x, v.y, v.z];
+                Some(Ok(solidcraft_kernel_api::HeldMesh {
+                    positions: m.positions.iter().copied().map(p).collect(),
+                    normals: m.normals.iter().copied().map(p).collect(),
+                    triangles: m.triangles.clone(),
+                    tri_face: m.tri_face.iter().copied().map(u64::from).collect(),
+                    edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
+                    edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(u64::from).collect()).collect(),
+                    edge_ids: (0u64..).take(m.edges.len()).collect(),
+                    seams: m.seams.clone(),
+                    smooth: m.smooth_edges.clone(),
+                    sharp: m.sharp_edges.clone(),
+                }))
+            }
+            fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn solidcraft_kernel_api::HeldCurve>, BackendError>> {
+                let curve = usize::try_from(edge).ok().and_then(|e| self.0.edge_curve(e))?;
+                Some(Ok(Box::new(Curve(curve))))
+            }
+        }
+        /// Solidcore's curve of the same edge, in its own parameter.
+        #[derive(Debug)]
+        struct Curve(crate::EdgeCurve);
+        impl solidcraft_kernel_api::HeldCurve for Curve {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval()
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                self.0.point(t).map(|p| [p.x, p.y, p.z])
+            }
+            fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+                self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+            }
+            fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+                self.0.kind().to_held()
+            }
+            fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+                self.0.exact()
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        // Two edges of the top face (one group through it), and one far edge of the bottom
+        // face that meets neither.
+        let picks = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(0.0, 10.0, 0.0)];
+        let want = crate::blend_edge_groups(&solid, &picks).unwrap();
+        assert_eq!(want, [vec![0, 1], vec![2]], "two groups on solidcore's box");
+        let held = Body::held(Arc::new(Grouped(solid.clone())));
+        assert_eq!(crate::blend_edge_groups(&held, &picks).unwrap(), want);
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", record_reads().sites);
+    }
+
     /// A held body's kernel that answers a batch of points with one class too few is not
     /// trusted: callers pair classes with points by position, so the record answers instead.
     #[test]
