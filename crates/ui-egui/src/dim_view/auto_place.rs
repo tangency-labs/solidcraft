@@ -3,8 +3,9 @@
 //! dimension line above, below or inside what it measures and its value centred on that line.
 //!
 //! The rules follow the dimensioning conventions Kakoulis et al. (2023) collect from ISO 128-1
-//! and ASME Y14.5, scored in the candidate-and-cost manner Christensen, Marks and Shieber (1995)
-//! found best for label placement:
+//! and ASME Y14.5, scored as in the label-placement study of Christensen, Marks and Shieber (1995):
+//! each label picks among enumerated candidate spots, ranked by preference and scored by
+//! overlaps. Placed greedily, one new dimension at a time, since the others must not move:
 //! - hard: the value overlaps no other value, dimension line, arrowhead, sketch curve,
 //!   constraint glyph or panel (a margin of a quarter of the text height), and the new dimension
 //!   line crosses no other dimension's lines; extension lines may cross each other;
