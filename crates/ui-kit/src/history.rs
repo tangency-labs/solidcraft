@@ -152,7 +152,8 @@ impl HistoryChip<'_> {
                 pos2(rect.right() - trailing - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
             );
             let galley = p.layout_no_wrap(self.name.to_owned(), font, ink);
-            p.with_clip_rect(text_rect.intersect(p.clip_rect())).galley(pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
+            let at = egui::Align2::LEFT_CENTER.anchor_size(pos2(text_rect.left(), rect.center().y), galley.size()).min;
+            p.with_clip_rect(text_rect.intersect(p.clip_rect())).galley(at, galley, ink);
         }
         if self.suppressed {
             p.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
