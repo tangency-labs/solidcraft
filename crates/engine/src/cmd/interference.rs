@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
-use solidcraft_kernel::Body;
 use solidcraft_kernel::profile::KernelTimes;
+use solidcraft_kernel::{Body, KernelFormMask};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -210,6 +210,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let taken = |name: &String| is_subject(name) || in_against(name);
     let (meshes_left, bodies): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) =
         st.bodies.iter().filter(|b| taken(&b.name)).partition(|b| b.body.is_mesh());
+    // The kernel forms this call makes (the exact box of a body placed with a turn, the contact
+    // tests, the booleans) are let go when it returns, as inspect.clearance lets go of its own; a
+    // form a body held before stays.
+    let initial_forms: Vec<KernelFormMask> = bodies.iter().map(|b| b.body.kernel_forms_snapshot()).collect();
+    let _form_guard = super::clearance::KernelFormGuard { bodies: &bodies, initial: &initial_forms };
     // Each body's roles, for `against`.
     let roles: Vec<(bool, bool)> = bodies.iter().map(|b| (is_subject(&b.name), in_against(&b.name))).collect();
 
@@ -464,14 +469,12 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     }
     timed.sort_by(|x, y| y.0.total_cmp(&x.0));
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
-    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked);
+    // one in a tapped hole of its size but of the other hand stays, with the hand as the reason.
     let mut thread_engagements = Vec::new();
-    let hits = super::thread_engagement::ThreadIndex::new(&st).sift(
-        hits,
-        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
-        ignore_engaged,
-        &mut thread_engagements,
-    );
+    let thread_index = super::thread_engagement::ThreadIndex::new(&st);
+    let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     // Each overlap says whether it is meant to be there; the pairs declared here (with a reason)
     // count from now on, here and in each step's delta.
     let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
@@ -486,6 +489,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
+        thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
         checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },

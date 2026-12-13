@@ -68,9 +68,17 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
 }
 
 /// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
@@ -192,6 +200,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -243,7 +257,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
 }
 
@@ -525,7 +539,18 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     {
         return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
     }
+    // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
+    // kernel, when it gives the result, so no record of it is made.
+    let held = if body.own().is_none()
+        && let Some(h) = body.held_body()
+        && let Some(made) = h.transformed(m)
+    {
+        Some(crate::adopt::made_of(made.map_err(KernelError::from)?, &[body])?)
+    } else {
+        None
+    };
     let exact = match Rigid::of_matrix(&m) {
+        _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
         Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
         None => crate::placement::mapped(body.kernel_record(), &m),
@@ -542,8 +567,9 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             // the paint stays as it was). A mirror image of planes and splines is the record
             // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
             // any face made again (which took minutes for a sheet of a few thousand faces).
-            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
-                Some(part) => {
+            let placed = match held.map_or_else(|| crate::placement::reflected(body.kernel_record(), &m).map(Err), |h| Some(Ok(h))) {
+                Some(Ok(held)) => held,
+                Some(Err(part)) => {
                     let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
                     Body::from_record(part.brep)?.with_history(history, &[body])?
                 }

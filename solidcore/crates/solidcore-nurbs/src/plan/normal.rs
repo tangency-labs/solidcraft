@@ -1,7 +1,7 @@
 //! Unit directions without an absolute model-length cutoff. Surface normals are
 //! dimensionless: scaling a valid surface must not turn its normal into +Z.
 use super::{Vec3, MAX_SPLINE_DEGREE};
-use crate::eval::vec::VecExt as _;
+use crate::plan::vec::VecExt as _;
 fn direction(v: Vec3) -> Option<Vec3> {
     let scale = v.x.abs().max(v.y.abs()).max(v.z.abs());
     if !(scale > 0.0 && scale.is_finite()) {
