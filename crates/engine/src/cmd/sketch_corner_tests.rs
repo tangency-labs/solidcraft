@@ -1789,3 +1789,108 @@ fn fillet_rounds_arcs_and_lines_meeting_at_a_t_junction_or_crossing() {
         assert_eq!(s.doc.to_json(), before);
     }
 }
+
+/// #27442: A 3D filleted route tied to included points from a moving component solves with 0 DOF
+/// across large hinge rotations and rebuilds the swept pipe cleanly instead of leaving stale
+/// curves behind.
+#[test]
+fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angles() {
+    use std::f64::consts::PI;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["BaseBox"], "component": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Arm", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["ArmBox"], "component": "Arm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "limits": [[-10, 100]],
+            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+            "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+        }),
+    );
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_arm"}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -10]}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_base"}));
+    run(&mut s, "sketch.point3d", json!({"point": [20, 0, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "B_plane"}));
+    let route = run(&mut s, "sketch.create", json!({"plane": "B_plane", "name": "B_route"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let included = run(
+        &mut s,
+        "sketch.include_3d",
+        json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
+    );
+    let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
+    let q_wires: Vec<String> = {
+        let k = sk(&s);
+        links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
+    };
+    let lines = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]}));
+    let arc = curves(&run(&mut s, "sketch.fillet", json!({"a": &lines[0], "b": &lines[1], "radius": 3})))[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}));
+    run(&mut s, "sketch.create", json!({"plane": "B_start", "name": "B_section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sweep = run(
+        &mut s,
+        "solid.sweep",
+        json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    for deg in [0.0_f64, 5.0, 10.0, 20.0, 40.0, 60.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": deg}));
+        let route_res = s.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "deg={deg}: route={route_res:?}");
+        let sweep_res = s.model.result(sweep).unwrap();
+        assert!(sweep_res.error.is_none() && sweep_res.warning.is_none(), "deg={deg}: sweep={sweep_res:?}");
+
+        let st = s.model.state();
+        let ss = st.sketch(route).unwrap();
+        let wires_rep = ss.report.wires.as_ref().expect("wire solve report");
+        assert!(wires_rep.ok && wires_rep.dof == 0, "deg={deg}: {wires_rep:?}");
+
+        let pt = |id: &str| ss.sketch.wires.iter().find(|w| w.id == id).unwrap().pts[0];
+        let (p0, p1, p2) = (pt(&q_wires[0]), pt(&q_wires[1]), pt(&q_wires[2]));
+        // Independently derive expected world positions from the hinge angle (rotation by
+        // `deg` about +Y at the origin) rather than trusting sketch anchors alone.
+        let (s_rad, c_rad) = deg.to_radians().det_sin_cos();
+        let expected_p0 = cad_values::Vec3::new(-20.0 * s_rad, 0.0, -20.0 * c_rad);
+        let expected_p1 = cad_values::Vec3::new(-10.0 * s_rad, 0.0, -10.0 * c_rad);
+        let expected_p2 = cad_values::Vec3::new(20.0, 0.0, -10.0);
+        assert!(p0.dist(expected_p0) < 1e-6, "deg={deg}: p0={p0:?} expected={expected_p0:?}");
+        assert!(p1.dist(expected_p1) < 1e-6, "deg={deg}: p1={p1:?} expected={expected_p1:?}");
+        assert!(p2.dist(expected_p2) < 1e-6, "deg={deg}: p2={p2:?} expected={expected_p2:?}");
+        let (u, v) = ((expected_p0 - expected_p1).normalized().unwrap(), (expected_p2 - expected_p1).normalized().unwrap());
+        let alpha = u.cross(v).len().det_atan2(u.dot(v));
+        let setback = 3.0 / (0.5 * alpha).det_tan();
+        let expected_len = (expected_p0.dist(expected_p1) - setback) + 3.0 * (PI - alpha) + (expected_p2.dist(expected_p1) - setback);
+        let expected_vol = PI * expected_len;
+
+        let body = &st.body("B_pipe").expect("B_pipe built").body;
+        assert_eq!(body.topology().face_count(), 5, "deg={deg}: expected 5 faces");
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
+    }
+}

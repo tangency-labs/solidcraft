@@ -576,7 +576,7 @@ fn trim_keep_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     json_schema!({
-        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut.",
+        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused.",
         "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
     })
 }
@@ -592,7 +592,7 @@ fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Mutual trim: another surface body, one face each; each is cut where the other's surface (extended) meets it. Leave out `plane`, `tool` and `curves`.",
+        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`.",
         "type": "string"
     })
 }
@@ -652,10 +652,15 @@ pub struct SurfaceTrimParams {
     #[serde(default, deserialize_with = "trim_keep_with", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "keep_points_schema")]
     pub keep_with: Option<Value>,
-    /// Mutual trim: a surface that stops short of the other is extended to meet it.
+    /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
+    /// the other, nearest the other, is continued naturally up to the other's surface, or up to
+    /// its sheet as it is where its faces lie on several surfaces (refused where part of the
+    /// extension would pass beside that sheet). Without it, a surface short of the other is
+    /// refused.
     #[serde(default)]
     pub extend: Option<bool>,
-    /// Mutual trim: the kept pieces are sewn into `body`, and `with` is then gone.
+    /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
+    /// `with` is then gone; refused where they share no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -947,8 +952,14 @@ pub struct SurfaceLoftParams {
     /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
     /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
     /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
-    /// of their distance) along a way they move apart, or two kept planes almost parallel
-    /// (within 1e-6 rad) that the rails size differently across and along (stretch).
+    /// of their distance) along a way they move apart, two kept planes almost parallel
+    /// (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k
+    /// times, under about 1e-3 times the square root of k) that the rails size differently
+    /// across and along them, or a section whose sizing would round past 1e-9 of the loft's
+    /// size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead
+    /// of the other, along the line the kept planes run along, by more than about a million
+    /// times the distance between the section's two guided points across that line; rails
+    /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,

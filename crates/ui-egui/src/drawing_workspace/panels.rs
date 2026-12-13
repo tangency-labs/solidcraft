@@ -6,10 +6,9 @@ use solidcraft_engine::doc::drawing::{
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
-use solidcraft_engine::drawing_view::Filter;
+use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
 
-use super::view_bodies::{Bodies, Row};
+use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
@@ -254,15 +253,6 @@ pub(super) struct ViewEdit {
     read_from: Option<ReadFrom>,
 }
 
-#[derive(PartialEq)]
-struct ReadFrom {
-    revision: u64,
-    source: Option<OccurrencePaths>,
-    hide: Option<OccurrencePaths>,
-    hide_bodies: Option<HiddenBodies>,
-    shows: Shows,
-}
-
 /// Edit View's Shows (#22107). As shown in the design is `shows: "design"`; All bodies and Chosen
 /// are both `shows: "all"`, Chosen with the view's own list of what it leaves out. The list also
 /// applies as shown in the design, on top of what the Browser hides.
@@ -295,17 +285,8 @@ impl ShowsChoice {
 /// source keeps, ticked as its `hide` and `hide_bodies` leave them. A component is named as the
 /// Browser names its occurrence.
 fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies> {
-    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
-    let source = Filter::new(from.source.as_deref(), &[], &[]);
-    let listed: Vec<(Vec<u64>, String)> = read["bodies"]
-        .as_array()?
-        .iter()
-        .filter_map(|body| Some((serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?, body["body"].as_str()?.to_owned())))
-        .filter(|(path, body)| source.keeps(path, body))
-        .collect();
-    let session = &app.session;
-    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
-    Some(Bodies::new(listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default(), name))
+    let listed = view_bodies::listed(app, view, from.source.as_deref())?;
+    Some(view_bodies::bodies(app, &listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default()))
 }
 
 /// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
