@@ -4791,8 +4791,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let within = named.as_deref().or(body.as_ref().map(|b| b.0.as_str()));
         let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| within.is_none_or(|n| n == b.name)).collect();
         for ((item, e), name) in sent.iter_mut().zip(stored).zip(&old.edge_names) {
-            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}.
-            let point = if item.get("point").is_some() { item.get_mut("point") } else { Some(&mut *item) };
+            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}: an object with any
+            // of an edge's keys is an edge, as `sheet::flange_edge` reads it, and one without its
+            // `point` is left for the constructor to refuse.
+            let edge = item.as_object().is_some_and(|o| ["point", "angle", "height", "segments"].iter().any(|k| o.contains_key(*k)));
+            let point = if edge { item.get_mut("point") } else { Some(&mut *item) };
             let Some(point) = point.filter(|p| crate::params::vec3(p).is_some_and(|p| p.dist(e.point.0) < 1e-9)) else { continue };
             if name.is_empty() {
                 continue;
