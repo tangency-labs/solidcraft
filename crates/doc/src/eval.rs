@@ -25465,7 +25465,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         let hit = match (hit, k, hole_axis) {
             (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
             (None, ..) if matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) => {
-                crate::name_lookup::coplanar_level_face(input, n, from)
+                // Or, for an extrude, the edit moved that face off the point (#31231): the one still under it.
+                crate::name_lookup::coplanar_level_face(input, n, from).or_else(|| {
+                    if matches!(f.kind, FeatureKind::Extrude { .. }) { crate::name_lookup::face_moved_along_normal(input, n, from) } else { None }
+                })
             }
             (hit, ..) => hit,
         };
