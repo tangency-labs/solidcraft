@@ -1196,6 +1196,57 @@ fn update_links_warns_when_a_jointed_linked_hole_comes_back_with_another_radius(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A joint on the top edge of a linked hole that goes through a boss, when the linked design
+/// drops the boss: the hole keeps its name, radius and axis, but the face across the edge the
+/// joint was on is gone, and the joint takes the hole's top edge on the plate, 20 mm lower along
+/// the axis. Update Links names the joint instead of moving the assembly unsaid; the joint itself
+/// is resolved as before.
+#[test]
+fn update_links_warns_when_a_jointed_linked_hole_loses_the_face_across_its_edge() {
+    let dir = scratch("lost-end");
+    let path = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 15, "corner": [-30, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut part,
+        "solid.box",
+        json!({"length": 20, "width": 20, "height": 20, "corner": [0, -10, 15], "operation": "join", "targets": ["Plate"], "name": "Boss"}),
+    );
+    run(&mut part, "solid.cylinder", json!({"diameter": 6, "height": 37, "base": [10, 0, -1], "operation": "cut", "name": "Hole"}));
+    run(&mut part, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "name": "Plate"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 20, "base": [0, 80, 0], "operation": "new", "body_name": "ScrewBody"}));
+    run(&mut s, "component.create", json!({"name": "Screw", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["ScrewBody"], "component": "Screw"}));
+    let joint = json!({"type": "rigid", "name": "ScrewInHole", "flip": true,
+        "a": {"occurrence": "Plate:1", "circle": [13, 0, 35]}, "b": {"occurrence": "Screw:1", "circle": [3, 80, 0]}});
+    run(&mut s, "joint.create", joint);
+    let frame = |s: &mut Session| {
+        let list = run(s, "joint.list", json!({}));
+        assert_eq!(list["errors"], json!([]), "{list}");
+        let f = &list["joints"][0]["frame_a"];
+        [&f["origin"], &f["z"]].map(|v| [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(f64::NAN)))
+    };
+    let [at, z] = frame(&mut s);
+    assert!((at[2] - 35.0).abs() < 1e-6 && (z[2] - 1.0).abs() < 1e-6, "the joint is not on the boss's top edge: {at:?} {z:?}");
+
+    run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+    run(&mut part, "file.save", json!({}));
+    let update = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(update["updated"], json!(["Plate"]), "{update}");
+    // Resolution is unchanged: the joint takes the edge nearer its pick, turned the same way.
+    let [at, z] = frame(&mut s);
+    assert!((at[2] - 15.0).abs() < 1e-6 && (z[2] - 1.0).abs() < 1e-6, "the joint is not on the plate's top edge: {at:?} {z:?}");
+    let warnings: Vec<&str> = update["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("joint ScrewInHole") && w.contains("lost the face across the rim") && w.contains("moved by 20.00 mm")),
+        "the joint moved to another edge of its hole unsaid: {update}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A circle origin that names the plate's face round a hole instead of the hole's wall (as
 /// builds before origins were found by their round face saved a pick on the rim) still takes the
 /// hole there: a named face that is not round is not refused.
