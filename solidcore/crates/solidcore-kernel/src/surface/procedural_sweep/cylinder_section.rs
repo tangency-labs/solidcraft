@@ -41,10 +41,8 @@ use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::surface::cone::Cone;
-use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
-use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::trim_row_gap::affine_row_trim_gap_bound;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -60,128 +58,6 @@ const ARC_SLACK: f64 = 1e-11;
 
 /// The most crossings taken; a profile that crosses the radius more often goes the general way.
 const MAX_ROOTS: usize = 8;
-
-impl Surface {
-    /// Intersects this offset screw with a parameter-preserving cylinder extension.
-    ///
-    /// The cylinder definition is used for the section and the drop only after the
-    /// extension net is certified on it. Each dropped trim is then certified against
-    /// the original extension over the whole interval of its section curve.
-    ///
-    /// Returns `None` if the surfaces or their trims do not qualify for the section
-    /// construction. The caller can then use the general surface intersection.
-    ///
-    /// # Errors
-    ///
-    /// Propagates cancellation, unmet kernel dependencies and domain query errors.
-    #[allow(clippy::too_many_arguments)] // The two surface domains and their order belong to the intersection.
-    pub fn offset_screw_cylinder_section(
-        &self,
-        k: &Kernel,
-        wall_domain: &Extent2d,
-        cylinder_source: &Surface,
-        cylinder_extension: &Surface,
-        cylinder_domain: &Extent2d,
-        tolerance: f64,
-        wall_first: bool,
-    ) -> Result<Option<SurfaceIntersection>> {
-        const OP: &str = "surface::procedural_sweep::cylinder_section";
-        let (Some(sweep), SurfaceKind::BSpline(wall_net)) = (self.kept_sweep(), self.kind()) else {
-            return Ok(None);
-        };
-        if !(tolerance.is_finite() && tolerance > 0.0)
-            || sweep.is_label()
-            || sweep.normal_offset_source().is_none()
-            || self.owner().is_some()
-            || cylinder_extension.owner().is_some()
-        {
-            return Ok(None);
-        }
-        let Some(support @ AnalyticSupport::Cylinder { .. }) = AnalyticSupport::of(cylinder_source)
-        else {
-            return Ok(None);
-        };
-        let SurfaceKind::BSpline(cylinder_net) = cylinder_extension.kind() else {
-            return Ok(None);
-        };
-        k.check_cancelled(OP)?;
-        let Some(labelled) = ignored(support.build(k, cylinder_net.copy()))? else {
-            return Ok(None);
-        };
-        let SurfaceKind::Cone(cylinder) = labelled.kind() else {
-            return Ok(None);
-        };
-        if labelled.natural_uv_domain_with_nurb(k)?
-            != cylinder_extension.natural_uv_domain_with_nurb(k)?
-        {
-            return Ok(None);
-        }
-
-        let Some(mut section) = ignored(intersect(
-            k,
-            (sweep, wall_net),
-            wall_domain,
-            (cylinder, &labelled),
-            cylinder_domain,
-            tolerance,
-            wall_first,
-        ))?
-        .flatten() else {
-            return Ok(None);
-        };
-        for ((curve, cylinder_trim), deviation) in section
-            .curves_3d
-            .iter()
-            .zip(&mut section.surface2_uv_curves)
-            .zip(&mut section.deviations)
-        {
-            k.check_cancelled(OP)?;
-            let interval = curve.natural_interval();
-            // Leave room for rounding and the lift proof by dropping more tightly
-            // than the intersection tolerance. The lift, not the drop, decides.
-            let Some(drop) = ignored(labelled.drop_and_trim_curve::<NoObject>(
-                k,
-                cylinder_domain,
-                curve,
-                &interval,
-                tolerance / 16.0,
-                true,
-                true,
-                None,
-            ))?
-            else {
-                return Ok(None);
-            };
-            let mut pieces = drop.uv_curves.into_iter();
-            let (Some(trim), None) = (pieces.next(), pieces.next()) else {
-                return Ok(None);
-            };
-            if trim.natural_interval() != interval {
-                return Ok(None);
-            }
-            let Some(lift) = ignored(certified_lift(
-                k,
-                cylinder_extension,
-                &trim,
-                curve,
-                interval,
-                tolerance,
-            ))?
-            else {
-                return Ok(None);
-            };
-            *deviation = deviation.max(lift);
-            *cylinder_trim = Some(trim);
-        }
-        if !wall_first {
-            std::mem::swap(
-                &mut section.surface1_uv_curves,
-                &mut section.surface2_uv_curves,
-            );
-        }
-        Ok(Some(section))
-    }
-}
 
 /// A straight iso trim keeps its profile coordinate along its entire interval.
 fn wall_profile_coordinate(sweep: &ProceduralSweep, trim: &Curve) -> Option<f64> {
@@ -365,6 +241,15 @@ fn wall_iso_trim(
     )))
 }
 
+type CubicRailBound = fn(&Kernel, &Cone, &BSplineCurve) -> Result<Option<f64>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SectionOptions {
+    pub(crate) wall_first: bool,
+    /// Certifies a cubic rail against the cylinder when the caller can provide that proof.
+    pub(crate) cubic_rail_bound: Option<CubicRailBound>,
+}
+
 /// The wall `wall` (its face's parameters `domain`) cut by the cylinder `cylinder` (the surface
 /// `other`, its face's parameters `other_domain`), when the module's cases hold; `None` otherwise.
 ///
@@ -378,8 +263,12 @@ pub(crate) fn intersect(
     (cylinder, other): (&Cone, &Surface),
     other_domain: &Extent2d,
     tolerance: f64,
-    wall_first: bool,
+    options: SectionOptions,
 ) -> Result<Option<SurfaceIntersection>> {
+    let SectionOptions {
+        wall_first,
+        cubic_rail_bound,
+    } = options;
     let (sweep, net) = wall;
     let Motion::Screw(m) = sweep.motion() else {
         return Ok(None);
@@ -593,10 +482,21 @@ pub(crate) fn intersect(
                     uv_iso_curve: !normal,
                 },
             )?;
-            // The net's iso curve is on the net exactly. That it is on the cylinder is checked
-            // on the curve itself, span by span (`on_cylinder`): a net that is not the
-            // definition's construction fails it, and the general intersection runs.
-            let Some(off_radius) = on_cylinder(&iso.curve, o, k_axis, radius)? else {
+            // The net's iso curve lies on the net exactly. Certify the rail on the
+            // cylinder before using it. The offset carries an additional proof for
+            // its cubic chart, and other sections use the quadratic arc proof.
+            let cubic_proof = cubic_rail_bound.filter(|_| {
+                normal
+                    && net
+                        .gw_nurb()
+                        .is_some_and(|nurb| (if swapped { nurb.p() } else { nurb.q() }) == 3)
+            });
+            let off_radius = if let Some(prove) = cubic_proof {
+                prove(k, cylinder, &iso.curve)?
+            } else {
+                on_cylinder(&iso.curve, o, k_axis, radius)?
+            };
+            let Some(off_radius) = off_radius else {
                 return Ok(None);
             };
             let rounding = 64.0 * f64::EPSILON * (reach + h_hi.abs().max(h_lo.abs()));
