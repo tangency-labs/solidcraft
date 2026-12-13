@@ -573,6 +573,8 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
 ]
 

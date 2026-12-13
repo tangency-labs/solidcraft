@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
