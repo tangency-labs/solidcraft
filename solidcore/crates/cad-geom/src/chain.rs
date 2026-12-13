@@ -1,7 +1,7 @@
 //! Curves joined end to end where they run on tangentially, read from their ends alone: each end's
 //! point and the curve's tangent there, as `[x, y, z]`.
 
-use crate::vector::{dot, sub};
+use crate::vector::{add, dot, max_dimension, scaled, sub};
 
 /// A point and a unit direction there.
 pub type PointDir = ([f64; 3], [f64; 3]);
@@ -136,12 +136,39 @@ pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize,
     (count, lengths.iter().sum())
 }
 
+/// Where to look into the gap between a run of curves ending at `ends` and one starting again at
+/// `past`: the middle of the gap between their nearest ends (each axis apart at most), a quarter
+/// of the gap's length off it against `normal`. A wall's side over a notch is read there: its
+/// face stops at the joint line in the gap where the joint runs on past the notch. `None` where
+/// either run has no end.
+pub fn gap_probe(ends: &[[f64; 3]], past: &[[f64; 3]], normal: [f64; 3]) -> Option<[f64; 3]> {
+    let apart = |a: [f64; 3], b: [f64; 3]| max_dimension(sub(a, b));
+    let (a, b) = ends
+        .iter()
+        .flat_map(|&a| past.iter().map(move |&b| (a, b)))
+        .min_by(|x, y| apart(x.0, x.1).total_cmp(&apart(y.0, y.1)))?;
+    let middle = scaled(add(a, b), 0.5);
+    Some(sub(middle, scaled(normal, apart(a, b) / 4.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Two lines meeting end to end are one stretch, a third apart is another, and a ring of
     /// three arcs' ends (each meeting the next) is one; the lengths add up whatever the count.
+    #[test]
+    fn a_gap_is_probed_a_quarter_of_its_length_off_its_middle() {
+        // the joint ends at x = 10, the run-on starts at x = 18: the gap's middle x = 14, 2 below
+        let ends = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        let past = [[18.0, 0.0, 0.0], [40.0, 0.0, 0.0]];
+        assert_eq!(
+            gap_probe(&ends, &past, [0.0, 0.0, 1.0]),
+            Some([14.0, 0.0, -2.0])
+        );
+        assert_eq!(gap_probe(&[], &past, [0.0, 0.0, 1.0]), None);
+    }
+
     #[test]
     fn curves_meeting_end_to_end_are_one_stretch() {
         let ends = [

@@ -553,23 +553,17 @@ fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2]
 /// inner side. `edges` are `part`'s ([`Body::edge_faces_and_points`]).
 fn run_on(part: &Body, edges: &[(Vec<u32>, Vec<Vec3>)], c: usize, o: usize, h: usize) -> Result<Vec<usize>> {
     let reach = profiles::zone_tolerance()?;
-    let ends = |list: &[usize]| -> Vec<Vec3> {
-        list.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, p)| p.first().into_iter().chain(p.last()).copied()).collect()
+    let ends = |list: &[usize]| -> Vec<[f64; 3]> {
+        list.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, p)| p.first().into_iter().chain(p.last()).map(|&q| q.into())).collect()
     };
     let past = shared_edges(part, c, h);
     let (Some(normal), joint, there) = (part.face_plane_normal(o)?, ends(&shared_edges(part, c, o)), ends(&past)) else {
         return Ok(Vec::new());
     };
-    // the gap: the joint's end and the run-on's nearest each other
-    let apart = |a: Vec3, b: Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs());
-    let Some((a, b)) = joint.iter().flat_map(|&a| there.iter().map(move |&b| (a, b))).min_by(|x, y| apart(x.0, x.1).total_cmp(&apart(y.0, y.1)))
-    else {
+    let Some(probe) = cad_geom::chain::gap_probe(&joint, &there, normal.value) else {
         return Ok(Vec::new());
     };
-    let [nx, ny, nz] = normal.value;
-    let inward = apart(a, b) / 4.0;
-    let probe = Vec3::new((a.x + b.x) / 2.0 - nx * inward, (a.y + b.y) / 2.0 - ny * inward, (a.z + b.z) / 2.0 - nz * inward);
-    if part.point_lies_on_face(c, probe, reach)?.is_some() {
+    if part.point_lies_on_face(c, probe.into(), reach)?.is_some() {
         return Ok(Vec::new());
     }
     Ok(past)
