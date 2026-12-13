@@ -456,6 +456,42 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
         .collect()
 }
 
+/// What came out differently in the press-in hardware the sheets of a design's saved model keep
+/// (`saved`), against the rebuild (`rebuilt`): a stud's or standoff's length (#30852). Its body is
+/// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt. The sheets of
+/// the bodies in `skip` (kept as saved) are left out. One line for each sheet and feature.
+fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, skip: &[&str]) -> Vec<String> {
+    let length = |l: Option<f64>| l.map_or_else(|| "none".to_string(), |l| format!("{l:.3} mm"));
+    let mut said = Vec::new();
+    for sheet in saved.surface_sheets.iter().filter(|sheet| !skip.contains(&sheet.body.as_str())) {
+        let Some(now) = rebuilt.surface_sheets.iter().find(|s| s.body == sheet.body) else { continue };
+        for mark in &sheet.hardware {
+            let same_hole = |h: &&solidcraft_doc::sheet::SheetHardware| {
+                h.feature == mark.feature && (h.center.x - mark.center.x).abs() < 1e-6 && (h.center.y - mark.center.y).abs() < 1e-6
+            };
+            let Some(again) = now.hardware.iter().find(same_hole) else { continue };
+            let differs = match (mark.length, again.length) {
+                (Some(a), Some(b)) => (a - b).abs() > 1e-9 * a.abs().max(b.abs()).max(1.0),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if !differs {
+                continue;
+            }
+            let feature = doc.feature(mark.feature).map_or_else(|| format!("F{}", mark.feature), |f| f.name.clone());
+            let line = format!(
+                "{}'s press-in hardware ({feature}) came out differently when this version of SolidCraft rebuilt the design (length {} saved, {} rebuilt): it is shown as rebuilt",
+                sheet.body,
+                length(mark.length),
+                length(again.length)
+            );
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+    }
+    said
+}
+
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
 /// evaluate again.
 fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
@@ -472,12 +508,15 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let rebuilt = s.model.state();
     let changes = differing(&saved_state, &rebuilt);
+    // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
+    let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+    let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc, &differing_bodies);
     if changes.is_empty() {
-        return Vec::new();
+        return hardware;
     }
     let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
-    let mut warnings = Vec::new();
+    let mut warnings = hardware;
     let not_kept = |name: &str, why: &str, how: &str| {
         format!(
             "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
@@ -681,6 +720,9 @@ struct Rebuilt {
     /// that rebuilt first would have opened.
     realigned: Option<Arc<Document>>,
     differs: Vec<(String, u64, String)>,
+    /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
+    /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
+    hardware: Vec<String>,
     kept: Option<(Document, solidcraft_doc::Model, Vec<String>)>,
 }
 
@@ -736,7 +778,8 @@ impl Recheck {
                     let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
                     ((*on.doc).clone(), on.model, said)
                 });
-                Rebuilt { model, realigned, differs, kept }
+                let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
+                Rebuilt { model, realigned, differs, hardware, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             if let Ok(mut done) = slot.0.lock() {
@@ -884,7 +927,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: mut rebuilt, realigned, differs, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: mut rebuilt, realigned, differs, hardware, kept } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -950,6 +993,7 @@ impl Session {
                 let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
                 format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
             })
+            .chain(hardware)
             .collect()
     }
 }
