@@ -2827,6 +2827,19 @@ fn links_at_limits(s: &Session) -> Vec<String> {
         .collect()
 }
 
+/// What a motion link is, as the replies say it after "motion link": " (gears)", " (screw)"...,
+/// or nothing for a plain link.
+fn coupling_words(l: &MotionLink) -> &'static str {
+    match &l.coupling {
+        Some(joints::Coupling::Gear { .. }) => " (gears)",
+        Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
+        Some(joints::Coupling::Screw { .. }) => " (screw)",
+        Some(joints::Coupling::Cam(_)) => " (cam)",
+        None if l.carried_cam => " (cam)",
+        None => "",
+    }
+}
+
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
 /// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
@@ -2844,14 +2857,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
         let name = names.get(i).copied().unwrap_or("value");
         let why = if let Some(l) = active.assembly.links.iter().find(|l| l.b == j.id && l.ib == i) {
-            let coupling = match &l.coupling {
-                Some(joints::Coupling::Gear { .. }) => " (gears)",
-                Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
-                Some(joints::Coupling::Screw { .. }) => " (screw)",
-                Some(joints::Coupling::Cam(_)) => " (cam)",
-                None if l.carried_cam => " (cam)",
-                None => "",
-            };
+            let coupling = coupling_words(l);
             let from = s.doc.assembly.joints.iter().find(|o| o.id == l.a);
             let coordinate = from.and_then(|o| o.kind.dofs().get(l.ia).copied()).unwrap_or("value");
             if l.a == j.id {
@@ -4027,6 +4033,42 @@ fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKin
     }
 }
 
+/// Refuses changing joint `id` to type `k` while a motion link ties a value the new type does not
+/// have, or has in other units (an angle that would become a distance). The link would go on
+/// with its ratio read in the new units: a gear driving a slider, a link of 0.5 mm per degree
+/// turning its follower 28.6 degrees per degree. The message names the link to delete first.
+fn kind_change_keeps_links(s: &Session, id: u64, k: JointKind, cmd: &str) -> Result<()> {
+    let joint = |jid: u64| s.doc.assembly.joints.iter().find(|j| j.id == jid);
+    let Some(was) = joint(id) else { return Ok(()) };
+    if was.kind == k {
+        return Ok(());
+    }
+    let keeps = |i: usize| i < k.dofs().len() && was.kind.is_angle(i) == k.is_angle(i);
+    for (n, l) in s.doc.assembly.links.iter().enumerate() {
+        let lost = [(l.a, l.ia), (l.b, l.ib)].into_iter().find(|(jid, i)| *jid == id && !keeps(*i));
+        let Some((_, i)) = lost else { continue };
+        let value = was.kind.dofs().get(i).copied().unwrap_or("value");
+        let other = if l.a == id { l.b } else { l.a };
+        let with =
+            if other == id { "its other value".to_string() } else { joint(other).map_or_else(|| "another joint".to_string(), |o| o.name.clone()) };
+        return Err(bad(
+            cmd,
+            format!(
+                "{} cannot become {}: motion link {n}{} ties its {value} to {with}, {}. Delete the link first (joint.delete with link: {n})",
+                was.name,
+                filter::kind_name(k),
+                coupling_words(l),
+                match (i < k.dofs().len(), k.is_angle(i)) {
+                    (false, _) => format!("and a {} joint has no {value}", filter::kind_name(k)),
+                    (true, true) => "which would become an angle".to_string(),
+                    (true, false) => "which would become a distance".to_string(),
+                },
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// joint.edit's change, also run by `assembly.constraint.edit`. `plain`: a change of kind makes a
 /// constraint a plain joint (joint.edit); the constraint command keeps the rule it has just set.
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
@@ -4048,6 +4090,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         Some(t) => Some(JointKind::parse(t).ok_or_else(|| bad(cmd, "unknown joint type"))?),
         None => None,
     };
+    if let Some(k) = kind {
+        kind_change_keeps_links(s, id, k, cmd)?;
+    }
     let offset = match p.get("offset") {
         Some(v) => Some(value(s, v, false, cmd)?),
         None => None,
