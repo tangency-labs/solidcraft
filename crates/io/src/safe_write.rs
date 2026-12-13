@@ -1781,7 +1781,7 @@ mod tests {
             // A temporary file a crashed save left is found by the same stem.
             let left = temp_beside(&p, "new");
             fs::write(&left, b"half").unwrap();
-            assert_eq!(stale_temps(&p), [left.clone()]);
+            assert_eq!(stale_temps(&p), std::slice::from_ref(&left));
             fs::remove_file(left).unwrap();
         }
         let _ = fs::remove_dir_all(&d);
