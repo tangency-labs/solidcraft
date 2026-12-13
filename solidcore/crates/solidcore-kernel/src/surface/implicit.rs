@@ -307,6 +307,13 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         if !c.forms_survive_scaling() {
             return Ok(false);
         }
+        // A turn's residual squares its radial forms before `rho^2` multiplies them back: a
+        // nonzero one whose square, scaled as the residual scales it, falls below the normal
+        // range reads zero, and a patch far off passed (forms of 2^-601 at 2^600 from the axis,
+        // #30695 review). Such a turn is not certified.
+        if !c.radial_forms_resolved() {
+            return Ok(false);
+        }
     }
     every_patch_on(form, c, OP_CONIC)
 }
@@ -434,6 +441,21 @@ impl ConicSection {
                 .all(ok),
             Self::Turn { forms, .. } => forms.iter().flatten().copied().all(ok),
         }
+    }
+
+    /// Whether every nonzero radial form of a turn, scaled by the power of two near the
+    /// largest form, keeps its square times `4 w^2` and the double's epsilon a normal double
+    /// ([`lies_on_conic`]). A sweep has no radial forms: true.
+    fn radial_forms_resolved(&self) -> bool {
+        let Self::Turn { forms, weight, .. } = *self else {
+            return true;
+        };
+        let m = power_of_two_near(1.0 / self.largest_form());
+        let k = 4.0 * weight * weight;
+        forms.iter().all(|[a, _, _]| {
+            let x = m * a;
+            *a == 0.0 || (k * x * x * f64::EPSILON).is_normal()
+        })
     }
 
     /// The largest magnitude among the section's forms and offsets.
@@ -6088,6 +6110,72 @@ mod tests {
         let d = sweep.distance(Vec3::new(det::powi(2.0, -1001), 0.0, 0.0));
         let want = det::powi(2.0, 99);
         assert!((d / want - 1.0).abs() < 1e-9, "{d:e} against {want:e}");
+    }
+
+    /// #30695 review: the turn about Z of weight 1 with forms `[-1/(2D), 1/(4D), 1/4]`,
+    /// `[0, -1/(2D), 1/2]`, `[1/(2D), 1/(4D), 1/4]` at D = 2^600, whose equation is
+    /// `(rho/D)^2 - z/D`, against a unit-weight patch with x in [2D, 3D], y in [0, D] and
+    /// z = 0, where it is 4 to 10. The radial forms squared (2^-1202) underflowed before
+    /// `rho^2` (2^1202) took them back, so every coefficient read zero and the patch passed.
+    /// The sphere's own octant, the positive control, is still certified
+    /// ([`a_conic_check_holds_to_rounding_on_a_sphere_and_with_huge_forms`]).
+    #[test]
+    fn a_turn_far_out_with_tiny_radial_forms_is_refused_off_its_section() {
+        let d = det::powi(2.0, 600);
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [
+                [-0.5 / d, 0.25 / d, 0.25],
+                [0.0, -0.5 / d, 0.5],
+                [0.5 / d, 0.25 / d, 0.25],
+            ],
+            weight: 1.0,
+        };
+        let off = bilinear([
+            [2.0 * d, 0.0, 0.0],
+            [3.0 * d, 0.0, 0.0],
+            [2.0 * d, d, 0.0],
+            [3.0 * d, d, 0.0],
+        ]);
+        assert!(!lies_on_conic(&off, &turn).unwrap());
+    }
+
+    /// #30695 review: the least-weight guard on its own. The strip from (0, 2, z) at weight
+    /// d = 1e-170 to (0.4, 0.4, z) at weight 1, against the sweep `(1 - x - y, x, y)` of
+    /// weight sqrt(1/2), whose equation `x^2 - 2 (1 - x - y) y` is 0 at (0.4, 0.4) and 4 at
+    /// (0, 2). The terms are not small (the coordinates reach 0.4 and W reaches 1), so the
+    /// per-term check passes; the coefficient at the light end is about d^2, which rounds
+    /// to zero, and the mixed one vanishes with `x = 0` there. Without the guard the strip
+    /// passed.
+    #[test]
+    fn a_net_with_one_end_of_underflowing_weight_is_refused() {
+        let d = 1e-170;
+        let mut nurb = bilinear([
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 1.0],
+            [0.4, 0.4, 0.0],
+            [0.4, 0.4, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (j, z) in [(0, 0.0), (1, 1.0)] {
+            let c = nurb.cpt_mut(0, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        assert!(!lies_on_conic(&strip, &section).unwrap());
     }
 
     /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
