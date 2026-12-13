@@ -2098,7 +2098,10 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Add mode is switched from the selection menu, not the dialog (#24826): Cancel keeps it too.
+        let selection_click_adds = app.preferences.selection_click_adds;
         app.preferences = self.prefs;
+        app.preferences.selection_click_adds = selection_click_adds;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2181,6 +2184,7 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.selection_click_adds = app.preferences.selection_click_adds;
             held == app.preferences
         };
         same_prefs
@@ -2222,6 +2226,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.selection_click_adds = app.preferences.selection_click_adds;
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -7085,6 +7090,34 @@ mod tests {
         assert!(app.preferences.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
     }
 
+    /// Add mode (#24826) is switched from the selection menu, which works while Preferences is
+    /// open. The dialog has no control for it, so neither its snapshot nor a page owns it: Cancel
+    /// keeps the menu's value, the dialog does not count it as an unapplied change, the settings
+    /// file written while the dialog is open saves the live value, and the Sketch page's Defaults
+    /// leave it as it is.
+    #[test]
+    fn add_mode_switched_from_the_menu_survives_the_dialogs_cancel() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(!app.preferences.selection_click_adds);
+        control(&mut app, &json!({"open": "Sketch"})).unwrap();
+        // What the selection menu's Add mode entry does (`selection_filter`, `Choice::ClickAdds`).
+        app.preferences.selection_click_adds = true;
+        let snapshot = app.prefs_window.shell.snapshot().expect("the dialog holds a snapshot");
+        assert!(snapshot.matches(&app), "Add mode from the menu is no unapplied change of the dialog");
+        let saved = held_overlay(&app).expect("the dialog is open");
+        assert_eq!(
+            saved.get("preferences").and_then(|p| p.get("selection_click_adds")),
+            Some(&json!(true)),
+            "the settings file saves the menu's value"
+        );
+        control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert!(app.preferences.selection_click_adds, "Cancel keeps Add mode switched from the menu");
+        // The page that shows the selection settings has no row for it, so its Defaults keep it.
+        control(&mut app, &json!({"open": "Sketch", "button": "defaults"})).unwrap();
+        assert!(app.preferences.selection_click_adds, "the Sketch page's Defaults keep Add mode");
+        control(&mut app, &json!({"button": "ok"})).unwrap();
+    }
+
     /// Opens Preferences on the 3D mouse page with its section open and these settings
     /// changed from their defaults, as a person who changed them would find it.
     fn changed_3d_mouse_settings(device: Option<&str>) -> crate::scenario::Harness {
@@ -8507,7 +8540,6 @@ mod tests {
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),
             ("selection_shift_add_only", json!(true), PAGE_SKETCH),
-            ("selection_click_adds", json!(true), PAGE_SKETCH),
             ("dimension_text_scale", json!(1.5), PAGE_SKETCH),
             ("dimension_colour", json!([18, 52, 86]), PAGE_SKETCH),
             ("select_other_hidden", json!(false), PAGE_SKETCH),

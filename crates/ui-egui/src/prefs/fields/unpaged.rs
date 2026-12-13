@@ -69,6 +69,13 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// Add mode (#24826): a plain click in the view adds what it picks to the selection, and
+            /// on what is already selected takes it off, as Ctrl/Cmd+click does; a click on nothing
+            /// keeps the selection, and Esc clears it. A mode of the selection, switched from the
+            /// navigation bar's selection menu and kept across restarts; no Preferences page shows
+            /// or resets it. Off (the default): a plain click replaces the selection and a click on
+            /// nothing clears it, as before.
+            selection_click_adds: bool = false;
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
