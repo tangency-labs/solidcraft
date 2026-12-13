@@ -493,6 +493,63 @@ fn a_move_split_by_frame_replies_with_its_first_features_name() {
     assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
 }
 
+/// A Move turning a part's block 10 deg about one of its top edges picked where the part is shown
+/// (#17974's turn), with the part, the root or another component active, the moves captured or
+/// not: the block turns about that edge, as it does in the part left where it was. With the root
+/// or another component active, the edge was found in the Move's own frame and the block turned
+/// about that place in its own frame, so it ended up turned about a line off to the side.
+#[test]
+fn a_move_about_an_edge_of_a_moved_and_turned_part_turns_about_that_edge() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let turn = |frame: &solidcraft_doc::Mat| {
+        let y = solidcraft_doc::apply_vector(frame, Vec3::Y);
+        json!({"bodies": ["Block"], "origin": shown(frame, 40.0, 0.0, 10.0), "axis": [y.x, y.y, y.z], "angle": "10 deg",
+            "about": {"edge": shown(frame, 40.0, 15.0, 10.0), "body": "Block"}})
+    };
+    let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+    run(&mut flat, "solid.move", turn(&frame));
+    let want = own_bounds(&flat, "Block");
+    // Turned about the edge at x = 40, z = 10, the block's far top edge lifts 40 sin 10 deg.
+    assert!((want.1.z - (10.0 + 40.0 * cad_geom::det::sin(10f64.to_radians()))).abs() < 1e-6, "{want:?}");
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        let reply = run(&mut s, "solid.move", turn(&frame));
+        let r = s.model.result(reply["feature"].as_u64().unwrap()).unwrap();
+        assert_eq!((r.error.clone(), r.warning.clone()), (None, None), "{placing:?}");
+        let got = own_bounds(&s, "Block");
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{placing:?}: {got:?}, want {want:?}");
+    }
+}
+
+/// A design saved by 0.62.0 with that Move, made with the root active, kept the block turned about
+/// the edge as found in the root's frame. Opened by a build that evaluates as the one that saved
+/// it (its saved model is checked by fingerprint, `Model::adopt`), the Move is made again rather
+/// than its saved result taken: the block is turned about the edge, as with the part active.
+#[test]
+fn a_saved_move_about_an_edge_of_a_moved_part_is_made_again_on_open() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+    let y = solidcraft_doc::apply_vector(&frame, Vec3::Y);
+    run(
+        &mut flat,
+        "solid.move",
+        json!({"bodies": ["Block"], "origin": shown(&frame, 40.0, 0.0, 10.0), "axis": [y.x, y.y, y.z], "angle": "10 deg",
+        "about": {"edge": shown(&frame, 40.0, 15.0, 10.0), "body": "Block"}}),
+    );
+    let want = own_bounds(&flat, "Block");
+    let bytes = include_bytes!("tests/fixtures/move-about-edge-of-moved-part-0.62.0.sc");
+    let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes[..])).unwrap();
+    let (saved, _) = reader.geometry_any_build().unwrap();
+    let doc = reader.read_document().unwrap();
+    let s = Session::opened(doc, Some(&saved));
+    let got = own_bounds(&s, "Block");
+    assert!(near(got.0, want.0) && near(got.1, want.1), "opened: {got:?}, want {want:?}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
