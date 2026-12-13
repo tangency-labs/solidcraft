@@ -15435,6 +15435,50 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     assert!(super::preferences::preferences_enabled(&h.app));
 }
 
+/// #31020: the Assistant was closed while it shared a tab group with History. History then moved
+/// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
+/// must open the Assistant where it may dock, not try to join that bottom group and fail.
+#[test]
+fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_moved_to_the_bottom() {
+    let mut h = production_content_harness(false, true);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let bottom = layout.containing(&id("history")).unwrap().clone();
+    assert_eq!(bottom.location.zone(), Zone::Bottom);
+    let group = layout.containing(&id("assistant")).unwrap().id.clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::JoinTab { section: group.clone(), index: 1 },
+        }]))
+        .unwrap();
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance: id("assistant") }])).unwrap();
+    h.frames(2);
+    let index = h.app.panel_runtime().unwrap().layout().layout().sections.len() - 1;
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::NewSection {
+                section: group.clone(),
+                index,
+                location: SectionLocation::Dock { zone: Zone::Bottom },
+                size: bottom.size,
+            },
+        }]))
+        .unwrap();
+    h.frames(2);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().section(&group).unwrap().location.zone(), Zone::Bottom);
+    let column = h.app.panel_runtime().unwrap().layout().layout().instance(&id("assistant")).unwrap().memory.column.clone();
+    assert!(column.is_some());
+    h.app.status = None;
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let zone = layout.containing(&id("assistant")).map(|section| section.location.zone());
+    assert!(matches!(zone, Ok(Zone::Left | Zone::Right)), "the Assistant reopens docked at a side, got {zone:?}; status {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no refusal is shown: {:?}", h.app.status);
+    assert_eq!(layout.containing(&id("assistant")).unwrap().column, column, "it returns to its own remembered column");
+}
+
 #[test]
 fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_its_draft_and_queue() {
     let mut h = production_content_harness(false, true);
@@ -17505,4 +17549,118 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
+}
+
+#[test]
+fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant starts presented on tab 1"
+    );
+
+    // Run `tick_app` on tab 1, then switch to tab 0 later in the same frame
+    // (mirroring an app-bar tab click inside `cad_ui` after `tick_app`).
+    let doc_before = h.app.session.document_id.clone();
+    super::app::tick_app(&mut h.app, &h.ctx);
+    crate::documents::switch(&mut h.app, 0);
+    assert_ne!(h.app.session.document_id, doc_before);
+
+    let domain = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let mut prepared = false;
+    h.ctx
+        .run_ui(egui::RawInput { screen_rect: Some(domain), ..Default::default() }, |ui| {
+            prepared = h.app.prepare_workspace_panels(ui, domain, true);
+        })
+        .drop_without_applying_deltas();
+    assert!(prepared);
+    let runtime = h.app.panel_runtime().unwrap();
+    assert_eq!(runtime.layout().availability(&id("assistant")), Availability::Available);
+    assert_eq!(runtime.layout().availability(&id("browser")), Availability::Available);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant must remain presented on the tab-switch frame instead of flickering out"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspending() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+
+    // Enable the desktop native adapter via `tick_app` and pop Assistant out to its own window.
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    super::app::tick_app(&mut h.app, &ctx);
+    let desktop = h.app.panel_runtime.as_ref().unwrap().desktop_adapter().expect("desktop native adapter enabled");
+
+    let host = HostId::new("assistant-window").unwrap();
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move {
+                instance: id("assistant"),
+                destination: Destination::NewSection {
+                    section: section("assistant-popout"),
+                    index: 0,
+                    location: SectionLocation::Window {
+                        host: host.clone(),
+                        origin: Point { x: 80.0, y: 80.0 },
+                        return_to: DockReturn {
+                            zone: Zone::Right,
+                            index: 0,
+                            size: Size { width: 360.0, height: 480.0 },
+                            collapsed: false,
+                            join: None,
+                            section: None,
+                            column: None,
+                            column_index: 0,
+                            column_width: None,
+                            weight: 1.0,
+                            preferred_extent: None,
+                            extent_priority: 0,
+                        },
+                    },
+                    size: Size { width: 380.0, height: 520.0 },
+                },
+            }],
+        })
+        .unwrap();
+
+    // Mark the popped-out desktop window as already started so `desktop.suspend`
+    // would rotate its ViewportId if Assistant reported Unavailable.
+    let before_viewport = desktop.viewport_id(&host).expect("popped-out window registered");
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let builder = desktop
+            .builder(
+                ui.ctx(),
+                &host,
+                &id("assistant"),
+                "Assistant".into(),
+                Size { width: 380.0, height: 520.0 },
+                (Size { width: 240.0, height: 240.0 }, Size { width: 1200.0, height: 1000.0 }),
+            )
+            .expect("window builder");
+        let _ = desktop.ready(ui.ctx(), &host, &builder);
+    })
+    .drop_without_applying_deltas();
+
+    // Tick on tab 1, then switch to tab 0 mid-frame and render desktop windows.
+    super::app::tick_app(&mut h.app, &ctx);
+    crate::documents::switch(&mut h.app, 0);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::app::show_desktop_windows(&mut h.app, ui.ctx());
+    })
+    .drop_without_applying_deltas();
+
+    assert_eq!(
+        desktop.viewport_id(&host),
+        Some(before_viewport),
+        "switching design tabs must not suspend or recreate the popped-out Assistant window"
+    );
+    assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
 }
