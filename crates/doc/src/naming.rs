@@ -1035,6 +1035,29 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             }
         }
     }
+    // A rounded clearance creates new surfaces very close to the target's walls.
+    // Proximity of display triangles is not evidence that a spherical cap came
+    // from a plane. Require the proposed analytic source to have the same exact
+    // support before it can lend its name; otherwise this is a new Combine face.
+    if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
+        let bounds = b.body.exact_bounds().ok();
+        for (fi, name) in names.iter_mut().enumerate() {
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            let inherited = inputs.iter().any(|(input, _, source_names)| {
+                source_names.iter().enumerate().any(|(source, source_name)| {
+                    source_name == proposed
+                        && solidcraft_kernel::face_surface(&input.body, source).is_some_and(|support| {
+                            bounds.as_ref().is_some_and(|bounds| {
+                                solidcraft_kernel::same_surface(&surface, &support, b.body.tolerance().max(input.body.tolerance()), bounds)
+                            })
+                        })
+                })
+            });
+            if !inherited {
+                *name = None;
+            }
+        }
+    }
     let empty = Vec::new();
     let curves = std::cell::OnceCell::new();
     let names: Vec<String> = names
@@ -1797,6 +1820,15 @@ pub fn face_on_body(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec
         return None;
     }
     crate::name_lookup::locate_on(body, name, p).map(|hit| (hit.face, hit.point))
+}
+
+/// [`face_on_body`] on the body called `body` in `st`, with a point that picks the face found
+/// again by itself: `p` while it still lies on the face, else the face's nearest point clear of
+/// its edges (`FaceHit::exact_pick`). The nearest point of a face that moved
+/// off `p` is on its edge, which the face beside it shares, and a pick there finds either face.
+pub fn face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    let hit = crate::name_lookup::locate_owned_face(st, body, name, p)?;
+    Some((hit.face, hit.exact_pick(st, p).unwrap_or(hit.point)))
 }
 
 #[cfg(test)]
