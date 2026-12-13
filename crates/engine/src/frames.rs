@@ -2154,9 +2154,7 @@ fn saved_references<'a>(kind: &'a solidcraft_doc::FeatureKind, cmd: &str) -> &'a
 /// by their text)?
 fn same_coordinates(a: &Value, b: &Value) -> bool {
     // A bare number is millimetres, and a form shows it as `10 mm`: the same value.
-    let number = |v: &Value| {
-        v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().strip_suffix("mm").unwrap_or(s).trim().parse::<f64>().ok()))
-    };
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().strip_suffix("mm").unwrap_or(s).trim().parse::<f64>().ok()));
     match (a.as_array(), b.as_array()) {
         (Some(a), Some(b)) => {
             a.len() == b.len()
