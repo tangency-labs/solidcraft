@@ -2448,12 +2448,18 @@ pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec
 }
 
 fn explode_moves_with_limit(s: &Session, v: &ExplodedView, limit: f64) -> Vec<(u64, Mat, Vec3)> {
-    let placed: std::collections::BTreeMap<u64, (Mat, u64)> = s.doc.occurrences.iter().map(|o| (o.id, (o.transform, o.parent))).collect();
+    let placed: std::collections::BTreeMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
     v.moves
         .iter()
         .filter(|(_, t)| t.len() < limit)
         .filter_map(|(o, t)| {
-            let (transform, parent) = *placed.get(o)?;
+            let occurrence = *placed.get(o)?;
+            let parent = occurrence.parent;
+            // Where the world shows it: a part of a flexible occurrence of a linked subassembly
+            // stands in that occurrence's pose, not as the design was saved.
+            let mut path = s.doc.first_path(parent);
+            path.push(occurrence.id);
+            let transform = s.doc.posed_local(&path, occurrence);
             let Some(frame) = (parent != 0).then(|| s.doc.occurrence_of(parent)).flatten() else {
                 return Some((*o, transform, *t));
             };
