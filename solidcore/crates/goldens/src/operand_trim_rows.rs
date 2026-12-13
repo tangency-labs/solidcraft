@@ -322,6 +322,7 @@ fn vertex_need(b: &Brep, certs: &[crate::trims_on_edges::TrimCertificate], v: Ve
 }
 
 /// Where a moved value of `topology.brep_mirror`'s record or `graph`'s geometry lies.
+#[derive(Debug, PartialEq, Eq)]
 enum Site {
     /// Coordinate `c` of sample `s` of edge `e`'s curve.
     EdgeSample { e: usize, s: usize, c: usize },
@@ -402,6 +403,25 @@ fn record_site_in(rec: &[f64], i: usize, head: usize, slot: usize) -> Site {
         j += n;
     }
     panic!("record[{i}] is past the faces");
+}
+
+/// The most ulps a moved interval bound may move by when none of its edge's samples moves
+/// ([`certify_body`]): a rounding move of the bound, which the samples' evaluation does not
+/// see.
+const INTERVAL_ULPS: u64 = 16;
+
+/// Whether `a` and `b` are finite, of one sign and at most `ulps` representable values apart.
+fn within_ulps(a: f64, b: f64, ulps: u64) -> bool {
+    if !(a.is_finite() && b.is_finite()) {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if a.is_sign_negative() != b.is_sign_negative() {
+        return false;
+    }
+    a.to_bits().abs_diff(b.to_bits()) <= ulps
 }
 
 /// The site of geometry index `i` (`graph`'s layout: vertex uses' UV, vertices' point and
@@ -643,6 +663,8 @@ pub(crate) fn certify_body(
     let mut sample_class: Vec<(FaceId, Class)> = Vec::new();
     // the edges whose interval moved, each classed with its moved samples
     let mut interval_edges: Vec<EdgeId> = Vec::new();
+    // each moved interval bound: its edge, main's value and this branch's
+    let mut interval_moves: Vec<(EdgeId, f64, f64)> = Vec::new();
     let mut edge_sample_class: Vec<(EdgeId, Class)> = Vec::new();
     // this body's moved values, keyed `record` / `geometry`
     let moved: Vec<Moved> = moved
@@ -732,11 +754,14 @@ pub(crate) fn certify_body(
                 eprintln!("  edge {} interval {c}: main {m:e}, now {n:e}", eid.index());
                 touched.push(eid);
                 interval_edges.push(eid);
+                interval_moves.push((eid, m, n));
             }
             Site::RecordInterval { e } => {
-                eprintln!("  edge {e} record interval: index {i}");
+                let (m, n) = (main_of("record", i, record[i]), record[i]);
+                eprintln!("  edge {e} record interval (record[{i}]): main {m:e}, now {n:e}");
                 touched.push(edges[e]);
                 interval_edges.push(edges[e]);
+                interval_moves.push((edges[e], m, n));
             }
             Site::RecordDomain { f } => {
                 eprintln!("  face {f} record domain: index {i}");
@@ -862,6 +887,17 @@ pub(crate) fn certify_body(
             .filter(|(g, _)| *g == e)
             .map(|(_, c)| *c)
             .collect();
+        if of_edge.is_empty() {
+            // no sample saw the move, so it is a rounding move: a few ulps, no more
+            for &(_, m, n) in interval_moves.iter().filter(|x| x.0 == e) {
+                assert!(
+                    within_ulps(m, n, INTERVAL_ULPS),
+                    "{name}: edge {} interval {m:e} -> {n:e}: past {INTERVAL_ULPS} ulps \
+                     with no sample moved",
+                    e.index()
+                );
+            }
+        }
         let class = if of_edge.contains(&Class::Farther) {
             Class::Farther
         } else if of_edge.is_empty() || of_edge.contains(&Class::Equal) {
@@ -1953,5 +1989,79 @@ mod fillet_p3 {
             "a listed measured vertex did not move"
         );
         assert_eq!(ROWS.len(), 2);
+    }
+}
+
+/// The sites of moved values in the two layouts [`certify_body`] reads, and the ulp bound of
+/// an interval bound no sample sees.
+#[cfg(test)]
+mod site_tests {
+    use super::{geometry_site, record_site_in, within_ulps, Site};
+
+    /// A `graph` whose counts are 1 face, 2 edges, 1 vertex use and 1 vertex (the counts
+    /// [`geometry_site`] reads, at 3, 7, 8 and 9).
+    fn graph() -> Vec<i64> {
+        vec![0, 0, 0, 1, 0, 0, 0, 2, 1, 1]
+    }
+
+    #[test]
+    fn geometry_edge_values_are_interval_bounds_then_the_tolerance() {
+        let g = graph();
+        // 2 vertex-use UV values, 4 vertex values, 5 face values, then 3 per edge
+        let edges = 2 + 4 + 5;
+        assert_eq!(geometry_site(&g, 2), Site::Vertex { v: 0, c: 0 });
+        assert_eq!(geometry_site(&g, 6), Site::FaceDomain { f: 0, c: 0 });
+        assert_eq!(geometry_site(&g, edges), Site::EdgeInterval { e: 0, c: 0 });
+        assert_eq!(
+            geometry_site(&g, edges + 1),
+            Site::EdgeInterval { e: 0, c: 1 }
+        );
+        assert_eq!(geometry_site(&g, edges + 2), Site::EdgeTolerance { e: 0 });
+        assert_eq!(
+            geometry_site(&g, edges + 4),
+            Site::EdgeInterval { e: 1, c: 1 }
+        );
+        assert_eq!(geometry_site(&g, edges + 5), Site::EdgeTolerance { e: 1 });
+    }
+
+    #[test]
+    #[should_panic(expected = "past the edges")]
+    fn a_geometry_index_past_the_edges_is_refused() {
+        let _ = geometry_site(&graph(), 2 + 4 + 5 + 6);
+    }
+
+    #[test]
+    fn record_curve_interval_bounds_are_interval_sites() {
+        // one edge: its curve block (type, interval, five samples), one edge use and no
+        // trim slot, then no faces
+        let mut rec = vec![1.0, 7.0, 0.0, 10.0];
+        for s in 0..5 {
+            rec.extend([0.0, f64::from(s), 0.0, 0.0]);
+        }
+        rec.extend([1.0, 0.0]);
+        assert_eq!(record_site_in(&rec, 2, 0, 0), Site::RecordInterval { e: 0 });
+        assert_eq!(record_site_in(&rec, 3, 0, 0), Site::RecordInterval { e: 0 });
+        assert_eq!(
+            record_site_in(&rec, 5, 0, 0),
+            Site::EdgeSample { e: 0, s: 0, c: 0 }
+        );
+        assert_eq!(
+            record_site_in(&rec, 9, 0, 0),
+            Site::EdgeSample { e: 0, s: 1, c: 0 }
+        );
+    }
+
+    #[test]
+    fn interval_ulps_count_representable_values() {
+        // add_by_faces_extrusion's edge end: one ulp at 10, two from 10 itself
+        assert!(within_ulps(10.000000000000004, 10.000000000000002, 1));
+        assert!(!within_ulps(10.000000000000004, 10.0, 1));
+        assert!(within_ulps(10.000000000000004, 10.0, 2));
+        // across a power of two the bits stay consecutive: 10 - 1 ulp at 9.999999999999998
+        assert!(within_ulps(10.0, 9.999999999999998, 1));
+        // multi_feature_extrusion's domain bound is a 1e-5 move, never a rounding one
+        assert!(!within_ulps(-1.0000000000000016e-5, 0.0, 16));
+        assert!(!within_ulps(1.0, f64::NAN, 16));
+        assert!(!within_ulps(-0.0, 1e-300, 16));
     }
 }
