@@ -1368,6 +1368,15 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
     refused("extend surface")
 }
 
+/// [`extend_surface`] up to a whole body, with the target body's faces grown to meet it: the
+/// extended surface and the grown target.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Option<Body>)> {
+    refused("extend surface growing its target")
+}
+
 /// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
 ///
 /// # Errors
