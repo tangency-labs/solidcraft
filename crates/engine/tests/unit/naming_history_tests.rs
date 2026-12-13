@@ -25,15 +25,15 @@ fn cornered_sweep_walls_accept_attached_sketches() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.sweep", json!({"sketch": "prof", "path_sketch": "path", "path": ["l1", "l2"], "operation": "new"}));
         let made = run(&mut s, "sketch.create", json!({"plane": {"face": face}, "name": "wall"}));
-        assert_eq!(made["attachment"], "exact_face", "{made}");
-        assert_eq!(made["created"]["curves"].as_array().unwrap().len(), 4);
+        assert_eq!(made["attachment"], "exact_face", "wall at {face:?}: {made}");
+        assert_eq!(made["created"]["curves"].as_array().unwrap().len(), 4, "wall at {face:?}: {made}");
         run(&mut s, "sketch.finish", json!({}));
         // A 10×10 section follows two 30 mm legs. At the mitre, the
         // outer half's extra material balances the inner half's missing material.
         let state = s.world_state().unwrap();
         let body = &state.body("Body1").unwrap().body;
         let measured = solidcraft_kernel::measure(body).unwrap();
-        assert!((measured.volume - 100.0 * (30.0 + 30.0)).abs() < 1e-6);
+        assert!((measured.volume - 100.0 * (30.0 + 30.0)).abs() < 1e-6, "wall at {face:?}: expected 6000 mm³, measured {} mm³", measured.volume);
     }
 }
 
