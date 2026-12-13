@@ -1250,7 +1250,8 @@ impl<'de> Deserialize<'de> for ExtentKeyword {
         match Value::deserialize(d)? {
             Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
             Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
-            _ => Err(D::Error::custom("must be through_all or to_next")),
+            // The same hint as `extent_param`, so every route answers alike (#31759).
+            _ => Err(D::Error::custom("must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)")),
         }
     }
 }
