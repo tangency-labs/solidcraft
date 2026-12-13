@@ -697,6 +697,12 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             return;
         }
         let resolved = variant_for_key(app, id);
+        // The Dimension tool's key while it runs keeps it running (#29994): D is pressed to
+        // dimension, and one pressed again after a dimension ended the tool, which read as the
+        // key closing the sketch.
+        if resolved == "sketch.dimension" && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+            return;
+        }
         if app.preferences.shortcut_again_ends_tool {
             if repeat {
                 return;

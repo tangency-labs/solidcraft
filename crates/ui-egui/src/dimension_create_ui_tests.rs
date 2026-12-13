@@ -442,6 +442,65 @@ fn double_clicking_leaves_the_original_box_without_a_name_when_it_does_not_apply
     crate::dim_view::cancel();
 }
 
+/// D while the Dimension tool runs keeps it running, in the same sketch (#29994): D is pressed to
+/// dimension, and with "pressing a tool's key again ends it" on (the default) a second D after a
+/// dimension ended the tool, which read as the key closing the sketch. On the old code the
+/// second D left no tool.
+#[test]
+fn the_dimension_key_pressed_again_keeps_the_tool_and_the_sketch() {
+    let mut h = line([25., 0.]);
+    assert!(h.app.preferences.shortcut_again_ends_tool, "the default the report was made with");
+    let sketch = h.app.session.active_sketch;
+    h.step(&json!({"key":"D"})).unwrap();
+    h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    for press in 1..=2 {
+        h.step(&json!({"key":"D"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "D number {press} keeps the tool");
+        assert_eq!(h.app.session.active_sketch, sketch, "and the sketch");
+    }
+    // Esc still leaves the tool, and D starts it again
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.is_none());
+    h.step(&json!({"key":"D"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"));
+    crate::dim_view::cancel();
+}
+
+/// Automatic placement as the tool's user expects it (#29994): after the pick the value is
+/// placed by itself and its box has the keyboard, whatever the pointer does next; a value typed
+/// then is the dimension's, and Enter with nothing typed keeps the measured one. The spot does
+/// not follow the pointer as a manual one does.
+#[test]
+fn automatic_placement_takes_a_typed_value_or_keeps_the_measured_one() {
+    for (typed, expected) in [(Some("30"), 30.0), (None, 25.0)] {
+        crate::dim_view::set_auto_place(true);
+        let mut h = line([25., 0.]);
+        let dims = dimension_count(&h);
+        h.step(&json!({"key":"D"})).unwrap();
+        h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+        for w in [[5.0, 6.0], [20.0, -7.0], [12.0, 4.0]] {
+            h.step(&json!({"move":{"world":[w[0], w[1], 0.0]}})).unwrap();
+            h.frames(2);
+        }
+        assert!(crate::dim_view::editing(), "the value stays open while the pointer moves");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")), "and has the keyboard");
+        if let Some(text) = typed {
+            keys(&mut h, text);
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!(added(&h, dims).len(), 1, "{typed:?}: one dimension");
+        let value = h.app.session.doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((value - expected).abs() < 1e-9, "{typed:?}: {value}");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+        crate::dim_view::cancel();
+    }
+    crate::dim_view::set_auto_place(false);
+}
+
 /// With the Dimension tool on, one click on an existing dimension edits its value, as a
 /// double-click does without a tool. The tool stays on, and geometry still starts a new one.
 #[test]
