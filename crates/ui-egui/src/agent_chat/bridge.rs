@@ -853,10 +853,14 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
     let use_shared = shared && !tab.dedicated_chat;
     if tab.active && tab.dedicated_chat {
         let active_viewing = app.docs.viewing_dedicated;
+        let active_tab = app.docs.current_tab();
         let turn =
             if active_viewing { app.agent_chat.active_turn() } else { app.docs.active_tab_dedicated_chat.as_ref().and_then(|c| c.active_turn()) };
         if let Some(turn) = turn {
             app.chat_jobs.cancel_turn(&turn);
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_turn(&turn);
+            }
         }
         if active_viewing {
             let running = app.agent_chat.state() == State::Busy;
@@ -866,36 +870,61 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             decline_all(app, "the chat was reset");
             end_turn(app);
             clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
-        } else if let Some(chat) = app.docs.active_tab_dedicated_chat.as_deref_mut() {
+        } else if let Some(mut chat) = app.docs.active_tab_dedicated_chat.take() {
             let running = chat.state() == State::Busy;
             if running {
-                cancel_on(chat);
+                cancel_on(&mut chat);
             }
-            decline_all_on(chat, "the chat was reset");
-            end_turn_on(chat, &mut app.session);
-            clear_conversation(chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+            decline_all_on(&mut chat, "the chat was reset");
+            let working_tab = chat.target_tab().filter(|t| *t != active_tab);
+            if let Some(target_tab) = working_tab
+                && let Some(slot) = app.docs.slot_for_tab_mut(target_tab)
+            {
+                end_turn_on(&mut chat, &mut slot.session);
+                clear_conversation(&mut chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+                app.docs.active_tab_dedicated_chat = Some(chat);
+                crate::documents::release_background_forms_for_tab(app, target_tab);
+            } else {
+                end_turn_on(&mut chat, &mut app.session);
+                clear_conversation(&mut chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+                app.docs.active_tab_dedicated_chat = Some(chat);
+            }
         }
     } else if !tab.active && tab.dedicated_chat {
-        let Some(slot) = app.docs.slot_mut(tab.index) else { return Err(gone()) };
-        let running = slot.agent_chat.state() == State::Busy;
-        if running {
-            cancel_on(&mut slot.agent_chat);
+        let active_tab = app.docs.current_tab();
+        let Some(mut chat) = app.docs.slot_mut(tab.index).map(|s| std::mem::take(&mut s.agent_chat)) else { return Err(gone()) };
+        let running = chat.state() == State::Busy;
+        if let Some(turn) = chat.active_turn() {
+            app.chat_jobs.cancel_turn(&turn);
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_turn(&turn);
+            }
         }
-        decline_all_on(&mut slot.agent_chat, "the chat was reset");
-        end_turn_on(&mut slot.agent_chat, &mut slot.session);
-        slot.jobs.chat_jobs.cancel_all();
-        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        if running {
+            cancel_on(&mut chat);
+        }
+        decline_all_on(&mut chat, "the chat was reset");
+        let working_tab = chat.target_tab().unwrap_or(tab.tab_id);
+        if working_tab == active_tab {
+            end_turn_on(&mut chat, &mut app.session);
+            clear_conversation(&mut chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+        } else if let Some(slot) = app.docs.slot_for_tab_mut(working_tab) {
+            end_turn_on(&mut chat, &mut slot.session);
+            clear_conversation(&mut chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        } else if let Some(slot) = app.docs.slot_mut(tab.index) {
+            end_turn_on(&mut chat, &mut slot.session);
+            clear_conversation(&mut chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        }
+        if let Some(slot) = app.docs.slot_mut(tab.index) {
+            slot.agent_chat = chat;
+        }
         crate::documents::release_idle_background_forms(app);
     } else if tab.active || use_shared {
         if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
             let main_turn = app.docs.shared_agent_chat.as_ref().and_then(|c| c.active_turn());
             if let Some(turn) = main_turn.as_ref() {
                 app.chat_jobs.cancel_turn(turn);
-            }
-            for slot in app.docs.background_mut() {
-                if !slot.dedicated_chat {
-                    slot.jobs.chat_jobs.cancel_all();
-                } else if let Some(turn) = main_turn.as_ref() {
+                for slot in app.docs.background_mut() {
                     slot.jobs.chat_jobs.cancel_turn(turn);
                 }
             }
@@ -918,21 +947,15 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             }
             decline_all(app, "the chat was reset");
             end_turn(app);
-            if app.docs.active_dedicated_chat {
+            if shared {
                 if let Some(turn) = main_turn.as_ref() {
                     app.chat_jobs.cancel_turn(turn);
-                }
-            } else {
-                app.chat_jobs.cancel_all();
-            }
-            if shared {
-                for slot in app.docs.background_mut() {
-                    if !slot.dedicated_chat {
-                        slot.jobs.chat_jobs.cancel_all();
-                    } else if let Some(turn) = main_turn.as_ref() {
+                    for slot in app.docs.background_mut() {
                         slot.jobs.chat_jobs.cancel_turn(turn);
                     }
                 }
+            } else {
+                app.chat_jobs.cancel_all();
             }
             if tab.active {
                 clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
@@ -972,10 +995,88 @@ fn is_running(chat: &AgentChat) -> bool {
     chat.waiting() == 0 && matches!(chat.state(), State::Busy | State::Starting)
 }
 
+/// Which conversation an accepted `assistant.wait` is bound to so opening or closing a Dedicated
+/// assistant on the same tab cannot swap the waited-on conversation underneath a pending wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitConversation {
+    SharedMain,
+    Dedicated,
+    PerTab,
+}
+
+impl WaitConversation {
+    fn for_tab(shared: bool, tab: &Tab) -> Self {
+        if tab.dedicated_chat {
+            Self::Dedicated
+        } else if shared {
+            Self::SharedMain
+        } else {
+            Self::PerTab
+        }
+    }
+}
+
+/// Run `f` against the exact conversation identity bound when a wait was accepted; returns `None`
+/// if that conversation no longer exists (e.g. Dedicated closed, or shared-session mode toggled).
+fn with_wait_conversation<T>(
+    app: &mut SolveApp,
+    tab: &Tab,
+    conversation: WaitConversation,
+    f: impl FnOnce(&mut AgentChat, &mut Session) -> T,
+) -> Option<T> {
+    let shared = app.preferences.agent_shared_session;
+    match conversation {
+        WaitConversation::SharedMain => {
+            if !shared {
+                return None;
+            }
+            if tab.active {
+                let SolveApp { agent_chat, docs, session, .. } = app;
+                let main = if docs.active_dedicated_chat && docs.viewing_dedicated { docs.shared_agent_chat.as_deref_mut()? } else { agent_chat };
+                Some(f(main, session))
+            } else if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+                let (slot, shared_chat) = app.docs.slot_and_shared_mut(tab.index);
+                Some(f(shared_chat?, &mut slot?.session))
+            } else {
+                let SolveApp { agent_chat, docs, .. } = app;
+                let slot = docs.slot_mut(tab.index)?;
+                Some(f(agent_chat, &mut slot.session))
+            }
+        }
+        WaitConversation::Dedicated => {
+            if !shared || !tab.dedicated_chat {
+                return None;
+            }
+            if tab.active {
+                let SolveApp { agent_chat, docs, session, .. } = app;
+                let chat = if docs.viewing_dedicated { agent_chat } else { docs.active_tab_dedicated_chat.as_deref_mut()? };
+                Some(f(chat, session))
+            } else {
+                let slot = app.docs.slot_mut(tab.index)?;
+                if !slot.dedicated_chat {
+                    return None;
+                }
+                Some(f(&mut slot.agent_chat, &mut slot.session))
+            }
+        }
+        WaitConversation::PerTab => {
+            if shared || tab.dedicated_chat {
+                return None;
+            }
+            if tab.active {
+                Some(f(&mut app.agent_chat, &mut app.session))
+            } else {
+                let slot = app.docs.slot_mut(tab.index)?;
+                Some(f(&mut slot.agent_chat, &mut slot.session))
+            }
+        }
+    }
+}
+
 /// What a deferred `assistant.wait` watches.
 enum WaitTarget {
-    Single { document_id: String, since: Option<u64>, limit: usize, summary_only: bool, include_model_summary: bool, shared_conversation: bool },
-    Many { document_ids: Vec<String>, include_model_summary: bool },
+    Single { document_id: String, since: Option<u64>, limit: usize, summary_only: bool, include_model_summary: bool, conversation: WaitConversation },
+    Many { targets: Vec<(String, WaitConversation)>, include_model_summary: bool },
 }
 
 /// An `assistant.wait` request waiting for an Assistant tab to settle, emit items past `since`,
@@ -996,7 +1097,7 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
     let open = tabs(app);
     let shared_owner = shared_owner_tab(app, &open);
     match target {
-        WaitTarget::Single { document_id, since, limit, summary_only, include_model_summary, shared_conversation } => {
+        WaitTarget::Single { document_id, since, limit, summary_only, include_model_summary, conversation } => {
             let Some(tab) = open.iter().find(|t| t.document_id == *document_id) else {
                 return Some(json!({
                     "timed_out": false,
@@ -1005,43 +1106,53 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
                     "document_id": document_id,
                 }));
             };
-            let own = tab_owns_chat(tab, shared_owner);
-            if shared && !own && !*shared_conversation {
-                let mut out = with_chat(app, tab, false, |chat, session| info(chat, session, tab, shared, false))?;
-                put(&mut out, "timed_out", json!(false));
-                put(&mut out, "closed", json!(false));
-                put(&mut out, "awaiting_approval", json!(false));
-                return Some(out);
-            }
-            let use_shared = shared && !tab.dedicated_chat && (own || *shared_conversation);
-            with_chat(app, tab, use_shared, |chat, session| {
-                let running = own && is_running(chat);
+            let closed_reply = || {
+                json!({
+                    "timed_out": false,
+                    "closed": true,
+                    "document": document_id,
+                    "document_id": document_id,
+                })
+            };
+            let own = match conversation {
+                WaitConversation::SharedMain => shared_owner.is_none_or(|owner| tab.tab_id == owner),
+                WaitConversation::Dedicated => tab.dedicated_chat,
+                WaitConversation::PerTab => !shared && !tab.dedicated_chat,
+            };
+            let Some(result) = with_wait_conversation(app, tab, *conversation, |chat, session| {
+                let running = is_running(chat);
                 let has_new = since.is_some_and(|s| chat_total(chat) > s);
                 let ready = !running || has_new;
                 if !ready && !timed_out {
                     return None;
                 }
-                let snapshot_own = own || !is_running(chat);
+                let snapshot_own = own || *conversation == WaitConversation::SharedMain || !running;
                 let with_model = *include_model_summary || !running;
                 let mut out = read_snapshot(chat, session, tab, shared, snapshot_own, *since, *limit, *summary_only, with_model);
                 put(&mut out, "timed_out", json!(timed_out && !ready));
                 put(&mut out, "closed", json!(false));
                 put(&mut out, "awaiting_approval", json!(snapshot_own && chat.waiting() > 0));
                 Some(out)
-            })
-            .flatten()
+            }) else {
+                return Some(closed_reply());
+            };
+            result
         }
-        WaitTarget::Many { document_ids, include_model_summary } => {
-            let mut entries = Vec::with_capacity(document_ids.len());
+        WaitTarget::Many { targets, include_model_summary } => {
+            let mut entries = Vec::with_capacity(targets.len());
             let mut any_ready = false;
-            for doc_id in document_ids {
+            for (doc_id, conversation) in targets {
                 if let Some(tab) = open.iter().find(|t| t.document_id == *doc_id) {
-                    let own = tab_owns_chat(tab, shared_owner);
-                    let use_shared = shared && own && !tab.dedicated_chat;
-                    let entry = with_chat(app, tab, use_shared, |chat, session| {
-                        let running = own && is_running(chat);
-                        let awaiting = own && chat.waiting() > 0;
-                        let mut row = info(chat, session, tab, shared, own);
+                    let own = match conversation {
+                        WaitConversation::SharedMain => shared_owner.is_none_or(|owner| tab.tab_id == owner),
+                        WaitConversation::Dedicated => tab.dedicated_chat,
+                        WaitConversation::PerTab => !shared && !tab.dedicated_chat,
+                    };
+                    let entry = with_wait_conversation(app, tab, *conversation, |chat, session| {
+                        let running = is_running(chat);
+                        let snapshot_own = own || *conversation == WaitConversation::SharedMain;
+                        let awaiting = snapshot_own && chat.waiting() > 0;
+                        let mut row = info(chat, session, tab, shared, snapshot_own);
                         put(&mut row, "closed", json!(false));
                         put(&mut row, "awaiting_approval", json!(awaiting));
                         if *include_model_summary {
@@ -1095,21 +1206,22 @@ pub(crate) fn wait(
     if q.documents.is_some() && q.since.is_some() {
         return Err("assistant.wait: `since` cannot be combined with `documents`".into());
     }
+    let shared = app.preferences.agent_shared_session;
     let target = if let Some(docs) = q.documents {
         if docs.is_empty() || docs.len() > MAX_WAIT_DOCUMENTS {
             return Err(format!("assistant.wait: `documents` must contain 1 to {MAX_WAIT_DOCUMENTS} tabs"));
         }
         let open = tabs(app);
         let shared_owner = shared_owner_tab(app, &open);
-        let mut document_ids = Vec::with_capacity(docs.len());
+        let mut targets: Vec<(String, WaitConversation)> = Vec::with_capacity(docs.len());
         for item in &docs {
             let tab = resolve(&open, Some(item))?;
             own_chat(&open, tab, shared_owner, "assistant.wait")?;
-            if !document_ids.contains(&tab.document_id) {
-                document_ids.push(tab.document_id.clone());
+            if !targets.iter().any(|(id, _)| id == &tab.document_id) {
+                targets.push((tab.document_id.clone(), WaitConversation::for_tab(shared, tab)));
             }
         }
-        WaitTarget::Many { document_ids, include_model_summary: q.include_model_summary }
+        WaitTarget::Many { targets, include_model_summary: q.include_model_summary }
     } else {
         let open = tabs(app);
         let shared_owner = shared_owner_tab(app, &open);
@@ -1122,7 +1234,7 @@ pub(crate) fn wait(
             limit,
             summary_only: q.summary_only,
             include_model_summary: q.include_model_summary,
-            shared_conversation: app.preferences.agent_shared_session && !tab.dedicated_chat,
+            conversation: WaitConversation::for_tab(shared, tab),
         }
     };
     if let Some(reply) = eval_wait(app, &target, timeout_ms == 0) {
@@ -2216,5 +2328,43 @@ mod tests {
         assert!(behind(&mut app).items.is_empty());
         assert!(hidden.calls().iter().any(|c| c == "cancel"));
         assert_eq!(app.agent_chat.items.len(), 1, "active tab untouched");
+    }
+
+    /// A wait accepted on Main stays bound to Main even if the user opens an idle Dedicated
+    /// conversation on the same tab; and a wait accepted on Dedicated reports `closed: true` if
+    /// Dedicated is closed while the tab stays open.
+    #[test]
+    fn wait_stays_bound_to_accepted_conversation_across_dedicated_open_and_close() {
+        let (mut app, _probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.agent_chat.state = Some(State::Busy);
+        let (res, rx) = wait_req(&mut app, &ctx, AssistantWait { timeout_ms: Some(10_000), ..empty_wait() });
+        assert!(res.expect("parked").is_none());
+
+        // Opening an idle Dedicated assistant on the same tab must not complete Main's wait.
+        crate::agent_chat::open_dedicated_chat(&mut app, None);
+        app.agent_chat.state = Some(State::Ready);
+        poll_waits(&mut app, &ctx);
+        assert!(rx.try_recv().is_err(), "Main wait must not wake from newly opened idle Dedicated");
+
+        // Starting a wait on the Dedicated conversation while it is Busy, then closing Dedicated,
+        // reports `closed: true` instead of returning Main's state.
+        app.agent_chat.state = Some(State::Busy);
+        let (ded_res, ded_rx) = wait_req(&mut app, &ctx, AssistantWait { timeout_ms: Some(10_000), ..empty_wait() });
+        assert!(ded_res.expect("dedicated wait parked").is_none());
+        crate::agent_chat::close_dedicated_chat(&mut app);
+        poll_waits(&mut app, &ctx);
+        let ded_reply = ded_rx.try_recv().expect("closing Dedicated must wake its wait as closed");
+        assert_eq!(ded_reply["ok"], true, "{ded_reply}");
+        assert_eq!(ded_reply["result"]["closed"], true, "{ded_reply}");
+        assert!(rx.try_recv().is_err(), "Main is still Busy so Main's wait stays parked");
+
+        // Once Main becomes Ready, Main's wait completes cleanly.
+        app.agent_chat.state = Some(State::Ready);
+        poll_waits(&mut app, &ctx);
+        let main_reply = rx.try_recv().expect("Main wait completes once Main settles");
+        assert_eq!(main_reply["ok"], true, "{main_reply}");
+        assert_eq!(main_reply["result"]["closed"], false, "{main_reply}");
+        assert_eq!(main_reply["result"]["state"], "ready", "{main_reply}");
     }
 }

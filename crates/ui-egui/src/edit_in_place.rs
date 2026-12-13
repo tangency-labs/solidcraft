@@ -1036,10 +1036,14 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     }
     // Leaving the tab would stop the part's agent in the middle of its turn unless the assistant
     // shares one session across design tabs (Part of #23624). Asked by a per-tab agent (a command,
-    // which it can only send during its turn), the edit finishes once the turn ends.
+    // which it can only send during its turn), the edit finishes once the turn ends. Check live
+    // turns targeting this part independently of which conversation is displayed in the panel.
     let caller_following = crate::agent_chat::active_tool_caller_following(app);
-    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy;
-    if chat_busy && (save || !app.preferences.agent_shared_session || !caller_following) {
+    let caller_turn = crate::agent_chat::active_tool_caller_turn(app);
+    let current_tab = app.docs.current_tab();
+    let other_turn_on_part = crate::agent_chat::any_other_turn_busy_on_tab(app, current_tab, caller_turn.as_ref());
+    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy || other_turn_on_part;
+    if chat_busy && (save || !app.preferences.agent_shared_session || !caller_following || other_turn_on_part) {
         if save {
             return Err(tr!("ui.edit_in_place_agent_busy").to_string());
         }

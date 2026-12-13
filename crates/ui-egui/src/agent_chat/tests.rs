@@ -12258,6 +12258,101 @@ fn dedicated_assistant_refuses_nested_subtree_dedication() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_working_tab_switch_rebases_undo_and_close_finishes_on_working_session() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "OwnerAsm".into();
+
+    // Linked child tab B already has a manual edit in its undo history.
+    let mut child = solidcraft_engine::Session::default();
+    child.doc_mut().name = "ChildPart".into();
+    child.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    let pre_existing_undo = child.undo.len();
+    assert!(pre_existing_undo >= 1);
+    crate::documents::open_tab(&mut app, child).unwrap();
+    let child_tab = app.docs.current_tab();
+
+    // Return to OwnerAsm (Tab 0), open Dedicated, and start a turn on OwnerAsm (0 undo steps).
+    crate::documents::switch(&mut app, 0);
+    let owner_tab = app.docs.current_tab();
+    assert_eq!(app.session.undo.len(), 0);
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on child".into());
+    assert!(app.agent_chat.has_active_turn());
+
+    // Switch Dedicated's working tab to ChildPart: undo boundary rebases onto ChildPart's undo.
+    set_dedicated_working_tab(&mut app, owner_tab, child_tab);
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(child_tab));
+
+    // Park Dedicated behind Main; live turn check still detects Dedicated working on ChildPart.
+    switch_chat_view(&mut app, false);
+    assert!(any_other_turn_busy_on_tab(&app, child_tab, None));
+    {
+        let slot = app.docs.slot_for_tab_mut(child_tab).unwrap();
+        slot.session.execute("solid.box", &boxed(40.0)["params"]).unwrap();
+        slot.session.execute("solid.box", &boxed(80.0)["params"]).unwrap();
+        assert_eq!(slot.session.undo.len(), pre_existing_undo + 2);
+    }
+
+    // Closing the parked Dedicated chat while viewing Main finalizes/groups on ChildPart's session
+    // without absorbing ChildPart's pre-existing manual edit.
+    close_dedicated_chat(&mut app);
+    let slot = app.docs.slot_for_tab(child_tab).unwrap();
+    assert_eq!(
+        slot.session.undo.len(),
+        pre_existing_undo + 1,
+        "Dedicated's 2 edits on ChildPart must group into 1 step without absorbing the prior manual edit"
+    );
+    assert!(!any_other_turn_busy_on_tab(&app, child_tab, None));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prefs_ui_shared_session_transition_closes_dedicated_chats_and_cancel_preserves_them() {
+    let (mut app, _main_script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    open_dedicated_chat(&mut app, None);
+    assert!(app.docs.active_dedicated_chat);
+
+    // Uncommitted preference edit followed by Cancel leaves Dedicated chats intact.
+    app.preferences.agent_shared_session = false;
+    assert!(app.docs.active_dedicated_chat);
+    app.preferences.agent_shared_session = true;
+    assert!(app.docs.active_dedicated_chat);
+
+    // Committing `agent_shared_session: false` via `ui.prefs` closes all Dedicated chats.
+    let res = crate::prefs::control(&mut app, &json!({"agent_shared_session": false}));
+    assert!(res.is_ok(), "{res:?}");
+    assert!(!app.preferences.agent_shared_session);
+    assert!(!app.docs.active_dedicated_chat);
+    assert!(app.docs.active_tab_dedicated_chat.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn panel_run_actions_defers_dedicated_view_switch_after_same_frame_send() {
+    let (mut app, main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+
+    // Same frame: header click queues SwitchDedicatedView(false) before composer queues Send.
+    app.agent_chat.actions.push(panel::PanelAction::SwitchDedicatedView(false));
+    app.agent_chat.actions.push(panel::PanelAction::Send { text: "dedicated prompt".into(), steer: false });
+    panel::run_actions(&mut app, &ctx);
+
+    assert!(!app.docs.viewing_dedicated);
+    assert_eq!(main_script.prompts().len(), 0, "Main must not receive Dedicated's same-frame prompt");
+    assert_eq!(ded_script.prompts().len(), 1, "Dedicated must receive its own same-frame prompt");
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]

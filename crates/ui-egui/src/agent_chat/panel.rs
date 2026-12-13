@@ -229,9 +229,20 @@ pub enum Hovered {
     Entity(super::entity_links::EntityRef),
 }
 
-/// Run what the panel recorded, in the order it was asked.
-fn run_actions(app: &mut SolveApp, ctx: &egui::Context) {
+/// Run what the panel recorded, in the order it was asked. Conversation-switching actions
+/// (`OpenDedicatedChat`, `SwitchDedicatedView`, `CloseDedicatedChat`) are deferred until after
+/// same-frame composer/conversation actions so a Send triggered in the same frame as a header
+/// switch still goes to the conversation that composed it.
+pub(super) fn run_actions(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut deferred = Vec::new();
     for action in std::mem::take(&mut app.agent_chat.actions) {
+        if matches!(action, PanelAction::OpenDedicatedChat | PanelAction::SwitchDedicatedView(_) | PanelAction::CloseDedicatedChat) {
+            deferred.push(action);
+        } else {
+            run(app, ctx, action);
+        }
+    }
+    for action in deferred {
         run(app, ctx, action);
     }
 }

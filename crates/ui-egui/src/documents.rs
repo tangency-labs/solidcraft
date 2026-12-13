@@ -563,6 +563,11 @@ impl Documents {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
+    /// Disjoint mutable access to one background tab slot and the parked Main assistant.
+    pub(crate) fn slot_and_shared_mut(&mut self, index: usize) -> (Option<&mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
+        (self.slots.get_mut(index).and_then(Option::as_mut), self.shared_agent_chat.as_deref_mut())
+    }
+
     /// Disjoint mutable access to background tab slots and the parked Main assistant.
     pub(crate) fn background_and_shared_mut(&mut self) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut())
@@ -4186,20 +4191,46 @@ pub(crate) fn disconnect_background_chats_async(app: &mut SolveApp) -> Vec<std::
 }
 
 /// Disconnect and clear every dedicated per-tab assistant (used when `agent_shared_session` is
-/// disabled in Preferences).
+/// disabled in Preferences or `ui.prefs`).
 pub(crate) fn close_all_dedicated_chats(app: &mut SolveApp) {
     if app.docs.active_dedicated_chat {
         crate::agent_chat::close_dedicated_chat(app);
     }
-    for slot in app.docs.background_mut() {
-        if slot.dedicated_chat {
-            if let Some(turn) = slot.agent_chat.active_turn() {
+    let active_tab = app.docs.current_tab();
+    let dedicated_tabs: Vec<u64> = app.docs.background_slots().filter(|s| s.dedicated_chat).map(|s| s.tab).collect();
+    for owner_tab in dedicated_tabs {
+        let Some(mut chat) = app.docs.slot_for_tab_mut(owner_tab).map(|s| {
+            s.dedicated_chat = false;
+            std::mem::take(&mut s.agent_chat)
+        }) else {
+            continue;
+        };
+        if let Some(turn) = chat.active_turn() {
+            app.chat_jobs.cancel_turn(&turn);
+            for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_turn(&turn);
             }
-            slot.agent_chat.disconnect_document(&mut slot.session, false);
-            slot.agent_chat = Default::default();
-            slot.dedicated_chat = false;
         }
+        let target_tab = chat.target_tab().unwrap_or(owner_tab);
+        if target_tab == active_tab {
+            chat.disconnect_document(&mut app.session, false);
+        } else if let Some(target_slot) = app.docs.slot_for_tab_mut(target_tab) {
+            chat.disconnect_document(&mut target_slot.session, false);
+            release_background_forms_for_tab(app, target_tab);
+        } else if let Some(owner_slot) = app.docs.slot_for_tab_mut(owner_tab) {
+            chat.disconnect_document(&mut owner_slot.session, false);
+        }
+    }
+}
+
+/// Apply the committed `agent_shared_session` mode transition for both Preferences OK/Apply and
+/// `ui.prefs` updates so Cancel never tears down conversations prematurely and control-API updates
+/// leave ownership consistent.
+pub(crate) fn apply_agent_shared_session_transition(app: &mut SolveApp, was_shared: bool) {
+    if !was_shared && app.preferences.agent_shared_session {
+        disconnect_background_chats(app, false);
+    } else if was_shared && !app.preferences.agent_shared_session {
+        close_all_dedicated_chats(app);
     }
 }
 
