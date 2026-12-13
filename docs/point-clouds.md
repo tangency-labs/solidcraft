@@ -218,9 +218,12 @@ ends of a PLY file's segments and triangles, which are not drawn as dots. The se
 highlighted.
 
 - **What a stroke takes.** Only samples the view shows under the brush: a sample a filter hides or
-  a section cuts away is not taken, nor one a body hides. Of the scan under each few pixels of the
-  brush, the front surface is taken and a back wall behind it is not. A drag paints dabs half a
-  radius apart, so a quick stroke leaves no gaps.
+  a section cuts away is not taken, nor one a body or a section's cut face hides. Of the scan
+  under each few pixels of the brush, the front surface is taken and a back wall behind it is not.
+  A drag paints dabs half a radius apart, so a quick stroke leaves no gaps. While a large cloud or
+  body is still being indexed, a stroke waits and is painted as soon as the index is ready.
+- **What is highlighted.** Only the selected samples the view shows: a filter, a section or a body
+  that hides a selected sample hides its highlight too, and the sample stays selected.
 - **One cloud.** The selection holds samples of one cloud. Painting another cloud starts a new
   selection.
 - **Not saved.** The selection is the session's alone. The design, undo and the cloud's file don't

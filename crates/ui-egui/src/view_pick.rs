@@ -318,14 +318,22 @@ impl<'a> FaceDepth<'a> {
         let bounds = crate::viewport::body_bounds(app, &world);
         FaceDepth { app, world, bounds, active: crate::viewport::active_body_names(app), section }
     }
-    /// How far along the ray through `pos` the nearest face the section keeps lies, `None` where
-    /// no face does; no answer yet while a body's pick index builds, when `feedback` is given.
+    /// How far along the ray through `pos` the nearest surface hiding what lies behind it is, as
+    /// a pick finds it: the nearest enabled face the section keeps, or the section's cut face
+    /// where the cut crosses material. `None` where nothing does; no answer yet while a body's
+    /// pick index builds, when `feedback` is given.
     pub(crate) fn at(&self, proj: &crate::viewport::Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Option<Option<f64>> {
         let (o, d) = proj.ray(pos);
         let input = Input { raw: &Value::Null, pixel: Some(pos), o, d };
         let replaced = self.app.preview.effective_replaced();
-        let cands = face_candidates(self.app, &self.world, &self.bounds, &input, &self.active, replaced, false, feedback)?;
-        Some(cands.into_iter().filter(|c| section_keeps(self.section, c.point)).map(|c| c.t).min_by(f64::total_cmp))
+        let mut cands = face_candidates(self.app, &self.world, &self.bounds, &input, &self.active, replaced, false, feedback)?;
+        sort_enabled_first(self.app, &mut cands);
+        let first = cands.iter().find(|c| section_keeps(self.section, c.point)).map(|c| c.t);
+        let cap = section_cap(self.app, &self.world, &self.bounds, &input, self.section, first, false, replaced, &self.active).map(|c| c.t);
+        Some(match (first, cap) {
+            (Some(f), Some(c)) => Some(f.min(c)),
+            (f, c) => f.or(c),
+        })
     }
 }
 

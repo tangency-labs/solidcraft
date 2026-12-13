@@ -135,6 +135,7 @@ fn a_filter_a_hidden_cloud_and_bad_requests_are_respected() {
         json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 0}),
         json!({"action": "stroke", "cloud": id, "pixels": [centre], "mode": "xor"}),
         json!({"action": "indices", "limit": 0}),
+        json!({"action": "stroke", "cloud": id, "pixels": [[-50.0, -50.0]]}),
     ] {
         assert_eq!(h.call("ui.cloudSelection", bad.clone())["ok"], json!(false), "{bad}");
     }
@@ -162,5 +163,65 @@ fn deleting_the_cloud_drops_its_selection_and_undo_finds_it_again() {
     h.app.run("pointcloud.reload", json!({"cloud": id})).unwrap();
     h.settle();
     assert_eq!(selection(&mut h, json!({}))["count"], json!(0), "the reloaded samples are new ones");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_cut_face_hides_the_samples_behind_it() {
+    let (mut h, id, dir) = scan("cap");
+    // A block around both layers, cut at z = 5: from the top the cut face at z = 5 is what shows.
+    h.app.run("solid.box", json!({"corner": [-15, -15, -30], "length": 30, "width": 30, "height": 40})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 5})).unwrap();
+    h.settle();
+    let centre = screen(&mut h, [0.0, 0.0, 0.0]);
+    let r = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    assert_eq!(r["count"], json!(0), "inside the block, under its cut face: {r}");
+    // Without the block, the cut alone hides nothing below it.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 5})).unwrap();
+    h.settle();
+    let r = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    assert!(r["count"].as_u64().unwrap() > 4, "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_thin_stroke_leaves_no_gaps_and_a_new_unit_keeps_the_selection() {
+    let (mut h, id, dir) = scan("thin");
+    let (a, b) = (screen(&mut h, [-10.0, 0.0, 0.0]), screen(&mut h, [10.0, 0.0, 0.0]));
+    selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [a, b], "radius": 2}));
+    let taken = all_indices(&mut h);
+    let row: Vec<u64> = (210..231).collect();
+    assert!(row.iter().all(|i| taken.contains(i)), "every sample along the stroke's line: {taken:?}");
+    // The file read in centimetres: the same samples, ten times as far apart.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "units": "cm"})).unwrap();
+    h.settle();
+    assert_eq!(all_indices(&mut h), taken);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_highlight_shows_only_selected_samples_the_view_shows() {
+    let (mut h, id, dir) = scan("highlight");
+    let centre = screen(&mut h, [0.0, 0.0, 0.0]);
+    let count = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}))["count"].as_u64().unwrap() as usize;
+    let ctx = egui::Context::default();
+    let shown = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let raw = h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap();
+        super::visible_selected(&h.app, &proj, super::selection(&h.app).unwrap(), raw, &ctx).unwrap().len()
+    };
+    assert_eq!(shown(&h), count);
+    // Filtered out, the selected samples stay selected but are not drawn.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "x", "range": [11, 20]}]})).unwrap();
+    h.settle();
+    assert_eq!(shown(&h), 0);
+    assert_eq!(selection(&mut h, json!({}))["count"], json!(count));
+    // Under a plate, neither.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "filters": []})).unwrap();
+    h.app.run("solid.box", json!({"corner": [-15, -15, 2], "length": 30, "width": 30, "height": 2})).unwrap();
+    h.settle();
+    assert_eq!(shown(&h), 0);
     let _ = std::fs::remove_dir_all(dir);
 }

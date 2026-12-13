@@ -54,8 +54,10 @@ impl Top {
         let (dx, dy) = (w.x - self.cx, w.y - self.cy);
         (dx * dx + dy * dy <= self.radius * self.radius).then(|| (w.x.floor() as i32, w.y.floor() as i32))
     }
-    fn take(&self, c: &PointCloud, section: &[SectionPlane], cover: impl FnMut((i32, i32)) -> Option<f64>) -> Vec<usize> {
-        samples_under_brush(c, None, &self.reach(), section, |w| self.under(w), cover)
+    /// `cover` gives, by cell, how deep along the brush's ray what hides the cloud lies.
+    fn take(&self, c: &PointCloud, section: &[SectionPlane], mut cover: impl FnMut((i32, i32)) -> Option<f64>) -> Vec<usize> {
+        let r = self.reach();
+        samples_under_brush(c, None, &r, section, |w| self.under(w), |cell| cover(cell).map(|t| Cover { o: r.o, d: r.d, t }))
     }
 }
 
@@ -175,6 +177,40 @@ fn a_reload_or_another_cloud_does_not_fit_and_the_old_arrays_do() {
     // Undo back to the arrays the selection was made on (the document holds the same Arc).
     let undone = c.clone();
     assert!(sel.fits(&undone));
+}
+
+/// Another unit or up axis puts the same samples at new coordinates: the selection still fits
+/// them, and a reload of the cloud then gives new samples it does not fit.
+#[test]
+fn another_unit_or_up_axis_keeps_the_selection() {
+    let c = cloud(&grid(4, 0.0), IDENTITY);
+    let mut sel = SampleSelection::new(&c);
+    sel.add([1, 5]);
+    let mut scaled = c.clone();
+    scaled.points = c.points.moved(c.points.values().iter().map(|v| v * 10.0).collect::<Vec<f32>>().into());
+    assert!(sel.fits(&scaled), "the file read in centimetres");
+    let mut turned = scaled.clone();
+    turned.set_up(Up::Y);
+    assert!(sel.fits(&turned), "the file read with Y up");
+    assert_eq!(sel.indices().collect::<Vec<_>>(), vec![1, 5]);
+    let mut reloaded = turned.clone();
+    reloaded.points = Points::new(turned.points.values().clone());
+    assert!(!sel.fits(&reloaded), "read again: new samples, even at the same coordinates");
+}
+
+/// In a perspective view the cover is found along a cell's own ray, not the brush's: a plane at
+/// z = 10 still hides a sample at z = 10.02 on that ray, and one at z = 10.05 behind it does not.
+#[test]
+fn a_cover_found_along_a_slanted_cell_ray_hides_what_lies_behind_it() {
+    let cell = Vec3::new(40.0 / 401.0, 0.0, 399.0 / 401.0);
+    let on_ray = |z: f64| cell * (z / cell.z);
+    let s = on_ray(10.02);
+    let c = cloud(&[[s.x as f32, s.y as f32, s.z as f32]], IDENTITY);
+    let o = Vec3::new(0.0, 0.0, 0.0);
+    let reach = BrushReach { o, d: Vec3::new(0.0, 0.0, 1.0), a: 2.0, b: 0.0, cell_a: 0.5, cell_b: 0.0 };
+    let take = |plane_z: f64| samples_under_brush(&c, None, &reach, &[], |_| Some((0, 0)), |_| Some(Cover { o, d: cell, t: plane_z / cell.z }));
+    assert!(take(10.0).is_empty(), "the plane in front hides it");
+    assert_eq!(take(10.05), vec![0], "a plane behind it does not");
 }
 
 /// A brush over nothing, or with a broken ray, takes nothing.

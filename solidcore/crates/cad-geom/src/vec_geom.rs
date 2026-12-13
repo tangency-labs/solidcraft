@@ -279,6 +279,16 @@ pub fn steps_along(from: [f64; 2], to: [f64; 2], spacing: f64, max: usize) -> Ve
         .collect()
 }
 
+/// How deep along the ray `origin` + `dir`·t (as a distance, `dir` of any length) the point lies
+/// that is `t` along another ray `from` + `toward`·t: the depth of a hit found along one view ray,
+/// in the frame of another, so points on one ray from the eye keep their order. `None` for a
+/// zero `dir` or anything not finite.
+pub fn depth_on_ray(origin: Vec3, dir: Vec3, from: Vec3, toward: Vec3, t: f64) -> Option<f64> {
+    let len = dir.dot(dir).sqrt();
+    let depth = (from + toward * t - origin).dot(dir) / len;
+    (len > 0.0 && depth.is_finite()).then_some(depth)
+}
+
 /// How deep `point` lies along the ray from `origin` along unit `dir`, when it lies inside the
 /// cone around it: ahead of `origin` (`t >= 0`) and no farther from the ray than `a + b·t` at that
 /// depth (`a`, `b` taken as at least 0). `None` when it lies outside, or a number is not finite.
@@ -365,6 +375,33 @@ mod tests {
             steps_along([0.0, 0.0], [5.0, 0.0], 0.0, 64),
             vec![[5.0, 0.0]]
         );
+    }
+
+    /// A hit along a ray beside the brush's keeps its order with a point just behind it on the
+    /// same ray: a plane at z = 10 hides a sample at z = 10.02 on the slanted ray too.
+    #[test]
+    fn a_hit_on_one_ray_is_measured_along_another() {
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let (brush, cell) = (
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(40.0 / 401.0, 0.0, 399.0 / 401.0),
+        );
+        let plane = depth_on_ray(o, brush, o, cell, 10.0 / cell.z).unwrap();
+        let sample = depth_on_ray(o, brush, o, cell, 10.02 / cell.z).unwrap();
+        assert!(
+            (plane - 10.0).abs() < 1e-12 && sample > plane,
+            "{plane} {sample}"
+        );
+        assert_eq!(
+            depth_on_ray(o, brush * 3.0, o, brush, 5.0),
+            Some(5.0),
+            "any length of `dir`"
+        );
+        assert_eq!(
+            depth_on_ray(o, Vec3::new(0.0, 0.0, 0.0), o, brush, 5.0),
+            None
+        );
+        assert_eq!(depth_on_ray(o, brush, o, brush, f64::NAN), None);
     }
 
     /// A brush's cone: a point within reach at its depth is in, one beyond it, behind the
