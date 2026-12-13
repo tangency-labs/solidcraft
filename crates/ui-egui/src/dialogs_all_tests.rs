@@ -2012,6 +2012,53 @@ form_case!(
         "arrange.avoid"
     ]
 );
+/// Arrange's four hints are painted as their text, not as their text ids, whichever sheet and
+/// bottoms are shown; and the sheet's size in the view is in the design's units.
+#[test]
+fn arrange_hints_read_as_text_and_the_sheet_size_follows_the_units() {
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let mut h = fixture();
+    for (face, flat, hint) in [
+        (false, true, "arrange.plane_hint"),
+        (true, true, "arrange.face_hint"),
+        (false, true, "arrange.lay_flat_hint"),
+        (false, false, "arrange.bottoms_hint"),
+    ] {
+        let mut d = Dialog::for_command(&h.app, "solid.arrange").unwrap();
+        if let Kind::Arrange { on_face, lay_flat, .. } = &mut d.kind {
+            (*on_face, *lay_flat) = (face, flat);
+        }
+        let mut painted = Vec::new();
+        for _ in 0..2 {
+            let mut out = h.ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+                |ui| {
+                    ui.set_width(264.0);
+                    ui_kit::scope(ui, |ui| {
+                        rows(&mut h.app, &h.ctx, &mut d, ui);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            painted.clear();
+            out.shapes.iter().for_each(|shape| texts(&shape.shape, &mut painted));
+        }
+        let text = solidcraft_ui_text::tr_by_id(hint);
+        assert_ne!(text, hint, "{hint} has a text");
+        assert!(painted.iter().any(|p| *p == text), "{hint}: {painted:?}");
+        assert!(!painted.iter().any(|p| p.contains("arrange.")), "a text id is painted: {painted:?}");
+    }
+    assert_eq!(crate::arrange_sheet::size_text(&h.app.session.doc, 60.0, 40.0), "Sheet 60 mm × 40 mm");
+    h.app.session.doc_mut().units = "in".into();
+    assert_eq!(crate::arrange_sheet::size_text(&h.app.session.doc, 50.8, 25.4), "Sheet 2 in × 1 in");
+}
+
 /// Arrange keeps the picks of the sheet it is not using without showing them: they are not
 /// highlighted in the view, and come back when that sheet is chosen again.
 #[test]

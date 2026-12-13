@@ -1814,10 +1814,10 @@ fn arrange_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
         }
         if shown(d).0 {
             picks_range(host, d, &app.session, ARRANGE_FACE..ARRANGE_FACE + 1, PickLayout::Inline);
-            render(host, [Field::hint("arrange_face_hint", "arrange.face_hint")]);
+            render(host, [Field::hint("arrange_face_hint", tr!("arrange.face_hint"))]);
         } else {
             picks_range(host, d, &app.session, ARRANGE_PLANE..ARRANGE_PLANE + 1, PickLayout::Inline);
-            render(host, [Field::hint("arrange_plane_hint", "arrange.plane_hint")]);
+            render(host, [Field::hint("arrange_plane_hint", tr!("arrange.plane_hint"))]);
         }
         if let Kind::Arrange { on_face, width, length, margin, .. } = &mut d.kind {
             if !*on_face {
@@ -1855,9 +1855,9 @@ fn arrange_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
         }
         if shown(d).1 {
             picks_range(host, d, &app.session, ARRANGE_BOTTOMS..ARRANGE_BOTTOMS + 1, PickLayout::Inline);
-            render(host, [Field::hint("arrange_bottoms_hint", "arrange.bottoms_hint")]);
+            render(host, [Field::hint("arrange_bottoms_hint", tr!("arrange.bottoms_hint"))]);
         } else {
-            render(host, [Field::hint("arrange_lay_flat_hint", "arrange.lay_flat_hint")]);
+            render(host, [Field::hint("arrange_lay_flat_hint", tr!("arrange.lay_flat_hint"))]);
         }
     }
 

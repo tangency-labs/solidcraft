@@ -93,7 +93,7 @@ pub(crate) fn paint(app: &crate::SolveApp, painter: &egui::Painter, proj: &Proj)
             }
         }
         if k == 0 {
-            label(painter, proj, &outer, &at, t.warning.gamma_multiply(0.85));
+            label(painter, proj, &app.session.doc, &outer, &at, t.warning.gamma_multiply(0.85));
         }
     }
 }
@@ -142,16 +142,28 @@ fn taped_corners(painter: &egui::Painter, pts: &[Pos2], clip: egui::Rect, tape: 
     }
 }
 
+/// The sheet's size, `w` by `l` mm, in the design's units ("Sheet 2 in × 1 in").
+pub(crate) fn size_text(doc: &solidcraft_engine::doc::Document, w: f64, l: f64) -> String {
+    let (w, l) = (crate::length_input::shown(doc, w), crate::length_input::shown(doc, l));
+    solidcraft_ui_text::format("arrange.sheet_size", &[("w", &w), ("l", &l)])
+}
+
 /// The sheet's size by its first corner, above the sheet.
-fn label(painter: &egui::Painter, proj: &Proj, r: &[[f64; 2]], at: &dyn Fn(f64, f64) -> Vec3, color: egui::Color32) {
+fn label(
+    painter: &egui::Painter,
+    proj: &Proj,
+    doc: &solidcraft_engine::doc::Document,
+    r: &[[f64; 2]],
+    at: &dyn Fn(f64, f64) -> Vec3,
+    color: egui::Color32,
+) {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in r {
         lo = [lo[0].min(p[0]), lo[1].min(p[1])];
         hi = [hi[0].max(p[0]), hi[1].max(p[1])];
     }
     let Some(at) = proj.to_screen(at(lo[0], hi[1])) else { return };
-    let (w, l) = (format!("{:.0}", hi[0] - lo[0]), format!("{:.0}", hi[1] - lo[1]));
-    let text = solidcraft_ui_text::format("arrange.sheet_size", &[("w", &w), ("l", &l)]);
+    let text = size_text(doc, hi[0] - lo[0], hi[1] - lo[1]);
     let t = Tokens::get();
     let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_small), color);
     let rect = Align2::LEFT_BOTTOM.anchor_size(pos2(at.x + 2.0, at.y - 6.0), galley.size());
