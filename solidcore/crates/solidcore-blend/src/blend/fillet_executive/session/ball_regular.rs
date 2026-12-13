@@ -831,6 +831,87 @@ pub(crate) fn ball_section_at(
     ball_section_solved(k, target, solver, edge_curve, t, guess, seam, true, None)
 }
 
+/// Not the fork's (solidcraft #23594): the ball's contacts with its two faces (each face's
+/// uv) at the [`EDGE_STATIONS`]` + 1` equally spaced stations of the solver's edge, with a
+/// ball of `radius` (`None`: the solver's own, which it has again after), each section solved
+/// from the one before ([`ball_section_at`]); `None` at a station without a section. Empty
+/// where both faces are a plane, cone, cylinder, sphere or torus, which
+/// [`ball_zone_open_at_an_end`] reads by their quadric, not at the contacts, or where the
+/// solver has no edge or rolls no constant ball.
+///
+/// [`EDGE_STATIONS`]: crate::blend::fillet_exact::EDGE_STATIONS
+/// [`ball_zone_open_at_an_end`]: crate::blend::fillet_exact::ball_zone_open_at_an_end
+///
+/// # Errors
+/// Those of the section solves.
+pub(crate) fn ball_contacts_along_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    radius: Option<f64>,
+) -> Result<Vec<Option<[Point2; 2]>>> {
+    let analytic = |s: &Surface| {
+        matches!(
+            s.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        )
+    };
+    let base = solver.base();
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(Vec::new());
+    };
+    if analytic(s0.surface.base_surface()) && analytic(s1.surface.base_surface()) {
+        return Ok(Vec::new());
+    }
+    let Some((curve, ivl, _)) = edge_of(target, solver)? else {
+        return Ok(Vec::new());
+    };
+    let own = match radius {
+        Some(r) => {
+            let own = ball_law(k, solver, &TsectPnt::new())?.r[0];
+            if !set_ball_radius(solver, r)? {
+                return Ok(Vec::new());
+            }
+            Some(own)
+        }
+        None => None,
+    };
+    let stations = crate::blend::fillet_exact::EDGE_STATIONS;
+    let mut contacts = Vec::new();
+    let mut near: Option<TsectPnt> = None;
+    let solved = (|| -> Result<()> {
+        for i in 0..=stations {
+            let t = ivl.evaluate(f64::from(i) / f64::from(stations));
+            let section = ball_section_at(
+                k,
+                target,
+                solver,
+                &curve,
+                t,
+                near.as_ref(),
+                SeamDomain::Wrapped,
+            )?;
+            contacts.push(section.as_ref().map(|p| {
+                let [[a, _], [b, _]] = p.uv_curve_pv;
+                [Point2::new(a.x, a.y), Point2::new(b.x, b.y)]
+            }));
+            if section.is_some() {
+                near = section;
+            }
+        }
+        Ok(())
+    })();
+    if let Some(own) = own {
+        // the solver's own radius back, whatever the solves did
+        set_ball_radius(solver, own)?;
+    }
+    solved?;
+    Ok(contacts)
+}
+
 /// [`ball_section_at`] solved from `guess`'s contacts alone, not from the edge's point dropped
 /// on each face first: the section the band reaches from a neighbouring section, where the
 /// solve from the edge's point can converge on another section in the same plane (one far
