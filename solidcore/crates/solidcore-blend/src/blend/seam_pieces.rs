@@ -133,13 +133,16 @@ use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
 use crate::blend::fillet_executive::session::runs_on_across_seams;
+use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
-use crate::math::{det, Point3, Vec3};
+use crate::math::{det, Point3, Vec3, BIG_DOUBLE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
-    angle_about, join_across_seam, join_split_ends, seam_split, sphere_seam_split, turn_seam,
-    turned_by, SeamSplit,
+    angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
+    sphere_seam_split, turn_seam, turned_by, wrapping_cone_seam_split, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -192,12 +195,22 @@ pub fn chain_off_short_seam_pieces(
     if faces.is_empty() && splits.is_empty() && through.is_empty() && joins.is_none() {
         return Ok(None);
     }
-    // each chain edge's faces and its middle, for the edge that takes its place
+    // each chain edge's faces, middle, and original trimmed curve, for the edge(s) that take its place
     let mut marks = Vec::new();
     for &e in edges {
         let mut on = edge::faces(b, e, None)?;
         on.sort();
-        marks.push((on, middle(k, b, e)?));
+        let geom = edge::curve(b, e)?.map(|c| (c.clone(), b.edge(e).map(|ed| ed.interval)));
+        let curve = match geom {
+            Some((c, Ok(ivl))) => Some((c, ivl)),
+            Some((_, Err(err))) => return Err(err),
+            None => None,
+        };
+        marks.push(EdgeMark {
+            faces: on,
+            mid: middle(k, b, e)?,
+            curve,
+        });
     }
     let mut moved = false;
     // each face a join took out, and the face it is part of now
@@ -302,9 +315,18 @@ pub fn chain_off_short_seam_pieces(
     Ok(Some(on_b_now(k, b, edges, &marks, &joined)?))
 }
 
+/// Saved pre-turn metadata for one chain edge, used by [`on_b_now`] to locate the edge(s)
+/// that replaced it after joining across an old seam or splitting across a new one.
+struct EdgeMark {
+    faces: Vec<FaceId>,
+    mid: Option<Point3>,
+    curve: Option<(Curve, Extent1d)>,
+}
+
 /// Each chain edge of `edges` as it is on `b` now, with its place in `edges` (as
-/// [`chain_off_short_seam_pieces`] returns them): an edge still on `b`, or the edge between its
-/// faces `marks` (followed through the joins `joined`) through its middle; one taken out by a
+/// [`chain_off_short_seam_pieces`] returns them): an edge still on `b`, or the edge(s) between its
+/// faces `marks` (followed through the joins `joined`) through its middle or lying on its original
+/// trimmed curve (when a new seam splits a long chain edge into two pieces); one taken out by a
 /// join that another chain edge's place already holds is left out.
 ///
 /// # Errors
@@ -313,7 +335,7 @@ fn on_b_now(
     k: &Kernel,
     b: &Brep,
     edges: &[EdgeId],
-    marks: &[(Vec<FaceId>, Option<Point3>)],
+    marks: &[EdgeMark],
     joined: &[(FaceId, FaceId)],
 ) -> Result<Vec<(usize, EdgeId)>> {
     let now = b.edge_list().to_vec();
@@ -326,8 +348,13 @@ fn on_b_now(
             gone.push(i);
         }
     }
-    for i in gone {
-        let Some((on, Some(at))) = marks.get(i) else {
+    for &i in &gone {
+        let Some(EdgeMark {
+            faces: on,
+            mid: Some(at),
+            ..
+        }) = marks.get(i)
+        else {
             continue;
         };
         let mut on: Vec<FaceId> = on.iter().map(|&f| joined_into(joined, f)).collect();
@@ -346,6 +373,52 @@ fn on_b_now(
             {
                 left.push((i, x));
                 break;
+            }
+        }
+    }
+    // When a moved seam splits a chain edge that wraps the full turn into multiple pieces,
+    // the edge's single midpoint lands on only one piece; recover any newly created sibling
+    // piece whose own midpoint lies on a replaced chain edge's original trimmed curve.
+    if !gone.is_empty() {
+        for &x in &now {
+            if left.iter().any(|&(_, y)| y == x) || edges.contains(&x) {
+                continue;
+            }
+            let Some(mid_x) = middle(k, b, x)? else {
+                continue;
+            };
+            let mut faces = edge::faces(b, x, None)?;
+            faces.sort();
+            let near = b.tolerance().max(b.edge(x)?.tolerance);
+            for &i in &gone {
+                let Some(EdgeMark {
+                    faces: on,
+                    curve: Some((curve, ivl)),
+                    ..
+                }) = marks.get(i)
+                else {
+                    continue;
+                };
+                let mut mapped: Vec<FaceId> = on.iter().map(|&f| joined_into(joined, f)).collect();
+                mapped.sort();
+                if mapped != faces {
+                    continue;
+                }
+                let dropped = curve.drop_point(
+                    k,
+                    ivl,
+                    mid_x,
+                    None,
+                    BIG_DOUBLE,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                if dropped.success
+                    && curve.evaluate_point(k, dropped.parameter)?.distance(mid_x) <= near
+                {
+                    left.push((i, x));
+                    break;
+                }
             }
         }
     }
@@ -1092,7 +1165,11 @@ fn split_of(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
     let read = if sphere {
         sphere_seam_split(k, b, x, &[])
     } else {
-        seam_split(k, b, x, &[])
+        match seam_split(k, b, x, &[]) {
+            Ok(Some(split)) => Ok(Some(split)),
+            Ok(None) => wrapping_cone_seam_split(k, b, x),
+            Err(err) => Err(err),
+        }
     };
     match read {
         Ok(split) => Ok(split),
@@ -1393,5 +1470,11 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    Ok(analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())?.map(|(turned, _)| turned))
+    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+        return Ok(Some(turned));
+    }
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    cone_seam_in_vertex_gap(k, b, &[f], &surface)
 }
