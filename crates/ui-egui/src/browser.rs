@@ -364,6 +364,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
+use crate::browser_search::Placed;
 use crate::context_menu::{Target, isolate_bodies_item};
 use crate::ui_kit::Item;
 use solidcraft_theme::Tokens;
@@ -744,15 +745,16 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     true
 }
 
-/// The bodies in a group (none for sketch and plane groups). In a placement (`scope` `o:<ids>`)
-/// they are the bodies that placement shows, under their placed names.
-pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
+/// The bodies in a group (none for sketch and plane groups). In a placement (`placed`) they are
+/// the bodies that placement shows, under their placed names; `state` is the one `placed` was
+/// indexed from.
+fn group_bodies(app: &SolveApp, state: &solidcraft_engine::doc::ModelState, id: u64, placed: Placed<'_>) -> Vec<String> {
     if find_group(app, id).is_none_or(|g| g.folder != "bodies") {
         return Vec::new();
     }
     // Only bodies the placed world holds: none when it cannot be placed, or the placement is gone.
     let world = crate::open_meshing::session_world(&app.session);
-    let mut bodies = crate::browser_search::group_world_bodies(&app.session, id, &scope_path(scope));
+    let mut bodies = crate::browser_search::group_world_bodies_placed(&app.session, state, id, placed);
     bodies.retain(|b| world.body(b).is_some());
     bodies
 }
@@ -760,12 +762,16 @@ pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
 /// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
 /// on the group's eye and the group's menu hide them all. If not, they show them all (#26012).
 pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
-    let doc = &app.session.doc;
     let path = scope_path(scope);
     let state = app.session.model.state();
     // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    group_contents_shown_placed(app, id, scope, names.as_ref().map(|names| (names, path.as_slice())))
+}
+
+/// [`group_contents_shown`] with the placement's names already indexed (`placed`).
+fn group_contents_shown_placed(app: &SolveApp, id: u64, scope: &str, placed: Placed<'_>) -> bool {
+    let doc = &app.session.doc;
     doc.browser_groups
         .iter()
         .filter(|g| doc.group_within(g.id, id))
@@ -775,12 +781,7 @@ pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool
 /// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
 /// placement (`placed`: the design's names and the placement's path) a body is the one that
 /// placement shows, under its placed name.
-fn group_item_shown(
-    app: &SolveApp,
-    g: &solidcraft_engine::doc::BrowserGroup,
-    key: &str,
-    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
-) -> bool {
+fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, key: &str, placed: Placed<'_>) -> bool {
     let v = &app.session.visibility;
     match (g.folder.as_str(), placed) {
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
@@ -905,15 +906,20 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
+    // One index of the design's names serves both the label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
-    let label = if group_contents_shown(app, id, scope) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
+    let label =
+        if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
     let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, id, scope)));
+        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
     }
-    let path = scope_path(scope);
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
     v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
@@ -4566,11 +4572,18 @@ fn entry_row(
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
         }
-        // A double-click or a slower second click renames the row (sketch double-clicks edit
-        // instead), like F2.
+        // A double-click on a construction plane, axis or point opens its editor, as its row in
+        // the Features folder does (#30163): an open sketch or tool ends first, and inside a
+        // placement its component is active while it is edited (#12720).
+        let edit = (r.double && !dialog_pick && folder == "construction").then(|| e.key.parse::<u64>().ok()).flatten();
+        if let Some(id) = edit {
+            app.edit_feature_in(id, path.map(|path| (comp, path)));
+        }
+        // A double-click or a slower second click renames the row (sketch and construction
+        // double-clicks edit instead), like F2.
         // Only a rename this click started is edited in the row: a refused one still open belongs
         // to its own row.
-        if (r.double || r.slow_rename)
+        if ((r.double && edit.is_none()) || r.slow_rename)
             && !dialog_pick
             && crate::context_menu::rename_selection(app, r.rect.map(|x| x.left_bottom()).unwrap_or_default())
             && let Some(rename) = app.menu.rename.as_mut()
