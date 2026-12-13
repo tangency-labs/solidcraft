@@ -949,7 +949,16 @@ crease. The crease and the crossed rim edges bound the extension of the wall. A 
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.
-Other concave hanging-cliff overflows remain refused. Convex overflow still moves the sharp edge.
+A concave chamfer at least as wide as the face it runs along (the floor) leaves that face
+everywhere. When every other edge of the floor is a rim (not concave) to one wall, each wall,
+curved or flat, is continued to trim the chamfer; the floor itself is consumed. At an end
+corner where the far rail runs over such a rim, the end is built as a corner of mixed convexity.
+Where a continued curved end face cuts the strip into more than two pieces, the one piece
+holding the end's section is kept. A chamfer a hair narrower than the floor, leaving a sliver
+of floor narrower than the tolerance, is built the same way: the sliver is consumed and the
+chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
+`a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
+Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
 ### 3.5 Refusals name the size that fits
 
@@ -1047,8 +1056,8 @@ given.
 - **Mitre creases are graded G0.**
 - **Ball corners are one rational patch on the sphere**, box corners included.
 - **Overflow keeps the blend and moves the sharp edge**, matching the constant-radius overflow mode
-  common CAD practice offers. A concave chamfer running past a tangent rim keeps the cliff edge
-  and ends flush with its continued wall (§3.4).
+  common CAD practice offers. A concave chamfer running past a tangent rim, or past the whole
+  width of its floor, keeps the cliff edge and ends flush with its continued wall (§3.4).
 - **A convex and a concave round meeting with the other edges sharp are designed to roll over,
   convex first** (§3.2; the Roll-over build provides it, and until it lands the corner is refused with
   `CornerUnsupported`, `session/trim_at_creases.rs`).

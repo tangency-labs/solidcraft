@@ -115,6 +115,10 @@ pub struct ExportStepParams {
     pub face_names: solidcraft_io::StepFaceNames,
     /// The file to write.
     pub path: String,
+    /// Name every exported face that `face_names` leaves out by its persistent name, the one
+    /// `model.faces` lists. Default: false.
+    #[serde(default)]
+    pub persistent_face_names: Option<bool>,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
@@ -1713,6 +1717,22 @@ pub enum OpenResult {
     File(OpenedFile),
     /// A file an importer plugin made into a new, unsaved design, with its loss report.
     Imported(crate::schema::plugin::ImportedDesign),
+}
+
+/// What `doc.open` replies: what it opened and, in the desktop window, whether the design opened
+/// behind the one shown. The engine never adds `background` or `note`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpenReply {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// True when the window opened the design behind the one shown: the in-app Assistant, with
+    /// Follow tabs opened by the Assistant off, goes on with it in its background tab, where
+    /// commands that need the design on screen are refused. Left out when the design is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background`: why the design is not shown and what that means for the next commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// List the designs that apps which crashed, or closed with unsaved changes, autosaved. Nothing is
