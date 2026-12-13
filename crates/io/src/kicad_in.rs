@@ -582,7 +582,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings) {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled.dimension_lines) {
                     Ok(footprint) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
@@ -640,7 +640,24 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                 }
                 None => board.warnings.push("skipped an invalid gr_text_box".into()),
             },
-            Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
+            Some("dimension") => {
+                let (text, lines, missing) = parse_dimension(item);
+                if missing {
+                    unmodelled.dimension_lines = unmodelled.dimension_lines.saturating_add(1);
+                }
+                if board.graphics.len().saturating_add(lines.len()) > MAX_GRAPHICS {
+                    board.warnings.push("additional board graphics were skipped".into());
+                } else {
+                    board.graphics.extend(lines);
+                }
+                if let Some(text) = text {
+                    if board.texts.len() >= MAX_TEXTS {
+                        board.warnings.push("additional board text was skipped".into());
+                    } else {
+                        board.texts.push(text);
+                    }
+                }
+            }
             Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
             Some("segment") => {
                 if let Some(track) = parse_track(item, &mut board.warnings) {
@@ -4582,17 +4599,28 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
 /// the board has.
 #[derive(Default)]
 struct UnmodelledText {
-    dimensions: usize,
     tables: usize,
+    /// Dimensions on a drawn layer whose lines are not drawn (their text is).
+    dimension_lines: usize,
 }
 
 impl UnmodelledText {
-    /// One warning naming each kind the board has, with its count, or none.
+    /// One warning naming each kind the board has, with its count, and the dimensions whose lines
+    /// are not drawn, or none.
     fn warning(&self) -> Option<String> {
-        let kinds = [(self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
+        let kinds = [(self.tables, "table", "tables")];
         let found: Vec<String> =
             kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
-        (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
+        let tables = (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")));
+        let n = self.dimension_lines;
+        let lines = (n > 0).then(|| {
+            let (what, whose) = if n == 1 { ("dimension is", "its") } else { ("dimensions are", "their") };
+            format!("{n} {what} in a form the import cannot lay out, so only {whose} text is drawn")
+        });
+        match (tables, lines) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -4602,6 +4630,7 @@ fn parse_footprint(
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
+    dimension_lines: &mut usize,
 ) -> std::result::Result<KicadFootprint, String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
@@ -4712,6 +4741,21 @@ fn parse_footprint(
                 }
                 None => warnings.push("skipped an invalid fp_text_box".into()),
             },
+            // In the footprint's frame, as its other graphics and text are.
+            Some("dimension") => {
+                let (text, lines, missing) = parse_dimension(child);
+                if missing {
+                    *dimension_lines = dimension_lines.saturating_add(1);
+                }
+                graphics.extend(lines);
+                if let Some(text) = text {
+                    *text_count = text_count.saturating_add(1);
+                    if *text_count > MAX_TEXTS {
+                        return Err(format!("board has more than {MAX_TEXTS} text items"));
+                    }
+                    texts.push(text);
+                }
+            }
             _ => {}
         }
     }
@@ -4910,6 +4954,157 @@ fn parse_text_box(expr: &Expr<'_>, turn: f64) -> Option<(Option<KicadText>, Opti
         KicadText { at: [x, y, angle], unlocked: true, wrap: Some(s1 - s0), ..text }
     });
     Some((text, border))
+}
+
+/// A dimension (`dimension`): its text and its lines. The text is the `gr_text` the file keeps in
+/// it, already written out and placed, and is drawn as board text. The documented format names
+/// the lines' sizes but not how they are laid out, so the lines are SolidCraft's own reading of
+/// them, in the board frame: see [`dimension_lines`]. A dimension of a kind the format does not
+/// name (KiCad 5's, which has no `type`) brings its text only.
+/// The last value is true when the dimension is on a layer that is drawn but its lines are not
+/// (KiCad 5's form, a kind or sizes the import cannot read), so the caller can say so.
+fn parse_dimension(expr: &Expr<'_>) -> (Option<KicadText>, Vec<KicadStroke>, bool) {
+    // Its text keeps the angle the file gives it, in a footprint as well.
+    let text = field(expr, "gr_text").and_then(|gr| parse_text(gr, 1)).map(|text| KicadText { unlocked: true, ..text });
+    let drawn = layer_of(expr).is_some_and(|l| is_silk(&l) || is_copper_layer(&l));
+    match dimension_lines(expr, text.as_ref().map(|t| [t.at[0], t.at[1]])) {
+        Some(lines) => (text, lines, false),
+        None => (text, Vec::new(), drawn),
+    }
+}
+
+/// The lines of a dimension, read from its documented sizes, in its containing frame; `None` when
+/// it has no lines to draw (a layer that is neither silk nor copper, no `type`, or sizes out of
+/// range). Lines that would reach past the import's coordinate range are left out. `text` is where its
+/// text sits: the documented format does not say which side of its points the dimension line
+/// lies on, so it lies on the text's side.
+/// - `aligned`: the dimension line runs beside the two points, `height` away, along them.
+/// - `orthogonal`: the same, level when `orientation` is 0 and upright otherwise.
+///
+/// With no text to go by, a positive `height` lies to the left of the way from the first point to
+/// the second (in the file's Y-down frame), for both.
+/// - `leader`: a line from the first point, which the arrow marks, to the second.
+/// - `radial`: from the second point (on the circle, which the arrow marks) out along the radius by
+///   `leader_length`.
+/// - `center`: a cross on the first point, its arms as long as the second point is far from it.
+///
+/// Extension lines start `extension_offset` from each point and run `extension_height` past the
+/// dimension line; arrows are `arrow_length` long, their barbs 30° each side, facing out unless
+/// `arrow_direction` says `inward`. Every line is `thickness` wide.
+fn dimension_lines(expr: &Expr<'_>, text: Option<[f64; 2]>) -> Option<Vec<KicadStroke>> {
+    let layer = layer_of(expr).filter(|l| is_silk(l) || is_copper_layer(l))?;
+    let kind = field(expr, "type").and_then(|e| children(e).get(1)).and_then(atom)?;
+    let number = |e: Option<&Expr<'_>>, name: &str| -> Option<f64> {
+        let value = e.and_then(|e| field(e, name)).and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied());
+        value.filter(|v| v.is_finite() && v.abs() <= MAX_NUMBER)
+    };
+    let point = |e: &Expr<'_>| numbers(e, 2).ok().and_then(|v| Some(Vec2::new(*v.first()?, *v.get(1)?)));
+    let pts: Vec<Vec2> = children(field(expr, "pts")?).iter().filter(|e| head(e) == Some("xy")).filter_map(point).collect();
+    let (&p0, &p1) = (pts.first()?, pts.get(1)?);
+    if [p0.x, p0.y, p1.x, p1.y].iter().any(|v| !v.is_finite() || v.abs() > MAX_NUMBER) {
+        return None;
+    }
+    let style = field(expr, "style");
+    let width = number(style, "thickness").filter(|w| *w > 0.0)?;
+    let arrow = number(style, "arrow_length").unwrap_or(0.0).max(0.0);
+    let offset = number(style, "extension_offset").unwrap_or(0.0).max(0.0);
+    let beyond = number(style, "extension_height").unwrap_or(0.0).max(0.0);
+    let inward = style.and_then(|e| field(e, "arrow_direction")).and_then(|e| children(e).get(1)).and_then(atom) == Some("inward");
+    let mut lines: Vec<Vec<Vec2>> = Vec::new();
+    // An arrow with its tip at `tip`, its barbs back along `back` (a unit vector).
+    let arrow_at = |lines: &mut Vec<Vec<Vec2>>, tip: Vec2, back: Vec2| {
+        if arrow > 0.0 {
+            let (sin, cos) = 30f64.to_radians().det_sin_cos();
+            for side in [1.0, -1.0] {
+                let barb = Vec2::new(back.x * cos - side * back.y * sin, side * back.x * sin + back.y * cos);
+                lines.push(vec![tip + barb * arrow, tip]);
+            }
+        }
+    };
+    let sq = |v: Vec2| v.x * v.x + v.y * v.y;
+    let unit = |v: Vec2| -> Option<Vec2> {
+        let length = (v.x * v.x + v.y * v.y).sqrt();
+        (length > 1e-9).then(|| v * (1.0 / length))
+    };
+    match kind {
+        "aligned" | "orthogonal" => {
+            let height = number(Some(expr), "height").unwrap_or(0.0);
+            // Where the dimension line crosses each point's extension line, on one side or the other.
+            let way = |d: f64| if d < 0.0 { -1.0 } else { 1.0 };
+            let level = number(Some(expr), "orientation").unwrap_or(0.0) == 0.0;
+            // The way the dimension measures, and the dimension line's side of it (one convention
+            // for both kinds).
+            let along = match kind {
+                "aligned" => unit(p1 - p0)?,
+                _ if level => Vec2::new(way(p1.x - p0.x), 0.0),
+                _ => Vec2::new(0.0, way(p1.y - p0.y)),
+            };
+            let normal = Vec2::new(-along.y, along.x);
+            let crossing = |side: f64| -> Option<(Vec2, Vec2)> {
+                let shift = normal * (height * side);
+                Some(match kind {
+                    "aligned" => (p0 + shift, p1 + shift),
+                    _ if level => (Vec2::new(p0.x, p0.y + shift.y), Vec2::new(p1.x, p0.y + shift.y)),
+                    _ => (Vec2::new(p0.x + shift.x, p0.y), Vec2::new(p0.x + shift.x, p1.y)),
+                })
+            };
+            let (a, b) = crossing(1.0)?;
+            let (c0, c1) = match (text, crossing(-1.0)) {
+                (Some(t), Some((a2, b2))) => {
+                    let t = Vec2::new(t[0], t[1]);
+                    let far = |a: Vec2, b: Vec2| sq((a + b) * 0.5 - t);
+                    if far(a2, b2) < far(a, b) { (a2, b2) } else { (a, b) }
+                }
+                _ => (a, b),
+            };
+            for (feature, cross) in [(p0, c0), (p1, c1)] {
+                if let Some(dir) = unit(cross - feature) {
+                    // An offset past the dimension line leaves only the part beyond it.
+                    let start = if sq(cross - feature) > offset * offset { feature + dir * offset } else { cross };
+                    lines.push(vec![start, cross + dir * beyond]);
+                }
+            }
+            lines.push(vec![c0, c1]);
+            if let Some(along) = unit(c1 - c0) {
+                let back = if inward { -1.0 } else { 1.0 };
+                arrow_at(&mut lines, c0, along * back);
+                arrow_at(&mut lines, c1, along * -back);
+            }
+        }
+        "leader" => {
+            lines.push(vec![p0, p1]);
+            if let Some(back) = unit(p1 - p0) {
+                arrow_at(&mut lines, p0, back);
+            }
+        }
+        "radial" => {
+            let out = unit(p1 - p0)?;
+            let knee = p1 + out * number(Some(expr), "leader_length").unwrap_or(0.0).max(0.0);
+            lines.push(vec![p1, knee]);
+            arrow_at(&mut lines, p1, out);
+        }
+        "center" => {
+            let arm = p1 - p0;
+            let across = Vec2::new(-arm.y, arm.x);
+            lines.push(vec![p0 - arm, p0 + arm]);
+            lines.push(vec![p0 - across, p0 + across]);
+        }
+        _ => return None,
+    }
+    let strokes = lines
+        .into_iter()
+        .filter(|l| l.windows(2).any(|w| sq(w[1] - w[0]) > 1e-18))
+        .filter(|l| l.iter().all(|p| p.is_finite() && p.x.abs() <= MAX_NUMBER && p.y.abs() <= MAX_NUMBER))
+        .map(|l| KicadStroke {
+            circular: None,
+            layer: layer.clone(),
+            points: l.iter().map(|p| [p.x, p.y]).collect(),
+            closed: false,
+            filled: false,
+            width,
+        })
+        .collect();
+    Some(strokes)
 }
 
 /// A text box's text with its lines broken between words so that each fits `limit` millimetres

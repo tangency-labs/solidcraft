@@ -850,7 +850,7 @@ fn copper_area(imported: &KicadImport, name: &str, thickness: f64) -> f64 {
 }
 
 #[test]
-fn hidden_text_is_skipped_and_only_dimensions_and_tables_are_warned_about() {
+fn hidden_text_is_skipped_and_only_tables_are_warned_about() {
     let hidden = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_text "AB" (at 10 5) (layer "F.SilkS") hide
@@ -869,8 +869,9 @@ fn hidden_text_is_skipped_and_only_dimensions_and_tables_are_warned_about() {
     let imported = read_kicad(boxes.as_bytes(), "boxes.kicad_pcb", &options, &mut load).unwrap();
     assert!(imported.feature.warnings.is_empty(), "a text box's text is drawn: {:?}", imported.feature.warnings);
 
-    // The warning counts each kind and names only the kinds the board has; text boxes, the
-    // board's and a footprint's, are drawn and not in it.
+    // Only tables are still counted: text boxes, the board's and a footprint's, and dimensions
+    // are drawn and not in that warning. These dimensions have no points, so the import says it
+    // cannot lay out their lines.
     let many = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS"))
@@ -880,7 +881,7 @@ fn hidden_text_is_skipped_and_only_dimensions_and_tables_are_warned_about() {
       (dimension (type aligned) (layer "F.SilkS"))
       (dimension (type leader) (layer "F.SilkS")))"#;
     let board = parse_kicad_board(many.as_bytes(), "many.kicad_pcb").unwrap();
-    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 3 dimensions"]);
+    assert_eq!(board.warnings, ["3 dimensions are in a form the import cannot lay out, so only their text is drawn"]);
     let table = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (table (column_count 2) (layer "F.SilkS")))"#;
@@ -1072,6 +1073,118 @@ fn text_box_border_is_drawn_from_its_stroke() {
     assert!(same_bounds(bordered, [-10.1, -2.1, 10.1, 2.1]), "{bordered:?}");
     let plain = front_silk_bounds(&format!(r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") {FONT})"#));
     assert!(plain[2] - plain[0] < 5.0, "only the text: {plain:?}");
+}
+
+const DIMENSION_STYLE: &str = "(style (thickness 0.2) (arrow_length 1) (text_position_mode 0) (extension_height 0.5) (extension_offset 0.5))";
+
+/// A dimension draws the text the file keeps in it, where the file places it, and its lines: an
+/// aligned dimension between (-10, 0) and (10, 0), 5 away on the side of its text, with extension
+/// lines from 0.5 off each point to 0.5 past the dimension line, all 0.2 wide.
+#[test]
+fn aligned_dimension_draws_its_text_and_its_lines_on_the_side_of_its_text() {
+    let dimension = |text_y: i32, height: i32| {
+        front_silk_bounds(&format!(
+            r#"(dimension (type aligned) (layer "F.SilkS") (pts (xy -10 0) (xy 10 0)) (height {height})
+              (gr_text "20 mm" (at 0 {text_y}) (layer "F.SilkS") {FONT})
+              (format (units 2) (units_format 1) (precision 2)) {DIMENSION_STYLE})"#
+        ))
+    };
+    let text = front_silk_bounds(&format!(r#"(gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT})"#));
+    let above = dimension(-6, -5);
+    // Board Y runs down: the text at y = -6 is above the points in the world.
+    assert!((above[0] + 10.1).abs() < 0.02 && (above[2] - 10.1).abs() < 0.02, "{above:?}");
+    // Silk lines end square at their points, so the extension lines start at 0.5.
+    assert!((above[1] - 0.5).abs() < 1e-6, "extension lines start 0.5 off the points: {above:?}");
+    assert!((above[3] - text[3]).abs() < 1e-6, "the text tops it, where the file put it: {above:?} {text:?}");
+    // The sign of `height` does not say which side: the text does.
+    assert!(same_bounds(dimension(-6, 5), above), "{:?} {above:?}", dimension(-6, 5));
+    let below = dimension(6, -5);
+    assert!((below[3] + 0.5).abs() < 1e-6, "below the points: {below:?}");
+}
+
+/// A center mark is a cross on its first point with arms as long as its second point is far; it
+/// has no text. A radial dimension's line runs out from the circle by its leader length, with an
+/// arrow on the circle.
+#[test]
+fn center_and_radial_dimensions_draw_their_lines() {
+    let center = front_silk_bounds(r#"(dimension (type center) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (style (thickness 0.2)))"#);
+    assert!(same_bounds(center, [-2.0, -2.0, 2.0, 2.0]), "{center:?}");
+    let radial =
+        front_silk_bounds(&format!(r#"(dimension (type radial) (layer "F.SilkS") (pts (xy 0 0) (xy 3 0)) (leader_length 2) {DIMENSION_STYLE})"#));
+    // The line runs from the circle (x = 3) to the knee (x = 5), square-ended. A barb 1 long at 30°
+    // reaches sin 30° = 0.5 across, plus its half width (0.1) turned by 30°: 0.1 × cos 30°. At the
+    // tip its square end reaches back 0.1 × sin 30° = 0.05 inside the circle.
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    assert!(same_bounds(radial, [3.0 - 0.1 * sin, -(sin + 0.1 * cos), 5.0, sin + 0.1 * cos]), "{radial:?}");
+}
+
+/// An orthogonal dimension at orientation 0 measures across: its line is level, 5 from its first
+/// point on its text's side, and each extension line runs upright from its own point to 0.5 past it.
+/// A leader is a line from its first point, which its arrow marks, to its second.
+#[test]
+fn orthogonal_and_leader_dimensions_draw_their_lines() {
+    let orthogonal = front_silk_bounds(&format!(
+        r#"(dimension (type orthogonal) (layer "F.SilkS") (pts (xy -10 0) (xy 10 3)) (height -5) (orientation 0)
+          (gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT}) {DIMENSION_STYLE})"#
+    ));
+    // World Y is the board's negated: the second point's extension line starts at 3 - 0.5 = 2.5 down.
+    assert!((orthogonal[1] + 2.5).abs() < 1e-6 && (orthogonal[0] + 10.1).abs() < 1e-6 && (orthogonal[2] - 10.1).abs() < 1e-6, "{orthogonal:?}");
+    let leader = front_silk_bounds(&format!(r#"(dimension (type leader) (layer "F.SilkS") (pts (xy 0 0) (xy 6 0)) {DIMENSION_STYLE})"#));
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    assert!(same_bounds(leader, [-0.1 * sin, -(sin + 0.1 * cos), 6.0, sin + 0.1 * cos]), "{leader:?}");
+}
+
+/// Arrows facing `inward` sit outside the dimension line, their barbs pointing away from it: a
+/// barb 1 long at 30° reaches cos 30° past the line's end, plus its square end's 0.1 × sin 30°.
+#[test]
+fn inward_arrows_sit_outside_the_dimension_line() {
+    let style = "(style (thickness 0.2) (arrow_length 1) (text_position_mode 0) (arrow_direction inward))";
+    let inward = front_silk_bounds(&format!(r#"(dimension (type aligned) (layer "F.SilkS") (pts (xy -10 0) (xy 10 0)) {style})"#));
+    let reach = 10.0 + 3f64.sqrt() / 2.0 + 0.1 * 0.5;
+    assert!((inward[0] + reach).abs() < 1e-6 && (inward[2] - reach).abs() < 1e-6, "{inward:?}");
+}
+
+/// With no text to go by, aligned and orthogonal dimensions put a positive height on the same side
+/// of the way from their first point to their second: here, points running down the board, the
+/// line lies at x = -5 for both.
+#[test]
+fn without_text_aligned_and_orthogonal_dimensions_agree_on_their_side() {
+    let dimension = |kind: &str| {
+        front_silk_bounds(&format!(
+            r#"(dimension (type {kind}) (layer "F.SilkS") (pts (xy 0 0) (xy 0 10)) (height 5) (orientation 1) (style (thickness 0.2)))"#
+        ))
+    };
+    let (aligned, orthogonal) = (dimension("aligned"), dimension("orthogonal"));
+    assert!(same_bounds(aligned, orthogonal), "{aligned:?} {orthogonal:?}");
+    assert!((aligned[0] + 5.1).abs() < 1e-6, "{aligned:?}");
+}
+
+/// A footprint's dimension is in the footprint's frame. One in KiCad 5's form (no `type`) brings
+/// its text, and the import says its lines are not drawn.
+#[test]
+fn footprint_dimensions_and_older_dimensions() {
+    let placed = front_silk_bounds(
+        r#"(footprint "R" (layer "F.Cu") (at 10 0) (dimension (type center) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (style (thickness 0.2))))"#,
+    );
+    assert!(same_bounds(placed, [8.0, -2.0, 12.0, 2.0]), "{placed:?}");
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+          (dimension 20 (width 0.15) (layer "F.SilkS") (gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT})
+            (feature1 (pts (xy 10 0) (xy 10 -5))) (crossbar (pts (xy 10 -5) (xy -10 -5)))))"#
+    );
+    let board = parse_kicad_board(source.as_bytes(), "old.kicad_pcb").unwrap();
+    assert_eq!(board.texts.len(), 1);
+    assert_eq!(board.warnings, ["1 dimension is in a form the import cannot lay out, so only its text is drawn"]);
+}
+
+/// A dimension on a layer the import does not draw brings nothing, and no warning.
+#[test]
+fn dimension_on_a_drawing_layer_is_not_drawn() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (dimension (type aligned) (layer "Dwgs.User") (pts (xy 0 0) (xy 2 0)) (height 1) (style (thickness 0.2))
+        (gr_text "2 mm" (at 1 -2) (layer "Dwgs.User") (effects (font (size 1 1))))))"#;
+    let board = parse_kicad_board(source.as_bytes(), "drawing.kicad_pcb").unwrap();
+    assert!(board.graphics.is_empty() && board.texts.is_empty() && board.warnings.is_empty(), "{board:?}");
 }
 
 /// A footprint text turned past a quarter turn is drawn half a turn round so that it reads
