@@ -2628,7 +2628,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if !kept_taken {
         read_stale(&mut file.stale, &mut unread);
     }
-    let keep = kept.and_then(|kept| kept.prepare(&opened));
+    // Another build's model taken as it is is never kept as this build's, even when it evaluated
+    // the features whose state a thinned file left out: its rebuild beside the window decides.
+    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
@@ -2711,8 +2713,8 @@ impl OpenedEvaluation {
         Some(OpenedEvaluation { cache, key, model, current })
     }
 
-    /// The model of `opened` to keep, when it was evaluated here (it took no kept model), taken
-    /// before anything changes it. Not one whose evaluation was cancelled: it may have been cut
+    /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
+    /// another build's: the caller does not ask for one), taken before anything changes it. Not one whose evaluation was cancelled: it may have been cut
     /// short.
     pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
@@ -4177,8 +4179,16 @@ impl Session {
         // which realigns imports in the undo history and commits the design token; the copy
         // settled its own, so its document is not taken up then.
         if adopt_name && base_unmodified && self.recheck.is_none() && *self.doc != *done.doc {
-            self.doc = done.doc.clone();
-            self.refresh();
+            // The same names pinned here, on the same document and model, give the copy's
+            // document without evaluating it: a refresh could change it again (prune the browser,
+            // solve the joints), and the file would not hold that. Otherwise the copy's document
+            // is taken and evaluated.
+            self.pin_body_names();
+            self.pin_dropped_link_names();
+            if *self.doc != *done.doc {
+                self.doc = done.doc.clone();
+                self.refresh();
+            }
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
@@ -4812,9 +4822,12 @@ fn export_to_stamped(
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
         (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        if s.moved_uncaptured() {
+            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+        }
         bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the

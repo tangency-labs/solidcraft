@@ -3078,3 +3078,29 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
+
+/// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the
+/// window opens.
+#[test]
+fn rib_and_web_take_a_name_as_the_feature_is_made() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 20, "height": 40, "corner": [0, 0, 0], "operation": "join"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 25], [25, 5]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let sketch = h.app.session.doc.features.iter().find(|f| f.name == "RibSketch").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }];
+        h.app.start(command);
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        assert_eq!(d.inputs[0].items.len(), 1, "{command}: the selected curve is taken");
+        d.extra.insert("feature_edit_name".into(), json!("  Mine "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
