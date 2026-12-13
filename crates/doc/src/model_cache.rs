@@ -816,6 +816,10 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+        if !st.split_off.is_empty() {
+            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
+        }
         // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
         // `model.threads` lists it after the design is opened again (#26387).
         if !st.modelled_threads.is_empty() {
@@ -1485,6 +1489,17 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Older saved models have none: their joins named no piece they split off.
+                split_off: match s.get("split_off") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<String>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|names| names.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: split pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
@@ -2412,7 +2427,6 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceSweep { .. }
         | FeatureKind::SurfaceLoft { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceExtend { .. }
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
@@ -2421,9 +2435,12 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         }
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
-        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceMatch { .. } | FeatureKind::SurfaceFair { .. } | FeatureKind::SurfaceMorph { .. } => {
-            Some(Family::Offset)
-        }
+        // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // Meshes read and remade, and parts repaired: bodies built from records.
         FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,

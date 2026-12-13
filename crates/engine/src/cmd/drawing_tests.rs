@@ -2174,6 +2174,32 @@ fn deleting_drawing_objects_finishes_sheet_mode_but_erasing_sketch_geometry_pres
     assert!(s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).is_none());
 }
 
+/// #31717 on a sheet: a box round the first two of three joined lines of a sheet sketch takes
+/// them and all their ends. Delete takes the two lines and their own ends; the third line and the
+/// end it shares stay, as in a model sketch.
+#[test]
+fn a_box_round_two_of_three_joined_sheet_sketch_lines_deletes_only_those_two() {
+    let (mut s, _) = hosted_sheet_editor(true);
+    let entry = s.active_sheet_sketch.clone().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[20,0],[30,10]]}));
+    let sketch = |s: &Session| s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).unwrap().sketch.clone();
+    let k = sketch(&s);
+    assert_eq!(k.curves.len(), 3, "three joined lines");
+    let ends: Vec<Vec<String>> = k.curves.iter().map(|c| c.kind.point_ids().iter().map(|&q| k.points[q].id.clone()).collect()).collect();
+    let lines: Vec<String> = k.curves.iter().map(|c| c.id.clone()).collect();
+    let shared = ends[1].iter().find(|q| ends[2].contains(q)).cloned().unwrap();
+    let mut items: Vec<Value> = lines[..2].iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    let mut points: Vec<String> = ends[0].iter().chain(&ends[1]).cloned().collect();
+    points.sort();
+    points.dedup();
+    items.extend(points.iter().map(|id| json!({"type": "sketch_point", "id": id})));
+    run(&mut s, "selection.delete", json!({ "items": items }));
+    let k = sketch(&s);
+    assert_eq!(k.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[2].clone()], "only the third line stays");
+    assert!(k.point_index(&shared).is_some(), "the end it shares stays with it");
+    assert!(points.iter().filter(|q| **q != shared).all(|q| k.point_index(q).is_none()), "the two lines' own ends go");
+}
+
 /// A 40 by 20 paper-mm rectangle with an optional 10 by 10 hole.
 fn sheet_fill_fixture(hole: bool) -> (Session, u64, u64, Value, Value) {
     let (mut s, drawing, sketch, made) = sheet_editor();

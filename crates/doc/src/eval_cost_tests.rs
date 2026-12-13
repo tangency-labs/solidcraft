@@ -12772,6 +12772,89 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
 }
 
 #[test]
+fn saved_named_body_pattern_without_marker_rebuilds() {
+    use std::hash::{Hash, Hasher};
+    let mut doc = Document::new("named-body offset pattern");
+    block(&mut doc, "Block", Vec3::ZERO, [40.0, 40.0, 10.0]);
+    let box_id = doc.features.last().unwrap().id;
+    let offset_id = doc
+        .add_feature(
+            FeatureKind::OffsetFace { faces: vec![crate::FacePick(Vec3::new(40.0, 20.0, 5.0))], distance: "3".into(), body: Some("Block".into()) },
+            None,
+        )
+        .unwrap();
+    let pattern_id = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                features: vec![crate::FeatureId(box_id), crate::FeatureId(offset_id)],
+                pattern: crate::PatternKind::Rectangular {
+                    dir1: crate::Dir(Vec3::X),
+                    count1: "2".into(),
+                    spacing1: "60".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: solidcraft_sketch::PatternAlignment::Right,
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+                blend_copies_together: true,
+                body_name_template: None,
+                body_name_start: None,
+            },
+            None,
+        )
+        .unwrap();
+    let model = built(&doc);
+    assert_eq!(model.state().bodies.len(), 2);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok());
+
+    let vals = super::evaluation_values(&doc).0;
+    let f = doc.feature(pattern_id).unwrap();
+    let prev = model.results[model.results.len() - 2].fingerprint;
+    let steps = ImportDigests::default();
+    let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let pre_tag_base = {
+        let mut h0 = std::collections::hash_map::DefaultHasher::new();
+        prev.hash(&mut h0);
+        false.hash(&mut h0);
+        vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h0);
+        hash_feature_json(f, &steps, &mut h0);
+        h0.finish()
+    };
+    pre_tag_base.hash(&mut h);
+    for g in super::replayed_sources(&doc, &[crate::FeatureId(box_id), crate::FeatureId(offset_id)]) {
+        fingerprint(&doc, 0, g, &vals, false, &steps).hash(&mut h);
+    }
+    let legacy = h.finish();
+    assert_ne!(current, legacy);
+    let old_chain = model.result(pattern_id).unwrap().fingerprint ^ current ^ legacy;
+    let features = saved.records["features"].as_array_mut().unwrap();
+    features.last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a saved pattern predating #31414 must be evaluated again");
+}
+
+#[test]
 fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     let mut doc = threaded_copy_plate();
     let part = doc.add_component(Some("Source"), 0).unwrap();
@@ -14463,6 +14546,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         fitted: None,
         tapered: None,
         kept_separate: None,
+        split_off: None,
         cut_split: None,
         grown: None,
         tab_slot: None,

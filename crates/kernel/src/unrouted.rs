@@ -156,13 +156,6 @@ pub fn extrude_sheet_tapered(
     solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
 }
 
-/// [`solidcraft_kernel_solidcore::extend_surface`], marking the Extrude operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
-    let _ = which(OpKind::Extrude);
-    solidcraft_kernel_solidcore::extend_surface(body, at, opts)
-}
-
 /// [`solidcraft_kernel_solidcore::sweep_helix_mesh`], marking the Sweep operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {

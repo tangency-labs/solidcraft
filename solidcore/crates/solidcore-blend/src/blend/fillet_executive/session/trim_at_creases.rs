@@ -1834,6 +1834,8 @@ impl SessionObjects<'_> {
                     &mut faces,
                     &end_surface,
                     continued,
+                    // (#24779) several pieces only for the concave overflow trim's chamfers
+                    executive.took_concave_overflow_trim && !executive.roll_over_pass,
                     vertex_point,
                     edge_mid,
                     solver_tol,
@@ -2572,7 +2574,7 @@ impl FilletSession<'_> {
                 crate::query::face::p1::calculate_bounding_box(k, &sheet, s, false)?;
             sheet_box.expand_absolute(on_tol);
             let sheet_edges = face::p4::edges(&sheet, s, None, false, None)?;
-            let mut cliffs: BTreeMap<FaceId, ContinuedWall> = BTreeMap::new();
+            let mut cliffs: BTreeMap<FaceId, Option<ContinuedWall>> = BTreeMap::new();
             if let Some(crossings) = round_of
                 .get(&s)
                 .and_then(|&i| solvers.get(i))
@@ -2581,17 +2583,14 @@ impl FilletSession<'_> {
                 for &(rim, wall) in crossings {
                     continued_walls.entry(wall).or_default().insert(rim);
                     if let std::collections::btree_map::Entry::Vacant(entry) = cliffs.entry(wall) {
-                        let geom =
-                            ContinuedWall::of(k, self.objects.target, wall)?.ok_or_else(|| {
-                                SolidError::blend(
-                                    OP,
-                                    BlendFailure::CliffInputMissing {
-                                        face: wall,
-                                        input: CliffInput::Plane,
-                                    },
-                                )
-                            })?;
-                        continued_wall_geoms.insert(wall, geom);
+                        // Planar and cylindrical continued walls use their exact analytic
+                        // outward distance (`ContinuedWall::of`, #31695); any other curved
+                        // wall (#24779, a concave blend's floor consumed up to a round
+                        // outline) falls back to `outward_face_side`.
+                        let geom = ContinuedWall::of(k, self.objects.target, wall)?;
+                        if let Some(geom) = geom {
+                            continued_wall_geoms.insert(wall, geom);
+                        }
                         entry.insert(geom);
                     }
                 }
@@ -2682,8 +2681,8 @@ impl FilletSession<'_> {
                 };
                 let found = match certified {
                     Some(found) => found,
-                    None => match cliffs.get(&f) {
-                        Some(&ContinuedWall::Cylinder {
+                    None => match cliffs.get(&f).copied().flatten() {
+                        Some(ContinuedWall::Cylinder {
                             origin,
                             axis,
                             radius,
@@ -2880,9 +2879,19 @@ impl FilletSession<'_> {
                         "Fillet Error: a corner's face between blends that add and blends that take off material, past their faces or at an open setback, is not built",
                     );
                 }
-                let beyond_cliff = cliffs
-                    .values()
-                    .any(|wall| wall.signed_outward_distance(inner) > tol);
+                let mut beyond_cliff = false;
+                for (&wall, geom) in &cliffs {
+                    beyond_cliff = match *geom {
+                        Some(geom) => geom.signed_outward_distance(inner) > tol,
+                        None => {
+                            outward_face_side(k, self.objects.target, wall, inner, tol)?
+                                == Some(crate::query::continuity::FaceSide::Front)
+                        }
+                    };
+                    if beyond_cliff {
+                        break;
+                    }
+                }
                 let mut inside_obstacle = false;
                 for &wall in &obstacle_walls {
                     if outward_face_side(k, self.objects.target, wall, inner, tol)?
