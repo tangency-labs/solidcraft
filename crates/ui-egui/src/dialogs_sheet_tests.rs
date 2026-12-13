@@ -1370,12 +1370,85 @@ fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one
     }
 }
 
+/// Resizing the actual Flange editor preserves the rim and its overrides while its
+/// range endpoints reflow. Keyboard edits still reach the same segment.
+#[test]
+fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
+    fn evidence(h: &mut crate::scenario::Harness, name: &str) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_FLANGE_RESPONSIVE_EVIDENCE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = h.ctx.content_rect();
+        crate::icons::clear_texture_cache(&h.ctx);
+        let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        let mut textures = std::collections::HashMap::from([(egui::TextureId::default(), h.ctx.fonts(|fonts| fonts.image()))]);
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        frame.textures_delta.clear();
+        crate::ui_kit::test_raster(&h.ctx, frame.shapes, frame.pixels_per_point, screen, &textures)
+            .save(dir.join(format!("flange-split-{name}.png")))
+            .unwrap();
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let feature = two_stretch_flange(&mut h);
+    h.app.edit_feature(feature);
+    let dialog = h.app.dialog.as_mut().unwrap();
+    let source = edge_point_list(&dialog.inputs)[0];
+    let Kind::Sheet(Sm::Flange { own, .. }) = &mut dialog.kind else { panic!("expected edge flange") };
+    let slot = own_slot(own, source);
+    own[slot].2 = "24 mm".into();
+    let commands = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let expected = commands(&h);
+    assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
+    let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
+    let mut previous_focus = None;
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
+        h.call("ui.resize", json!({"width":width,"height":720}));
+        h.frames(5);
+        if previous_focus.is_some() {
+            assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");
+        }
+        h.step(&json!({"widget":"Segment 1 from"})).unwrap();
+        let body = rect("dialog:body:viewport");
+        let edge_to_end = rect("dialog:flange:edge:1").union(rect("dialog:widget:Segment 1 to"));
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":body.center().y - edge_to_end.center().y,"unit":"point"}));
+        for _ in 0..120 {
+            if !h.ctx.input(|input| input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
+        let from = rect("dialog:widget:Segment 1 from");
+        let to = rect("dialog:widget:Segment 1 to");
+        assert!(body.contains_rect(from.union(to)), "{name}: both endpoints must be visible after scrolling: {from:?}, {to:?}, {body:?}");
+        assert!(rect("dialog:flange:edge:1").top() < rect("dialog:Edge 1 height").top());
+        assert!(rect("dialog:Edge 1 height").bottom() <= rect("dialog:heading:Segment 1").top());
+        assert!(rect("dialog:heading:Segment 1").bottom() <= from.top());
+        assert!(to.bottom() <= rect("dialog:widget:Segment 1 angle").top());
+        let focused = h.ctx.memory(|m| m.focused()).expect("the selected range editor");
+        assert_eq!(*previous_focus.get_or_insert(focused), focused, "the same endpoint keeps its editor ID");
+        assert_eq!(commands(&h), expected);
+        evidence(&mut h, name);
+        (from, to)
+    });
+    h.run(&json!([{"key":"A","cmd":true},{"text":"0.00"}])).unwrap();
+    assert_eq!(restored_stretches(&h)[0][0], ("0.00".to_owned(), "0.3".to_owned()));
+    assert_eq!(commands(&h), expected);
+    assert_eq!(from.center().y, to.center().y, "regular: {from:?}, {to:?}");
+    assert!(from.right() < to.left());
+    assert!(narrow_from.bottom() <= narrow_to.top(), "compact: {narrow_from:?}, {narrow_to:?}");
+    assert_eq!(narrow_from.left(), narrow_to.left());
+}
+
 /// A second host can discover collapsed children, edit a nested action, and reorder picks
 /// without an egui context. Reference keys continue to identify the same authored geometry.
 #[test]
 fn flange_body_exposes_reference_edits_to_a_headless_host() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Accessory, Control, Element, Field};
+    use solidcraft_ui_intent::form::{Control, Element, Field};
 
     #[derive(Default)]
     struct Host {
@@ -1395,13 +1468,16 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
                 self.paths.push(path.clone());
                 match field.element {
                     Element::Section { children, .. } => self.walk(&path, children),
-                    Element::ReferenceCard { children, .. } => {
+                    Element::Reference { children, .. } => {
                         self.reference_cards.push((parent.into(), path.clone()));
                         self.walk(&path, children);
                     }
-                    Element::Accessory(Accessory::RemovableHeading { removed, .. }) if activate => {
-                        *removed = true;
-                        self.activations += 1;
+                    Element::Group { children, delete, .. } => {
+                        if activate {
+                            *delete.clicked = true;
+                            self.activations += 1;
+                        }
+                        self.walk(&path, children);
                     }
                     Element::Control(Control::Icons { leading: Some(action), .. }) if activate && action.visible => {
                         *action.clicked = true;
@@ -1446,7 +1522,7 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         }
 
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            solidcraft_panel_layout::form::validate(&fields).unwrap();
+            solidcraft_ui_intent::form::validate(&fields).unwrap();
             self.walk("", fields);
         }
     }
@@ -1498,11 +1574,17 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         add_segment(rows);
         rows.last_mut().unwrap().height = height.into();
     }
-    let heading = |id| format!("{}/stretch_{id}_heading", edges[0]);
-    let first = heading(rows[0].id);
-    let middle = heading(rows[1].id);
-    let last = heading(rows[2].id);
+    let ids = [rows[0].id, rows[1].id, rows[2].id];
+    let [first, middle, last] = ids.map(|id| format!("{}/stretch_{id}_heading", edges[0]));
     let before = params(&app, &dialog);
+    host.activate.clear();
+    host.inspect(&mut app, &mut dialog);
+    for (group, id) in [&first, &middle, &last].into_iter().zip(ids) {
+        for role in ["range", "angle", "height", "way"] {
+            let child = format!("{group}/stretch_{id}_{role}");
+            assert!(host.paths.contains(&child), "{child}");
+        }
+    }
     host.activate = middle.clone();
     host.inspect(&mut app, &mut dialog);
     host.activate.clear();
@@ -2179,6 +2261,47 @@ fn flat_pattern_pans_and_zooms_like_the_design_viewport() {
             }
         }
     }
+}
+
+/// The flat pattern is drawn flat whatever the model view's perspective setting says, so a drag
+/// pans it and the wheel zooms it the same with perspective on as off.
+#[test]
+fn flat_pattern_pans_and_zooms_the_same_with_perspective_on() {
+    use egui::{Event, Modifiers, PointerButton};
+    let none = Modifiers::NONE;
+    let [off, on] = [false, true].map(|perspective| {
+        let mut app = flat_app("solidcraft", crate::ui_kit::LayoutMode::Docked);
+        app.ui.perspective = perspective;
+        app.ui.auto_ortho_faces = false;
+        let ctx = crate::fonts::test_context();
+        let mut t = 0.0;
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        let (at, to) = (pos2(300.0, 250.0), pos2(360.0, 250.0));
+        let button = PointerButton::Middle;
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(at)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: at, button, pressed: true, modifiers: none }]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: to, button, pressed: false, modifiers: none }]);
+        frame(
+            &mut app,
+            &ctx,
+            &mut t,
+            none,
+            vec![Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 3.0),
+                modifiers: none,
+                phase: egui::TouchPhase::Move,
+            }],
+        );
+        for _ in 0..30 {
+            frame(&mut app, &ctx, &mut t, none, vec![]);
+        }
+        app.flat_view.cam
+    });
+    assert!(same_view(&off, &on), "off {:?} {}, on {:?} {}", off.target, off.distance, on.target, on.distance);
 }
 
 trait IntoNav {

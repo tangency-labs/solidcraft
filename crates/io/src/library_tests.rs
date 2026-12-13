@@ -1010,6 +1010,29 @@ fn a_write_takes_its_id_and_size_from_the_library_on_disk_now() {
     assert_eq!(other.create_library(&place, "Bench", Provenance::default()).unwrap().1.library, "user.bench-2");
 }
 
+/// A refused file still names its id: a new entry takes another one. Two files a sync tool left
+/// with one id are both refused; a third would be refused with them. A file a newer SolidCraft
+/// made reads there as the entry it names, so a second entry with that id would lose both.
+#[test]
+fn a_new_entry_leaves_the_ids_of_refused_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let twin = material(ID, "material-steel", "Steel", 7.85);
+    put_json(&dir.path().join("materials/Steel.json"), &twin);
+    put_json(&dir.path().join("materials/Steel (conflicted copy).json"), &twin);
+    let mut newer = serde_json::to_value(material(ID, "material-brass", "Brass", 8.5)).unwrap();
+    newer["later_field"] = json!(1);
+    put_json(&dir.path().join("materials/Brass.json"), &newer);
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+
+    let (libraries, added) = libraries.add_entry(ID, steel(7.8), Provenance::default()).unwrap();
+    assert_eq!(added.entry.as_deref(), Some("user.shop/material-steel-2"));
+    assert!(libraries.set().get("user.shop/material-steel-2").is_some(), "the new entry is usable");
+    let brass = material(ID, "x", "Brass", 8.4).definition;
+    let (_, added) = libraries.add_entry(ID, brass, Provenance::default()).unwrap();
+    assert_eq!(added.entry.as_deref(), Some("user.shop/material-brass-2"));
+}
+
 /// A library place on a network location takes no write either, and nothing is asked of the network.
 #[test]
 fn a_library_cannot_be_made_on_a_network_location() {

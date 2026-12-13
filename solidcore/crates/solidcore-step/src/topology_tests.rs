@@ -141,6 +141,8 @@ struct BoxStyle {
     /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
     /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
     spline_edge: Option<(f64, f64, [f64; 2])>,
+    /// The LINE starts this distance behind its edge, with unit direction.
+    far_line: Option<f64>,
 }
 
 /// The box from `lo` to `hi`: its faces (outward normals) and its top and bottom faces'
@@ -206,6 +208,16 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                             let at = [vs[key.0].1[0] + off, vs[key.0].1[1], vs[key.0].1[2]];
                             let twin = (w.vertex(at), at);
                             w.line_edge(twin, vs[key.1], !flip, 1.0)
+                        } else if let Some(far) = style.far_line {
+                            let (va, pa) = vs[key.0];
+                            let (vb, pb) = vs[key.1];
+                            let direction = sub3(pb, pa);
+                            let length = len3(direction);
+                            let origin = std::array::from_fn(|i| pa[i] - far * direction[i] / length);
+                            let (o, d) = (w.pt(origin), w.dir(direction));
+                            let v = w.add(format!("VECTOR('',#{d},1.)"));
+                            let l = w.add(format!("LINE('',#{o},#{v})"));
+                            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{l},.T.)"))
                         } else {
                             w.line_edge(vs[key.0], vs[key.1], !flip, if n.is_multiple_of(3) { 1.0 } else { 2.5 })
                         };
@@ -321,6 +333,23 @@ fn cube(style: BoxStyle) -> p21::Exchange {
 }
 
 #[test]
+fn step_lines_held_from_1_km_are_read_from_their_first_vertex() {
+    // The STEP reader holds each LINE from its first vertex's projection itself (`map_line`),
+    // so a far-held LINE never reaches the record held far off; the CADIR reader, which keeps
+    // its producer's parameter, re-holds it in the assembly (`anchored_line`).
+    let solid = one_solid(&cube(BoxStyle { far_line: Some(1e6), ..BoxStyle::default() }));
+    assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+    for e in &solid.brep.edges {
+        assert_eq!(e.interval[0], 0.0, "{:?}", e.interval);
+        let BCurve::Line { start, .. } = e.curve else { panic!("{:?}", e.curve) };
+        assert!(len3(sub3(start, solid.brep.vertices[e.vertices[0] as usize].point)) < 1e-9);
+    }
+    // one_solid checks agreement, including every pcurve on its edge's new interval.
+    let (body, _) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+    assert!((body.volume(1e-9).unwrap() - 6000.0).abs() < 1e-6);
+}
+
+#[test]
 fn a_cube_is_two_regions_six_faces_twelve_edges_eight_vertices() {
     for style in [
         BoxStyle::default(),
@@ -365,6 +394,58 @@ fn a_cube_is_two_regions_six_faces_twelve_edges_eight_vertices() {
 #[test]
 fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     let s = one_solid(&cube(BoxStyle { dup_vertex: Some(0.0), ..Default::default() }));
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
+}
+
+/// tangency-labs/solidcraft#31758: the cube's first edge starts at a second vertex at its
+/// corner's point, and an edge on a LINE of no length joins the corner's own vertex to it, in
+/// the loops of the two faces that use that edge, once each way. The edge is left out of both
+/// loops and the two vertices are one: a closed solid, as without it, not surfaces with the
+/// two faces left out ("a closed edge on a line").
+#[test]
+fn a_line_edge_of_no_length_between_two_vertices_at_one_point_is_left_out_of_its_loops() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle { dup_vertex: Some(0.0), ..Default::default() }, &mut |_, _| Vec::new());
+    let id = |line: &str| line.trim_start_matches('#').split('=').next().unwrap().parse::<u64>().unwrap();
+    let first = w.s.lines().find(|l| l.contains("=EDGE_CURVE(")).unwrap().to_string();
+    let twin: u64 = first.split('#').nth(2).unwrap().trim_end_matches(',').parse().unwrap();
+    // The corner's own vertex: the other VERTEX_POINT whose CARTESIAN_POINT is written as the
+    // twin's.
+    let body = |n: u64| w.s.lines().find(|l| l.starts_with(&format!("#{n}="))).unwrap().split_once('=').unwrap().1.trim_end_matches(';').to_string();
+    let point_of = |n: u64| body(body(n).split('#').nth(1).unwrap().trim_end_matches(')').parse().unwrap());
+    let at = point_of(twin);
+    let corner = w.s.lines().filter(|l| l.contains("=VERTEX_POINT(")).map(id).find(|&v| v != twin && point_of(v) == at).unwrap();
+    let o = w.add(at.clone());
+    let d = w.dir([1.0, 0.0, 0.0]);
+    let v = w.add(format!("VECTOR('',#{d},1.)"));
+    let line = w.add(format!("LINE('',#{o},#{v})"));
+    let z = w.add(format!("EDGE_CURVE('',#{corner},#{twin},#{line},.T.)"));
+    let (along, back) = (w.oe(z, true), w.oe(z, false));
+    // Into each loop that uses the first edge: before it where it starts at the twin, after it
+    // where it ends there.
+    let e0 = id(&first);
+    let uses: Vec<(u64, bool)> =
+        w.s.lines().filter(|l| l.contains(&format!("ORIENTED_EDGE('',*,*,#{e0},"))).map(|l| (id(l), l.contains(".T.)"))).collect();
+    assert_eq!(uses.len(), 2);
+    for (oe, forward) in uses {
+        let new = if forward { format!("#{along},#{oe}") } else { format!("#{oe},#{back}") };
+        w.s =
+            w.s.lines()
+                .map(|l| {
+                    if l.contains("=EDGE_LOOP(") {
+                        l.replace(&format!("#{oe},"), &format!("{new},")).replace(&format!("#{oe})"), &format!("{new})"))
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .map(|l| l + "\n")
+                .collect();
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
     assert!(!s.sheet);
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
@@ -2054,8 +2135,14 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
 
         // The whole file reads back as the strip: one face on the form that winds as far, with as
         // many edges and vertices (`one_solid` checks the record, each edge on its face too).
-        let body =
-            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let body = crate::write::product::ExportBody {
+            name: "wound strip".into(),
+            record: &s.brep,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        };
         let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
         let again = one_solid(&p21::parse(&text).unwrap());
         assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");

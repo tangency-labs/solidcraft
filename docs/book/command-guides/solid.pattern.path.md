@@ -4,7 +4,7 @@ Repeat a hole, a pocket or a body along sketch curves: holes along a curved rail
 
 - Make the feature or body to repeat first.
 - Draw and finish a sketch containing the guide curves. Use a connected path and pick its curves in order.
-- Choose Features to repeat a History step on the part, or Bodies to copy whole solids.
+- Choose Features to repeat a History step on the part, or Bodies to copy whole solids. Copies of a feature that made a new body are named after that body: a feature that made `mount` gives `mount (2)`, `mount (3)`, and so on.
 
 #### Options
 

@@ -7,6 +7,7 @@
 pub mod api_queries;
 pub(crate) mod ball_patch_gap;
 pub mod brep;
+pub mod circle_edge;
 pub mod contact;
 pub mod continuity;
 pub mod curve;
@@ -44,6 +45,7 @@ mod planar_disjoint;
 pub mod point_identity;
 pub mod poly;
 pub mod poly_properties;
+pub mod pull_side;
 pub mod same_surface;
 pub mod seam_bound;
 pub mod section_corners;
