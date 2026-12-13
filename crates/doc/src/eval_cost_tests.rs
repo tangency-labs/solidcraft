@@ -1897,8 +1897,6 @@ fn pinning_body_names_fingerprints_as_the_full_pass_does() {
 #[test]
 fn an_evaluation_on_another_thread_reuses_the_written_features() {
     let mut doc = Document::new("ahead");
-    // Ids no other test's design uses: the store is shared by the tests running beside this one.
-    doc.next_id = 0x0007_e57a_4ead_0000;
     for i in 0..40 {
         let x = 20.0 * i as f64;
         let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"});
@@ -1918,6 +1916,96 @@ fn an_evaluation_on_another_thread_reuses_the_written_features() {
     .unwrap();
     assert_eq!(work, 0, "features written out again");
     assert_eq!(ahead_fps, fps(&window));
+}
+
+/// A design of `n` boxes along X, `size` mm tall: its features numbered from 1, as every design's.
+fn boxes(name: &str, n: usize, size: f64) -> Document {
+    let mut doc = Document::new(name);
+    for i in 0..n {
+        let x = 20.0 * i as f64;
+        let h = size.to_string();
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": h, "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    }
+    doc
+}
+
+/// The first box of `doc` given another width each `round`.
+fn edit_first_box(doc: &mut Document, round: usize) {
+    let id = doc.features[0].id;
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(id).unwrap().kind {
+        let w = if round.is_multiple_of(2) { "11" } else { "10" };
+        *width = w.into();
+    }
+}
+
+/// Two designs evaluated in turn, their first feature edited before each evaluation: the
+/// texts written out to fingerprint their features. When the texts were kept for every design
+/// together, by id, the two designs (both numbered from 1) took each other's places, and each
+/// evaluation wrote out every feature again; each evaluator keeps its own now, and writes out
+/// only the feature edited. `designs[i]` is evaluated by `models[i]`.
+fn texts_written_in_turn(designs: &mut [Document; 2], models: &mut [Model; 2], rounds: usize) -> Vec<usize> {
+    let mut work = Vec::new();
+    for round in 0..rounds {
+        for (doc, model) in designs.iter_mut().zip(models.iter_mut()) {
+            edit_first_box(doc, round);
+            work.push(written(|| model.evaluate(doc)));
+        }
+    }
+    work
+}
+
+/// Two designs open side by side, evaluated in turn, find the texts of their own features: each
+/// evaluation writes out only the feature edited, and the fingerprints are those of each design
+/// evaluated on its own.
+#[test]
+fn two_designs_evaluated_in_turn_write_out_only_what_changed() {
+    let mut designs = [boxes("a", 30, 10.0), boxes("b", 30, 12.0)];
+    let ids = |doc: &Document| doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    assert_eq!(ids(&designs[0]), ids(&designs[1]), "the same ids in both designs");
+    let mut models = [Model::new(), Model::new()];
+    for (doc, model) in designs.iter().zip(models.iter_mut()) {
+        model.evaluate(doc);
+    }
+    let work = texts_written_in_turn(&mut designs, &mut models, 4);
+    assert_eq!(work, vec![1; 8], "texts written out by each evaluation");
+    let fps = |m: &Model| m.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>();
+    for (doc, model) in designs.iter().zip(models.iter()) {
+        let mut alone = Model::new();
+        alone.evaluate(doc);
+        assert_eq!(fps(model), fps(&alone), "{}", doc.name);
+    }
+}
+
+/// Bench for the texts kept to fingerprint features, in the dev profile (the counts are the same
+/// in every profile; the time is only indicative):
+/// `cargo test -p solidcraft-doc --lib bench_fingerprint_texts_of_two_designs -- --ignored --nocapture`
+/// Two designs of `N` boxes evaluated in turn, the first box of each edited before each
+/// evaluation: the texts written out, and, once both evaluators are dropped, how many of the
+/// last design's texts are still held (found again with no evaluator).
+#[test]
+#[ignore = "bench"]
+fn bench_fingerprint_texts_of_two_designs() {
+    use std::time::Instant;
+    let (n, rounds) = (200usize, 6usize);
+    let mut designs = [boxes("a", n, 10.0), boxes("b", n, 12.0)];
+    let mut models = [Model::new(), Model::new()];
+    for (doc, model) in designs.iter().zip(models.iter_mut()) {
+        model.evaluate(doc);
+    }
+    let start = Instant::now();
+    let work: usize = texts_written_in_turn(&mut designs, &mut models, rounds).iter().sum();
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    drop(models);
+    let steps = ImportDigests::default();
+    let again = written(|| {
+        for f in &designs[1].features {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_feature_json(f, &steps, &mut h);
+        }
+    });
+    let kept = n - again;
+    println!("FINGERPRINT_TEXTS designs=2 features={n} evaluations={} written={work} kept_after_close={kept} ms={ms:.1}", 2 * rounds);
 }
 
 /// A 10 mm square plate per hole along X, 4 mm thick, in component `comp`, with `holes` square

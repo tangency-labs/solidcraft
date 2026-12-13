@@ -1,5 +1,5 @@
 //! Analytic second derivatives of the shared rational and revolved evaluators.
-use crate::math::det;
+use cad_geom::det;
 use super::*;
 
 /// A curve's value and its derivatives at one parameter.

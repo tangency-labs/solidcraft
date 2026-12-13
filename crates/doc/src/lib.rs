@@ -814,6 +814,8 @@ mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
 #[cfg(test)]
+mod param_lookup_tests;
+#[cfg(test)]
 mod profile_fallback_l10n_tests;
 #[cfg(test)]
 mod prune_params_tests;

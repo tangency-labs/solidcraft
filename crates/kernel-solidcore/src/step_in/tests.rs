@@ -3120,6 +3120,122 @@ fn item_weight_ranks_high_control_point_bspline_curves_and_handles_cycles() {
     assert_eq!(parallel::item_weight(&ex_cyclic, 1), 0);
 }
 
+/// A box with `edges` of its four top edges rounded: 6, 7, 8 or 10 faces.
+fn rounded_box(edges: usize) -> Body {
+    let base = box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(530.0, 20.0, 10.0)).unwrap();
+    let picks = [Vec3::new(515.0, 0.0, 10.0), Vec3::new(515.0, 20.0, 10.0), Vec3::new(500.0, 10.0, 10.0), Vec3::new(530.0, 10.0, 10.0)];
+    if edges == 0 { base } else { fillet(&base, &picks[..edges], 2.0).unwrap() }
+}
+
+/// The reading's planned items, checked to be distinct (no instances).
+fn distinct_plan(reading: &LiveReading) -> Vec<u64> {
+    let plan: Vec<u64> = reading.rd.plan.iter().map(|p| p.item).collect();
+    assert_eq!(plan.iter().collect::<std::collections::HashSet<_>>().len(), plan.len(), "one planned solid per item");
+    plan
+}
+
+/// What the first fill of a queue with `workers` workers must submit for `plan`, the reader's
+/// distinct planned items in file order: the `workers` heaviest (the earlier first among equal
+/// weights), then the file's own order up to the two-window limit (#25383).
+fn expected_first_fill(ex: &Exchange, plan: &[u64], workers: usize) -> std::collections::HashSet<u64> {
+    let weights: Vec<u64> = plan.iter().map(|&item| parallel::item_weight(ex, item)).collect();
+    let mut order: Vec<usize> = (0..plan.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+    let limit = 2 * MAX_WINDOW - 1;
+    let mut expected: std::collections::HashSet<u64> = order.iter().take(workers.min(limit - MAX_WINDOW / 2)).map(|&i| plan[i]).collect();
+    for &item in plan {
+        if expected.len() >= limit {
+            break;
+        }
+        expected.insert(item);
+    }
+    expected
+}
+
+/// The first fill weighs the assembly's distinct parts on several threads, and seeds exactly the
+/// parts the weights rank first (equal weights in file order), as weighing them one by one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
+    // Plain boxes, with rounded boxes of three weights past the two-window prefix, each weight
+    // written two or three times so the tie between equal weights decides which are seeded.
+    let mut bodies: Vec<Body> = (0..3 * MAX_WINDOW)
+        .map(|i| {
+            let at = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+        })
+        .collect();
+    let (four, two, one) = (rounded_box(4), rounded_box(2), rounded_box(1));
+    for (at, body) in [(140, &two), (150, &four), (155, &one), (160, &two), (170, &four), (175, &one), (180, &two), (190, &four)] {
+        bodies[at] = body.clone();
+    }
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "weighed seeds").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), bodies.len());
+    let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
+    assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
+    assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
+
+    for workers in [1, 2, 4, 5] {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        queue.fill(&reading.rd);
+        let expected = expected_first_fill(&ex, &plan, workers);
+        let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+        let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
+        assert_eq!(seeded, wanted, "{workers} workers");
+        assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
+    }
+    // Four workers: the three heaviest, then the earliest of the next weight.
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    queue.fill(&reading.rd);
+    let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+    assert_eq!(seeded_late, [140, 150, 170, 190]);
+
+    // The assembled import is the same with one worker as with several.
+    assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());
+}
+
+/// Time of the first fill of an assembly's queue, which weighs every distinct part before any
+/// worker gets a job, with the weights and the seeded parts as deterministic checks:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::first_fill_weighing_timing --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn first_fill_weighing_timing() {
+    let parts = 4000;
+    let rounded = rounded_box(4);
+    let bodies = vec![&rounded; parts];
+    let text = step_export(&bodies, "weighing timing").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), parts);
+    let start = std::time::Instant::now();
+    let weight_sum: u64 = plan.iter().map(|&item| parallel::item_weight(&ex, item)).sum();
+    let serial = start.elapsed();
+    let workers = parallel::workers();
+    let mut times = Vec::new();
+    let mut pending = 0;
+    let mut seeded_sum = 0u64;
+    for _ in 0..7 {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        let start = std::time::Instant::now();
+        queue.fill(&reading.rd);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        pending = queue.pending_len();
+        seeded_sum = plan.iter().copied().filter(|&item| queue.pending_contains(item)).sum();
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "ITEMWEIGHT_FIRST_FILL parts={parts} workers={workers} weight_sum={weight_sum} pending={pending} seeded_sum={seeded_sum} serial_weigh_ms={:.3} fill_min_ms={:.3} fill_median_ms={:.3}",
+        serial.as_secs_f64() * 1000.0,
+        times[0],
+        times[times.len() / 2]
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
@@ -3325,6 +3441,24 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(!imp.bodies[0].body.same(&imp.bodies[1].body));
     // The two instances sit at their own placements, so the second conversion was not skipped.
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
+}
+
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
+    }
 }
 
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
