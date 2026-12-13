@@ -21,6 +21,8 @@
 //!   ([`a_placed_part_is_drawn_on_its_own`]);
 //! - the host running an eframe app's command while its panel is hidden, and the reply coming back
 //!   ([`eframe_app_runs_the_hosts_command`]);
+//! - the host's view reaching an eframe app's viewport and the app's change coming back
+//!   ([`the_view_travels_both_ways`]);
 //! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
 //!   pointer and keyboard ([`guest_panel_shows_and_forwards`]);
 //! - a guest that dies, a host that closes, and a guest of another protocol version
@@ -36,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft_embed::app::{AppEnv, EmbeddableApp};
-use craft_embed::protocol::{DOCUMENT, GuestToHost, HostToGuest, Part, Role, SaveOutcome, Surface};
+use craft_embed::protocol::{DOCUMENT, Grid, GridPlane, GuestToHost, HostToGuest, Part, Role, SaveOutcome, Surface, UpAxis, ViewState, VisualStyle};
 use craft_embed::ui::GuestPanel;
 use craft_embed::{Guest, GuestEvent, Host, HostConfig, HostEvent, ToolSet};
 
@@ -589,6 +591,58 @@ fn eframe_app_runs_the_hosts_command() {
     close(&mut host);
 }
 
+/// Turns each view the host gives it a quarter turn about the up axis, as a user orbiting in its
+/// viewport would, and reports that.
+struct ViewApp;
+
+impl eframe::App for ViewApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(view) = craft_embed::view::take(ui.ctx()) {
+            craft_embed::view::report(ui.ctx(), ViewState { yaw: view.yaw + std::f64::consts::FRAC_PI_2, ..view });
+        }
+    }
+}
+
+/// The host's view reaches an eframe app's viewport, and the app's own change comes back as the
+/// host's view; the same view is not sent again.
+#[test]
+fn the_view_travels_both_ways() {
+    if craft_embed::is_embedded() {
+        let options = craft_embed::eframe_guest::Options { view: true, ..Default::default() };
+        craft_embed::eframe_guest::run("ViewApp", Vec::new(), options, Box::new(|_| Ok(Box::new(ViewApp)))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_view_travels_both_ways", config(SIZE.0, SIZE.1, Vec::new()));
+    until("the guest's hello", || {
+        pump(&mut host);
+        host.is_connected().then_some(())
+    });
+    let view = ViewState {
+        target: [60.0, 15.0, 0.0],
+        yaw: 0.5,
+        pitch: 0.45,
+        roll: 0.0,
+        distance: 260.0,
+        fov: 0.0,
+        up: UpAxis::Z,
+        style: VisualStyle::Wireframe,
+        grid: Grid { shown: true, plane: GridPlane::Ground, follows_view: true },
+        unit: 0.001,
+    };
+    assert!(host.set_view(view).is_some());
+    let turned = until("the guest's view", || {
+        pump(&mut host).into_iter().find_map(|event| match event {
+            HostEvent::View(view) => Some(view),
+            _ => None,
+        })
+    });
+    assert_eq!(turned, ViewState { yaw: 0.5 + std::f64::consts::FRAC_PI_2, ..view });
+    assert_eq!(host.set_view(turned), None, "the guest's own view is not sent back to it");
+    close(&mut host);
+}
+
 /// A guest that does not list `document` is never sent `Save`: the host refuses the save itself.
 #[test]
 fn save_is_refused_to_a_guest_that_cannot() {
@@ -912,6 +966,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             parts: Vec::new(),
             commands: false,
             design: false,
+            view: false,
         };
         craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;

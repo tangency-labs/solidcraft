@@ -78,6 +78,75 @@ pub const COMMANDS: (&str, u32) = ("commands", 1);
 /// `DesignRefused`). The file is named, never sent.
 pub const DESIGN: (&str, u32) = ("design", 1);
 
+/// Feature `view`, version 1: one view of the design in both apps. The host sends its view
+/// (`View`) when the guest's viewport takes over and when the host changes it there; the guest sends
+/// the user's changes back (`ViewChanged`), so going back to the host's design keeps the view.
+pub const VIEW: (&str, u32) = ("view", 1);
+
+/// Which world axis is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpAxis {
+    #[default]
+    Z,
+    Y,
+}
+
+/// How the design is drawn: the host's visual styles, in its order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisualStyle {
+    #[default]
+    ShadedWithEdges,
+    Shaded,
+    Wireframe,
+    ShadedWithHiddenEdges,
+}
+
+/// The origin plane the workspace grid lies on, in the up axis's frame. The ground unless the view
+/// is nearly edge-on to it; then the upright plane facing the view (`solidcraft_engine::view::
+/// grid_plane`, which both apps run: the plane last drawn is what its hysteresis needs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridPlane {
+    #[default]
+    Ground,
+    /// Facing a Front or Back view.
+    Xz,
+    /// Facing a Left or Right view.
+    Yz,
+}
+
+/// The workspace grid: whether it shows and where. Its spacing, levels and fading are not sent:
+/// both apps compute them from the view with the same rules (`solidcraft_engine::view`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grid {
+    pub shown: bool,
+    pub plane: GridPlane,
+    /// The plane turns upright when the ground is seen edge-on (`plane` is the one last drawn);
+    /// off, the grid stays on the ground.
+    #[serde(default)]
+    pub follows_view: bool,
+}
+
+/// One view of the design: an orbit camera, how the design is drawn, and the grid. Lengths are in
+/// the host's unit, `unit` metres each (0.001: millimetres).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewState {
+    /// The point the view orbits about.
+    pub target: [f64; 3],
+    /// Radians: about the up axis from the front, above the ground plane, about the line of sight.
+    pub yaw: f64,
+    pub pitch: f64,
+    pub roll: f64,
+    /// Target to eye.
+    pub distance: f64,
+    /// Vertical field of view, radians; 0: orthographic, half as high as 0.4 × `distance`.
+    pub fov: f64,
+    pub up: UpAxis,
+    pub style: VisualStyle,
+    pub grid: Grid,
+    /// Metres per length unit.
+    pub unit: f64,
+}
+
 /// How the guest answered `Save`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveOutcome {
@@ -199,6 +268,12 @@ pub enum GuestToHost {
         serial: u32,
         result: Result<serde_json::Value, String>,
     },
+    /// The user changed the view in the guest's viewport (feature `view`). `serial` is the last
+    /// `View` the guest had taken: a host that has sent a newer one since drops it.
+    ViewChanged {
+        serial: u32,
+        view: ViewState,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,5 +366,10 @@ pub enum HostToGuest {
         serial: u32,
         command: String,
         params: serde_json::Value,
+    },
+    /// The host's view, for the guest's viewport and the style of its layer (feature `view`).
+    View {
+        serial: u32,
+        view: ViewState,
     },
 }

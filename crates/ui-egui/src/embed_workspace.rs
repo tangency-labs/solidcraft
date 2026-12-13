@@ -184,7 +184,7 @@ mod desktop {
     use std::process::Command;
 
     use craft_embed::host::{Host, HostConfig, HostEvent};
-    use craft_embed::protocol::{Role, SaveOutcome};
+    use craft_embed::protocol::{Grid, GridPlane, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
     use craft_embed::locate::Known;
     use craft_embed::ui::GuestPanel;
     use serde_json::{Value, json};
@@ -219,6 +219,8 @@ mod desktop {
         /// The design last named to the app: its session, revision, file and whether it had unsaved
         /// changes then.
         design: Option<(u64, u64, Option<String>, bool)>,
+        /// The view the user made in the app's viewport, not yet taken as SolidCraft's own.
+        view: Option<ViewState>,
     }
 
     fn known(which: EmbedApp) -> Known {
@@ -318,6 +320,7 @@ mod desktop {
             layer: GuestPanel::part(Role::Layer3d),
             stopped: None,
             design: None,
+            view: None,
         });
         state.shown = true;
         Ok(program)
@@ -393,6 +396,7 @@ mod desktop {
             hosted.host.set_shown(shown);
         }
         let said = std::mem::take(&mut state.said);
+        share_view(app);
         tell(app, said);
         let state = &mut app.embed_workspace.desktop;
         if !state.shown
@@ -402,6 +406,82 @@ mod desktop {
             tell(app, said);
         }
     }
+
+    /// One view of the design in both apps (feature `view`): the view the user made in the app's
+    /// viewport becomes SolidCraft's, then SolidCraft's goes to the app, which shows it when its
+    /// workspace takes over and draws its layer in its style. The host sends only a changed view,
+    /// and never the one it took back.
+    fn share_view(app: &mut SolveApp) {
+        let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
+        if let Some(view) = hosted.view.take() {
+            take_view(app, view);
+        }
+        let view = view_of(app);
+        if let Some(hosted) = &mut app.embed_workspace.desktop.hosted {
+            hosted.host.set_view(view);
+        }
+    }
+
+    /// SolidCraft's view as the protocol carries it: the camera as drawn (the projection the view
+    /// is drawn with, not the camera's stored angle), the visual style and the grid, in millimetres.
+    fn view_of(app: &SolveApp) -> ViewState {
+        let cam = &app.cam;
+        let plane = app.viewport.grid_plane.lock().map_or(solidcraft_engine::view::GridPlane::Ground, |plane| *plane);
+        ViewState {
+            target: [cam.target.x, cam.target.y, cam.target.z],
+            yaw: cam.yaw,
+            pitch: cam.pitch,
+            roll: cam.roll,
+            distance: cam.distance,
+            fov: if app.perspective_view() { app.view_fov() } else { 0.0 },
+            up: match cam.up {
+                solidcraft_viewport::UpAxis::Z => UpAxis::Z,
+                solidcraft_viewport::UpAxis::Y => UpAxis::Y,
+            },
+            style: match app.ui.visual_style {
+                1 => VisualStyle::Shaded,
+                2 => VisualStyle::Wireframe,
+                3 => VisualStyle::ShadedWithHiddenEdges,
+                _ => VisualStyle::ShadedWithEdges,
+            },
+            grid: Grid {
+                shown: app.ui.show_grid,
+                plane: match plane {
+                    solidcraft_engine::view::GridPlane::Ground => GridPlane::Ground,
+                    solidcraft_engine::view::GridPlane::Xz => GridPlane::Xz,
+                    solidcraft_engine::view::GridPlane::Yz => GridPlane::Yz,
+                },
+                follows_view: app.preferences.grid_follows_view,
+            },
+            unit: MILLIMETRE,
+        }
+    }
+
+    /// Take the view the user made in the app's viewport as SolidCraft's own. The perspective angle
+    /// stays SolidCraft's preference; the projection follows. The up axis stays the design's.
+    fn take_view(app: &mut SolveApp, view: ViewState) {
+        let k = view.unit / MILLIMETRE;
+        if !(k.is_finite() && k > 0.0) {
+            return;
+        }
+        let [x, y, z] = view.target;
+        app.cam.target = cad_values::Vec3::new(x * k, y * k, z * k);
+        app.cam.yaw = view.yaw;
+        app.cam.pitch = view.pitch;
+        app.cam.roll = view.roll;
+        app.cam.distance = view.distance * k;
+        app.ui.perspective = view.fov > 0.0;
+        app.ui.visual_style = match view.style {
+            VisualStyle::ShadedWithEdges => 0,
+            VisualStyle::Shaded => 1,
+            VisualStyle::Wireframe => 2,
+            VisualStyle::ShadedWithHiddenEdges => 3,
+        };
+        app.ui.show_grid = view.grid.shown;
+    }
+
+    /// Metres per millimetre: SolidCraft's designs and camera are in millimetres.
+    const MILLIMETRE: f64 = 0.001;
 
     pub(super) fn save_too(app: &mut SolveApp) {
         let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
@@ -458,6 +538,7 @@ mod desktop {
                     hosted.stopped = Some(reason);
                 }
                 HostEvent::Warning(message) => log::warn!("embed: {message}"),
+                HostEvent::View(view) => hosted.view = Some(view),
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("embed: {label} answered a save: {outcome:?}");
                     said.push(match outcome {

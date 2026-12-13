@@ -36,6 +36,9 @@ pub struct Options {
     /// The app takes the host's design as its geometry (feature `design`): it takes the messages
     /// with [`crate::design::take_requests`] and answers each.
     pub design: bool,
+    /// The app's viewport shows the host's view and reports the user's changes (feature `view`),
+    /// with [`crate::view::take`] and [`crate::view::report`].
+    pub view: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -57,6 +60,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
     }
     if options.design {
         features.push(crate::protocol::DESIGN);
+    }
+    if options.view {
+        features.push(crate::protocol::VIEW);
     }
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);
@@ -108,6 +114,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         }
         for (serial, result) in crate::design::answers(&offscreen.ctx) {
             guest.design_answer(serial, result)?;
+        }
+        if let Some(view) = crate::view::reported(&offscreen.ctx) {
+            guest.view_changed(view)?;
         }
         if let Some(text) = &output.copied {
             log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
@@ -223,6 +232,10 @@ pub(crate) fn pace(
                     requested = false;
                 }
                 GuestEvent::Shown(_) => changed = true,
+                GuestEvent::View(view) => {
+                    crate::view::give(&offscreen.ctx, view);
+                    changed = true;
+                }
             }
         }
         if closing {

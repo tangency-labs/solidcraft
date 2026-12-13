@@ -2855,6 +2855,7 @@ pub fn run() -> eframe::Result {
             parts: Vec::new(),
             commands: false,
             design: false,
+            view: false,
         };
         craft_embed::eframe_guest::run(
             "SolidCraft",
