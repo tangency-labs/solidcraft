@@ -232,7 +232,7 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     d.tag(0x5A18);
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    kernel.write_debug(&mut d);
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
 }

@@ -458,24 +458,18 @@ impl CurveMemoKey {
     }
 
     /// Not upstream: writes this key's derived (`Debug`) form into `d`, as the memo digests
-    /// take the kernel's inputs. The text of the last key is kept per thread and written
-    /// again for a key equal to it bit for bit: the model check formats the same key for
-    /// every edge it digests.
-    pub(crate) fn write_debug(&self, d: &mut crate::geom::content::Digest) {
+    /// take the kernel's inputs. `k` keeps the text of the last key
+    /// ([`crate::kernel::Kernel::memo_key_text`]) and writes it again for a key equal to it
+    /// bit for bit: the model check formats the same key for every edge it digests.
+    pub(crate) fn write_debug(&self, k: &Kernel, d: &mut crate::geom::content::Digest) {
         use std::fmt::Write;
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<(CurveMemoKey, String)>> =
-                const { std::cell::RefCell::new(None) };
+        let mut last = k.memo_key_text.borrow_mut();
+        if !last.as_ref().is_some_and(|(key, _)| key.same_bits(self)) {
+            *last = Some((*self, format!("{self:?}")));
         }
-        LAST.with(|last| {
-            let mut last = last.borrow_mut();
-            if !last.as_ref().is_some_and(|(key, _)| key.same_bits(self)) {
-                *last = Some((*self, format!("{self:?}")));
-            }
-            if let Some((_, text)) = last.as_ref() {
-                let _ = d.write_str(text);
-            }
-        });
+        if let Some((_, text)) = last.as_ref() {
+            let _ = d.write_str(text);
+        }
     }
 
     /// Whether every field of the two keys is the same bit for bit (so their derived text is
