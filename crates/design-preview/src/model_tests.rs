@@ -105,7 +105,7 @@ fn hostile_placed_copies_are_misses() {
     assert!(!ok(&[good.clone(), [whole, vec![0; 3]].concat()]));
     // The triangle bound counts each copy as the mesh it shows.
     let big = blob(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[0, 1, 2].repeat(60_000));
-    assert!(ok(&[big.clone()]));
+    assert!(ok(std::slice::from_ref(&big)));
     assert!(!ok(&[big, copy(0, at)]));
 }
 
