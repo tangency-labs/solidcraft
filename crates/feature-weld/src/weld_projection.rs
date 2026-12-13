@@ -654,6 +654,7 @@ pub fn projection_weld_as_found(
     projections: &[Projection],
     dimple: Option<SpotSide>,
 ) -> Result<ProjectionFound> {
+    let _span = solidcraft_profile::span("weld", "projection_weld_as_found");
     if projections.is_empty() {
         return bad("a projection weld with no projections");
     }

@@ -3239,6 +3239,7 @@ fn apart_past_second(notices: &[SpotNotice]) -> bool {
 /// gaps; on curved sheets [`spot_site_curved`]'s, a gap or an overlap there refused with the size
 /// measured and the fix.
 fn resistance_spot_site(sheets: &[&Body], face: usize, at: [f64; 3], d: f64) -> Result<SpotOn> {
+    let _span = solidcraft_profile::span("weld", "resistance_spot_site");
     match spot_site_as_found(sheets, 0, face, at, d) {
         // touching, square or tilted: the curved site builds on the faces exactly
         Ok(found) => match spot_site_curved(sheets, 0, face, at, d) {
@@ -3444,6 +3445,7 @@ fn point_picks(s: &WeldSettings) -> &[WeldPick] {
 /// `face` of the top sheet `top`. `None` for any other stack (more sheets, a face that is not
 /// flat or not parallel to the top sheet's).
 fn mark_below(top: &Body, face: usize, at: [f64; 3], sheets: &[&Body], d: f64) -> Option<Body> {
+    let _span = solidcraft_profile::span("weld", "mark_below");
     let [_, lower] = sheets else { return None };
     let n = top.face_normal_at(face, at.into()).ok().flatten()?;
     let n = [n.x, n.y, n.z];

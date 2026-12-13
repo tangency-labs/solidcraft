@@ -643,6 +643,7 @@ fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Optio
         pieces.push(inside(pin(r, t_u, t_l, upper, lower, tol, place)?));
     }
     if let (Some(zones), Some(top)) = (layout.zones, layout.top) {
+        let _zones_span = solidcraft_profile::span("weld", "spot_zones");
         let upper = tilted.map_or((t_u, place), |m| (0.0, m));
         for ((side, (face, place), sense), on) in
             [(SpotSide::Upper, upper, 1.0), (SpotSide::Lower, (-t_l, place), -1.0)].into_iter().zip(layout.marks_on)
@@ -1016,6 +1017,7 @@ fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, Face
 /// [`SpotRefusal::FaceNotFlat`] and [`SpotRefusal::FaceNotSquare`], and
 /// [`SpotRefusal::PastFaceEdge`] measured to the line.
 pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<SpotSite> {
+    let _span = solidcraft_profile::span("weld", "spot_spot_site_curved");
     let body = picked_body(sheets, picked, face, point, diameter)?;
     let tol = profiles::zone_tolerance()?;
     let Some(n) = body.face_normal_at(face, v3(point))? else {
@@ -1084,6 +1086,7 @@ const FIT_TRIES: usize = 12;
 /// halving from `size` until one works, then halving the gap between the largest that works and
 /// the smallest that does not. `None` where none tried works.
 fn largest_that(size: f64, mut works: impl FnMut(f64) -> Result<bool>) -> Result<Option<f64>> {
+    let _span = solidcraft_profile::span("weld", "spot_largest_that");
     let (mut found, mut over) = (None, size);
     let mut x = size / 2.0;
     for _ in 0..FIT_TRIES {
@@ -1129,6 +1132,7 @@ pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
 /// Record face `face` of `b` as a sheet of its own, to cut footprints from: its offset by `0`
 /// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range).
 pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("weld", "spot_face_sheet");
     Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
@@ -1151,6 +1155,7 @@ fn column(at: [f64; 3], u: [f64; 3], r: f64, [low, high]: [f64; 2]) -> Result<Bo
 /// The part of the face sheet `sheet` within `r` of the line through `at` along `u`; `None`
 /// where there is none.
 fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<Body>> {
+    let _span = solidcraft_profile::span("weld", "spot_footprint");
     Ok(boolean(sheet, &column(at, u, r, span(sheet, at, u, r)?)?, BoolOp::Intersect)?)
 }
 
@@ -1159,6 +1164,7 @@ fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<B
 /// quarter turn of the line, all the same way. The caller has checked that the face's edges lie
 /// at least `r` from the line.
 fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool> {
+    let _span = solidcraft_profile::span("weld", "spot_single_valued");
     let Some(patch) = footprint(sheet, at, u, r)? else {
         return Ok(false);
     };
@@ -1190,6 +1196,7 @@ fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool
 /// [`SpotRefusal::DishUnderFace`] for dished marks the face curves up into, and
 /// [`SpotRefusal::Invalid`] for a sheet of the site not in the list.
 pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: SpotStyle) -> Result<Vec<SpotPiece>> {
+    let _span = solidcraft_profile::span("weld", "spot_spot_weld_on");
     let spot = SpotWeld { at: site.at, normal: site.normal, thicknesses: site.sheets.iter().map(|s| s.thickness).collect(), diameter, style };
     if flat_stack(sheets, site)? {
         return spot_weld(&spot);
@@ -1229,6 +1236,7 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
         pieces.push(inside(pin));
     }
     if let (Some(zones), Some(top)) = (layout.zones, layout.top) {
+        let _zones_span = solidcraft_profile::span("weld", "spot_zones_curved");
         let outers =
             [(SpotSide::Upper, upper.sheet, upper.far, &up_sheet, up_at, u), (SpotSide::Lower, lower.sheet, lower.near, &low_sheet, low_at, down)];
         for ((side, sheet, face, face_sheet, p, out), on) in outers.into_iter().zip(layout.marks_on) {
@@ -1295,6 +1303,7 @@ fn flat_stack(sheets: &[&Body], site: &SpotSite) -> Result<bool> {
 /// thickened by `h` off the face (the side the face looks out to): `Err` inside for the kernel's
 /// refusal of the thickening.
 pub fn mark_slab(face_sheet: &Body, p: [f64; 3], out: [f64; 3], r: f64, h: f64) -> Result<std::result::Result<Body, KernelError>> {
+    let _span = solidcraft_profile::span("weld", "spot_mark_slab");
     let Some(patch) = footprint(face_sheet, p, out, r)? else {
         return bad("a spot footprint that came out empty");
     };
@@ -1361,6 +1370,7 @@ impl DishSphere {
 /// along `out`, stays outside the dish's sphere (placed at `p`) by at least `gap`: the kernel's
 /// closest point of the footprint to the sphere's centre is at least the radius and `gap` away.
 fn dish_clear(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, gap: f64) -> Result<bool> {
+    let _span = solidcraft_profile::span("weld", "spot_dish_clear");
     let Some(patch) = footprint(face_sheet, p, out, dish.ro)? else {
         return Ok(false);
     };
@@ -1377,6 +1387,7 @@ fn dish_clear(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, 
 /// cuts each zone from it by cylinders no wider than the dish, so the column's own wall is never
 /// a zone's.
 fn dish_solid(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere) -> Result<Body> {
+    let _span = solidcraft_profile::span("weld", "spot_dish_solid");
     let top = dish.centre();
     let Some(cutter) = footprint(face_sheet, p, out, 1.1 * dish.ro)? else {
         return bad("a spot footprint that came out empty");
@@ -1418,6 +1429,7 @@ fn piece_holding(pieces: Vec<Body>, at: [f64; 3]) -> Result<Option<Body>> {
 /// each outer face (given as a face sheet and where the line crosses it), the piece that holds
 /// `at`.
 fn curved_pin(at: [f64; 3], u: [f64; 3], r: f64, outers: [(&Body, [f64; 3]); 2]) -> Result<Body> {
+    let _span = solidcraft_profile::span("weld", "spot_curved_pin");
     let mut cutters = Vec::new();
     // the column runs from `at` past both cutters
     let (mut low, mut high) = (0.0_f64, 0.0_f64);
