@@ -687,6 +687,33 @@ fn exact_min(a: &Shape, b: &Shape, anchor: Option<Vec3>, unbounded: (bool, bool)
     }
 }
 
+/// The gap between a datum plane, which runs on for ever, and another item: 0 where the item
+/// has points on both sides of it, else the height of its nearest point (the display mesh's
+/// vertices, as the closest points of two items are found without an exact solve). Returns the
+/// distance, the point on the plane and the point on the item.
+fn gap_to_datum_plane(plane: &Item, other: &Item) -> Option<(f64, Vec3, Vec3)> {
+    let Shape::Plane { point, normal } = plane.shape else { return None };
+    let n = normal.vec();
+    let heights = |v: Vec3| (v - point).dot(n);
+    let mut nearest: Option<(f64, Vec3)> = None;
+    let (mut below, mut above) = (false, false);
+    let mut see = |v: Vec3| {
+        let h = heights(v);
+        below |= h < 0.0;
+        above |= h > 0.0;
+        if nearest.is_none_or(|(best, _)| h.abs() < best.abs()) {
+            nearest = Some((h, v));
+        }
+    };
+    match &other.geo {
+        Geo::Points(p) => p.iter().for_each(|v| see(*v)),
+        Geo::Tris(t) => t.iter().flatten().for_each(|v| see(*v)),
+    }
+    let (h, v) = nearest?;
+    let on_plane = v - n * h;
+    if below && above { Some((0.0, on_plane, on_plane)) } else { Some((h.abs(), on_plane, v)) }
+}
+
 /// How short of a full turn a round item without an arc's ends may be and still be measured
 /// against an ellipse as its whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an
 /// arc whose missing piece is where the circle comes nearest read the whole circle's distance.
@@ -1015,7 +1042,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             }
         }
         let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
+        // A datum plane runs on for ever: against anything its drawn point can't stand for (a
+        // body, a cylinder or sphere face, a circle), the nearest of the other item's points.
+        let datum = |plane: &Item, other: &Item| match sels.get(if std::ptr::eq(plane, a) { 0 } else { 1 }) {
+            Some(Sel::Plane { .. }) => gap_to_datum_plane(plane, other),
+            _ => None,
+        };
         if let Some((d, p, q)) = exact_min(&a.shape, &b.shape, near.map(|(p, _)| p), (unbounded(0), unbounded(1)))
+            .or_else(|| datum(a, b))
+            .or_else(|| datum(b, a).map(|(d, p, q)| (d, q, p)))
             .filter(|(d, p, q)| d.is_finite() && p.is_finite() && q.is_finite())
         {
             out.set_closest(d, p, q);

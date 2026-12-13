@@ -1165,3 +1165,41 @@ fn a_sketch_spline_is_refused_by_name() {
     let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }
+
+/// A datum plane runs on for ever: a body, a cylinder face or a sphere face measured against it
+/// is as far from it as its nearest point, not as far as the point where the plane is drawn
+/// (the origin). Each part stands well off the origin, so the two answers differ.
+#[test]
+fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, z: f64| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, z], "operation": "new", "body_name": name}));
+    };
+    cube(&mut s, "Above", 5.0);
+    cube(&mut s, "Across", -5.0);
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [30, -40, 20], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 40, 10], "radius": 3, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let to = |s: &mut Session, item: Value, plane: &str| {
+        let r = run(s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
+        (r["distance_mm"].as_f64().unwrap_or(f64::NAN), r)
+    };
+    let body = |name: &str| json!({"type": "body", "name": name});
+    // The box's underside is 5 above XY; its far side of the plane is nothing.
+    let (d, r) = to(&mut s, body("Above"), "XY");
+    assert!((d - 5.0).abs() < 1e-9, "{r}");
+    assert!((r["from"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9 && r["to"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9, "{r}");
+    // A box the plane passes through touches it; the plane named first reads the same.
+    let (d, r) = to(&mut s, body("Across"), "XY");
+    assert!(d.abs() < 1e-9, "{r}");
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
+    assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    // The ball (centre 20 above XY): its lowest point is 15 above XY.
+    let (d, r) = to(&mut s, body("Ball"), "XY");
+    assert!((d - 15.0).abs() < 0.1, "{r}");
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
+    assert!((d - 15.0).abs() < 0.1, "{r}");
+    // The pin's side stands 40 - 3 from the XZ plane.
+    let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
+    assert!((d - 37.0).abs() < 0.1, "{r}");
+}
