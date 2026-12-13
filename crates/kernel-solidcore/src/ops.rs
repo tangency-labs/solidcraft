@@ -68,9 +68,17 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
 }
 
 /// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
@@ -192,6 +200,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -243,7 +257,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
 }
 
