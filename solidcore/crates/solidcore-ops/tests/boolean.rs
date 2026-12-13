@@ -2486,6 +2486,115 @@ fn a_frustum_screwed_across_a_ring_sector_cuts_its_groove() {
     );
 }
 
+/// #31191: a tilted box pushed aslant wholly through a plate (the benchmark case
+/// `swept/tilted-box-pushed-aslant-through-plate`). The plate is the box from (-15, -15, 0) to
+/// (15, 15, 4). The tool is the 4 x 3 x 2 box about (-2, -1, -8) with its edges along the
+/// orthonormal `e1 = (2, 1, 2)/3`, `e2 = (-2, 2, 1)/3` and `e3 = (1, 2, -2)/3`, slid without
+/// turning by `d = (4, 2, 18)` from wholly below the plate to wholly above it. What it passes
+/// over is the box where it starts and its three leading faces (those facing along the slide:
+/// `e1 . d`, `e2 . d` and `-e3 . d` are positive) each swept by `d`: three slanted prisms,
+/// whose walls are planes and were surfaces of extrusion, which the unions took 2.6 s to
+/// intersect.
+///
+/// Every level of the plate loses the box's shadow along `d`, a hexagon of area
+/// `H = (6 |e1 . d| + 8 |e2 . d| + 12 |e3 . d|) / 18 = 362/27` (each pair of faces, of areas
+/// 6, 8 and 12, shadows its area times `|n . d| / d_z`), so the volume is `3600 - 4 H`. The
+/// hole's six walls are the box's silhouette edges, two each of `4 e1`, `3 e2` and `2 e3`,
+/// swept by the `4/18` of `d` that crosses the plate, so the area is
+/// `2280 - 2 H + (4/9) (|4 e1 x d| + |3 e2 x d| + |2 e3 x d|)`, the lengths `56 sqrt(5)/3`,
+/// `10 sqrt(29)` and `68 sqrt(2)/3`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_tilted_box_pushed_aslant_through_a_plate_cuts_a_hexagonal_hole_of_planes() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let add =
+        |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
+    let e1 = [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0];
+    let e2 = [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0];
+    // e1 x e2 = -e3
+    let f3 = [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0];
+    let centre = [-2.0, -1.0, -8.0];
+    let slide = [4.0, 2.0, 18.0];
+    // the rectangle about `origin`, `u` either way along `x` and `v` either way along `y`
+    let rect = |origin: [f64; 3], x: [f64; 3], u: f64, y: [f64; 3], v: f64| -> Vec<Curve> {
+        let at = |a: f64, b: f64| add(add(origin, x, a), y, b);
+        let p = [at(-u, -v), at(u, -v), at(u, v), at(-u, v)];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let planes_only = |b: &Body, what: &str| {
+        let native = b.kernel();
+        for &f in native.face_list() {
+            let plane = native
+                .face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            assert!(plane, "{what}: a face is no plane");
+        }
+    };
+    let mut swept = extrude(
+        &rect(add(centre, f3, -1.0), e1, 2.0, e2, 1.5),
+        f3,
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let leading = [
+        rect(add(centre, e1, 2.0), e2, 1.5, f3, 1.0),
+        rect(add(centre, e2, 1.5), f3, 1.0, e1, 2.0),
+        rect(add(centre, f3, 1.0), e1, 2.0, e2, 1.5),
+    ];
+    for face in &leading {
+        let start = match &face[0] {
+            Curve::Line { start, .. } => *start,
+            _ => unreachable!(),
+        };
+        let path = [Curve::Line {
+            start,
+            end: add(start, slide, 1.0),
+        }];
+        let (prism, _, _) = sweep_placed(face, &path, SweepFrame::Follow, true).unwrap();
+        assert_eq!(prism.counts().unwrap(), [6, 12, 8]);
+        planes_only(&prism, "a slanted prism");
+        swept = boolean(swept, prism, BooleanOp::Union).unwrap().unwrap();
+    }
+    let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 4.0]).unwrap();
+    let cut = boolean(plate, swept, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    planes_only(&cut, "the plate with its hole");
+    assert_eq!(
+        cut.kernel().face_list().len(),
+        12,
+        "the plate's six faces and the hole's six"
+    );
+
+    let shadow = 362.0 / 27.0;
+    let want_volume = 3600.0 - 4.0 * shadow;
+    let walls = 56.0 * 5.0_f64.sqrt() / 3.0 + 10.0 * 29.0_f64.sqrt() + 68.0 * 2.0_f64.sqrt() / 3.0;
+    let want_area = 2280.0 - 2.0 * shadow + 4.0 / 9.0 * walls;
+    let (v, a) = (volume(&cut), cut.area(1e-8).unwrap());
+    assert!(
+        (v - want_volume).abs() <= 1e-6 * want_volume,
+        "volume {v} vs {want_volume}"
+    );
+    assert!(
+        (a - want_area).abs() <= 1e-6 * want_area,
+        "area {a} vs {want_area}"
+    );
+}
+
 /// #13295: a bar of L section (100 long; its step's top edge along x at y 12.527, z 19.567)
 /// cut by a circle of radius 4.717 sketched on the plane at 45 degrees through that edge and
 /// extruded into the bar. The sketch puts the circle's centre 7.9e-6 off the edge, so the cut
@@ -5612,6 +5721,105 @@ fn two_cylinders_overlapping_a_hair_past_the_contact_tolerance_join_as_one_solid
     }
 }
 
+/// tangency-labs/solidcraft#29896: a ball centred on the axis of a cone (base radius 30000,
+/// height 40000, the centre 20000 up) or of a cylinder of radius 12000, whose radius is 12000,
+/// the distance to the wall, and `eps` more; and the same a thousand times smaller. The two
+/// surfaces cross in two circles about the axis, and between them each lies within `eps` of the
+/// other along a band all round, whose edge points lie on the other operand's boundary
+/// (docs/booleans.md §6, "Circles a hair less than tangent"): since the remaining faces' edge
+/// points are classified with the boundary solve (#24065) the bands took no class, and the cut
+/// was not a closed solid. With k the wall's slope and z₁ < z₂ the circles' heights, the ball
+/// has π (1 + k²) (z₂ − z₁)³ / 6 outside the wall. The cut is two valid solids, of the body's
+/// volume less the ball's and plus that; the upper is what the body has above z₂ less the
+/// ball's cap there. The union is one valid solid, of the body's volume and that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_ball_a_hair_past_touching_the_wall_round_it_cuts_the_body_in_two() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (scale, slope) in [(1.0, 0.75), (1e-3, 0.75), (1.0, 0.0), (1e-3, 0.0)] {
+        let (base, height, up, touch) = (
+            if slope > 0.0 { 30000.0 } else { 12000.0 } * scale,
+            40000.0 * scale,
+            20000.0 * scale,
+            12000.0 * scale,
+        );
+        let body = || {
+            if slope > 0.0 {
+                make_cone([0.0; 3], base, 0.0, height).unwrap()
+            } else {
+                solidcore_ops::make_cylinder([0.0; 3], base, height).unwrap()
+            }
+        };
+        // the sine and cosine of the wall's angle to the axis
+        let (sin, cos) = if slope > 0.0 { (0.6, 0.8) } else { (0.0, 1.0) };
+        // the volume of the body above a height
+        let above = |z: f64| {
+            let rest = height - z;
+            if slope > 0.0 {
+                PI * slope * slope * rest * rest * rest / 3.0
+            } else {
+                PI * base * base * rest
+            }
+        };
+        for eps in [
+            -2e-5, 5e-6, 1e-5, 1.1e-5, 1.5e-5, 1.9e-5, 2e-5, 2.1e-5, 2.5e-5, 3e-5, 1e-4, 1e-3,
+        ] {
+            let r = touch + eps;
+            let middle = up + touch * sin;
+            let half = (eps.max(0.0) * (r + touch)).sqrt() * cos;
+            let cap = up + r - (middle + half);
+            let upper = above(middle + half) - PI * cap * cap * (3.0 * r - cap) / 3.0;
+            let outside =
+                PI * (1.0 + slope * slope) * (2.0 * half) * (2.0 * half) * (2.0 * half) / 6.0;
+            let ball = 4.0 / 3.0 * PI * r * r * r;
+            let mut judge = |what: &str, got: Result<Option<Body>, Error>, solids, want: f64| {
+                let got = match got {
+                    Ok(Some(got)) => got,
+                    other => {
+                        wrong.push(format!("{scale} {slope} {eps} {what}: {other:?}"));
+                        return None;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                // the cone's cut at 1e-4 fails edge test 2 (an edge's interval not within its
+                // curve's), with the bands' rule and without it: its own defect
+                let checked = (scale, slope, eps, what) != (1.0, 0.75, 1e-4, "cut");
+                if (checked && !report.is_valid()) || n != solids || (v - want).abs() > 1e-10 * want
+                {
+                    wrong.push(format!(
+                        "{scale} {slope} {eps} {what}: {n} solids of {v}, closed form {want}: {}",
+                        report.text
+                    ));
+                }
+                Some(got)
+            };
+            let sphere = || make_sphere([0.0, 0.0, up], r).unwrap();
+            let cut = judge(
+                "cut",
+                boolean(body(), sphere(), BooleanOp::Subtract),
+                if eps > 0.0 { 2 } else { 1 },
+                above(0.0) - ball + outside,
+            );
+            if let (Some(cut), true) = (cut, eps > 0.0) {
+                let side = 4.0 * base;
+                let below = make_box(
+                    [-0.5 * side, -0.5 * side, -base],
+                    [side, side, middle + base],
+                )
+                .unwrap();
+                judge("upper", boolean(cut, below, BooleanOp::Subtract), 1, upper);
+            }
+            if eps > 0.0 {
+                let joined = boolean(round_tripped(&body()), sphere(), BooleanOp::Union);
+                judge("union", joined, 1, above(0.0) + outside);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
 /// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
 /// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes
@@ -5838,8 +6046,19 @@ fn a_notch_passing_within_a_tolerance_outside_a_balls_seam_corner_cuts_it() {
         let report = res.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "d {d}: {}", report.text);
         assert_eq!(res.solid_count().unwrap(), 1, "d {d}");
-        // the ball, the cap, the notch's side and bottom
-        assert_eq!(res.counts().unwrap(), [4, 8, 6], "d {d}");
+        // the ball, the cap, the notch's side and bottom. At d = 2e-5 the notch's top circle
+        // crosses the cap's edge d / cos 3.40 deg = 2.0035e-5 from the seam's corner C (the
+        // chord from C to the notch's centre, of length r + d on the cap's circle of radius
+        // R = 1.6, meets the circle's tangent at C at an angle of cosine
+        // sqrt(1 - ((r + d) / 2R)^2) = 0.99824; MEASURED 2.0035e-5 between the two
+        // vertices), past the body's 2e-5 tolerance: the crossing and the corner are two
+        // vertices, with the cap edge's 2.0035e-5 piece between them, an edge and a vertex
+        // more. (The kernel merged them before, raising the corner's tolerance to 8e-5 and
+        // moving it 1.8e-7 off the corner. A crossing 1.0018 tolerances away is on the
+        // tolerance's edge, where rounding decides; det's maths now keeps both points where
+        // they are.)
+        let counts: [usize; 3] = if d < 2e-5 { [4, 8, 6] } else { [4, 9, 7] };
+        assert_eq!(res.counts().unwrap(), counts, "d {d}");
         // the seam meridian: radius 2 about the origin in the xz plane, on +x
         let (gap, tol) = seam_vertex_gap(&res, [edge, 0.0, cap], |[x, y, z]| {
             det::hypot(y, det::hypot(x, z) - big)

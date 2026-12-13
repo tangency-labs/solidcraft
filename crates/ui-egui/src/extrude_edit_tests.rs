@@ -2097,6 +2097,104 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
     }
 }
 
+/// A Cut sketched on one body's face goes through every body it meets: Target Bodies starts at
+/// All, not with the body the sketch is on ([T-6296](https://tickets.solidcraft.io/t/6296)). An
+/// Intersect starts at All too. Only a Join starts with that body.
+#[test]
+fn extrude_cut_sketched_on_a_body_face_cuts_every_body_it_meets() {
+    for (operation, expected) in [(2, [808.0, 760.0, 808.0]), (3, [192.0, 240.0, 192.0])] {
+        let mut h = Harness::new();
+        for (name, x) in [("Left", 0), ("Middle", 20), ("Right", 40)] {
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name})).unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane":{"face":[25,5,10]},"name":"Across","project_edges":false})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        let plane = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane;
+        let at = |x: f64, y: f64| {
+            use solidcraft_engine::geom::prelude::*;
+            let q = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
+            json!([q.x, q.y])
+        };
+        h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(48.0, 8.0)})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+        h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+        h.app.start("solid.extrude");
+        h.frames(4);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let crate::dialogs::Kind::Extrude { operation: op, auto_op, direction, distance, .. } = &mut d.kind else { panic!("extrude") };
+            *op = operation;
+            *auto_op = false;
+            *direction = 1;
+            *distance = "4 mm".into();
+        }
+        h.frames(2);
+        assert_eq!(target_bodies(&h), Some(vec![]), "operation {operation}: All, not only Middle, the body the sketch is on");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let FeatureKind::Extrude { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
+        assert!(targets.is_empty(), "operation {operation}: All stores no targets: {targets:?}");
+        // The 46 x 6 rectangle, 4 mm deep, meets 8 x 6 of Left and Right and 10 x 6 of Middle:
+        // a Cut takes 192, 240 and 192 mm3 out of each 1000 mm3 box, an Intersect keeps them.
+        for (name, want) in ["Left", "Middle", "Right"].into_iter().zip(expected) {
+            assert!((volume(&h, name) - want).abs() < 1e-6, "operation {operation}: {name} is {} mm3, not {want}", volume(&h, name));
+        }
+    }
+}
+
+/// A cut made at All from the top level on a part's face stores that part, not its bodies
+/// (T-6296). Editing it shows All in Target Bodies, and OK keeps the part: the part's other
+/// body stays cut and the top level's own body stays whole.
+#[test]
+fn editing_a_cut_scoped_to_a_part_shows_all_and_keeps_the_part() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,20,0],"length":10,"width":10,"height":10,"body_name":"R"})).unwrap();
+    let part = h.app.run("component.create", json!({"name":"A"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A1"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"A2"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let sketch =
+        h.app.run("sketch.create", json!({"plane":{"face":[5,5,10]},"name":"Across","project_edges":false})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane;
+    let at = |x: f64, y: f64| {
+        use solidcraft_engine::geom::prelude::*;
+        let q = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
+        json!([q.x, q.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(28.0, 28.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Across","operation":"cut","distance":-4,"all_bodies_touched":true,"name":"Depth"})).unwrap();
+    let stored = |h: &Harness| h.app.session.doc.find_feature("Depth").unwrap().participants.clone();
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part));
+    open(&mut h);
+    assert_eq!(target_bodies(&h), Some(vec![]), "a part scope is All in the box, no body names");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part), "OK keeps the part");
+    // 8 x 8 x 4 = 256 mm3 out of A1, 8 x 8 x 4 = 256 out of A2; R is left alone.
+    assert!((volume(&h, "A1") - 744.0).abs() < 1e-6, "A1 {}", volume(&h, "A1"));
+    assert!((volume(&h, "A2") - 744.0).abs() < 1e-6, "A2 {}", volume(&h, "A2"));
+    assert!((volume(&h, "R") - 1000.0).abs() < 1e-6, "R {}", volume(&h, "R"));
+    // Visibility is no part of the scope: with A2 hidden, a deeper cut (6 mm down, as the -4 was:
+    // 8 x 8 x 6 = 384 mm3 out of each) still cuts it, and the part is kept.
+    h.app.run("browser.visibility", json!({"items": ["A2"], "visible": false})).unwrap();
+    open(&mut h);
+    assert_eq!(target_bodies(&h), Some(vec![]), "still All with A2 hidden");
+    {
+        let crate::dialogs::Kind::Extrude { distance, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+        *distance = "-6 mm".into();
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part), "the edit keeps the part");
+    for (name, want) in [("A1", 616.0), ("A2", 616.0), ("R", 1000.0)] {
+        assert!((volume(&h, name) - want).abs() < 1e-6, "after the edit, A2 hidden: {name} {}", volume(&h, name));
+    }
+}
+
 #[test]
 fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
     for participants in [vec![], vec!["Left"]] {
@@ -3077,4 +3175,74 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let texts = view_box_texts(&h);
     assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
+}
+
+/// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the
+/// window opens.
+#[test]
+fn rib_and_web_take_a_name_as_the_feature_is_made() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 20, "height": 40, "corner": [0, 0, 0], "operation": "join"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 25], [25, 5]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let sketch = h.app.session.doc.features.iter().find(|f| f.name == "RibSketch").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }];
+        h.app.start(command);
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        assert_eq!(d.inputs[0].items.len(), 1, "{command}: the selected curve is taken");
+        d.extra.insert("feature_edit_name".into(), json!("  Mine "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
+
+/// The distance typed in the Extrude window.
+fn window_distance(h: &Harness) -> String {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Extrude { distance, .. }) => distance.clone(),
+        _ => panic!("extrude"),
+    }
+}
+
+/// With the window's Distance field clicked into first, a taper drag still leaves the keyboard in
+/// the view's box, so the number typed next is the angle (#31135).
+#[test]
+fn a_taper_drag_keeps_the_keyboard_from_the_windows_distance_field() {
+    let mut h = new_extrude_over_a_box();
+    h.step(&json!({"widget": "10 mm", "near": "Distance"})).unwrap();
+    h.frames(3);
+    let field = h.ctx.memory(|m| m.focused());
+    assert!(field.is_some() && field != Some(egui::Id::unique("sc_canvas_value")), "the window's field has the keyboard: {field:?}");
+    let before = window_distance(&h);
+    drag_taper(&mut h);
+    h.frames(6);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the view's box has the keyboard");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "3 deg"})).unwrap();
+    h.frames(3);
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the typed angle is the taper");
+    assert_eq!(window_distance(&h), before, "the distance is left alone");
+}
+
+/// Only the primary button grabs the taper handle: a right or middle press on it leaves the
+/// view's box on Distance (#31135).
+#[test]
+fn another_button_on_the_taper_handle_leaves_the_view_box_on_distance() {
+    for button in ["right", "middle"] {
+        let mut h = new_extrude_over_a_box();
+        let before = taper(&h);
+        let at = crate::scenario::handle_at("taper").unwrap();
+        h.step(&json!({"click": [at.x, at.y], "button": button})).unwrap();
+        h.frames(3);
+        let texts = view_box_texts(&h);
+        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{button}: {texts:?}");
+        assert_eq!(taper(&h), before, "{button}: the angle is left alone");
+    }
 }
