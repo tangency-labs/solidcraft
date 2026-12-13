@@ -2248,7 +2248,7 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -2315,6 +2315,8 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
+                    // A frame stuck in it names it (#29140), until the end of this request's turn.
+                    let _named = crate::frame_watch::background_request(frame_watch, &req);
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
@@ -2350,6 +2352,8 @@ impl SolveApp {
         if req.refuse_cancelled_chat() {
             return;
         }
+        // A frame stuck in it names it (#29140).
+        let _named = crate::frame_watch::background_request(&self.frame_watch, &req);
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;

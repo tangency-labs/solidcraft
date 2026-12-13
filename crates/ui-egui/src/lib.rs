@@ -5994,8 +5994,11 @@ impl SolveApp {
                 }
             }
         }
+        // The rest of the logic, then what the panels draw: steps of their own (#29140).
+        frame_watch::step(self, "the frame's logic");
         let watch = self.design_watch;
         control::publish_design(self, watch);
+        frame_watch::step(self, "publish design");
         if !fresh_input {
             frame_watch::logic_only_ends(self);
         }
