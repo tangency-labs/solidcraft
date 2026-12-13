@@ -517,8 +517,10 @@ impl BodyNameChange {
 pub struct CopiedFeatureResult {
     pub skipped: bool,
     pub has_error: bool,
-    /// Body names created by this feature in the source design.
+    /// Body names created by this feature in the source design, apart from `kept_bodies`.
     pub created_bodies: Vec<String>,
+    /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
+    pub kept_bodies: Vec<String>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -691,7 +693,10 @@ impl CopiedModel {
         for f in &session.doc.features {
             if let Some(r) = session.model.result(f.id) {
                 if owned_all.contains(&f.id) {
-                    let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+                    let made = |kept: bool| -> Vec<String> {
+                        r.state.bodies.iter().filter(|b| b.feature == f.id && b.kept_removed == kept).map(|b| b.name.clone()).collect()
+                    };
+                    let (created_bodies, kept_bodies) = (made(false), made(true));
                     let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
                     let external_after = Self::filter_bodies(&r.state, &external_body_names);
                     let external_before = if external_body_names.is_empty() {
@@ -705,6 +710,7 @@ impl CopiedModel {
                             skipped: r.skipped,
                             has_error: r.error.is_some(),
                             created_bodies,
+                            kept_bodies,
                             edited_body,
                             external_after,
                             external_before,
@@ -726,6 +732,7 @@ impl CopiedModel {
                             skipped: false,
                             has_error: false,
                             created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
                             edited_body: None,
                             external_after,
                             external_before,
@@ -759,6 +766,7 @@ impl CopiedModel {
                             skipped: r.skipped,
                             has_error: r.error.is_some(),
                             created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
                             edited_body: None,
                             external_after: None,
                             external_before,
@@ -1731,6 +1739,10 @@ pub struct Session {
     /// and walking the features for each made that cost grow with sketches times features.
     /// Keyed on the design itself, so an edit of any kind builds the set again.
     consumed_sketches_cache: std::sync::Mutex<Option<view::ConsumedSketches>>,
+    /// The press-in hardware holes a drawing view's callouts can name, with the design, the model
+    /// and the view they were read from ([`drawing_hardware_callout::holes`]): a view's edit
+    /// panel asks on every frame, and a view of the model lays out each sheet with hardware.
+    hardware_holes_cache: std::sync::Mutex<Option<drawing_hardware_callout::HolesAnswer>>,
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
@@ -2674,6 +2686,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
@@ -3163,6 +3176,13 @@ impl Session {
         }
     }
 
+    /// Let the hardware holes' list go before an edit in place: it holds the document weakly too.
+    fn forget_hardware_holes(&self) {
+        if let Ok(mut cache) = self.hardware_holes_cache.lock() {
+            *cache = None;
+        }
+    }
+
     /// The marker an active temporary sketch edit returns to. `Some(None)` means the end of
     /// the timeline; `None` means this sketch was opened without a temporary rollback.
     pub fn sketch_restore_marker(&self) -> Option<Option<usize>> {
@@ -3218,6 +3238,7 @@ impl Session {
             *index = None;
         }
         self.forget_consumed_sketches();
+        self.forget_hardware_holes();
         self.forget_dirty_answer();
         self.model.forget_fingerprints();
         self.refreshed_doc = None;
@@ -5251,6 +5272,7 @@ impl Session {
                 *index = None;
             }
             self.forget_consumed_sketches();
+            self.forget_hardware_holes();
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches_shared_except(&mut self.doc, &kept);
         }
@@ -6283,6 +6305,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -6523,6 +6546,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),

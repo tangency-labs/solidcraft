@@ -1645,6 +1645,47 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
+    /// A body the registered kernel holds is cut at a plane, and by several planes at once, by
+    /// that kernel ([`crate::half_space`], [`crate::behind_planes`]: the intersection with
+    /// solidcore's box or region is the router's boolean): held by it, with solidcore's faces
+    /// and history, renumbered. A plane the body lies wholly on one side of keeps all of it or
+    /// none. No record of the body is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_cuts_the_bodies_it_holds_at_planes() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let v = Vec3::new;
+        let solid = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let held = hold(solid.clone());
+        // Normals +z, +z and (1, 1, 0) / sqrt 2 (x cross y).
+        let across = Plane { origin: v(0.0, 0.0, 12.0), ..Plane::XY };
+        let past = Plane { origin: v(0.0, 0.0, 40.0), ..Plane::XY };
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let slanted = Plane { origin: v(5.0, 10.0, 0.0), x: v(-h, h, 0.0), y: v(0.0, 0.0, 1.0) };
+        let make = |b: &Body| {
+            [
+                ("half above", crate::half_space(b, &across, true).unwrap().0),
+                ("half below", crate::half_space(b, &across, false).unwrap().0),
+                ("half past the body", crate::half_space(b, &past, true).unwrap().0),
+                ("half the whole body", crate::half_space(b, &past, false).unwrap().0),
+                ("behind two planes", crate::behind_planes(b, &[across, slanted]).unwrap().0),
+            ]
+        };
+        let want = make(&solid);
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || make(&held));
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            let (Some(got), Some(want)) = (got, want) else {
+                assert_eq!(got.is_none(), want.is_none(), "{what}: kept as solidcore keeps it");
+                continue;
+            };
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(got[2].1.is_none() && got[3].1.is_some(), "nothing past the body, all of it on its side");
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
     /// With no kernel registered, the routed splits are solidcore's own.
     #[test]
     fn routed_splits_are_solidcores() {
