@@ -13,7 +13,7 @@ use crate::{Contact, EdgeCurveKind, EdgeOnFace, KernelError, OpenStretch, Result
 pub use solidcore_ops::section_nearest::SectionNearest;
 
 #[path = "planar_regularize.rs"]
-mod planar_regularize;
+pub(crate) mod planar_regularize;
 #[path = "planar_sources.rs"]
 mod planar_sources;
 #[path = "shell_groups.rs"]
@@ -480,21 +480,8 @@ impl WeakBodyIdentity {
     }
 }
 
-/// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
-pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
-    match curve {
-        solidcore_record::brep::Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
-        solidcore_record::brep::Curve::Spline { knots, points } => knots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<f64>())
-            .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
-        solidcore_record::brep::Curve::RationalSpline { knots, homogeneous } => knots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<f64>())
-            .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
-        _ => 0,
-    }
-}
+/// Heap bytes a record curve holds: kernel-api's plain read.
+pub use solidcraft_kernel_api::brep_values::record_curve_heap_bytes;
 
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
@@ -692,6 +679,9 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
+/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
+pub use solidcore_tess::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+
 /// A physical material as a STEP file states it (the CAx-IF practice for material identification
 /// and density): its name and its density in g/cm³.
 #[derive(Clone, Debug, PartialEq)]
@@ -704,8 +694,6 @@ pub struct PhysicalMaterial {
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
-/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -1391,6 +1379,72 @@ impl Body {
         }
     }
 
+    /// The tangent chain of `seeds` (canonical edge indices, each once) as the kernel holding
+    /// this body walks it ([`solidcraft_kernel_api::HeldBody::edge_chain`]), in canonical
+    /// indices, seeds first; `passed_over` the edges a pick passed over. `None` when no other
+    /// kernel holds it, its kernel gives no topology or no answer (an error or a panic is
+    /// logged), an edge is past the body's edges, or the answer is not the seeds then other
+    /// edges of the body, each once: the record answers then.
+    pub(crate) fn held_tangent_chain(
+        &self,
+        seeds: &[usize],
+        passed_over: &[usize],
+        angles: solidcraft_kernel_api::ChainAngles,
+    ) -> Option<Vec<usize>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids = |edges: &[usize]| edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<Vec<u64>>>();
+        let (seed_ids, passed_ids) = (ids(seeds)?, ids(passed_over)?);
+        let given =
+            match crate::guard("tangent chain", || cell.body.edge_chain(&seed_ids, &passed_ids, angles).transpose().map_err(KernelError::from)) {
+                Ok(given) => given?,
+                Err(e) => {
+                    log::warn!("the body {} holds gives no tangent chain ({e}); its record answers", cell.body.backend());
+                    return None;
+                }
+            };
+        let chain: Option<Vec<usize>> = given.iter().map(|id| numbering.edges.get(id).map(|&e| e as usize)).collect();
+        let fits = |chain: &[usize]| {
+            let mut seen = std::collections::BTreeSet::new();
+            chain.starts_with(seeds) && chain.iter().all(|&e| seen.insert(e))
+        };
+        match chain {
+            Some(chain) if fits(&chain) => Some(chain),
+            _ => {
+                log::warn!(
+                    "the body {} holds gives a tangent chain that is not its seeds then other edges of it; its record answers",
+                    cell.body.backend()
+                );
+                None
+            }
+        }
+    }
+
+    /// The exact area of face `face` (canonical index) to within `accuracy` as the kernel holding
+    /// the body answers ([`solidcraft_kernel_api::HeldBody::face_area`]): `Some(None)` when it
+    /// cannot tell, or the face is past the body's. `None` when no other kernel holds it, or it
+    /// gives no topology or no answer (an error or a panic is logged): the record answers then.
+    pub(crate) fn held_face_area(&self, face: usize, accuracy: f64) -> Option<Option<f64>> {
+        self.held_item_answer("face area", face, crate::topology::Numbering::face_id, |b, id| b.face_area(id, accuracy)).unwrap_or(Some(None))
+    }
+
+    /// [`Body::held_face_answer`] for a query whose kernel's refusal is the answer (a face with no
+    /// normal at a point): `Some(Err(_))` for the kernel's error or a panic, not the record's
+    /// answer. `None` when no other kernel holds the body or its kernel gives no topology or no
+    /// answer; `Some(Ok(past))` for a face past the body's faces.
+    fn held_face_result<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<Result<T>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
+        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -1481,6 +1535,22 @@ impl Body {
             Ok(curve) => curve.and_then(|c| EdgeCurve(EdgeCurveForm::Held(c)).exact()),
         };
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
+    }
+
+    /// Edge `edge` (canonical index) when its curve is one straight line
+    /// ([`crate::point_path::edge_line`]): its ends and unit direction. `None` past the body's
+    /// edges, for a mesh body, and for a curved or degenerate edge. A body another kernel holds
+    /// reads the exact curve its kernel gives ([`Body::edge_exact`]), and its record (counted
+    /// there) only when its kernel gives none.
+    #[track_caller]
+    pub fn edge_line(&self, edge: usize) -> Option<crate::point_path::EdgeLine> {
+        if self.is_mesh() {
+            return None;
+        }
+        if self.held_body().is_some() {
+            return crate::point_path::record_edge_line(&edge_of_exact(self.edge_exact(edge)?));
+        }
+        crate::point_path::edge_line(&self.record, edge)
     }
 
     /// Face `face`'s surface exactly (canonical index), in the exchange form
@@ -1811,6 +1881,20 @@ impl Body {
     /// SMLib's refusal of the record, or of the check, in its words.
     pub fn is_manifold_solid(&self) -> Result<bool> {
         self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: SMLib's
+    /// form of it for a body solidcore holds ([`Body::smlib`], kept on the body), and nothing to
+    /// read for a body another kernel holds, which that kernel measures and works on itself (no
+    /// record of it is made). A shell's walls are checked this way before the body is kept.
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, in its words.
+    pub fn reads_back(&self) -> Result<()> {
+        if self.held_body().is_some() && self.own().is_none() {
+            return Ok(());
+        }
+        self.smlib().map(|_| ())
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is
@@ -2187,6 +2271,12 @@ impl Body {
     /// revolution is flat when the kernel finds it so, which [`Body::planar_face`] does not ask,
     /// so the other callers keep their answers. The other kinds answer as [`Body::planar_face`].
     pub fn sketch_plane_of_face(&self, index: usize) -> SketchPlane {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        if let Some(given) = self.held_face_answer("sketch plane", index, None, |b, id| b.sketch_plane(id)) {
+            return given.map_or(SketchPlane::NotFlat, |p| {
+                SketchPlane::Flat(solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) })
+            });
+        }
         let Some(face) = self.record.faces.get(index) else { return SketchPlane::NotFlat };
         if !matches!(face.surface, Surface::Blend { .. } | Surface::PlacedRevolution { .. }) {
             return self.planar_face(index).map_or(SketchPlane::NotFlat, SketchPlane::Flat);
@@ -2439,11 +2529,61 @@ impl Body {
 
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
-    fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+    pub(crate) fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+        // A body another kernel holds: its kernel's distances, renumbered into face order, so no
+        // record of it is made.
+        if let Some(given) = self.held_face_distances(p, reach) {
+            return given;
+        }
         let Some(form) = self.ops_body() else { return Ok(Vec::new()) };
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
         Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
+    }
+
+    /// [`Body::face_distances_near`] as the kernel holding the body answers
+    /// ([`solidcraft_kernel_api::HeldBody::face_distances`]), in face order. `None` when no other
+    /// kernel holds it, or it gives no topology to number the faces by or no answer (a panic is
+    /// logged): the record answers then. A face id its topology does not have is an error.
+    fn held_face_distances(&self, p: Vec3, reach: f64) -> Option<Result<Vec<(usize, f64)>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let given = match crate::guard("face distances", || cell.body.face_distances([p.x, p.y, p.z], reach).transpose().map_err(KernelError::from)) {
+            Ok(given) => given?,
+            Err(e) => return Some(Err(e)),
+        };
+        Some((|| {
+            let mut out = given
+                .into_iter()
+                .map(|(id, d)| {
+                    let face = numbering
+                        .faces
+                        .get(&id)
+                        .ok_or_else(|| KernelError::Invalid(format!("face distances: the kernel names a face {id} its topology does not have")))?;
+                    Ok((*face as usize, d))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            out.sort_by_key(|&(f, _)| f);
+            Ok(out)
+        })())
+    }
+
+    /// The nearest point to `p` of the faces or edges `to` (canonical indices) as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::closest_to_point`]): the point
+    /// and its distance, `Ok(None)` when it finds none. `None` when no other kernel holds it, it
+    /// gives no topology to name them by, a member is past the body's, or it gives no answer (a
+    /// panic is logged): the record answers then.
+    pub(crate) fn held_closest_to_point(&self, p: Vec3, to: crate::Members<'_>) -> Option<Result<Option<(Vec3, f64)>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let (faces, edges): (Vec<u64>, Vec<u64>) = match to {
+            crate::Members::Faces(f) => (f.iter().map(|&i| numbering.face_id(i)).collect::<Option<_>>()?, Vec::new()),
+            crate::Members::Edges(e) => (Vec::new(), e.iter().map(|&i| numbering.edge_id(i)).collect::<Option<_>>()?),
+        };
+        match crate::guard("closest point", || cell.body.closest_to_point([p.x, p.y, p.z], &faces, &edges).transpose().map_err(KernelError::from)) {
+            Ok(given) => Some(Ok(given?.map(|(at, d)| (Vec3::from(at), d)))),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn nearest_face_query(&self, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
@@ -3532,15 +3672,17 @@ impl Body {
         self.export_mesh_with(spec, PlanarFaces::Shaped)
     }
 
-    /// [`Body::export_mesh`], with the faces on a plane meshed as `planar` says
-    /// ([`PlanarFaces::Compact`]: from their boundary alone, a box as 12 triangles; #24520).
-    pub fn export_mesh_with(&self, spec: &MeshSpec, planar: PlanarFaces) -> Result<(Mesh, PlanStats)> {
+    /// [`Body::export_mesh`], with the faces on a plane and the curved faces meshed as `faces`
+    /// says ([`PlanarFaces::Compact`]: flat faces from their boundary alone, a box as 12
+    /// triangles, #24520; [`CurvedFaces::Chord`]: curved faces to the chord alone, #25950).
+    pub fn export_mesh_with(&self, spec: &MeshSpec, faces: impl Into<FaceModes>) -> Result<(Mesh, PlanStats)> {
+        let faces = faces.into();
         crate::profile::timed(crate::profile::Kind::Tessellate, "export_mesh", || {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
             let (plan, stats) =
-                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, planar, self.size(), None).map_err(crate::tess_error))?;
+                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, faces, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
@@ -4196,6 +4338,10 @@ impl Body {
                 solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
             });
         }
+        // Its kernel's side of the point, with no face named, before its record is made.
+        if let Some(class) = self.held_answer(|h| h.point_class([p.x, p.y, p.z])) {
+            return class.map_err(KernelError::from);
+        }
         let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         Ok(point_class(class))
     }
@@ -4207,6 +4353,13 @@ impl Body {
     /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
     /// usable; `Err` for the kernel's failure.
     pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) =
+            self.held_face_answer("point within face outline", face_index, None, |b, id| b.point_within_face_outline(id, at, tolerance))
+        {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4225,6 +4378,11 @@ impl Body {
     /// index out of range, a point or tolerance that is not usable; `Err` for the kernel's
     /// failure.
     pub fn point_lies_on_face(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) = self.held_face_answer("point on face", face_index, None, |b, id| b.point_on_face(id, at, tolerance)) {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4318,6 +4476,11 @@ impl Body {
     /// [`KernelError::Invalid`] where the face has no normal (a pole, an apex) or no side that
     /// faces out (material on both sides); [`KernelError::Failed`] for the kernel's failure.
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's normal, its refusal where the face has none.
+        let at = [point.x, point.y, point.z];
+        if let Some(given) = self.held_face_result("face normal", face_index, None, |b, id| b.face_normal_at(id, at)) {
+            return given.map(|n| n.map(Vec3::from));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4444,6 +4607,10 @@ impl Body {
                 .and_then(|t| solidcore_ops::point_along_line(through_a, unit, t))
                 .map(|p| Vec3::new(p[0], p[1], p[2])));
         }
+        // A body another kernel holds: its kernel's meeting, so no record of it is made.
+        if let Some(hit) = self.held_face_answer("line meets face", face_index, None, |b, id| b.face_line_hit(id, through_a, direction_a)) {
+            return Ok(hit.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         if face_index >= self.face_count() {
             return Ok(None);
         }
@@ -4469,12 +4636,17 @@ impl Body {
     /// exact, no mesh. `None` for a face that is not, a mesh body, an index out of range or a
     /// direction or origin that is not usable; `Err` for the kernel's failure.
     pub fn face_square_level(&self, face_index: usize, direction: Vec3, origin: Vec3) -> Result<Option<solidcraft_kernel_api::SquareFaceLevel>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let (d, o) = ([direction.x, direction.y, direction.z], [origin.x, origin.y, origin.z]);
+        if let Some(found) = self.held_face_answer("face square level", face_index, None, |b, id| b.face_square_level(id, d, o)) {
+            return Ok(found);
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
             return Ok(None);
         }
-        match body.face_square_level(order, face_index, [direction.x, direction.y, direction.z], [origin.x, origin.y, origin.z]) {
+        match body.face_square_level(order, face_index, d, o) {
             Ok(found) => Ok(found.map(|f| solidcraft_kernel_api::SquareFaceLevel { level: f.level, tolerance: f.tolerance })),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face square level: {e}"))),
@@ -4800,6 +4972,20 @@ impl Body {
             return points.iter().map(|&p| self.classify_point(p)).collect();
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        // Its kernel's classes of them all, before its record is made.
+        // One class per point, in order: a kernel that answers fewer or more is logged and the
+        // record answers, since callers pair classes with points by position.
+        match self.held_answer(|h| h.point_classes(&at)) {
+            Some(Ok(classes)) if classes.len() == points.len() => return Ok(classes),
+            Some(Ok(classes)) => log::warn!(
+                "the body {} holds answers {} classes for {} points; its record answers",
+                self.held_body().map_or("?", |h| h.backend().0),
+                classes.len(),
+                points.len()
+            ),
+            Some(Err(e)) => return Err(KernelError::from(e)),
+            None => {}
+        }
         let classes = self.smlib()?.classify_points(&at).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
@@ -5177,15 +5363,27 @@ impl Body {
     }
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
-    pub fn meets(&self, other: &Body) -> Result<bool> {
+    /// `other` is a body, or a pair of a [`ContactMeshes`] ([`ContactMeshes::meets`]): the two
+    /// meshes are then the ones it keeps for the pairs among its bodies, made here when it has
+    /// none yet.
+    pub fn meets<'b>(&self, other: impl Into<MeetsWith<'b>>) -> Result<bool> {
+        let MeetsWith { other, shared } = other.into();
         self.require_brep("contact test")?;
         other.require_brep("contact test")?;
-        let tol = (self.size().max(other.size()) * 1e-4).max(1e-6);
+        let tol = contact_tolerance(self, other);
         let gap = 2.0 * tol;
         if exact_boxes_separate(self, other, gap, tol) {
             return Ok(false);
         }
-        let (a, b) = (self.mesh(&MeshTolerance::chord(tol))?, other.mesh(&MeshTolerance::chord(tol))?);
+        let t = MeshTolerance::chord(tol);
+        let mesh = |of_other: bool| {
+            let body = if of_other { other } else { self };
+            match shared {
+                Some((contact, i, j)) => contact.mesh(if of_other { j } else { i }, &t, || body.mesh(&t)),
+                None => body.mesh(&t).map(std::sync::Arc::new),
+            }
+        };
+        let (a, b) = (mesh(false)?, mesh(true)?);
         shell_groups::meshes_meet(&a, &b, gap)
     }
 
@@ -5220,6 +5418,129 @@ impl Body {
         }
         Ok(contacts)
     }
+}
+
+/// The chord of the meshes [`Body::meets`] tests `a` and `b` with: a ten-thousandth of the larger.
+fn contact_tolerance(a: &Body, b: &Body) -> f64 {
+    (a.size().max(b.size()) * 1e-4).max(1e-6)
+}
+
+/// Meshes kept at most at once by [`ContactMeshes`], in bytes.
+const CONTACT_MESH_BYTES: usize = 256 << 20;
+
+/// What [`Body::meets`] tests a body against: another body, alone, or with the meshes a
+/// [`ContactMeshes`] keeps for the pair `i`, `j` of its bodies (the body tested and `other`).
+pub struct MeetsWith<'b> {
+    other: &'b Body,
+    shared: Option<(&'b ContactMeshes<'b>, usize, usize)>,
+}
+
+impl<'b> From<&'b Body> for MeetsWith<'b> {
+    fn from(other: &'b Body) -> Self {
+        MeetsWith { other, shared: None }
+    }
+}
+
+/// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes:
+/// each body is meshed once at each chord its pairs need, rather than once for every pair it is
+/// in, and its mesh is let go after the last pair listed for it. The answers are
+/// [`Body::meets`]'s, to the bit: the meshes are the ones it makes. At most
+/// [`CONTACT_MESH_BYTES`] of meshes are kept at once; past that, a mesh serves only the pairs
+/// testing with it at that moment.
+pub struct ContactMeshes<'a> {
+    bodies: Vec<&'a Body>,
+    kept: std::sync::Mutex<ContactKept>,
+}
+
+/// The meshes a [`ContactMeshes`] keeps, by body position and chord bits.
+#[derive(Default)]
+struct ContactKept {
+    slots: std::collections::HashMap<(usize, u64), ContactSlot>,
+    bytes: usize,
+}
+
+/// One body's mesh at one chord: the listed pairs still to test with it, and the mesh once made.
+#[derive(Default)]
+struct ContactSlot {
+    left: usize,
+    mesh: std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Mesh>>>>,
+    bytes: usize,
+}
+
+impl<'a> ContactMeshes<'a> {
+    /// For the contact tests of `pairs`, positions in `bodies`.
+    pub fn new(bodies: Vec<&'a Body>, pairs: &[(usize, usize)]) -> Self {
+        let mut kept = ContactKept::default();
+        for key in pairs.iter().filter_map(|&(i, j)| contact_keys(&bodies, i, j)).flatten() {
+            kept.slots.entry(key).or_default().left += 1;
+        }
+        ContactMeshes { bodies, kept: std::sync::Mutex::new(kept) }
+    }
+
+    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it. Each listed pair is
+    /// tested, or [`ContactMeshes::skip`]ped, once.
+    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
+        let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
+            return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
+        };
+        let r = a.meets(MeetsWith { other: b, shared: Some((self, i, j)) });
+        self.skip(i, j);
+        r
+    }
+
+    /// A listed pair done with, or not tested after all: its meshes are no longer kept for it.
+    pub fn skip(&self, i: usize, j: usize) {
+        let Some(keys) = contact_keys(&self.bodies, i, j) else { return };
+        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in keys {
+            let Some(slot) = kept.slots.get_mut(&key) else { continue };
+            slot.left = slot.left.saturating_sub(1);
+            if slot.left == 0
+                && let Some(gone) = kept.slots.remove(&key)
+            {
+                kept.bytes = kept.bytes.saturating_sub(gone.bytes);
+            }
+        }
+    }
+
+    /// Body `k`'s mesh at `t`: the one kept, else the one `make` makes ([`Body::meets`] meshes
+    /// the body), kept while within the budget.
+    fn mesh(&self, k: usize, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<std::sync::Arc<Mesh>> {
+        let key = (k, t.chord.to_bits());
+        let cell = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.get(&key).map(|s| s.mesh.clone());
+        let Some(cell) = cell else {
+            return make().map(std::sync::Arc::new);
+        };
+        cell.get_or_init(|| {
+            let made = make().map(std::sync::Arc::new);
+            if let Ok(m) = &made {
+                let bytes = crate::mesh_cache::bytes(m);
+                let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if kept.bytes.saturating_add(bytes) > CONTACT_MESH_BYTES {
+                    // Over the budget: the pairs testing with it now share it, later ones mesh afresh.
+                    kept.slots.remove(&key);
+                } else if let Some(slot) = kept.slots.get_mut(&key) {
+                    slot.bytes = bytes;
+                    kept.bytes = kept.bytes.saturating_add(bytes);
+                }
+            }
+            made
+        })
+        .clone()
+    }
+
+    /// The meshes kept now.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.values().filter(|s| s.mesh.get().is_some()).count()
+    }
+}
+
+/// The keys ([`ContactMeshes`]) of the two meshes the pair `i`, `j` of `bodies` is tested with.
+fn contact_keys(bodies: &[&Body], i: usize, j: usize) -> Option<[(usize, u64); 2]> {
+    let (a, b) = (bodies.get(i)?, bodies.get(j)?);
+    let chord = contact_tolerance(a, b).to_bits();
+    Some([(i, chord), (j, chord)])
 }
 
 /// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact
@@ -5561,6 +5882,10 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
+
+#[cfg(test)]
+#[path = "contact_meshes_tests.rs"]
+mod contact_meshes_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]
