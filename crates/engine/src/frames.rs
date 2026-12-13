@@ -287,9 +287,36 @@ pub(crate) fn pending_pick_frame(s: &Session, p: Vec3) -> Option<Mat> {
     let (shown, _) = frame_at(s, &world, &f, p, None, Some(&mut placements))?;
     let name = placements.first()?;
     let designed = s.doc.body_frames_with_source(&s.model.state()).into_iter().find(|(world, ..)| world == name).map(|(.., m)| m)?;
+    pending_frame_between(s, &f.active, &shown, &designed)
+}
+
+/// [`pending_pick_frame`] for a world point given in the air, on no body: it goes with `component`
+/// (the one whose sketch the feature extends or turns), from where the component is shown to where
+/// the design has it.
+fn pending_component_frame(s: &Session, component: u64) -> Option<Mat> {
+    if s.pending_moves.is_empty() || component == 0 {
+        return None;
+    }
+    let shown = s.placed_document().component_transform(component);
+    let designed = s.doc.component_transform(component);
+    pending_frame_between(s, &s.active_component_frame(), &shown, &designed)
+}
+
+/// The component a sketch parameter (an id or a name) belongs to.
+fn sketch_component(s: &Session, key: &Value) -> Option<u64> {
+    let key = match key {
+        Value::String(k) => k.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    crate::cmd::find_sketch(s, &key, "").ok().flatten().map(|f| f.component)
+}
+
+/// `active shown * inverse(active designed) * designed * inverse(shown)`, `None` for the identity.
+fn pending_frame_between(s: &Session, active_shown: &Mat, shown: &Mat, designed: &Mat) -> Option<Mat> {
     let active_designed = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.doc.path_placement(&s.active_path())?.1 };
     let mul = solidcraft_doc::mat_mul;
-    let m = mul(&mul(&mul(&f.active, &mat_inverse(&active_designed)?), &designed), &mat_inverse(&shown)?);
+    let m = mul(&mul(&mul(active_shown, &mat_inverse(&active_designed)?), designed), &mat_inverse(shown)?);
     (!is_identity(&m)).then_some(m)
 }
 
@@ -449,6 +476,9 @@ struct Mapper<'a> {
     changed: bool,
     /// Picks go into the sketch's frame (`Here`), not the frame of the body under them.
     here: bool,
+    /// For an extrude or a revolve whose sketch is in a part with moves not captured: where a
+    /// point in the air or a plane goes from where the part is shown to where the design has it.
+    design: Option<Mat>,
 }
 
 impl Mapper<'_> {
@@ -493,11 +523,18 @@ impl Mapper<'_> {
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
+        self.make_in(v, true)
+    }
+
+    /// [`Self::make`]; `design` false leaves a point in the air where it is, for one already
+    /// taken to where the design has the part.
+    fn make_in(&mut self, v: &Value, design: bool) -> Option<Value> {
         // A plane an extrude or revolve ends on, given as a plane object (`{plane: {origin,
         // normal}}`, #8527): the plane into the active component's frame, as a new sketch's plane
         // goes. A plane name stays: the command reads it in the active component.
         if let Some(plane) = v.get("plane").filter(|p| p.is_object()) {
-            let mapped = self.active_plane(plane)?;
+            let moved = self.design_plane(plane);
+            let mapped = self.active_plane(moved.as_ref().unwrap_or(plane))?;
             let mut out = v.as_object()?.clone();
             out.insert("plane".into(), mapped);
             return Some(Value::Object(out));
@@ -507,7 +544,35 @@ impl Mapper<'_> {
         let xyz = xyz_array(v);
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
+        // A point in the air goes where the design has the sketch's part, as a plane does.
+        if let Some(design) = self.design.filter(|_| design)
+            && frame_at(self.s, self.world, &self.f, p, None, None).is_none()
+        {
+            self.changed = true;
+            return Some(pt(apply_point(&mat_inverse(&m)?, apply_point(&design, p))));
+        }
         self.local_point(&m, p)
+    }
+
+    /// A plane object an extrude or a revolve ends on, where the design has the sketch's part
+    /// ([`Mapper::design`]); `None` when it stays or is a plane of a face.
+    fn design_plane(&mut self, plane: &Value) -> Option<Value> {
+        let design = self.design?;
+        let o = plane.as_object()?;
+        if o.contains_key("face") {
+            return None;
+        }
+        let mut out = o.clone();
+        if let Some(origin) = o.get("origin").and_then(vec3) {
+            out.insert("origin".into(), pt(apply_point(&design, origin)));
+        }
+        for k in ["normal", "x_dir", "y_dir"] {
+            if let Some(d) = o.get(k).and_then(vec3) {
+                out.insert(k.into(), pt(apply_vector(&design, d)));
+            }
+        }
+        self.changed = true;
+        Some(Value::Object(out))
     }
 
     /// [`K::SheetPoints`]: one point, or each point of a list.
@@ -1886,7 +1951,10 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
+    let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design: None };
+    if matches!(id, "solid.extrude" | "solid.revolve") {
+        m.design = obj.get("sketch").and_then(|k| sketch_component(s, k)).and_then(|c| pending_component_frame(s, c));
+    }
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
@@ -2042,8 +2110,25 @@ fn map_local_with_input(
                         // An `{origin, dir}` axis without its origin passes through the world's,
                         // which the component may have moved.
                         let origin = axis.get("origin").cloned().or_else(|| axis.contains_key("dir").then(|| pt(Vec3::ZERO)));
-                        if let Some(origin) = origin.and_then(|o| m.make(&o)) {
+                        // The sketch it turns about is read where the design has its part, not
+                        // where the part is shown while its moves are not captured.
+                        let pending = m.design;
+                        let origin = match (&pending, origin.as_ref().and_then(vec3)) {
+                            (Some(pending), Some(o)) => Some(pt(apply_point(pending, o))),
+                            _ => origin,
+                        };
+                        if let (Some(pending), Some(dir)) = (&pending, axis.get("dir").and_then(crate::params::vec3)) {
+                            axis.insert("dir".into(), pt(apply_vector(pending, dir)));
+                            m.changed = true;
+                        }
+                        let mapped = origin.as_ref().and_then(|o| m.make_in(o, false));
+                        if let Some(origin) = mapped {
                             axis.insert("origin".into(), origin);
+                        } else if pending.is_some()
+                            && let Some(origin) = origin
+                        {
+                            axis.insert("origin".into(), origin);
+                            m.changed = true;
                         }
                         if let Some(dir) = axis.get("dir").and_then(crate::params::vec3)
                             && !is_identity(&m.f.active)

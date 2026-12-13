@@ -3017,3 +3017,58 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
     let v = body_volume(&s, "Block");
     assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }
+
+/// A revolve about an axis given as `{origin, dir}` in a part moved and turned in the assembly,
+/// with the part, the root or another component active, the moves captured or left pending: the
+/// axis is where the part is shown, so it holds the sketch. With the root or another component
+/// active and the moves pending, it was read where the design has the part and refused: "the
+/// revolve axis does not lie in the sketch plane".
+#[test]
+fn a_revolve_about_an_axis_object_finds_the_sketch_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        let z = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+        let axis = json!({"origin": shown(&frame, 0.0, 0.0, 0.0), "dir": [z.x, z.y, z.z]});
+        let made = s.execute("solid.revolve", &json!({"sketch": "Ring", "axis": axis, "angle": "90 deg", "operation": "new", "body_name": "Turn"}));
+        if let Err(e) = made {
+            panic!("{placing:?}: {e}");
+        }
+        let got = body_volume(&s, "Turn");
+        assert!((got - quarter).abs() < 1e-3 * quarter, "{placing:?}: the ring turned to {got}, want {quarter}");
+    }
+}
+
+/// An extrude up to a plane given as an object, or up to a point in the air, in a part moved and
+/// turned in the assembly with the root or another component active and its moves pending: the
+/// plane and the point are where the part is shown, so the extent is as it is in the part left
+/// where it was. The plane stayed in the world while the sketch was read where the design has the
+/// part, and a 10 x 10 foot reaching a plane 30 mm over its sketch came out 34.8 mm high.
+#[test]
+fn an_extrude_up_to_a_plane_or_a_point_in_the_air_measures_from_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        let up = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+        let to = json!({"plane": {"origin": shown(&frame, 0.0, 0.0, 30.0), "normal": [up.x, up.y, up.z]}});
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": to, "operation": "new", "body_name": "Rod"}));
+        let got = body_volume(&s, "Rod");
+        assert!((got - 3000.0).abs() < 1e-3, "{placing:?}: up to a plane the foot holds {got}, want 3000");
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Foot", "distance": 10, "to2": shown(&frame, 10.0, 10.0, -8.0), "operation": "new", "body_name": "Rod2"}),
+        );
+        let got = body_volume(&s, "Rod2");
+        assert!((got - 1800.0).abs() < 1e-3, "{placing:?}: up to a point in the air the foot holds {got}, want 1800");
+    }
+}
