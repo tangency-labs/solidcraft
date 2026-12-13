@@ -1860,6 +1860,7 @@ impl OffsetExecutive {
             e,
             true,
             at,
+            None,
             tol,
             notifications,
             closed_edges,
