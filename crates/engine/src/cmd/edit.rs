@@ -1865,6 +1865,8 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
             ("records", "the imported B-rep records (a linked design's bodies)"),
+            ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
+            ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1888,25 +1890,32 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let id = feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
     // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
-    // as JSON for a large linked assembly. They are taken out before serialising, not after.
-    let without_records = match &f.kind {
-        FeatureKind::Import { records: Some(_), .. } => {
-            let mut light = f.clone();
-            if let FeatureKind::Import { records, .. } = &mut light.kind {
-                *records = None;
-            }
-            Some(light)
-        }
-        _ => None,
+    // as JSON for a large linked assembly. A linked design's face names and threads grow with its
+    // faces: tens of thousands of names for a few bodies. They are taken out before serialising,
+    // not after.
+    let taken_out = |k: &str| match (k, &f.kind) {
+        ("records", FeatureKind::Import { records, .. }) => records.is_some(),
+        ("link_faces", FeatureKind::Import { .. }) => !f.link_faces.is_empty(),
+        ("link_threads", FeatureKind::Import { .. }) => !f.link_threads.is_empty(),
+        _ => false,
     };
-    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
+    let light = ["records", "link_faces", "link_threads"].into_iter().any(taken_out).then(|| {
+        let mut light = f.clone();
+        if let FeatureKind::Import { records, .. } = &mut light.kind {
+            *records = None;
+        }
+        light.link_faces = Vec::new();
+        light.link_threads = Vec::new();
+        light
+    });
+    let mut def = serde_json::to_value(light.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     if let Some(o) = def.as_object_mut() {
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
+            if o.remove(*k).is_some() || taken_out(*k) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
