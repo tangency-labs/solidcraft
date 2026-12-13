@@ -186,43 +186,53 @@ fn two_radius_outline_out(out: f64) -> Vec<Piece> {
 /// corner is two cones' pieces (their rows the arcs scaled about their centres), tangent
 /// along the line through the 45-degree point.
 fn leaning_two_radius_block(k: &mut Kernel, lean: f64) -> Brep {
-    let at = |z: f64| two_radius_outline_out(-lean * z);
+    let at = |z: f64| {
+        let mut pieces = two_radius_outline_out(-lean * z);
+        for p in &mut pieces {
+            for q in &mut p.points {
+                q.z = z;
+            }
+        }
+        pieces
+    };
+    swept_block(k, &ROWS.map(|g| at(-6.0 + 6.0 * g)))
+}
+
+/// The block swept through `rows`, one closed outline at each of [`ROWS`] (the same pieces,
+/// each arc of the same turn, so of the same weights, in each): each wall cubic over three
+/// spans through its piece's rows, the first and last outlines its planar caps.
+fn swept_block(k: &mut Kernel, rows: &[Vec<Piece>; 6]) -> Brep {
     let mut b =
         solidcore::topology::brep::p3::new_brep(k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
-    let rows: Vec<Vec<Piece>> = ROWS.iter().map(|g| at(-6.0 + 6.0 * g)).collect();
-    for (i, top) in at(0.0).iter().enumerate() {
+    for (i, first) in rows[0].iter().enumerate() {
         let mut pts = Vec::new();
         let mut weights = Vec::new();
-        for c in 0..top.points.len() {
-            for (j, row) in rows.iter().enumerate() {
-                let q = row[i].points[c];
-                pts.push(Point3::new(q.x, q.y, -6.0 + 6.0 * ROWS[j]));
-                weights.push(top.weights.as_ref().map_or(1.0, |w| w[c]));
+        for c in 0..first.points.len() {
+            for row in rows {
+                pts.push(row[i].points[c]);
+                weights.push(first.weights.as_ref().map_or(1.0, |w| w[c]));
             }
         }
         let surface = Surface::from(
             BSplineSurface::create_canonical(&CanonicalSurfaceData {
-                u_degree: top.degree,
+                u_degree: first.degree,
                 v_degree: 3,
                 control_points: &pts,
                 form: BSplineSurfaceForm::Unspecified,
-                u_multiplicities: &top.mults,
+                u_multiplicities: &first.mults,
                 v_multiplicities: &[4, 1, 1, 4],
-                u_knots: &top.knots,
+                u_knots: &first.knots,
                 v_knots: &[0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0],
                 knot_type: KnotType::Unspecified,
-                weights: top.weights.as_ref().map(|_| weights.as_slice()),
+                weights: first.weights.as_ref().map(|_| weights.as_slice()),
                 uv_domain: None,
             })
             .unwrap(),
         );
         create_face_from_surface(k, &mut b, &surface).unwrap();
     }
-    for z in [-6.0, 0.0] {
-        let cap: Vec<Curve> = at(z)
-            .iter()
-            .map(|p| curve_of(p, |q| Point3::new(q.x, q.y, z)))
-            .collect();
+    for cap in [&rows[0], &rows[5]] {
+        let cap: Vec<Curve> = cap.iter().map(|p| curve_of(p, |q| q)).collect();
         with_face_env(k, &mut b, |k, b, fenv| {
             let tol = b.tolerance();
             let region = b.infinite_region();
@@ -473,14 +483,21 @@ fn a_ball_as_wide_as_the_bspline_along_part_of_the_edge_is_refused_with_its_fit(
 /// (the front's right end, the back's left end) add one vertex and one edge each: the upright
 /// wall's rail meets the corner's vertical edge r below the top, the leaning wall's only
 /// r (1 - sin) below it, so the piece of that edge between them is a new edge. 27 edges, 17
-/// vertices; V - E + F = 2.
+/// vertices; V - E + F = 2. Each round is its ball's: off every point of it, the ball's
+/// centre is r below the top and r from the wall it rolls on (to 1e-6).
 #[test]
 fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
     let mut k = kernel();
-    assert_eq!(
-        counts(&leaning_two_radius_block(&mut k, 0.5)),
-        (7, 15, 10, 0)
-    );
+    let block = leaning_two_radius_block(&mut k, 0.5);
+    assert_eq!(counts(&block), (7, 15, 10, 0));
+    // the walls (the caps are planes)
+    let walls: Vec<Surface> = block
+        .faces()
+        .ids()
+        .map(|f| block.face(f).unwrap().surface.clone().unwrap())
+        .filter(|s| matches!(s.kind(), SurfaceKind::BSpline(_)))
+        .collect();
+    assert_eq!(walls.len(), 5);
     let mut built = Vec::new();
     for r in [2.0, 2.5] {
         let b = leaning_two_radius_block(&mut k, 0.5);
@@ -491,6 +508,16 @@ fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
             .lines();
         assert!(lines.is_empty(), "R{r}: {lines:?}");
         assert!(is_manifold_solid(&b).unwrap(), "R{r}");
+        // the ball's centre r below the top and r from the wall it rolls on
+        let kr = &k;
+        let mut faces: Vec<Distance<'_>> = vec![Box::new(|c: Point3| Some(-c.z))];
+        for w in &walls {
+            faces.push(Box::new(move |c: Point3| gap_inside(kr, w, c)));
+        }
+        let (worst, judged) = round_off_its_faces(&k, &b, r, &faces);
+        eprintln!("R{r}: worst {worst:e} over {judged} points");
+        assert!(judged > 2000, "R{r} judged {judged}");
+        assert!(worst <= 1e-6, "R{r} worst {worst:e}");
         built.push((counts(&b), removed));
     }
     let [(at_2, removed_2), (at_2_5, removed_2_5)] = built[..] else {
@@ -500,6 +527,66 @@ fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
     // the larger ball takes more away: R2.5 is not built as R2
     assert!(removed_2_5 > removed_2, "{built:?}");
 }
+
+/// How far a part's rounds are from rounds of radius `r`, and the number of points judged.
+/// Over a 101 x 9 grid of each round by its definition (v from a tenth to nine tenths
+/// across), a point x with unit normal n has its ball's centre c at x + r n or x - r n (the
+/// side nearer). Each of `faces` reads c's distance to one face the part's rounds roll on
+/// (`None`: c's foot is off that face). A round rolls on the two faces that are r from the
+/// most of its centres; a point is judged where its feet are on both, and its error is the
+/// larger of those two distances off r.
+fn round_off_its_faces(k: &Kernel, b: &Brep, r: f64, faces: &[Distance<'_>]) -> (f64, usize) {
+    let mut worst = 0.0_f64;
+    let mut judged = 0;
+    for f in b.faces().ids() {
+        let s = b.face(f).unwrap().surface.as_ref().unwrap();
+        if s.procedural_blend().is_none() {
+            continue;
+        }
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        // each point's two centres, each with its distance to each face
+        let mut points: Vec<[Vec<Option<f64>>; 2]> = Vec::new();
+        for i in 0..=100 {
+            for j in 1..=9 {
+                let uv = Point2::new(
+                    d.min().x + (d.max().x - d.min().x) * f64::from(i) / 100.0,
+                    d.min().y + (d.max().y - d.min().y) * f64::from(j) / 10.0,
+                );
+                let x = s.evaluate_point(k, uv).unwrap();
+                let n = s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+                points.push([1.0, -1.0].map(|sign| {
+                    let c = x + n * (r * sign);
+                    faces.iter().map(|g| g(c)).collect()
+                }));
+            }
+        }
+        // a point's error on the faces `pair`, if its feet are on both
+        let error = |p: &[Vec<Option<f64>>; 2], (one, two): (usize, usize)| {
+            p.iter()
+                .filter_map(|g| Some((g[one]? - r).abs().max((g[two]? - r).abs())))
+                .min_by(f64::total_cmp)
+        };
+        let pairs =
+            (0..faces.len()).flat_map(|one| (one + 1..faces.len()).map(move |two| (one, two)));
+        let fits = |pair| {
+            points
+                .iter()
+                .filter(|p| error(p, pair).is_some_and(|e| e <= 1e-3))
+                .count()
+        };
+        let pair = pairs.max_by_key(|&pair| fits(pair)).unwrap();
+        for p in &points {
+            if let Some(e) = error(p, pair) {
+                worst = worst.max(e);
+                judged += 1;
+            }
+        }
+    }
+    (worst, judged)
+}
+
+/// A point's distance to a face, `None` where its foot is off the face.
+type Distance<'a> = Box<dyn Fn(Point3) -> Option<f64> + 'a>;
 
 /// A part's faces, edges and vertices, and its faces that are rounds by their definition.
 fn counts(b: &Brep) -> (usize, usize, usize, usize) {
