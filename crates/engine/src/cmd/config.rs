@@ -407,7 +407,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         add_column(s, c, cmd)?;
     }
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     show(s, p)
 }
@@ -609,11 +609,38 @@ fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<us
     )
 }
 
-fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// Rows [`validate_rows`] built on this thread, for the tests of which rows a rule edit checks.
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether row `id` puts the same design on the table's rules now as on the rules of `before`,
+/// the document before a rule edit: the rule edit changes nothing the row sets, so the row builds
+/// as it did. A row either document refuses is not the same.
+fn row_as_before(now: &solidcraft_doc::Document, before: &solidcraft_doc::Document, id: u64) -> bool {
+    let (mut now, mut before) = (now.clone(), before.clone());
+    if now.apply_configuration(RowKey::Id(id)).is_err() || before.apply_configuration(RowKey::Id(id)).is_err() {
+        return false;
+    }
+    // The rules themselves are what was edited; everything they set is compared.
+    before.configs.rules.clone_from(&now.configs.rules);
+    now == before
+}
+
+/// Checks that every row builds, each on a copy of the design. With `before`, the document before
+/// a rule edit, only the rows the edit changes are built ([`row_as_before`]): each row costs a
+/// rebuild of the design, and a rule edit rebuilt them all (#31847).
+fn validate_rows(s: &Session, before: Option<&solidcraft_doc::Document>, cmd: &str) -> Result<()> {
     if !s.doc.configs.rules.is_empty() && s.doc.configs.rows.is_empty() {
         return Err(bad(cmd, "rules require at least one configuration row"));
     }
     for row in &s.doc.configs.rows {
+        if before.is_some_and(|before| row_as_before(&s.doc, before, row.id)) {
+            continue;
+        }
+        #[cfg(test)]
+        ROWS_BUILT.with(|n| n.set(n.get() + 1));
         let mut trial = s.scratch();
         activation(&mut trial, &json!({"row": row.id}), Failures::Refuse).map_err(|e| bad(cmd, format!("row `{}`: {e}", row.name)))?;
     }
@@ -684,6 +711,7 @@ fn put_rule(s: &mut Session, value: &Value, cmd: &str) -> Result<()> {
 
 fn rule(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.rule";
+    let before = s.doc.clone();
     if let Some(value) = p.get("rule") {
         put_rule(s, value, cmd)?;
     } else if let Some(values) = p.get("rules") {
@@ -714,7 +742,7 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
             rules.insert(position, rule);
         }
     }
-    validate_rows(s, cmd)?;
+    validate_rows(s, Some(&before), cmd)?;
     show(s, p)
 }
 
@@ -1016,7 +1044,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     }
     configs.active = Some(name.clone());
     if !s.doc.configs.rules.is_empty() {
-        validate_rows(s, cmd)?;
+        validate_rows(s, None, cmd)?;
     }
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row is now what the design builds: remembered as that, so a failure it had before
@@ -1862,6 +1890,11 @@ mod tests {
         // Compute All starts again from nothing: it forgets them.
         run(&mut s, "timeline.compute_all", json!({}));
         assert!(s.row_models.is_empty());
+        // So does a rebuild on another kernel: a row built on the kernel before is not taken.
+        run(&mut s, "config.activate", json!({"row": "With"}));
+        assert!(!s.row_models.is_empty());
+        s.rebuild_on_kernel();
+        assert!(s.row_models.is_empty(), "rows built on the kernel before are forgotten");
     }
 
     /// Rows have fixed ids (#14750): `config.table` lists them, and activate, preview and row take
@@ -2323,6 +2356,81 @@ mod tests {
         assert_eq!(s.doc, before);
         let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
         assert_eq!(reopened.configs.rules, s.doc.configs.rules);
+    }
+
+    /// #31847: a rule edit builds only the rows it changes. A rule that drives the rows with the
+    /// switch off builds those; an edit of it that changes nothing a row sets builds none; a row it
+    /// changes that cannot build is still refused, by name.
+    #[test]
+    fn a_rule_edit_builds_only_the_rows_it_changes() {
+        let built = |s: &mut Session, p: Value| {
+            super::ROWS_BUILT.with(|n| n.set(0));
+            let result = s.execute("config.rule", &p);
+            (result, super::ROWS_BUILT.with(|n| n.get()))
+        };
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"50 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"on","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":20,"height":10}));
+        run(&mut s, "solid.hole", json!({"position":[25,10,10],"diameter":4}));
+        run(&mut s, "config.configure", json!({"params":["W","on"]}));
+        for (name, width, on) in [("a", 60, 0), ("b", 70, 1), ("c", 80, 0), ("d", 90, 1)] {
+            run(&mut s, "config.row", json!({"name":name,"values":{"param:W":format!("{width} mm"),"param:on":on.to_string()}}));
+        }
+        let rule = |width: &str, name: &str| {
+            json!({"rule":{"id":"off","name":name,"enabled":true,
+            "condition":{"type":"parameter","parameter":"on","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":width}}})
+        };
+        let (result, rows) = built(&mut s, rule("55 mm", "off"));
+        result.unwrap();
+        assert_eq!(rows, 2, "rows a and c have the switch off; the other three keep their values");
+        let (result, rows) = built(&mut s, rule("55 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 0, "a rename changes nothing a row sets");
+        let (result, rows) = built(&mut s, rule("65 mm", "Off, renamed"));
+        result.unwrap();
+        assert_eq!(rows, 2);
+        // A plate of no width cannot be built: the rows the rule changes are built and refused.
+        let before = s.doc.clone();
+        let (result, rows) = built(&mut s, rule("0 mm", "Off, renamed"));
+        let refused = result.unwrap_err().to_string();
+        assert!(refused.contains("row `a`"), "{refused}");
+        assert_eq!(rows, 1, "the first row that fails ends the check");
+        assert_eq!(s.doc, before);
+        // The rule deleted, the rows it drove are built on their own values again.
+        let (result, rows) = built(&mut s, json!({"id":"off","delete":true}));
+        result.unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    /// What saving one rule costs on a table of ten rows, each a plate with 400 patterned holes
+    /// (#31847's design), and what a rule that drives half the rows to one width costs. Run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "manual rule check measurement"]
+    fn rule_check_cost() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"W","expression":"500 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"Enable","expression":"1","unit":""}));
+        run(&mut s, "solid.box", json!({"length":"W","width":500,"height":10,"body_name":"A"}));
+        run(&mut s, "solid.hole", json!({"position":[5,5,10],"diameter":4,"name":"Hole"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Hole"],"dir1":[1,0,0],"count1":20,"spacing1":"10 mm","dir2":[0,1,0],"count2":20,"spacing2":"10 mm"}),
+        );
+        run(&mut s, "config.configure", json!({"params":["W","Enable"],"features":["Hole"]}));
+        for i in 0..10 {
+            let values = json!({"param:W":format!("{} mm", 300 + 10 * i),"param:Enable":(i % 2).to_string()});
+            run(&mut s, "config.row", json!({"name":format!("row{i}"),"reply":"short","values":values}));
+        }
+        let rule = json!({"id":"off","name":"off","enabled":true,
+            "condition":{"type":"parameter","parameter":"Enable","operator":"eq","expression":"0"},
+            "effect":{"type":"drive_parameter","parameter":"W","expression":"250 mm"}});
+        let t = std::time::Instant::now();
+        run(&mut s, "config.rule", json!({"rule":rule}));
+        println!("RULECHECK rows={} rule_ms={:.0}", s.doc.configs.rows.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]

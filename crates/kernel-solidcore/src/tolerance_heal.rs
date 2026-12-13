@@ -253,7 +253,7 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         log::debug!(target: "repair", "tolerance heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
@@ -270,7 +270,9 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         let own = match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -405,7 +407,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the cusp-healed body: {e}"))),
@@ -419,7 +421,9 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         let own = match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -590,7 +594,7 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         }
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
-    let raw_check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let raw_check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
@@ -615,7 +619,9 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -789,7 +795,7 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
         log::debug!(target: "repair", "periodic-seam heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(SeamHealOutcome::Unchanged);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
@@ -802,7 +808,9 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
     let own = match own {
         Some(own) => Some(own),
         None => {
-            checked = crate::validation::failing_check(body).map_err(|e| match e {
+            // A body SMLib's check does not run on sets the strictest bar, no failures:
+            // the heal is then kept only where its own result's check ran and passed.
+            checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                 e @ KernelError::Internal(_) => e,
                 _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                 e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),

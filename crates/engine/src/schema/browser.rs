@@ -1361,7 +1361,10 @@ pub struct ShownHiddenBody {
 pub struct BrowserVisibilityResult {
     /// What was asked for.
     pub visible: bool,
-    /// How many targets were changed. Not given by an isolate.
+    /// How many hide or show settings the call changed (bodies, placements, sketches,
+    /// construction and origin items, joints, browser folders and groups), each counted once: a
+    /// target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
+    /// unisolate that puts back what isolates hid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<usize>,
     /// What an isolate kept. Only given by an isolate.

@@ -651,6 +651,34 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A held body's kernel that answers a batch of points with one class too few is not
+    /// trusted: callers pair classes with points by position, so the record answers instead.
+    #[test]
+    fn a_short_batch_of_point_classes_falls_back_to_the_record() {
+        #[derive(Debug)]
+        struct Short(Brep);
+        impl HeldBody for Short {
+            fn backend(&self) -> BackendId {
+                BackendId("short")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn point_classes(&self, points: &[[f64; 3]]) -> Option<Result<Vec<crate::PointClass>, BackendError>> {
+                Some(Ok(vec![crate::PointClass::Inside; points.len().saturating_sub(1)]))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Short(solid.record().clone())));
+        let points = [Vec3::new(5.0, 5.0, 5.0), Vec3::new(50.0, 5.0, 5.0), Vec3::new(5.0, 5.0, 30.0)];
+        let classes = held.classify_points(&points).unwrap();
+        assert_eq!(classes.len(), points.len(), "one class per point, never the short answer");
+        assert_eq!(classes, solid.classify_points(&points).unwrap());
+    }
+
     /// A body another kernel holds is shown and picked from that kernel's own answers: its
     /// triangles, its box and size, a ray's faces and a point's side. Its record is
     /// never made, so nothing of solidcore runs on it.
