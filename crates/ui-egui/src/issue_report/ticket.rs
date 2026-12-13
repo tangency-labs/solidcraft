@@ -783,8 +783,17 @@ fn kernel_case_box(app: &SolveApp, ticket: &mut TicketDraft, ui: &mut Ui) {
     if let Some(case) = &ticket.evidence.kernel_case {
         let (name, size) = (case.name.clone(), payload::size_text(case.entry.len() + case.bodies.len()));
         note(ui, "report.kernel_case_file", &tr!("report.design_file", name = &name, size = &size));
-    } else if ticket.ticks.kernel_case {
-        ui.add(egui::Spinner::new());
+    } else if ticket.kernel_case_building() {
+        // Send waits for the case; the person may stop it instead (the box unticks).
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            note(ui, "report.kernel_case_building", tr!("report.kernel_case_building"));
+            let r = ui_kit::button(ui, tr!("report.kernel_case_cancel"), ui_kit::Button::Enabled(true));
+            crate::scenario::publish_target("report:kernel_case_cancel", r.rect);
+            if r.clicked() {
+                ticket.ticks.kernel_case = false;
+            }
+        });
     }
     // what a click changed starts or stops the build this frame
     ticket.drive_kernel_case(&app.session, ui.ctx());
