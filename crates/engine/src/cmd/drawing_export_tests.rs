@@ -2548,14 +2548,33 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     const SYMBOLS: [&str; 3] = ["x", "mm", "kg"];
 
     /// The words between the pseudo-language's marks in `text`, and the rest of it, a space where
-    /// each was. A mark with no partner stays in the rest.
+    /// each was. A mark with no partner stays in the rest. A word the fit rule clipped (its opening
+    /// mark, then the start of exactly one message's English, then the ellipsis) is that message: the
+    /// pseudo-language's marks make a word longer than any language's, so it can outgrow a narrow
+    /// cell that the word itself fits.
     fn unwrapped(text: &str) -> (Vec<String>, String) {
+        let ellipsis = crate::title_block_text::ELLIPSIS;
+        let english = || MESSAGES.iter().map(|(_, english)| *english).chain([UNTITLED.0]);
         let (mut words, mut rest, mut from) = (Vec::new(), String::new(), text);
         while let Some((before, after)) = from.split_once(PSEUDO_OPEN) {
-            let Some((word, next)) = after.split_once(PSEUDO_CLOSE) else { break };
+            let clipped = after.split_once(ellipsis).filter(|(kept, _)| !kept.contains(PSEUDO_CLOSE)).and_then(|(kept, next)| {
+                let kept = one_line(kept);
+                let mut starts = english().filter(|whole| !kept.is_empty() && whole.starts_with(kept.as_str()));
+                match (starts.next(), starts.next()) {
+                    (Some(whole), None) => Some((whole.to_string(), next)),
+                    _ => None,
+                }
+            });
+            let (word, next) = match clipped {
+                Some(found) => found,
+                None => match after.split_once(PSEUDO_CLOSE) {
+                    Some((word, next)) => (one_line(word), next),
+                    None => break,
+                },
+            };
             rest.push_str(before);
             rest.push(' ');
-            words.push(one_line(word));
+            words.push(word);
             from = next;
         }
         rest.push_str(from);
@@ -2582,6 +2601,13 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     fn symbol(word: &str) -> bool {
         let letter = word.len() == 1 && word.bytes().all(|b| b.is_ascii_uppercase());
         !word.contains([PSEUDO_OPEN, PSEUDO_CLOSE]) && (!word.chars().any(char::is_alphabetic) || SYMBOLS.contains(&word) || letter)
+    }
+
+    // A clipped word counts only as the one message whose English it starts.
+    let ellipsis = crate::title_block_text::ELLIPSIS;
+    assert_eq!(unwrapped(&format!("{PSEUDO_OPEN}Departm{ellipsis}")).0, ["Department"]);
+    for stray in [format!("{PSEUDO_OPEN}Qzx{ellipsis}"), format!("{PSEUDO_OPEN}{ellipsis}")] {
+        assert!(unwrapped(&stray).0.is_empty(), "{stray} is no message's start");
     }
 
     crate::paper_words::install_test_catalogs();
@@ -2611,11 +2637,16 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
                 rest = left;
             }
             // The Language cell's code, clipped by the fit rule where its cell is too narrow for it (the
-            // pseudo-language's long one on the A2 assembly template).
+            // pseudo-language's long one, on every built-in block since its cells were narrowed).
             let clipped = |word: &str| {
                 word.strip_suffix(crate::title_block_text::ELLIPSIS).is_some_and(|kept| !kept.is_empty() && LANGUAGE_CELL.starts_with(kept))
             };
-            for word in rest.split_whitespace().filter(|word| !symbol(word) && !clipped(word)) {
+            for word in rest.split_whitespace().filter(|word| !symbol(word)) {
+                // Clipped, the code is still the Language cell's entry printing.
+                if clipped(word) {
+                    found.insert(LANGUAGE_CELL);
+                    continue;
+                }
                 stray.entry(format!("{}: {word}", group.kind.layer())).or_insert_with(|| at.to_string());
             }
         }
