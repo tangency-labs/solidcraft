@@ -12095,6 +12095,95 @@ fn a_round_ends_on_a_side_in_its_cylinders_tangent_plane_at_any_size() {
     }
 }
 
+/// #28743: the tangent-end rib of the #28037 rounds is certified down to its tangent end. The
+/// kernel cases `28037-fillet-ledge-tangent-ends` (R3) and `...-r2-5` (R2.5): a cylinder R62.5
+/// stands on a 5 mm base whose straight sides are tangent to it in plan, and the round on the
+/// concave arc where the wall meets the ledge ends on each side plane, where its section is
+/// tangent to it. At each end, `x = ∓sqrt(62.5² − 25²)`, the side touches the wall along the
+/// line through `(x, −25)`, so the rib runs from the wall's rail there, `z = 5 + r`, to the
+/// ledge's rail on the side line, `sqrt((62.5 + r)² − 62.5²)` along it at `z = 5`. The rib of
+/// the built round against each side, four ribs in all, with the round's tolerance 4e-5 and
+/// contact order 2 (a circle's section tangent to a plane): every span, the first one too,
+/// is bounded within the tolerance (`TangentEndRib::bound`), and it is the rib of the
+/// surfaces as they are, not of a standoff. Before, the graded pieces stopped at `t*` and
+/// `[0, t*]` carried no claim (`bound` `None`).
+#[test]
+fn the_tangent_end_rib_of_a_round_on_a_ledge_is_certified_to_its_tangent_end() {
+    use solidcore::blend::fillet_geom::tangent_end_rib::tangent_end_rib;
+    use solidcore::topology::face::p2 as face;
+    const TOL: f64 = 4e-5;
+    rig_fixes();
+    for (case, r) in [
+        ("28037-fillet-ledge-tangent-ends", 3.0),
+        ("28037-fillet-ledge-tangent-ends-r2-5", 2.5),
+    ] {
+        let path = format!(
+            "{}/../solidcore/tests/kernel_cases/fillets/{case}.bodies.json.gz",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let record: Record = serde_json::from_value(records["b7"].clone()).unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = nearest_edge(&b, [0.0, -62.5, 5.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R {r}: {e:?}"));
+        let (k, made) = kernel_copy(&b);
+        // the round: the one face neither a plane nor a cylinder
+        let rounds: Vec<_> = made
+            .face_list()
+            .iter()
+            .filter_map(|&f| face::surface(&made, f).unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)))
+            .collect();
+        assert_eq!(rounds.len(), 1, "R {r}");
+        let round = rounds[0];
+        for sign in [-1.0_f64, 1.0] {
+            // the side at this end: the plane standing between |x| = 39.0 and 57.3
+            let side = made
+                .face_list()
+                .iter()
+                .find(|&&f| {
+                    let bx = face_bounding_box(&k, &made, f, true).unwrap();
+                    let plane = face::surface(&made, f)
+                        .unwrap()
+                        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+                    let beyond = sign * bx.min().x > 30.0 && sign * bx.max().x > 30.0;
+                    plane && bx.max().z - bx.min().z > 1.0 && beyond
+                })
+                .and_then(|&f| face::surface(&made, f).unwrap())
+                .unwrap();
+            let x = sign * (62.5_f64 * 62.5 - 25.0 * 25.0).sqrt();
+            let (ux, uy) = (x / 62.5, -25.0 / 62.5);
+            let along = ((62.5 + r) * (62.5 + r) - 62.5 * 62.5).sqrt();
+            let tangent_end = Vec3::new(x, -25.0, 5.0 + r);
+            let other_end = Vec3::new(x + sign * uy * along, -25.0 - sign * ux * along, 5.0);
+            let rib = tangent_end_rib(
+                &k,
+                round,
+                side,
+                2,
+                tangent_end,
+                other_end,
+                None,
+                false,
+                TOL,
+                0.5 * TOL,
+            )
+            .unwrap_or_else(|e| panic!("R {r} at x = {x}: {e:?}"));
+            let bound = rib.bound;
+            assert!(
+                bound.is_some_and(|d| d <= TOL),
+                "R {r} at x = {x}: {bound:?}"
+            );
+            assert_eq!(rib.standoff, None, "R {r} at x = {x}");
+        }
+    }
+}
+
 /// SolidCraft #19967, case 1: the 13 x 24 x 9 block from x = -1 inside the cylinder of radius
 /// R = 81.25 about the line x = R, y = 4, which alone bounds it towards x = 0 (no face of the
 /// block touches it); the cylinder's edge on the floor (z = 0) chamfered 2, which
@@ -22589,6 +22678,173 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
             "volume mismatch all_on={all_on} nudged={nudged}: {v} vs {v0}"
         );
     }
+}
+
+/// #31043: rounding a shallow concave (valley) crease must succeed for every radius
+/// above the `RoundTooSmall` limit (`s = r * (sec(a/2) - 1) > 1e-5`), not fail inside
+/// `stitch_fillet_faces` when the triangular end-cap altitude falls inside either
+/// `remove_laminar_slivers` (`s <= zone_tol3d(tol / 2)`) or `split_edges_with_vertices`
+/// (`s <= vertex_tol + edge_tol`).
+#[test]
+fn issue_31043_shallow_valley_crease_round_across_sliver_and_split_band() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let make_prism = |pts: &[[f64; 2]], corner: [f64; 2], depth: f64| {
+        let n = pts.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let (p0, p1) = (pts[i], pts[(i + 1) % n]);
+                Curve::Line {
+                    start: [p0[0], p0[1], 0.0],
+                    end: [p1[0], p1[1], 0.0],
+                }
+            })
+            .collect();
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 1.0]).unwrap();
+        let edge = samples
+            .iter()
+            .position(|p| {
+                p.len() == 2
+                    && p.iter()
+                        .all(|q| (q[0] - corner[0]).hypot(q[1] - corner[1]) < 1e-9)
+            })
+            .unwrap();
+        (body, order, edge)
+    };
+
+    let check_round =
+        |label: &str, pts: &[[f64; 2]], corner: [f64; 2], depth: f64, r: f64, a: f64, sign: f64| {
+            let (body, order, edge) = make_prism(pts, corner, depth);
+            let before = body.volume(1e-12).unwrap();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &[edge],
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label} r={r} failed: {e:?}"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{label} r={r} invalid: {chk}");
+            let dv = body.volume(1e-12).unwrap() - before;
+            // Exact volume change of a circular fillet of radius r along a crease of
+            // turn angle a and height depth: sign * depth * r^2 * (tan(a/2) - a/2).
+            let expected = sign * depth * r * r * ((a / 2.0).tan() - a / 2.0);
+            assert!(
+                (dv - expected).abs() <= expected.abs() * 1e-3 + 1e-9,
+                "{label} r={r}: dv={dv:+.6e} vs expected={expected:+.6e}",
+            );
+        };
+
+    let a_issue = (2.0_f64 / 9.1).atan() - (2.0_f64 / 9.9).atan();
+    let valley = [
+        [0.0, 10.0],
+        [9.1, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+    let ridge = [
+        [0.0, 10.0],
+        [9.9, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names())
+                .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let tag = if all_on { "all-fixes" } else { "no-fixes" };
+
+        // Below the geometric sagitta cutoff (s < 1e-5) must still refuse as too small.
+        let (body, order, edge) = make_prism(&valley, [9.1, 8.0], 2.6);
+        let small = blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &[edge],
+            &[0.25],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            matches!(small, Err(Error::RoundTooSmall { .. })),
+            "{tag} r=0.25: expected RoundTooSmall, got {small:?}",
+        );
+
+        // Issue #31043: every radius above the limit through 3.0 builds cleanly.
+        for r in [0.28, 0.5, 1.0, 2.0, 2.2, 2.3, 3.0] {
+            check_round(
+                &format!("{tag} 0.974deg valley"),
+                &valley,
+                [9.1, 8.0],
+                2.6,
+                r,
+                a_issue,
+                1.0,
+            );
+        }
+
+        // Control: convex ridge of the same 0.974deg turn angle removes the same volume.
+        for r in [0.5, 2.0] {
+            check_round(
+                &format!("{tag} 0.974deg ridge"),
+                &ridge,
+                [9.9, 8.0],
+                2.6,
+                r,
+                a_issue,
+                -1.0,
+            );
+        }
+
+        // General shallow valleys across the full sliver-deletion and edge-split sagitta band.
+        for deg in [0.6_f64, 1.5, 3.0] {
+            let ang = deg.to_radians();
+            let dip = 10.0 * (ang / 2.0).tan();
+            let pts = [
+                [0.0, 10.0],
+                [10.0, 10.0 - dip],
+                [20.0, 10.0],
+                [20.0, 0.0],
+                [0.0, 0.0],
+            ];
+            let reach = 1.0 / (ang / 2.0).cos() - 1.0;
+            for s in [1.05e-5, 2.0e-5, 3.0e-5, 4.0e-5, 6.0e-5] {
+                let r = s / reach;
+                check_round(
+                    &format!("{tag} {deg}deg s={s:.1e}"),
+                    &pts,
+                    [10.0, 10.0 - dip],
+                    5.0,
+                    r,
+                    ang,
+                    1.0,
+                );
+            }
+        }
+    }
+    all_fixes();
 }
 
 /// Exact volume of `box(lx, ly, lz) - sphere(corner, r)` rounded along an edge of length
