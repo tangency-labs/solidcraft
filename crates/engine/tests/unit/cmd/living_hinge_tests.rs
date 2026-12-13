@@ -75,6 +75,44 @@ fn a_living_hinge_follows_its_parameters() {
     assert!((volume(&s) - first).abs() > 1e-3, "the volume did not change");
 }
 
+/// The hinge is one feature that follows its area's sketch and its plate (#17484): with the area
+/// made narrower, and then the plate, the slots are cut again for what is there, and nothing of
+/// the old slots is left.
+#[test]
+fn a_living_hinge_follows_its_sketch_and_its_plate() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "area", "expression": "40 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "plate", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": "plate", "height": 3, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 80]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": r["corners"]["bottom_left"], "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [r["sides"]["bottom"]], "value": "area"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [r["sides"]["left"]], "value": 80}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = hinge(&mut s, json!({})).unwrap()["feature"].as_u64().unwrap();
+    // The slots' open area, checked against the volume they take out of a plate `width` wide: all
+    // that is missing from the plate is the slots cut now.
+    let open_area = |s: &Session, width: f64| {
+        let st = s.model.state();
+        let report = st.living_hinge_report(id).expect("a report");
+        let removed = 120.0 * width * 3.0 - volume(s);
+        assert!((removed - 3.0 * report.open_area).abs() < 1e-3, "{removed} is not the slots of {report:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "a feature fails");
+        report.open_area
+    };
+    let wide = open_area(&s, 80.0);
+    assert!(wide > 1.0, "{wide}");
+    // The sketch: the area half as wide holds about half the slots, and the plate beside it is solid again.
+    run(&mut s, "parameters.change", json!({"name": "area", "expression": "20 mm"}));
+    let narrow = open_area(&s, 80.0);
+    assert!(narrow > 0.3 * wide && narrow < 0.7 * wide, "{wide} -> {narrow}");
+    // The plate: 60 mm wide under the same area, the slots are cut in what is left of it.
+    run(&mut s, "parameters.change", json!({"name": "plate", "expression": "60 mm"}));
+    let short = open_area(&s, 60.0);
+    assert!(short > 0.5 * narrow && short < 0.95 * narrow, "{narrow} -> {short}");
+}
+
 #[test]
 fn a_living_hinge_finds_its_plate_and_stores_it() {
     let mut s = wall();
