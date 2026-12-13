@@ -587,29 +587,7 @@ fn chain_closed(segs: &[Seg2]) -> bool {
     }
 }
 
-/// What one field of a split tool is, which says what its two sides are called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    /// A plane: the side its normal points to, or the other.
-    Plane,
-    /// Another body's face: outside that body (the face's outward side), or inside.
-    Face,
-    /// A sketch curve that closes on itself: inside it, or outside.
-    Loop,
-    /// An open sketch curve: on its left (looking down the sketch normal), or its right.
-    Curve,
-}
-
-/// The pieces of a Split Face told apart by the tool: what each field of the tool is, and for
-/// each face asked about, which side of each field it lies on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PieceSides {
-    pub fields: Vec<FieldKind>,
-    /// By face asked about, then by field: `Some(true)` on the field's first side (a plane's
-    /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
-    /// on the other, `None` where it can't be told.
-    pub sides: Vec<Vec<Option<bool>>>,
-}
+pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
 /// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
@@ -710,7 +688,6 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
 /// run along; an edge along the tool (a split line) parts them.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let record = split.record();
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split))?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
@@ -722,6 +699,14 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))
     };
+    regions_where(split, |_, e| Ok(along(e)))
+}
+
+/// The regions of a body: for each face (in face order), the region it lies in, and how many
+/// there are. Faces are in one region when they meet at an edge `parts` (given the edge's index
+/// and the edge) does not say parts them.
+pub(crate) fn regions_where(split: &Body, mut parts: impl FnMut(usize, &brep::Edge) -> Result<bool>) -> Result<(Vec<usize>, usize)> {
+    let record = split.record();
     let n = record.faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -730,8 +715,8 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         }
         i
     }
-    for e in &record.edges {
-        if along(e) {
+    for (k, e) in record.edges.iter().enumerate() {
+        if parts(k, e)? {
             continue;
         }
         let faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
@@ -825,9 +810,20 @@ pub(crate) fn split_any(body: &Body, faces: &[usize], tool: &SplitTool) -> Resul
     split(body, faces, tool).map(|(b, map, _)| (b, map))
 }
 
+/// [`split_any`], `None` where the tool misses every listed face instead of that refusal; a tool
+/// that stops inside the faces, and every other failure, is still an error.
+pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
+    split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
+}
+
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    split_or_none(body, faces, tool)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
+}
+
+/// [`split`], `None` where the tool misses every listed face.
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -839,9 +835,8 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
     }
     let reach = reach_of(body);
     let tools = smlib_tools(&cutters(tool, &reach)?, &reach)?;
-    let missed = || invalid("the tool does not cross the selected faces");
     if tools.is_empty() {
-        return Err(missed());
+        return Ok(None);
     }
     guard(NAME, || {
         let (sb, ob) = tagged(NAME, body)?;
@@ -851,10 +846,12 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
-        let (r, made) = sb
+        let Some((r, made)) = sb
             .split_faces(&at, &refs)
             .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
-            .ok_or_else(missed)?;
+        else {
+            return Ok(None);
+        };
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
         let map = h
             .faces
@@ -863,7 +860,7 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
         let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
-        Ok((out, map, made))
+        Ok(Some((out, map, made)))
     })
 }
 

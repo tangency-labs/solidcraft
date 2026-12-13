@@ -1945,6 +1945,8 @@ pub struct FlatPerforation {
 /// A hole drilled along a panel into its rim, drilled after cutting and not in the outline.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct FlatBore {
+    /// The panel it is drilled into, by number from 0.
+    pub panel: usize,
     /// Where it starts, in flat coordinates with z up from the bottom face, in mm.
     pub start: [f64; 3],
     /// Its direction, a unit vector.
@@ -1952,6 +1954,45 @@ pub struct FlatBore {
     /// Its diameter and length, in mm.
     pub diameter: f64,
     pub length: f64,
+}
+
+/// Which of a roll's lines a [`FlatRollLine`] is.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatRollEdge {
+    /// Where the roll starts.
+    Start,
+    /// Where it ends.
+    End,
+    /// Its middle.
+    Middle,
+}
+
+/// A line across a roll in the flat, along its rulings, as a bend has its centre line.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct FlatRollLine {
+    /// The roll's panel, by number from 0.
+    pub panel: usize,
+    pub line: FlatRollEdge,
+    /// The line, from `start` to `end`.
+    pub start: FlatPoint,
+    pub end: FlatPoint,
+}
+
+/// A roll of the flat (a rolled panel: part of a cylinder or a cone), as a bend has its row.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct FlatRoll {
+    /// The roll's number, from 1.
+    pub roll: usize,
+    /// Its panel, by number from 0.
+    pub panel: usize,
+    /// The inside radius, in mm; `null` for a cone, whose radius runs along it.
+    pub radius: Option<f64>,
+    /// How far it turns, in degrees.
+    pub angle_deg: f64,
+    /// Its length along its rulings, and how wide it lies in the flat, in mm.
+    pub length: f64,
+    pub width: f64,
 }
 
 /// Which side a formed bead stands out of: up out of the sheet's surface, the side the flat is
@@ -2038,6 +2079,12 @@ pub struct FlatPatternResult {
     pub cutout_shapes: Vec<FlatShape>,
     pub pockets: Vec<FlatPocket>,
     pub bends: Vec<FlatBend>,
+    /// The lines across each roll: where it starts, where it ends and its middle.
+    pub roll_lines: Vec<FlatRollLine>,
+    /// Each roll's row.
+    pub roll_table: Vec<FlatRoll>,
+    /// How many of the sheet's panels are rolls.
+    pub rolls: usize,
     /// Whether the sheet is unfolded now.
     pub unfolded: bool,
     pub perforations: Vec<FlatPerforation>,

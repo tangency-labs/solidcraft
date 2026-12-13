@@ -1453,22 +1453,26 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
     let fuel = crate::fuel::current();
     let (fixes, certify) = (k.fixes, k.certify_geometry);
     let verdict = std::thread::scope(|s| {
-        s.spawn(move || {
-            let run = || {
-                crate::session::with_thread_fixes(fixes, || {
-                    crate::session::certifying(certify, || {
-                        crate::fuel::within(fuel, || (judge.0)(copy))
+        // A thread the system refuses (the browser build has none) is a judge that cannot say:
+        // the result goes to the level-2 check, as before there was a judge.
+        std::thread::Builder::new()
+            .spawn_scoped(s, move || {
+                let run = || {
+                    crate::session::with_thread_fixes(fixes, || {
+                        crate::session::certifying(certify, || {
+                            crate::fuel::within(fuel, || (judge.0)(copy))
+                        })
                     })
-                })
-            };
-            match &stop {
-                Some(token) => crate::cancel::within(token, run),
-                None => run(),
-            }
-        })
-        .join()
-        .ok()
-        .flatten()
+                };
+                match &stop {
+                    Some(token) => crate::cancel::within(token, run),
+                    None => run(),
+                }
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
     });
     k.check_cancelled("blend finish judge")?;
     Ok(verdict)

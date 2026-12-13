@@ -55,6 +55,11 @@ const STEP_LEVEL: i64 = 2;
 fn max_mesh_part() -> usize {
     crate::limits::max_step_bytes()
 }
+/// A Fast save deflates a mesh larger than this, at level 1 ([`part_level`]). A mesh is
+/// coordinates and vertex indices, which deflate to about a third. A design that links a part
+/// placed many times holds one mesh per placement: on the assembly of #24539, 168 MB of linked
+/// meshes deflated to 61 MB in about a second. A smaller mesh is stored, since it saves little.
+const FAST_MESH_DEFLATE_BYTES: usize = 1 << 20;
 /// Every other part is bounded by the file size limit.
 fn max_part() -> usize {
     max_design()
@@ -110,6 +115,12 @@ impl From<solidcraft_format::FormatError> for IoError {
     fn from(e: solidcraft_format::FormatError) -> Self {
         match e {
             solidcraft_format::FormatError::Cancelled => cancelled(),
+            solidcraft_format::FormatError::TooLarge { size, limit } => invalid(format!(
+                "expanded package too large ({} unpacked; the limit is {}). {}",
+                crate::limits::describe(size),
+                crate::limits::describe(limit),
+                crate::limits::how_to_raise()
+            )),
             e => invalid(e),
         }
     }
@@ -422,9 +433,10 @@ fn write_container(
                 let mut metadata = Vec::with_capacity(meshes.len());
                 for mesh in meshes {
                     let bytes = encode_mesh(mesh)?;
-                    // Fast saves store a mesh that fits. One past the file limit is deflated,
-                    // or it could never be saved (#6600). Compact deflates every mesh.
-                    let compress = compression == DesignCompression::Compact || bytes.len() > max_part();
+                    // Fast saves store a small mesh and deflate a large one
+                    // ([`FAST_MESH_DEFLATE_BYTES`], #24539). One past the file limit is always
+                    // deflated, or it could never be saved (#6600). Compact deflates every mesh.
+                    let compress = compression == DesignCompression::Compact || bytes.len() > FAST_MESH_DEFLATE_BYTES || bytes.len() > max_part();
                     let blob = writer.blob(&bytes, "mesh", compress)?;
                     let mut value = replace(mesh, fields([("positions", json!([])), ("triangles", json!([])), ("corner_normals", json!([]))]))
                         .map_err(invalid)?;
@@ -3921,6 +3933,7 @@ mod tests {
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
+            occurrence: None,
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
             metadata: Default::default(),
             bodies: vec![0],
@@ -4890,6 +4903,135 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Some(reply.clone()));
         assert_eq!(second.join().unwrap(), Some(reply));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A 10 x 20 x 5 box and `sketches` sketches of a `2 * teeth`-sided comb outline that no
+    /// feature uses: a design whose document is large beside the model it keeps.
+    fn sketched_box(sketches: usize, teeth: usize) -> Document {
+        let mut doc = Document::new("Sketched box");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: solidcraft_doc::point_expr(cad_values::Vec3::ZERO),
+                length: "10".into(),
+                width: "20".into(),
+                height: "5".into(),
+                operation: solidcraft_doc::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        for _ in 0..sketches {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            let bottom = (0..teeth).map(|i| Vec2::new(i as f64, 0.0));
+            let top = (0..teeth).map(|i| Vec2::new((teeth - 1 - i) as f64, if i % 2 == 0 { 10.0 } else { 11.0 }));
+            let points: Vec<usize> = bottom.chain(top).map(|p| sketch.add_point(p, None).unwrap()).collect();
+            for (i, &p) in points.iter().enumerate() {
+                sketch.add_line_pts(p, points[(i + 1) % points.len()], None).unwrap();
+            }
+            doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        }
+        doc
+    }
+
+    /// `doc` evaluated, its model kept in `cache` as an open keeps it ([`ImportCache::design_key`]),
+    /// and the key and file of the entry.
+    fn keep_design(cache: &ImportCache, dir: &std::path::Path, doc: &Document) -> (String, std::path::PathBuf) {
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(doc);
+        let saved = model.saved(doc).unwrap();
+        let key = ImportCache::design_key(&doc.to_json(), "/designs/sketched-box.sc");
+        cache.write(&key, doc, &saved, &json!({})).unwrap();
+        let path = dir.join(format!("{key}.sc"));
+        (key, path)
+    }
+
+    /// The model an open kept for a design is read back with its document validated once, where
+    /// the document is read: reading the model first parsed and validated it a second time. It is
+    /// the model the entry holds, and an entry whose document is broken is still a miss.
+    #[test]
+    fn a_kept_design_model_validates_its_document_once() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(2, 8);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let entry = std::fs::read(&path).unwrap();
+        let before = validated();
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert_eq!(validated(), before, "read_document validates the document; the model leaves it to it");
+        assert!(current);
+        let (alone, standing) = DesignContainerReader::new(Cursor::new(&entry)).unwrap().geometry_any_build().unwrap();
+        assert_eq!(standing, CacheStanding::Current);
+        assert_eq!(model.records, alone.records);
+        assert_eq!(model.bodies.len(), alone.bodies.len());
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+
+        // A broken document whose cache is signed for it: a miss, as when the model checked it.
+        let mut entries = parts(&entry);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["features"] = json!(5);
+        let broken = serde_json::to_vec(&metadata).unwrap();
+        manifest["document"] = json!(digest(&broken));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("document.json".into(), broken);
+        std::fs::write(&path, package(&entries)).unwrap();
+        assert!(cache.read_design(&key).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The model kept for a design whose document is past 16 MiB (what a standalone preview reads
+    /// of a document) is read back: its entry is written under the design file limit, and refusing
+    /// it on every read had each open rebuild the design and write its model again.
+    #[test]
+    fn a_kept_design_model_reads_back_with_a_document_past_16_mib() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let mut doc = sketched_box(0, 0);
+        // The names of deleted features are kept as they are: they make the document large
+        // without a model to match.
+        for _ in 0..18 {
+            let id = doc.allocate_id().unwrap();
+            doc.deleted_feature_names.insert(id, "x".repeat(1 << 20));
+        }
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        assert!(document > 16 << 20, "{document} bytes is not past 16 MiB");
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert!(current);
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What reading back the model kept for a sketched design costs: how often a read validates
+    /// its document, and the fastest read.
+    /// `cargo test -p solidcraft-io --lib -- design::tests::kept_design_read_cost --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn kept_design_read_cost() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let root = std::env::var_os("CARGO_TARGET_DIR").map_or_else(std::env::temp_dir, |d| std::path::PathBuf::from(d).join("perf-tmp"));
+        let dir = root.join(format!("solidcraft-kept-design-cost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(100, 250);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        let reads = 5;
+        let before = validated();
+        let mut best = f64::MAX;
+        for _ in 0..reads {
+            let start = std::time::Instant::now();
+            assert!(cache.read_design(&key).is_some(), "the kept model reads back");
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let per_read = (validated() - before) / reads;
+        println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6342,6 +6484,43 @@ mod tests {
         assert!(crate::read_design(&excessive).is_err());
     }
 
+    #[test]
+    fn an_unpacked_size_refusal_names_the_size_the_limit_and_the_remedy() {
+        let mut bomb = write_design_container(&document()).unwrap();
+        let central = bomb.windows(4).position(|v| v == b"PK\x01\x02").unwrap();
+        let name_length = u16::from_le_bytes([bomb[central + 28], bomb[central + 29]]) as usize;
+        let name = String::from_utf8(bomb[central + 46..central + 46 + name_length].to_vec()).unwrap();
+        let size = part_limit(&name) + 1;
+        bomb[central + 24..central + 28].copy_from_slice(&(size as u32).to_le_bytes());
+        let message = crate::read_design(&bomb).unwrap_err().to_string();
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(size as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(part_limit(&name) as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
+    #[test]
+    fn a_total_unpacked_size_refusal_names_the_whole_total() {
+        const MIB: usize = 1 << 20;
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut total = 0;
+        for i in 0..4 {
+            zip.start_file(format!("cache/{i}.bin"), options).unwrap();
+            zip.write_all(&vec![0; 5 * MIB]).unwrap();
+            total += 5 * MIB;
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        crate::limits::test_cap::set(Some(8 * MIB));
+        let limit = max_expanded();
+        let message = crate::read_design(&bytes).unwrap_err().to_string();
+        crate::limits::test_cap::set(None);
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(total as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(limit as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
     /// Printable text that compresses poorly (93 characters: about 6.5 bits each). No `*`, so
     /// it never ends a STEP comment.
     pub(super) fn noise(length: usize) -> String {
@@ -6581,6 +6760,39 @@ mod tests {
             upgraded.features.iter_mut().for_each(|f| f.least_face_piece_order = true);
             assert_eq!(crate::read_design(&legacy.finish().unwrap().into_inner()).unwrap(), upgraded);
         }
+    }
+
+    /// #24539: a large mesh is deflated by a Fast save too, so a design that links a part placed
+    /// many times does not keep every placement's mesh uncompressed. It reopens unchanged.
+    #[test]
+    fn a_fast_save_deflates_a_large_mesh_and_it_reopens() {
+        let side = 200u32;
+        let positions: Vec<f64> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (f64::from(i % side), f64::from(i / side));
+                [x * 0.5, y * 0.5, f64::from((i % side) * (i / side) % 97) * 0.01]
+            })
+            .collect();
+        let triangles: Vec<u32> = (0..side - 1)
+            .flat_map(|y| (0..side - 1).map(move |x| y * side + x))
+            .flat_map(|v| [v, v + 1, v + side, v + 1, v + side + 1, v + side])
+            .collect();
+        let large = MeshData { name: "Heightfield".into(), positions: positions.into(), triangles: triangles.into(), ..mesh() };
+        let encoded = encode_mesh(&large).unwrap().len();
+        assert!(encoded > FAST_MESH_DEFLATE_BYTES && encoded <= max_part(), "encoded {encoded}");
+        let mut doc = Document::new("Large mesh");
+        doc.add_feature(FeatureKind::MeshImport { file: "heightfield.stl".into(), meshes: vec![large] }, None).unwrap();
+        let bytes = write_design_container_with_compression(&doc, DesignCompression::Fast).unwrap();
+        {
+            let metadata: Value = serde_json::from_slice(&parts(&bytes)["document.json"]).unwrap();
+            let blob = metadata["features"][0]["meshes"][0]["mesh_blob"].as_str().unwrap();
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            let entry = archive.by_name(blob).unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            assert_eq!(entry.size(), encoded as u64);
+            assert!(entry.compressed_size() < entry.size() / 2, "{} of {} bytes", entry.compressed_size(), entry.size());
+        }
+        assert_eq!(crate::read_design(&bytes).unwrap(), doc);
     }
 
     /// #2721: the limit of a file being imported is the limit of its format, not the design

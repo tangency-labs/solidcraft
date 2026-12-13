@@ -99,6 +99,10 @@ pub struct RibParams {
     /// short). False: both sides follow samples of the curves, as ribs saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// True: the wall grows to both sides of the curves (with `direction: normal`, to both sides
+    /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
+    #[serde(default)]
+    pub symmetric: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,

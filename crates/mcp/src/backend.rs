@@ -103,6 +103,11 @@ pub trait Backend {
     fn supports_plugin_tools(&mut self) -> bool {
         false
     }
+    /// Whether model renders can include body labels. Bridged apps advertise this capability
+    /// so older renderers cannot silently write an unlabelled picture to the requested path.
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
     /// True when a real window is attached (`ui.screenshot` can capture it).
     fn has_ui(&self) -> bool;
     fn describe(&self) -> String;
@@ -151,6 +156,12 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design as it is now, for a step's `delta`, worked out in the session itself
+    /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
+    /// the delta reads it through the control channel instead.
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        None
+    }
     /// Open a push subscription stream that delivers [`ChangeEvent`]s to `on_event` whenever the
     /// active design changes externally, avoiding periodic `document.revision` polling.
     #[cfg(not(target_arch = "wasm32"))]
@@ -173,6 +184,8 @@ pub use remote::{Auto, Remote};
 /// `batch` uses it to tell "never sent" from "sent, reply lost".
 pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
+pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
+
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
@@ -187,6 +200,9 @@ pub struct Headless {
     pub view: StandardView,
     /// Application layout persists across calls, outside Session/document undo.
     pub panels: solidcraft_engine::panels::PanelResult<solidcraft_engine::panels::commands::InMemoryPanelBackend>,
+    /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
+    /// measures only the bodies that are not the very same as there.
+    last_step: Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>>,
 }
 
 impl Default for Headless {
@@ -205,7 +221,7 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty() }
+        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -317,6 +333,11 @@ impl Headless {
                 Ok(json!({"view": self.view}))
             }
             "ui.render" => {
+                let labels = match p.get("labels").filter(|v| !v.is_null()) {
+                    Some(v) if v.as_str() == Some("bodies") => true,
+                    Some(_) => return Err("ui.render: `labels` must be \"bodies\"".into()),
+                    None => false,
+                };
                 let (w, h) = (dim(&p, "width", 1280.0), dim(&p, "height", 800.0));
                 // The camera `view.apply` chose, else the standard view framing the model.
                 let cam = match s.camera {
@@ -333,18 +354,28 @@ impl Headless {
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
-                let scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
-                let png = solidcraft_engine::capture::png(&scene, &cam, w, h)?;
+                use solidcraft_engine::capture;
+                let (png, labels) = if labels {
+                    let (png, labels) = capture::png_with_body_labels(s, &mut scene, &cam, w, h, false)?;
+                    (png, Some(labels))
+                } else {
+                    (capture::png(&scene, &cam, w, h)?, None)
+                };
                 solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
-                Ok(json!({
+                let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
                     "width": w,
                     "height": h,
                     "renderer": png.renderer,
-                    "warning": solidcraft_engine::capture::warning(png.renderer),
-                }))
+                    "warning": capture::warning(png.renderer),
+                });
+                if let Some(labels) = labels {
+                    labels.write_to(&mut reply);
+                }
+                Ok(reply)
             }
             "ui.screenshot" => Err("no window in headless mode; use ui.render".into()),
             // Calls run here one at a time: none is running while this one is asked, and nothing
@@ -363,7 +394,10 @@ impl Headless {
                 Value::String(s) => {
                     let s = s.trim();
                     !s.is_empty()
-                        && (s == self.session.document_id || s == self.session.doc.name || self.session.path.as_deref().is_some_and(|p| p == s))
+                        && (s == self.session.document_id
+                            || s == self.session.doc.name
+                            // The same file however its path is spelled, as the desktop app finds a tab.
+                            || self.session.path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::same_file(p, s)))
                 }
                 _ => false,
             };
@@ -403,6 +437,11 @@ impl Backend for Headless {
     }
     fn in_process(&self) -> bool {
         true
+    }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        let now = std::sync::Arc::new(solidcraft_engine::step_delta::StepState::take(&self.session, self.last_step.as_deref()));
+        self.last_step = Some(now.clone());
+        Some(now)
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
