@@ -3979,17 +3979,37 @@ fn transform_face_retrims_two_tangent_step_rounds() {
     b.check_solid().unwrap();
     assert!(b.is_manifold_solid().unwrap());
 
-    // The R5 circles about (10,15) and (19,15) cross at x = 14.5. The cut on the
-    // kept concave round has y < 15, with (y - 15)^2 = 25 - 4.5^2.
-    let y = 15.0 - det::sqrt(4.75);
+    // The R5 circles about (10,15) and (19,15) cross at x = 14.5, y = 15 +- k, with
+    // k^2 = 25 - 4.5^2. The cut is on the kept concave round, y = 15 - k, and the moved round
+    // runs on past its old edge down to it. That edge is the cylinders' marched meeting,
+    // within the B-rep tolerance of both. Their normals there make the angle phi with
+    // cos(phi) = (k^2 - 4.5^2) / 25 = -0.62, and a point within tol of two surfaces is within
+    // tol / min(sin(phi / 2), cos(phi / 2)) = tol / sqrt(0.19) of their meeting.
+    let tol = b.tolerance().unwrap();
+    let k = det::sqrt(4.75);
+    let y = 15.0 - k;
     for z in [0.0, 10.0] {
-        assert!(record.vertices.iter().any(|v| {
-            let [vx, vy, vz] = v.point;
-            (vx - 14.5).abs() <= PART_SCALE_FLOOR_MM
-                && (vy - y).abs() <= PART_SCALE_FLOOR_MM
-                && (vz - z).abs() <= PART_SCALE_FLOOR_MM
-        }));
+        assert!(
+            record.vertices.iter().any(|v| {
+                let [vx, vy, vz] = v.point;
+                det::hypot(vx - 14.5, vy - y) <= tol / det::sqrt(0.19) && (vz - z).abs() <= tol
+            }),
+            "no vertex at (14.5, {y}, {z}): {:?}",
+            record.vertices.iter().map(|v| v.point).collect::<Vec<_>>()
+        );
     }
+
+    // Green's theorem round the profile: the plane faces, the moved arc from 90 to
+    // 180 + alpha degrees and the kept one from -alpha to -90, cos(alpha) = 4.5 / 5, give
+    // twice its area as 910 + 50 alpha - 9k. Each round lies within tol of its cylinder, and
+    // the two have 50 pi of wall between them.
+    let alpha = det::acos(0.9);
+    let v = 10.0 * (455.0 + 25.0 * alpha - 4.5 * k);
+    let measured = volume(&b);
+    assert!(
+        (measured - v).abs() <= tol * 50.0 * PI,
+        "volume {measured} against {v}"
+    );
 }
 
 #[test]
