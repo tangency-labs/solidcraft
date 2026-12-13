@@ -3034,3 +3034,43 @@ fn parting_draft_split_check_maps_a_second_placement_s_body_name() {
     assert!(!s.parting_draft_flat_back_shown(&middle, body, None));
     assert!(s.parting_draft_flat_back_shown(&bottom, body, None));
 }
+
+/// A cut whose tool grows by 1 mm on one face picked on it, in a part moved and turned, with the
+/// part, the root or another component active, the moves captured or not: the 10 x 10 tool through
+/// the 30 x 20 x 10 block grows on its x = 20 face only, so the hole is 11 x 10 and the block keeps
+/// 6000 - 1100 = 4900 mm3, as in the part left where it was. The combine finds the face on its tools
+/// moved into its target's frame, and the pick stayed in the world (with the root active) or went
+/// into the active component's frame, so it was refused ("no tool face at"). Edit Feature gives the
+/// faces back where they are shown, and as saved.
+#[test]
+fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [10, 5, -5], "body_name": "Tool"}));
+    };
+    let cut = |at: Value| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": 1, "offset_faces": [at]});
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        run(&mut s, "solid.combine", cut(shown(&frame, 20.0, 10.0, 12.0)));
+        let v = body_volume(&s, "Block");
+        assert!((v - 4900.0).abs() < 1e-6, "{placing:?}: {v}");
+    }
+    let (mut s, frame) = turned_part(build, true, (Active::Part, true));
+    let made = run(&mut s, "solid.combine", cut(shown(&frame, 20.0, 10.0, 12.0)));
+    // Picked again on the tool's y = 15 face: the hole is 10 x 11.
+    let p = cut(shown(&frame, 15.0, 15.0, 12.0));
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.combine", "params": p}));
+    let v = body_volume(&s, "Block");
+    assert!((v - 4900.0).abs() < 1e-6, "picked again: {v}");
+    let Some(solidcraft_doc::FeatureKind::Combine { offset_faces, .. }) = made["feature"].as_u64().and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+    else {
+        panic!("no combine")
+    };
+    let saved: Vec<Vec3> = offset_faces.iter().map(|f| f.0).collect();
+    assert!(saved.iter().all(|&f| near(f, Vec3::new(15.0, 15.0, 12.0))), "{saved:?}");
+    // Given back as saved (as `timeline.inspect` reports it), the face stays the one it is.
+    let p = cut(json!([saved[0].x, saved[0].y, saved[0].z]));
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.combine", "params": p}));
+    let v = body_volume(&s, "Block");
+    assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
+}

@@ -460,6 +460,43 @@ fn kernels_compare_places_to_the_meshs_rounding() {
     assert_eq!(compare(&lines("F7:blend", a), &refs).0, Compared::VerifiedDiffer);
 }
 
+/// fixtures/t4812-spline-cut-sliver-rim-round, built five times side by side in one process,
+/// places every face and edge alike to the bit: each face's area and centre, each edge's length
+/// and middle. Its feature checks run beside its evaluation and share one memo of the
+/// neighbourhoods they found clean (solidcore's check memo). A check that skipped a
+/// neighbourhood another check had found clean before writing to it left its body without the
+/// tolerances that check's trims had raised, so the fillets after the cut came out with other
+/// last bits from one build to the next.
+#[test]
+fn t4812_builds_side_by_side_place_alike_to_the_bit() {
+    let name = "fixtures/t4812-spline-cut-sliver-rim-round";
+    let (_, source) = designs().into_iter().find(|(n, _)| n == name).expect("t4812 is in the corpus");
+    let places = || -> Vec<(String, [u64; 4])> {
+        let s = load(&source).unwrap_or_else(|e| panic!("{name} does not load: {e}"));
+        build(&s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
+    };
+    let builds: Vec<Vec<(String, [u64; 4])>> = std::thread::scope(|scope| {
+        let builds: Vec<_> =
+            (0..5).map(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, places).expect("a thread for a build")).collect();
+        builds.into_iter().map(|b| b.join().expect("a build of t4812")).collect()
+    });
+    assert!(!builds[0].is_empty(), "{name} places no face or edge");
+    for (i, b) in builds.iter().enumerate().skip(1) {
+        let apart: Vec<String> = builds[0]
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x != y)
+            .take(8)
+            .map(|((n, x), (_, y))| format!("{n}: {:?} then {:?}", x.map(f64::from_bits), y.map(f64::from_bits)))
+            .collect();
+        assert!(
+            b.len() == builds[0].len() && apart.is_empty(),
+            "build {i} of {name} placed its faces and edges otherwise than the first:\n{}",
+            apart.join("\n")
+        );
+    }
+}
+
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
 /// run of this test in a child process, so nothing a build caches crosses between the kernels),
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
