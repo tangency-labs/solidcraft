@@ -5061,8 +5061,8 @@ fn patch_dialog_restores_numbered_groups_and_split() {
         splits.clear();
     }
     assert_eq!(crate::boundary_curves::patch_count(&unsplit.kind, &unsplit.inputs[0].items), Some(3));
-    assert_eq!(command["groups"], groups);
-    assert_eq!(command["splits"], splits);
+    assert_eq!(command["params"]["groups"], groups);
+    assert_eq!(command["params"]["splits"], splits);
 }
 
 #[test]
