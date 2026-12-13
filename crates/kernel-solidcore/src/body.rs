@@ -2476,9 +2476,14 @@ impl Body {
             return None;
         }
         // A body another kernel holds: its kernel's distances, in face order as solidcore's, so no
-        // record of it is made.
-        if let Some(given) = self.held_face_distances(p, tol) {
-            return given.ok()?.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0));
+        // record of it is made. Its error or panic is logged and the record answers, as for its
+        // rays ([`Body::fire_rays`]).
+        match self.held_face_distances(p, tol) {
+            Some(Ok(given)) => return given.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no face distances ({e}); its record answers", self.held_body().map_or("?", |h| h.backend().0))
+            }
+            None => {}
         }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
