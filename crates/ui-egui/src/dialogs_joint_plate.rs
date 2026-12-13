@@ -12,8 +12,8 @@ use crate::{
     dialogs_fabrication_rules::{BUILT_IN, Shown},
     selection::{BODIES, PLANAR_FACES, SelInput, items},
     ui_kit::{
-        self, BackingTooltipExt as _, Button, Count, StatusTone, action_row, choice_row, count_row, expr_row, hint_row, row, section, status_line,
-        value_row,
+        self, BackingTooltipExt as _, Button, Count, StatusTone, action_row, choice_row, choice_row_enabled, count_row, expr_row, hint_row, row,
+        section, status_line, value_row,
     },
 };
 use serde_json::{Map, Value, json};
@@ -85,9 +85,12 @@ pub struct JointPlate {
     pub sides: usize,
     pub cutback: String,
     pub setback: String,
+    pub sharp_corner_angle: String,
+    pub sharp_corner_cutback: String,
     pub lines: usize,
     pub pattern: usize,
     pub hole_diameter: String,
+    pub member_hole_diameter: String,
     pub edge_distance: String,
     pub pitch: String,
     pub gauge: String,
@@ -121,6 +124,11 @@ pub struct JointPlate {
     pub moved: Vec<String>,
     /// Editing: the step's id, which finding the joints leaves out as `timeline.redefine` does.
     pub step: Option<u64>,
+    /// Transient UI hover: index into `joints` of the ticked joint row currently under the pointer.
+    pub(crate) hover_joint: Option<usize>,
+    /// Transient UI hover: `(joint_index, member_body_name)` of the Member Reach row currently
+    /// under the pointer.
+    pub(crate) hover_reach: Option<(usize, String)>,
 }
 
 /// The rule set and its choices, each an index into its list (`set` into [`BUILT_IN`], `mode` into
@@ -256,10 +264,13 @@ impl Default for JointPlate {
             sides: 0,
             cutback: "0 mm".into(),
             setback: "0 mm".into(),
+            sharp_corner_angle: joint_plate::NO_SHARP_ANGLE.into(),
+            sharp_corner_cutback: joint_plate::NO_CHAMFER.into(),
             // A joint plate is usually bolted; None is one click away.
             lines: 1,
             pattern: 0,
             hole_diameter: "22 mm".into(),
+            member_hole_diameter: String::new(),
             edge_distance: "30 mm".into(),
             pitch: "60 mm".into(),
             gauge: "55 mm".into(),
@@ -284,6 +295,8 @@ impl Default for JointPlate {
             rules: Rules::default(),
             moved: Vec::new(),
             step: None,
+            hover_joint: None,
+            hover_reach: None,
         }
     }
 }
@@ -310,9 +323,12 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         sides,
         cutback,
         setback,
+        sharp_corner_angle,
+        sharp_corner_cutback,
         lines,
         pattern,
         hole_diameter,
+        member_hole_diameter,
         edge_distance,
         pitch,
         gauge,
@@ -387,6 +403,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         sides: usize::from(*sides == Sides::Both),
         cutback: length(cutback),
         setback: length(setback),
+        sharp_corner_angle: shown_expr(sharp_corner_angle, ValueKind::Angle),
+        sharp_corner_cutback: length(sharp_corner_cutback),
         lines: match lines {
             Lines::None => 0,
             Lines::One => 1,
@@ -394,6 +412,7 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         },
         pattern: usize::from(*pattern == Pattern::Staggered),
         hole_diameter: length(hole_diameter),
+        member_hole_diameter: member_hole_diameter.as_ref().map(length).unwrap_or_default(),
         edge_distance: length(edge_distance),
         pitch: length(pitch),
         gauge: length(gauge),
@@ -451,9 +470,15 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
         // A dialog opened afresh doesn't bring back the last one's Fabrication Rules window.
         crate::dialogs_fabrication_rules::close(ui.ctx());
     }
-    if let Kind::JointPlate(k) = &mut d.kind {
+    let prev_hover = if let Kind::JointPlate(k) = &mut d.kind {
+        let prev = (k.hover_joint, k.hover_reach.clone());
+        k.hover_joint = None;
+        k.hover_reach = None;
         sync(app, k, &d.inputs);
-    }
+        Some(prev)
+    } else {
+        None
+    };
     section(ui, "joint_plate_joints", "ui.joint_plate.joint_section", true, |ui| {
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..2);
         if let Kind::JointPlate(k) = &mut d.kind {
@@ -463,35 +488,56 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     let Kind::JointPlate(k) = &mut d.kind else { return false };
     let mut enter = false;
     let timber = on_timber(app, k);
-    let laid = timber_joints(app, k);
+    let laid = if timber || (k.lines != 0 && k.fixing == WOOD_SCREW) { timber_joints(app, k) } else { Vec::new() };
     if timber {
         lines_on_timber(app, k);
     }
-    let was = k.rules.clone();
-    let editing = k.step.is_some();
+    // Rules section hidden while standards are disabled; Rule Set defaults to None.
     let fixing = k.fixing;
-    section(ui, "joint_plate_rules", "ui.joint_plate.rules", true, |ui| rule_rows(app, ui, &mut k.rules, editing, fixing));
-    rules_changed(app, k, &was);
     if !fitting(k) {
         let shared = &k.reach;
+        let view_hovered_tube = app.viewport.hover_joint_plate_tube.as_deref();
         let joints = &mut k.joints;
+        let mut reach_hover: Option<(usize, String)> = None;
+        let mut reach_joint_hover: Option<usize> = None;
         enter |= section(ui, "joint_plate_reach", "ui.joint_plate.reach_section", false, |ui| {
             let mut enter = false;
             let several = joints.iter().filter(|j| j.on).count() > 1;
             for (i, j) in joints.iter_mut().enumerate().filter(|(_, j)| j.on) {
                 ui.push_id(("joint_plate_reach", i), |ui| {
                     if several {
-                        status_line(ui, &j.members.join(", "), StatusTone::Dim);
+                        let bg = ui.painter().add(egui::Shape::Noop);
+                        let hdr = ui.scope(|ui| status_line(ui, &j.members.join(", "), StatusTone::Dim)).response;
+                        let hovered = ui.rect_contains_pointer(hdr.rect);
+                        if hovered {
+                            reach_joint_hover = Some(i);
+                        }
+                        paint_row_highlight(ui, bg, hdr.rect, false, hovered);
                     }
                     j.reach.resize(j.members.len(), String::new());
                     for (member, reach) in j.members.iter().zip(&mut j.reach) {
-                        enter |= hint_row(ui, member, reach, shared);
+                        let bg = ui.painter().add(egui::Shape::Noop);
+                        let inner = ui.scope(|ui| hint_row(ui, member, reach, shared));
+                        enter |= inner.inner;
+                        let rect = inner.response.rect;
+                        let hovered = ui.rect_contains_pointer(rect);
+                        if hovered {
+                            reach_hover = Some((i, member.clone()));
+                        }
+                        let lit = view_hovered_tube == Some(member.as_str());
+                        paint_row_highlight(ui, bg, rect, lit, hovered);
                     }
                 });
             }
             enter
         })
         .unwrap_or(false);
+        if reach_hover.is_some() {
+            k.hover_reach = reach_hover;
+        }
+        if k.hover_joint.is_none() {
+            k.hover_joint = reach_joint_hover;
+        }
     }
     if timber {
         let joints = &mut k.joints;
@@ -551,7 +597,12 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             &[tr!(app, "ui.joint_plate.one_side"), tr!(app, "ui.joint_plate.both_sides")],
         );
         enter |= expr_row(ui, tr!(app, "ui.joint_plate.cutback"), &mut k.cutback);
-        enter | expr_row(ui, tr!(app, "ui.joint_plate.setback"), &mut k.setback)
+        enter |= expr_row(ui, tr!(app, "ui.joint_plate.setback"), &mut k.setback);
+        enter |= expr_row(ui, tr!(app, "ui.joint_plate.sharp_corner_angle"), &mut k.sharp_corner_angle);
+        let sharp_active = sharp_angle_active(app, &k.sharp_corner_angle);
+        enter |=
+            ui.add_enabled_ui(sharp_active, |ui| expr_row(ui, tr!(app, "ui.joint_plate.sharp_corner_cutback"), &mut k.sharp_corner_cutback)).inner;
+        enter
     })
     .unwrap_or(false);
     let (typed, pattern, hole) = (spacings(k), k.pattern, hole_text(k));
@@ -587,6 +638,12 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                     }
                     enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), &mut k.hole_diameter);
                 }
+            }
+            if matches!(k.fixing, BOLT | RIVET) {
+                let hint = rule_bolt(&k.rules, k.fixing).map(|(_, b)| mm(b.hole.value)).unwrap_or_else(|| k.hole_diameter.clone());
+                let warn = member_hole_warning(app, k);
+                enter |=
+                    ui_kit::checked_row(ui, tr!(app, "ui.joint_plate.member_hole_diameter"), &mut k.member_hole_diameter, &hint, warn.as_deref()).0;
             }
             // Ruling 5: the pilot's depth is typed (empty: the hint); its diameter too without a
             // rule set, and under Timber it comes from the screw.
@@ -630,6 +687,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             status_line(ui, &text, tone);
         }
     });
+    if prev_hover.is_some_and(|(prev_j, prev_r)| prev_j != k.hover_joint || prev_r != k.hover_reach) {
+        ui.ctx().request_repaint();
+    }
     enter
 }
 
@@ -746,11 +806,14 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
 /// them as Custom). Execution Class shows under Eurocode only (ruling 12), Edge Cutting under AS
 /// only. Timber checks no bolt grade or steel, so their rows hide under it, and Plate Material
 /// shows under it only.
+#[allow(dead_code)]
 fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fixing: usize) {
     let (sets, mut pick) = set_choices(app, r, editing);
     let was = pick;
     let sets: Vec<&str> = sets.iter().map(String::as_str).collect();
-    choice_row(ui, tr!(app, "ui.joint_plate.rule_set"), "joint_plate_rule_set", &mut pick, &sets);
+    // Only "None" (index 0) is active; all other rule sets are shown greyed out.
+    let enabled: Vec<bool> = (0..sets.len()).map(|i| i == 0).collect();
+    choice_row_enabled(ui, tr!(app, "ui.joint_plate.rule_set"), "joint_plate_rule_set", &mut pick, &sets, &enabled);
     if pick != was {
         choose_set(app, r, pick);
     }
@@ -859,7 +922,7 @@ pub(crate) fn fixing_changed(app: &SolveApp, k: &mut JointPlate) {
     if k.fixing == WOOD_SCREW
         && k.rules.set == 0
         && k.hole_diameter == JointPlate::default().hole_diameter
-        && let Some(hole) = solidcraft_engine::doc::iso273::clearance_diameter("M6", "medium")
+        && let Some(hole) = solidcraft_engine::cmd::clearance_diameter("M6", "medium")
     {
         k.hole_diameter = mm(hole);
     }
@@ -1177,26 +1240,261 @@ fn hole_text(k: &JointPlate) -> Option<String> {
     Some(format!("{} mm ({} + {})", short(d0), b.name, short(d0 - d)))
 }
 
+/// Whether `haystack` contains `token` as a whole identifier (not as a prefix of a longer id like
+/// `l2` inside `l26`).
+fn contains_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = haystack.get(from..).and_then(|s| s.find(token)) {
+        let start = from + pos;
+        let end = start + token.len();
+        let left_ok = start == 0 || bytes.get(start - 1).is_none_or(|&b| !is_word(b));
+        let right_ok = bytes.get(end).is_none_or(|&b| !is_word(b));
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// The sketch line id of frame member body `body` in `st`, if it comes from a `FrameMember`.
+pub(crate) fn member_line_id(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, body: &str) -> Option<String> {
+    let mb = st.body(body)?;
+    let f = app.session.doc.feature(mb.feature)?;
+    let FeatureKind::FrameMember { names, .. } = &f.kind else { return None };
+    if let Some((line, _)) = names.iter().find(|(_, name)| name.as_str() == body) {
+        return Some(line.clone());
+    }
+    let before = app.session.model.state_before(f.id);
+    solidcraft_engine::doc::frame::member_line_ids(&before, &f.kind)
+        .ok()?
+        .into_iter()
+        .find(|line| joint_plate::line_body(st, f.id, line).is_some_and(|found| found.name == body))
+}
+
+/// Whether the preview currently carries an error or any warning/error check that could flag a joint.
+fn has_preview_warnings(app: &SolveApp) -> bool {
+    app.preview.error.is_some()
+        || app.preview.joint_plate_checks.as_deref().is_some_and(|cs| cs.iter().any(|c| matches!(c.level, Level::Warn | Level::Error)))
+}
+
+/// Preview refusal or check warning/error messages that apply to ticked joint row `j`.
+#[cfg(test)]
+pub(crate) fn joint_warning(app: &SolveApp, k: &JointPlate, j: &JointRow) -> Option<String> {
+    if !j.on || app.preview.busy || !has_preview_warnings(app) {
+        return None;
+    }
+    let st = k.step.map(|id| app.session.model.state_before(id)).unwrap_or_else(|| app.session.model.state());
+    joint_warning_in(app, &st, j)
+}
+
+/// [`joint_warning`] using an already-resolved `ModelState`.
+fn joint_warning_in(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, j: &JointRow) -> Option<String> {
+    if !j.on {
+        return None;
+    }
+    let lines: Vec<String> = j.members.iter().filter_map(|body| member_line_id(app, st, body)).collect();
+    let joint_tag = (lines.len() == j.members.len() && !lines.is_empty()).then(|| format!("joint of {}", lines.join(", ")));
+    let matches_joint = |text: &str| {
+        if text.contains("joint of ") {
+            // A message naming a specific joint must not flag neighbouring joints sharing a member
+            // (nor a 2-member prefix of a 3-member joint: require `:` or space, never `,`, after `tag`).
+            joint_tag.as_deref().is_some_and(|tag| text.contains(&format!("{tag}:")) || text.contains(&format!("{tag} ")))
+        } else {
+            j.members.iter().any(|body| text.contains(&format!("`{body}`")) || contains_token(text, body))
+                || lines.iter().any(|line| contains_token(text, line))
+        }
+    };
+    let mut msgs = Vec::new();
+    if let Some(err) = &app.preview.error {
+        let shown = err.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(err.as_str(), |(_, msg)| msg);
+        if matches_joint(shown) {
+            msgs.push(shown.to_string());
+        }
+    }
+    if let Some(checks) = app.preview.joint_plate_checks.as_deref() {
+        for c in checks.iter().filter(|c| matches!(c.level, Level::Warn | Level::Error)) {
+            if matches_joint(&c.text) && !msgs.contains(&c.text) {
+                msgs.push(c.text.clone());
+            }
+        }
+    }
+    (!msgs.is_empty()).then(|| msgs.join("\n"))
+}
+
+/// Paint a highlight background behind a dialog row when lit from the 3D viewport (`lit`, with
+/// an accent fill + left accent bar matching the Browser tree) or hovered directly (`hovered`).
+fn paint_row_highlight(ui: &egui::Ui, bg: egui::layers::ShapeIdx, rect: egui::Rect, lit: bool, hovered: bool) {
+    if !lit && !hovered {
+        return;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let frame = rect.expand2(egui::vec2(t.space_4, 1.0));
+    let fill = if lit { t.accent.gamma_multiply(0.16) } else { t.hover };
+    let fill_shape = egui::Shape::rect_filled(frame, t.radius_sm, fill);
+    if lit {
+        let bar = egui::Rect::from_min_size(frame.left_top() + egui::vec2(0.0, 2.0), egui::vec2(3.0, (frame.height() - 4.0).max(0.0)));
+        ui.painter().set(bg, egui::Shape::Vec(vec![fill_shape, egui::Shape::rect_filled(bar, t.radius_sm / 4, t.accent)]));
+    } else {
+        ui.painter().set(bg, fill_shape);
+    }
+}
+
+/// The preview plate (and packer) body names to light in the 3D viewport for the open Joint Plate
+/// dialog: from hovering a ticked row in JOINTS, a row in MEMBER REACH, or a plate in the view.
+pub(crate) fn hovered_plates(app: &SolveApp) -> Vec<&str> {
+    let Some(d) = app.dialog.as_ref().filter(|_| !app.preview.busy) else {
+        return Vec::new();
+    };
+    let Kind::JointPlate(k) = &d.kind else {
+        return Vec::new();
+    };
+    let joint_idx = k
+        .hover_joint
+        .or_else(|| k.hover_reach.as_ref().map(|(i, _)| *i))
+        .or_else(|| app.viewport.hover_preview_body.as_deref().and_then(|b| joint_of_plate(app, b)));
+    let Some(i) = joint_idx else {
+        return Vec::new();
+    };
+    let Some(ticked) = ticked_index(&k.joints, i) else {
+        return Vec::new();
+    };
+    app.preview
+        .joint_plate_groups
+        .iter()
+        .find(|(idx, _)| *idx == ticked)
+        .map(|(_, names)| names.iter().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// The member tube body name to light in the 3D viewport when hovering a row in MEMBER REACH or
+/// hovering a listed member tube directly in the view.
+pub(crate) fn hovered_tube(app: &SolveApp) -> Option<&str> {
+    let d = app.dialog.as_ref()?;
+    let Kind::JointPlate(k) = &d.kind else {
+        return None;
+    };
+    k.hover_reach.as_ref().map(|(_, member)| member.as_str()).or(app.viewport.hover_joint_plate_tube.as_deref())
+}
+
+/// The index in `joints` whose previewed Joint Plate includes body `body` (works even while
+/// `app.dialog` is temporarily `take()`n during dialog rendering).
+pub(crate) fn joint_of_plate_in(app: &SolveApp, joints: &[JointRow], body: &str) -> Option<usize> {
+    if app.preview.busy {
+        return None;
+    }
+    let (ticked, _) = app.preview.joint_plate_groups.iter().find(|(_, names)| names.iter().any(|n| n == body))?;
+    joints.iter().enumerate().filter(|(_, j)| j.on).nth(*ticked).map(|(i, _)| i)
+}
+
+/// The index in `k.joints` whose previewed Joint Plate includes body `body`.
+pub(crate) fn joint_of_plate(app: &SolveApp, body: &str) -> Option<usize> {
+    let d = app.dialog.as_ref()?;
+    let Kind::JointPlate(k) = &d.kind else {
+        return None;
+    };
+    joint_of_plate_in(app, &k.joints, body)
+}
+
+/// Whether `body` is a member of any ticked joint in the open Joint Plate dialog (so hovering it
+/// in the 3D viewport highlights its Member Reach row(s)).
+pub(crate) fn has_member_tube(app: &SolveApp, body: &str) -> bool {
+    let Some(d) = app.dialog.as_ref() else {
+        return false;
+    };
+    let Kind::JointPlate(k) = &d.kind else {
+        return false;
+    };
+    k.joints.iter().filter(|j| j.on).any(|j| j.members.iter().any(|m| m == body))
+}
+
+/// Convert an index `i` in `joints` into its ordinal among ticked joints (`None` if unticked).
+fn ticked_index(joints: &[JointRow], i: usize) -> Option<usize> {
+    if !joints.get(i)?.on {
+        return None;
+    }
+    Some(joints.get(..i)?.iter().filter(|j| j.on).count())
+}
+
+/// Whether the typed `Sharp corner < Angle` expression evaluates to a positive finite angle
+/// (enabling the `Sharp corner Cut-back` row).
+pub(crate) fn sharp_angle_active(app: &SolveApp, text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    app.session.doc.eval(&Expr::from(trimmed), ValueKind::Angle).ok().is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+/// Non-blocking inline warning when a typed `Member hole diameter` is smaller than the effective
+/// `Plate hole diameter`.
+pub(crate) fn member_hole_warning(app: &SolveApp, k: &JointPlate) -> Option<String> {
+    let typed = k.member_hole_diameter.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    let md = app.session.doc.eval(&Expr::from(typed), ValueKind::Length).ok()?;
+    let pd = match rule_bolt(&k.rules, k.fixing) {
+        Some((_, b)) => b.hole.value,
+        None => app.session.doc.eval(&Expr::from(k.hole_diameter.trim()), ValueKind::Length).ok()?,
+    };
+    (md.is_finite() && pd.is_finite() && md < pd - 1e-9).then(|| tr!(app, "ui.joint_plate.member_hole_smaller").to_string())
+}
+
+/// Whether `text` is empty or evaluates to exactly zero angle (so the default sharp-corner keys
+/// can be omitted from the command parameters).
+fn sharp_angle_is_zero(app: &SolveApp, text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || app.session.doc.eval(&Expr::from(trimmed), ValueKind::Angle).ok() == Some(0.0)
+}
+
 /// The joints found and added, each ticked or not and removable, with Add Joint under them.
 fn joint_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate, inputs: &mut [SelInput]) {
     if let Some((text, tone)) = find_status(app, k) {
         status_line(ui, &text, tone);
     }
+    let view_hovered_joint = app.viewport.hover_preview_body.as_deref().and_then(|b| joint_of_plate_in(app, &k.joints, b));
+    let warnings: Vec<Option<String>> = if app.preview.busy || !has_preview_warnings(app) {
+        vec![None; k.joints.len()]
+    } else {
+        let st = k.step.map(|id| app.session.model.state_before(id)).unwrap_or_else(|| app.session.model.state());
+        k.joints.iter().map(|j| joint_warning_in(app, &st, j)).collect()
+    };
     let mut remove = None;
-    for (i, j) in k.joints.iter_mut().enumerate() {
+    for (i, (j, warning)) in k.joints.iter_mut().zip(warnings).enumerate() {
         ui.push_id(("joint_plate_joint", i), |ui| {
-            ui.horizontal(|ui| {
-                // Long member names wrap inside the panel instead of widening it past the window.
-                let t = solidcraft_theme::Tokens::get();
-                let width = (ui.available_width() - t.space_24 - t.space_4).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.space_24), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    ui_kit::checkbox(ui, &j.members.join(", "), &mut j.on);
-                });
-                if ui_kit::button(ui, "×", Button::Small).backing_on_hover_text(tr!(app, "ui.joint_plate.remove_joint")).clicked() {
-                    remove = Some(i);
-                }
-            });
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let row_resp = ui
+                .horizontal(|ui| {
+                    // Long member names wrap inside the panel instead of widening it past the window.
+                    let t = solidcraft_theme::Tokens::get();
+                    let icon_space = if warning.is_some() { t.space_16 + t.space_4 } else { 0.0 };
+                    let width = (ui.available_width() - t.space_24 - t.space_4 - icon_space).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.space_24), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        ui_kit::checkbox(ui, &j.members.join(", "), &mut j.on);
+                    });
+                    if let Some(warn) = &warning {
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
+                        crate::icons::paint_icon(ui.painter(), rect, "warning", 1.0);
+                        response.backing_on_hover_text(warn);
+                    }
+                    if ui_kit::button(ui, "×", Button::Small).backing_on_hover_text(tr!(app, "ui.joint_plate.remove_joint")).clicked() {
+                        remove = Some(i);
+                    }
+                })
+                .response;
+            let row_hovered = j.on && ui.rect_contains_pointer(row_resp.rect);
+            if row_hovered {
+                k.hover_joint = Some(i);
+            }
+            let lit = view_hovered_joint == Some(i);
+            paint_row_highlight(ui, bg, row_resp.rect, lit, row_hovered);
             if let Some(e) = row_error(j) {
                 status_line(ui, &e, StatusTone::Error);
             }
@@ -1389,6 +1687,15 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         "end_clearance": shown(holes, &k.end_clearance, &default.end_clearance),
         "fixing": word(&FIXINGS, k.fixing),
     });
+    if k.lines != 0 && matches!(k.fixing, BOLT | RIVET) && !k.member_hole_diameter.trim().is_empty() {
+        args["member_hole_diameter"] = json!(k.member_hole_diameter);
+    }
+    if !sharp_angle_is_zero(app, &k.sharp_corner_angle) {
+        args["sharp_corner_angle"] = json!(k.sharp_corner_angle);
+        if sharp_angle_active(app, &k.sharp_corner_angle) {
+            args["sharp_corner_cutback"] = json!(k.sharp_corner_cutback);
+        }
+    }
     let bolted = takes_bolt(k.fixing);
     if set_of(&k.rules) != Set::None {
         let r = &k.rules;

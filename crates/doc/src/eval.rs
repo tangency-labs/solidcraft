@@ -1772,6 +1772,11 @@ impl ModelState {
         self.mating.get(&feature).map(|r| &**r)
     }
 
+    /// The checks computed while evaluating Joint Plate `feature`.
+    pub fn joint_plate_checks(&self, feature: u64) -> Option<&[crate::joint_plate::Check]> {
+        self.joint_plate_checks.get(&feature).map(Vec::as_slice)
+    }
+
     /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
     /// for an Endplate Connector, the body-name slots it left empty
     /// ([`crate::Feature::body_name_slots_left_out`]).
@@ -1971,6 +1976,8 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
+    /// The checks each Joint Plate produced while evaluating (by feature id), reused by live preview.
+    pub(crate) joint_plate_checks: BTreeMap<u64, Vec<crate::joint_plate::Check>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
@@ -2185,6 +2192,7 @@ impl ModelState {
             tab_slots,
             living_hinges,
             mating,
+            joint_plate_checks,
             grown,
         } = self;
         ModelState {
@@ -2227,6 +2235,7 @@ impl ModelState {
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
+            joint_plate_checks: joint_plate_checks.clone(),
             grown: grown.clone(),
         }
     }
@@ -7559,6 +7568,8 @@ struct ModelChange {
     tab_slot: Option<tab_slot::TabSlotReport>,
     /// An Endplate Connector's mating faces.
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
+    /// A Joint Plate's checks.
+    joint_plate_checks: Option<Vec<crate::joint_plate::Check>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     /// An in-place Move's record.
@@ -7998,6 +8009,7 @@ impl ModelState {
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
+            && others_same(&self.joint_plate_checks, &before.joint_plate_checks, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
@@ -8074,6 +8086,7 @@ impl ModelState {
             tab_slot: self.tab_slots.get(&feature).cloned(),
             living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
+            joint_plate_checks: self.joint_plate_checks.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
@@ -8240,6 +8253,10 @@ impl ModelState {
         next.mating.remove(&feature);
         if let Some(r) = &change.mating {
             next.mating.insert(feature, r.clone());
+        }
+        next.joint_plate_checks.remove(&feature);
+        if let Some(cs) = &change.joint_plate_checks {
+            next.joint_plate_checks.insert(feature, cs.clone());
         }
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {
@@ -14265,7 +14282,7 @@ fn recipe_of(tools: &[Traced]) -> Option<u64> {
 /// sketch) as one tool of many pieces, so the target is cut once instead of rebuilding an ever
 /// more complex body for every tool (#261, #368). Tools that may meet are left as they are.
 /// More than [`MAX_JOINED_TOOLS`] tools are joined in even groups, one tool for each (#8765).
-fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+pub(crate) fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     let limit = joined_tools_limit().max(1);
     if tools.len() <= limit {
         return clear_group_as_one(tools);
@@ -32524,6 +32541,12 @@ fn eval_feature(
         None => {
             st.cut_splits.remove(&f.id);
         }
+    }
+    // A joint plate's weld runs go with its body, whichever feature removed it (a midsurface
+    // replacing it, a combine using it as a tool, …).
+    if !st.joint_welds.is_empty() {
+        let live: std::collections::BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        st.joint_welds.retain(|w| live.contains(w.plate.as_str()));
     }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;

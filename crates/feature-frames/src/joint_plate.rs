@@ -39,13 +39,13 @@
 
 use std::f64::consts::{PI, TAU};
 
-use cad_geom::Aabb3;
 use cad_geom::det;
 use cad_geom::plate_layout::{
-    self, Arm, BevelJoin, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops,
-    distances_to, line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point,
-    seg_distance, seg_length, strip_point,
+    self, Arm, BevelJoin, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, boxes_overlap,
+    circle_loops, distances_to, line_at_origin, line_meets_inside, lines_near, lines_pass_near, loop_box, meets_mean, member_frame,
+    plane_is_orthonormal, plane_point, seg_distance, seg_length, shared_end, strip_point,
 };
+use cad_geom::{Aabb2, Aabb3};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
 
@@ -112,6 +112,10 @@ const SIMPLE: f64 = 1e-6;
 const CUT_ANGLE: f64 = 170.0 * PI / 180.0;
 /// The most of the outline to the next cut corner either way that one cut takes.
 const CUT_SHARE: f64 = 0.45;
+/// Smallest angle (radians, 30°) a plate edge may make on a member's outline, and the smallest
+/// centreline deflection below which the connector plate ends are cut square to the member
+/// centrelines.
+const SHALLOW_ANGLE: f64 = 30.0 * PI / 180.0;
 
 fn invalid(reason: &'static str) -> Refused {
     Refused { operation: "joint_plate", reason }
@@ -135,6 +139,9 @@ pub struct Member {
     pub start: f64,
     /// Reach L: the plate corner's distance from J along `dir`.
     pub reach: f64,
+    /// Where the body begins and ends along `dir`, which its holes keep inside; `None` where it
+    /// isn't known, taken as long as the plate.
+    pub ends: Option<(f64, f64)>,
 }
 
 impl Member {
@@ -162,6 +169,11 @@ pub struct OutlineSpec {
     pub setback: f64,
     /// Corner cut-back c (mm).
     pub cutback: f64,
+    /// Sharp-corner angle threshold (radians, 0 = disabled). Convex corners strictly sharper than
+    /// this angle are cut back by `sharp_cutback` instead of `cutback`.
+    pub sharp_angle: f64,
+    /// Sharp-corner cut-back (mm) applied to convex corners sharper than `sharp_angle`.
+    pub sharp_cutback: f64,
 }
 
 /// Something the outline changed from what was asked.
@@ -228,8 +240,8 @@ fn validate(members: &[Member]) -> Result<()> {
 /// A set-back clips the outline by each open gap's two outside edges, moved inward by it. A
 /// cut-back c then cuts each convex corner of interior angle θ up to 170° by a line between the
 /// points c / cos(θ/2) along the outline either side of it, limited to 0.45 of the outline to the
-/// next cut corner either way, noting [`Note::CutbackLimited`] when it is. A cut-back under 1e-6 mm
-/// cuts nothing.
+/// next cut corner either way, noting [`Note::CutbackLimited`] when it is. A cut-back or sharp-corner
+/// cut-back under 1e-6 mm cuts nothing.
 ///
 /// # Errors
 ///
@@ -240,21 +252,32 @@ fn validate(members: &[Member]) -> Result<()> {
 /// within 1e-6 mm).
 pub fn outline(members: &[Member], spec: &OutlineSpec) -> Result<Outline> {
     validate(members)?;
-    let OutlineSpec { setback, cutback, .. } = *spec;
+    let OutlineSpec { setback, cutback, sharp_angle, sharp_cutback, .. } = *spec;
     // Written so a NaN refuses too.
     if !(setback >= 0.0 && setback.is_finite() && cutback >= 0.0 && cutback.is_finite()) {
         return Err(invalid("a set-back or cut-back that is negative or not finite"));
     }
+    if !((0.0..PI).contains(&sharp_angle) && sharp_angle.is_finite()) {
+        return Err(invalid("a sharp corner angle outside 0° to under 180°"));
+    }
+    if !(sharp_cutback >= 0.0 && sharp_cutback.is_finite()) {
+        return Err(invalid("a sharp corner cut-back that is negative or not finite"));
+    }
     // A cut-back under the self-crossing tolerance would leave a cut line shorter than it, whose
     // neighbours then count as touching: no cut instead.
-    let cutback = if cutback < SIMPLE { 0.0 } else { cutback };
+    let tiny = |c: f64| if c < SIMPLE { 0.0 } else { c };
+    let (cutback, sharp_cutback) = (tiny(cutback), tiny(sharp_cutback));
     let narrowest = members.iter().map(|m| m.width).fold(f64::INFINITY, f64::min);
     if setback >= 0.5 * narrowest {
         return Err(invalid("a set-back of half the narrowest member's width or more"));
     }
     let arms: Vec<Arm> = members.iter().map(|m| Arm { strip: m.strip(), reach: m.reach }).collect();
-    let shape = OutlineShape { arc: spec.edges == Edges::Arc, setback, cut: CornerCut { cutback, max_angle: CUT_ANGLE, share: CUT_SHARE } };
-    let limits = OutlineLimits { max_reach: MAX_REACH, arc_tolerance: ARC_TOLERANCE, open: OPEN, min_gap: MIN_GAP };
+    let shape = OutlineShape {
+        arc: spec.edges == Edges::Arc,
+        setback,
+        cut: CornerCut { cutback, max_angle: CUT_ANGLE, share: CUT_SHARE, sharp_angle, sharp_cutback },
+    };
+    let limits = OutlineLimits { max_reach: MAX_REACH, arc_tolerance: ARC_TOLERANCE, open: OPEN, min_gap: MIN_GAP, shallow_angle: SHALLOW_ANGLE };
     let o = plate_layout::plate_outline(&arms, &shape, &limits).map_err(|e| match e {
         OutlineRefused::MembersTooClose => invalid("two members pointing within 1° of each other"),
         OutlineRefused::NoPlate => invalid("members that leave no plate"),
@@ -375,8 +398,10 @@ pub enum Lines {
 /// How holes are laid out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoleSpec {
-    /// Hole diameter d0.
+    /// Hole diameter d0 in the plate.
     pub d0: f64,
+    /// The holes' diameter in the members, which [`HoleSpec::band`] holds; `None`: `d0`.
+    pub member_d0: Option<f64>,
     /// Least distance from a hole centre to the plate edge.
     pub edge: f64,
     /// Distance between holes along a line.
@@ -410,9 +435,10 @@ fn centred((lo, hi): (f64, f64), pitch: f64) -> Vec<f64> {
     (0..MAX_HOLES_PER_RUN).map(|i| i as f64).take_while(|&i| i < k).map(|i| s0 + i * pitch).collect()
 }
 
-/// Up to [`MAX_HOLES_PER_RUN`] holes `pitch` apart from `hi` down to `lo`.
-fn down(lo: f64, hi: f64, pitch: f64) -> Vec<f64> {
-    (0..MAX_HOLES_PER_RUN).map(|i| hi - i as f64 * pitch).take_while(|&x| x >= lo - SLACK).collect()
+/// Up to [`MAX_HOLES_PER_RUN`] holes `pitch` apart in `[lo, hi]`, aligned to `anchor + i * pitch`.
+fn aligned((lo, hi): (f64, f64), anchor: f64, pitch: f64) -> Vec<f64> {
+    let first = anchor + pitch * ((lo - SLACK - anchor) / pitch).ceil();
+    (0..MAX_HOLES_PER_RUN).map(|i| first + i as f64 * pitch).take_while(|&x| x <= hi + SLACK).collect()
 }
 
 /// Up to [`MAX_HOLES_PER_RUN`] holes `pitch` apart in `[lo, hi]`, half a pitch along from the
@@ -435,17 +461,102 @@ fn validate_holes(spec: &HoleSpec) -> Result<()> {
         _ => 0.0,
     };
     // Written so a NaN refuses too.
-    let positive = [spec.d0, spec.pitch, gauge];
+    let member_d0 = spec.member_d0.unwrap_or(spec.d0);
+    let positive = [spec.d0, member_d0, spec.pitch, gauge];
     let non_negative = [spec.edge, spec.end_clear, less];
     if !(positive.iter().all(|&v| v > 0.0 && v.is_finite()) && non_negative.iter().all(|&v| v >= 0.0 && v.is_finite())) {
         return Err(invalid("a hole number that is not finite or out of range"));
     }
     // Holes may not overlap, and 1 mm is below any real fastener; this also keeps the hole
     // counts runs are divided into finite.
-    if !(spec.d0 >= MIN_HOLE && spec.pitch >= spec.d0) {
+    if !(spec.d0.min(member_d0) >= MIN_HOLE && spec.pitch >= spec.d0.max(member_d0)) {
         return Err(invalid("a hole under 1 mm or a pitch under the hole diameter"));
     }
     Ok(())
+}
+
+/// Tolerance (mm) for recognising a member face's two long side edges parallel to its axis.
+const SIDE_TOL: f64 = 1e-2;
+
+/// Validates optional per-member face loops for [`holes_on_faces`].
+fn check_member_faces(members: &[Member], faces: &[Vec<Loop2>]) -> Result<()> {
+    if faces.is_empty() {
+        return Ok(());
+    }
+    if faces.len() != members.len() {
+        return Err(invalid("one face list per member"));
+    }
+    let total: usize = faces.iter().flat_map(|fs| fs.iter()).map(|lp| lp.segs.len()).sum();
+    if total > MAX_SEGMENTS {
+        return Err(invalid("member face loops with too many segments"));
+    }
+    let within = |p: Point2| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD;
+    for lp in faces.iter().flat_map(|fs| fs.iter()) {
+        if lp.segs.is_empty() || !lp.segs.iter().all(|s| within(s.start()) && within(s.end())) {
+            return Err(invalid("a member face loop not finite or past 1e6 mm"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two member face sets share interior area (untrimmed overlapping members).
+fn faces_overlap(a: &[Loop2], b: &[Loop2]) -> bool {
+    let ba: Vec<Option<Aabb2>> = a.iter().map(loop_box).collect();
+    let bb: Vec<Option<Aabb2>> = b.iter().map(loop_box).collect();
+    a.iter().zip(&ba).any(|(la, ab)| {
+        let Some(ab) = ab else { return false };
+        let mut ra: Option<Region2> = None;
+        b.iter().zip(&bb).any(|(lb, bb)| {
+            let Some(bb) = bb else { return false };
+            if !boxes_overlap(ab, bb, 1e-4) {
+                return false;
+            }
+            let ra = ra.get_or_insert_with(|| Region2 { outer: la.clone(), holes: Vec::new() });
+            let rb = Region2 { outer: lb.clone(), holes: Vec::new() };
+            solidcraft_kernel::regions_overlap(ra, &rb, 1e-4) == Some(true)
+        })
+    })
+}
+
+/// Reach-independent face preprocessing shared across [`holes_on_faces`] and the search loop of
+/// [`fit_reaches_on_faces`].
+struct HolePrep {
+    joint_ends: Vec<Vec<Seg2>>,
+    far_ends: Vec<Vec<Seg2>>,
+    overlaps: Vec<Vec<bool>>,
+}
+
+fn prep_holes(members: &[Member], faces: &[Vec<Loop2>]) -> HolePrep {
+    let face_of = |i: usize| -> &[Loop2] { faces.get(i).map_or(&[][..], Vec::as_slice) };
+    let joint_ends: Vec<Vec<Seg2>> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let face = face_of(i);
+            if face.is_empty() { Vec::new() } else { plate_layout::face_joint_ends(&m.strip(), face, SIDE_TOL).0 }
+        })
+        .collect();
+    let far_ends: Vec<Vec<Seg2>> = members.iter().enumerate().map(|(i, m)| plate_layout::face_far_ends(&m.strip(), face_of(i), SIDE_TOL)).collect();
+    let n = members.len();
+    let mut overlaps = vec![vec![false; n]; n];
+    for i in 0..n {
+        let fi = face_of(i);
+        if fi.is_empty() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            let fj = face_of(j);
+            if !fj.is_empty() && faces_overlap(fi, fj) {
+                if let Some(cell) = overlaps.get_mut(i).and_then(|row| row.get_mut(j)) {
+                    *cell = true;
+                }
+                if let Some(cell) = overlaps.get_mut(j).and_then(|row| row.get_mut(i)) {
+                    *cell = true;
+                }
+            }
+        }
+    }
+    HolePrep { joint_ends, far_ends, overlaps }
 }
 
 /// The hole centres along each member inside `boundary`.
@@ -453,17 +564,18 @@ fn validate_holes(spec: &HoleSpec) -> Result<()> {
 /// A centre is valid inside the boundary, at least `edge` from it and at least `end_clear` from
 /// every other member's body (a through member ignores branches). Each hole line, `[0]` for one
 /// and `[gauge / 2, -gauge / 2]` for two, is skipped past the band; it is sampled every 0.5 mm
-/// along the member, over `±(reach + width)` for a through member and from `max(0, start + edge)`
-/// to `reach + width` for a branch (`edge` from its own end, never before J), and consecutive
-/// valid samples join into runs. A branch keeps only its farthest run.
-/// A through member's holes are centred in each run, a branch's step down from the run's far end.
-/// Opposite lines share their holes where their runs overlap (a branch's from the nearer far
-/// end); staggered lines fill each run of the shorter line first, and each run of the other line
-/// takes its holes half a pitch along from one of them: the one it overlaps most, or else the
-/// nearest, ties to the lower; a hole there that comes within half a pitch along of a hole of
-/// another source run (of another phase) is dropped. Runs end on the 0.5 mm sampling grid, so
-/// every centre placed is tested again ([`plate_layout::hole_point_valid`]) and dropped if it
-/// fails. At most [`MAX_HOLES_PER_RUN`] per run. Holes are listed member by member, as placed.
+/// along the member, over `±(reach + width)` for a through member and `[start.min(0), reach + width]`
+/// for a branch, and consecutive valid samples join into runs; a branch without faces keeps its
+/// centres `edge` from its own end, and every member from the far ends of its body
+/// ([`Member::ends`]). A branch keeps only its farthest run. Holes are centred in
+/// each run. Opposite lines share their holes centred on their overlap (and aligned on the same
+/// pitch where one line runs further); staggered lines fill each run of the shorter line first,
+/// and each run of the other line takes its holes half a pitch along from one of them: the one it
+/// overlaps most, or else the nearest, ties to the lower; a hole there that comes within half a
+/// pitch along of a hole of another source run (of another phase) is dropped. Runs end on the
+/// 0.5 mm sampling grid, so every centre placed is tested again ([`plate_layout::hole_point_valid`]
+/// and the face tests) and dropped if it fails. At most [`MAX_HOLES_PER_RUN`] per run. Holes are
+/// listed member by member, as placed.
 ///
 /// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
 /// gives meaningless results, without panicking.
@@ -476,35 +588,97 @@ fn validate_holes(spec: &HoleSpec) -> Result<()> {
 /// segment other than a line or an arc (not supported yet), and a boundary number that is not
 /// finite or out of range.
 pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Vec<Hole>> {
+    holes_on_faces(members, &[], boundary, spec)
+}
+
+/// [`holes`], using each member's actual trimmed/mitred/coped top-face loops when supplied.
+///
+/// When a member carries face loops (`faces[mi]` non-empty), a hole centre must lie inside its
+/// face and stay at least `edge` and `end_clear` from that face's cut end edges (non-side
+/// edges) toward the joint, and `edge` from those away from it; other members with disjoint faces (trimmed/coped away) do not project phantom overlap
+/// onto `mi`, while overlapping (untrimmed) members still enforce `end_clear`.
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+pub fn holes_on_faces(members: &[Member], faces: &[Vec<Loop2>], boundary: &Loop2, spec: &HoleSpec) -> Result<Vec<Hole>> {
     validate(members)?;
     validate_holes(spec)?;
     check_boundary(boundary)?;
-    let HoleSpec { d0, edge, pitch, end_clear, lines, band } = *spec;
+    check_member_faces(members, faces)?;
+    let prep = prep_holes(members, faces);
+    Ok(holes_with_prep(members, faces, &prep, boundary, spec, None))
+}
+
+/// Core hole placement using precomputed face ends and pairwise overlaps. When `only_member` is
+/// `Some(i)`, computes holes only for member `i` (used inside [`fit_reaches_on_faces`]).
+fn holes_with_prep(
+    members: &[Member],
+    faces: &[Vec<Loop2>],
+    prep: &HolePrep,
+    boundary: &Loop2,
+    spec: &HoleSpec,
+    only_member: Option<usize>,
+) -> Vec<Hole> {
+    let HoleSpec { d0, member_d0, edge, pitch, end_clear, lines, band } = *spec;
     let (offs, staggered_lines) = match lines {
         Lines::One => (vec![0.0], false),
         Lines::Two { gauge, staggered } => (vec![0.5 * gauge, -0.5 * gauge], staggered),
     };
+    let face_of = |i: usize| -> &[Loop2] { faces.get(i).map_or(&[][..], Vec::as_slice) };
+    let joint_ends = &prep.joint_ends;
+    let overlaps = &prep.overlaps;
     let mut out = Vec::new();
     for (mi, m) in members.iter().enumerate() {
+        if only_member.is_some_and(|want| want != mi) {
+            continue;
+        }
         let strip = m.strip();
         let at = |along: f64, across: f64| strip_point(&strip, along, across);
-        let band_lim = band.limit(m, d0);
-        // A through member ignores branches.
-        let others: Vec<Strip> =
-            members.iter().enumerate().filter(|&(qi, q)| qi != mi && (q.through || !m.through)).map(|(_, q)| q.strip()).collect();
+        let band_lim = band.limit(m, member_d0.unwrap_or(d0));
+        let my_faces = face_of(mi);
+        let my_ends = joint_ends.get(mi).map_or(&[][..], Vec::as_slice);
+        let my_far_ends = prep.far_ends.get(mi).map_or(&[][..], Vec::as_slice);
+        // A through member ignores branches. On its own face, a member also ignores the others
+        // whose faces don't overlap it (trimmed or coped away).
+        let others: Vec<Strip> = members
+            .iter()
+            .enumerate()
+            .filter(|&(qi, q)| qi != mi && (q.through || !m.through))
+            .filter(|&(qi, _)| {
+                my_faces.is_empty() || face_of(qi).is_empty() || overlaps.get(mi).and_then(|row| row.get(qi)).copied().unwrap_or(false)
+            })
+            .map(|(_, q)| q.strip())
+            .collect();
+        // `edge` from the body's own far ends, as from any edge.
+        let on_body = |along: f64| m.ends.is_none_or(|(lo, hi)| along <= hi - edge + SLACK && (!m.through || along >= lo + edge - SLACK));
+        let keep = |along: f64, p: Point2| {
+            if !on_body(along) {
+                return false;
+            }
+            if my_faces.is_empty() {
+                // A branch keeps `edge` from its own end, as from any edge.
+                m.through || along >= m.start + edge - SLACK
+            } else {
+                my_faces.iter().any(|lp| lp.contains(p))
+                    // A far end cut on a slant ends short of the body's box.
+                    && my_far_ends.iter().all(|s| s.distance_to(p) >= edge - SLACK)
+                    // The cut ends are the tube's own end (`edge`) and stand in for the member
+                    // trimmed away beside it (`end_clear`).
+                    && my_ends.iter().all(|s| s.distance_to(p) >= edge.max(end_clear) - SLACK)
+            }
+        };
         let r = m.reach + m.width;
-        // A branch's centres keep `edge` from its own end and never sit before J.
-        let lo = if m.through { -r } else { (m.start + edge).max(0.0) };
+        let lo = if m.through { -r } else { m.start.min(0.0) };
         // Runs end on the 0.5 mm grid (the approved prototype's values), so `place` tests every
-        // centre again. At most 4·1500/0.5 + 1 samples (validate); none past the far end.
-        let samples = if lo > r { 0 } else { ((r - lo) / STEP + SLACK).floor() as usize + 1 };
+        // centre again. At most 4·1500/0.5 + 1 samples (validate).
+        let samples = ((r - lo) / STEP + SLACK).floor() as usize + 1;
         let runs: Vec<Vec<(f64, f64)>> = offs
             .iter()
             .map(|&o| {
                 if o.abs() > band_lim + SLACK {
                     return Vec::new();
                 }
-                let mut runs = plate_layout::hole_runs(&strip, o, lo, STEP, samples, boundary, edge, &others, end_clear);
+                let mut runs = plate_layout::hole_runs(&strip, o, lo, STEP, samples, boundary, edge, &others, end_clear, keep);
                 if !m.through {
                     // Runs ascend, so the last reaches farthest.
                     runs = runs.pop().into_iter().collect();
@@ -512,12 +686,10 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
                 runs
             })
             .collect();
-        let fill = |run: (f64, f64)| {
-            if m.through { centred(run, pitch) } else { down(run.0, run.1, pitch) }
-        };
+        let fill = |run: (f64, f64)| centred(run, pitch);
         // A centre between two valid samples may still be in a notch narrower than the grid.
         let mut place = |o: f64, alongs: &[f64]| {
-            let valid = |h: &Hole| plate_layout::hole_point_valid(h.at, boundary, edge, &others, end_clear);
+            let valid = |h: &Hole| keep(h.along, h.at) && plate_layout::hole_point_valid(h.at, boundary, edge, &others, end_clear);
             out.extend(alongs.iter().map(|&along| Hole { at: at(along, o), member: mi, along, across: o }).filter(valid));
         };
         let line = |k: usize| runs.get(k).map_or(&[][..], Vec::as_slice);
@@ -542,14 +714,22 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
             }
             (_, false) => match (line(0).first(), line(1).first()) {
                 (Some(&(a0, a1)), Some(&(b0, b1))) => {
-                    let start = a1.min(b1);
-                    place(off(0), &down(a0, start, pitch));
-                    place(off(1), &down(b0, start, pitch));
+                    let (lo, hi) = (a0.max(b0), a1.min(b1));
+                    if hi >= lo {
+                        let shared = centred((lo, hi), pitch);
+                        if let Some(&anchor) = shared.first() {
+                            place(off(0), &aligned((a0, a1), anchor, pitch));
+                            place(off(1), &aligned((b0, b1), anchor, pitch));
+                        }
+                    } else {
+                        place(off(0), &centred((a0, a1), pitch));
+                        place(off(1), &centred((b0, b1), pitch));
+                    }
                 }
                 _ => {
                     for k in 0..2 {
                         for &(lo, hi) in line(k) {
-                            place(off(k), &down(lo, hi, pitch));
+                            place(off(k), &centred((lo, hi), pitch));
                         }
                     }
                 }
@@ -580,7 +760,7 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Step (mm) a reach climbs by while it looks for its holes.
@@ -619,17 +799,33 @@ pub struct Fit {
 /// `InvalidInput` for anything [`outline`] or [`holes`] refuses with the members as given,
 /// `counts` not one per member, and a count over [`MAX_HOLES_PER_RUN`].
 pub fn fit_reaches(members: &[Member], outline_spec: &OutlineSpec, hole_spec: &HoleSpec, counts: &[usize]) -> Result<Fit> {
-    holes(members, &outline(members, outline_spec)?.boundary, hole_spec)?;
+    fit_reaches_on_faces(members, &[], outline_spec, hole_spec, counts)
+}
+
+/// [`fit_reaches`], using each member's actual top-face loops when supplied ([`holes_on_faces`]).
+pub fn fit_reaches_on_faces(
+    members: &[Member],
+    faces: &[Vec<Loop2>],
+    outline_spec: &OutlineSpec,
+    hole_spec: &HoleSpec,
+    counts: &[usize],
+) -> Result<Fit> {
+    let initial = outline(members, outline_spec)?;
+    validate(members)?;
+    validate_holes(hole_spec)?;
+    check_boundary(&initial.boundary)?;
+    check_member_faces(members, faces)?;
     if counts.len() != members.len() {
         return Err(invalid("not one hole count per member"));
     }
     if counts.iter().any(|&n| n > MAX_HOLES_PER_RUN) {
         return Err(invalid("a hole count over 60"));
     }
-    // ponytail: re-runs the whole layout each step, about 300 runs at worst; solve per joint if
-    // it's ever slow.
+    // Precompute face ends and pairwise overlaps once (they do not depend on reach) and only
+    // sample the single member whose reach is being tuned on each step.
+    let prep = prep_holes(members, faces);
     let count = |ms: &[Member], i: usize| {
-        outline(ms, outline_spec).and_then(|o| holes(ms, &o.boundary, hole_spec)).map_or(0, |hs| hs.iter().filter(|h| h.member == i).count())
+        outline(ms, outline_spec).map(|o| holes_with_prep(ms, faces, &prep, &o.boundary, hole_spec, Some(i)).len()).unwrap_or(0)
     };
     let set = |ms: &mut [Member], i: usize, reach: f64| {
         if let Some(m) = ms.get_mut(i) {
@@ -977,8 +1173,8 @@ const FLAT: f64 = 1e-6;
 /// Farthest (mm) from the world origin a member line's end, or a body bound, may be.
 const MAX_COORD: f64 = 1e6;
 
-/// The plate's frame at a joint: `origin` is J on the picked face's plane, `x`/`y` lie in it, `z` is
-/// the face's outward normal.
+/// The plate's frame at a joint: `origin` is J on the picked face's plane, `x`/`y` lie in it, `z`
+/// is the face's outward normal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JointFrame {
     /// The frame: origin J, the face's x and y axes.
@@ -1042,8 +1238,8 @@ pub fn joint_frame(face: &Frame, lines: &[(Point3, Point3)]) -> Result<JointFram
         return Err(invalid("a plate joins 2 to 6 members"));
     }
     let flat = lines.iter().map(|&l| in_plane(face, l)).collect::<Result<Vec<_>>>()?;
-    // No meets at all (every pair parallel) refuses too.
-    let Some(j) = meets_mean(&flat).filter(|&j| lines_pass_near(&flat, j, MEET_TOLERANCE)) else {
+    // No meets at all (every pair parallel): a collinear butt joint's shared end, or a refusal.
+    let Some(j) = meets_mean(&flat).or_else(|| shared_end(&flat, MEET_TOLERANCE)).filter(|&j| lines_pass_near(&flat, j, MEET_TOLERANCE)) else {
         return Err(invalid(NO_MEETING));
     };
     Ok(JointFrame { frame: Frame { origin: plane_point(&plane, j, 0.0).to_array(), x_axis: face.x_axis, y_axis: face.y_axis } })
@@ -1184,7 +1380,16 @@ pub fn laid(axes: &Axes, lo: Point3, hi: Point3, section: [f64; 2], outer_radius
         return Err(invalid("an outer corner radius negative or over half the member width"));
     }
     Ok(Laid {
-        member: Member { dir: axes.dir, side: middle.y, width, flat, through: axes.through, start: if axes.through { 0.0 } else { lo.x }, reach },
+        member: Member {
+            dir: axes.dir,
+            side: middle.y,
+            width,
+            flat,
+            through: axes.through,
+            start: if axes.through { 0.0 } else { lo.x },
+            reach,
+            ends: Some((lo.x, hi.x)),
+        },
         along: (lo.x, hi.x),
         top: hi.z,
         bottom: lo.z,

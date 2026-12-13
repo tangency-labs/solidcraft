@@ -22,7 +22,11 @@ const EXTRUDE_TOLERANCE: f64 = 1e-7;
 pub type Error = JointPlateFailure<KernelError>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use crate::joint_plate::{Axes, Band, BevelFace, Edges, Lines, Note, stagger_gauge, stagger_pair};
+/// Most segments a plate's outline has, so most edge runs one plate gives.
+pub use crate::joint_plate::MAX_SEGMENTS as MAX_OUTLINE_SEGMENTS;
+pub use crate::joint_plate::{
+    Axes, Band, BevelFace, Edges, Lines, MAX_HOLES_PER_RUN, MAX_MEMBERS, MAX_REACH, MAX_RUN_POINTS, Note, stagger_gauge, stagger_pair,
+};
 pub use crate::joint_plate_data::{BevelTool, HoleCut, Measured, Run, Sides, Slab};
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each
@@ -44,6 +48,10 @@ pub struct Settings {
     pub setback: f64,
     /// Corner cut-back c (mm).
     pub cutback: f64,
+    /// Sharp-corner angle threshold (radians; 0 = disabled).
+    pub sharp_corner_angle: f64,
+    /// Sharp-corner cut-back (mm) applied to corners sharper than `sharp_corner_angle`.
+    pub sharp_corner_cutback: f64,
     /// Plate thickness t (mm).
     pub thickness: f64,
     /// The sides plated.
@@ -85,8 +93,10 @@ fn bevel_tool(tool: kj::BevelTool) -> BevelTool {
 /// How holes are laid out, within each member's band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoleSettings {
-    /// Hole diameter d0.
+    /// Hole diameter d0 in the plate.
     pub d0: f64,
+    /// The holes' diameter in the members, held within the band; `None`: `d0`.
+    pub member_d0: Option<f64>,
     /// Least distance from a hole centre to the plate edge.
     pub edge: f64,
     /// Distance between holes along a line.
@@ -188,7 +198,7 @@ impl Settings {
     /// [`layout`] checks it.
     pub fn from_data(d: &data::Settings) -> Self {
         // Destructured: a field added to the data can't be dropped here unnoticed.
-        let data::Settings { edges, setback, cutback, thickness, sides, holes, fit_holes, bevel } = *d;
+        let data::Settings { edges, setback, cutback, sharp_corner_angle, sharp_corner_cutback, thickness, sides, holes, fit_holes, bevel } = *d;
         Settings {
             edges: match edges {
                 data::Edges::Straight => Edges::Straight,
@@ -196,12 +206,15 @@ impl Settings {
             },
             setback,
             cutback,
+            sharp_corner_angle,
+            sharp_corner_cutback,
             thickness,
             sides,
             holes: holes.map(|h| {
-                let data::HoleSettings { d0, edge, pitch, end_clear, lines, band, pilot_depth } = h;
+                let data::HoleSettings { d0, member_d0, edge, pitch, end_clear, lines, band, pilot_depth } = h;
                 HoleSettings {
                     d0,
+                    member_d0,
                     edge,
                     pitch,
                     end_clear,
@@ -347,18 +360,33 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
         .map_err(kernel)?;
     let levels = kj::levels(&laid, settings.thickness).map_err(kernel)?;
     let mut members: Vec<kj::Member> = laid.iter().map(|l| l.member).collect();
-    let outline_spec = kj::OutlineSpec { edges: settings.edges, setback: settings.setback, cutback: settings.cutback };
-    let hole_spec =
-        settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: h.band });
+    let outline_spec = kj::OutlineSpec {
+        edges: settings.edges,
+        setback: settings.setback,
+        cutback: settings.cutback,
+        sharp_angle: settings.sharp_corner_angle,
+        sharp_cutback: settings.sharp_corner_cutback,
+    };
+    let hole_spec = settings.holes.map(|h| kj::HoleSpec {
+        d0: h.d0,
+        member_d0: h.member_d0,
+        edge: h.edge,
+        pitch: h.pitch,
+        end_clear: h.end_clear,
+        lines: h.lines,
+        band: h.band,
+    });
     // The kernel leaves such a member without holes; a typed hole that can't go on it is refused.
-    if let Some(reason) = hole_spec.and_then(|h| members.iter().find_map(|m| h.band.misfit(m, h.d0))) {
+    if let Some(reason) = hole_spec.and_then(|h| members.iter().find_map(|m| h.band.misfit(m, h.member_d0.unwrap_or(h.d0)))) {
         return Err(refused(reason));
     }
+    let faces: Vec<Vec<cad_values::Loop2>> =
+        if measured.iter().any(|m| !m.faces.is_empty()) { measured.iter().map(|m| m.faces.clone()).collect() } else { Vec::new() };
     let (reaches, short) = match (settings.fit_holes, &hole_spec) {
         (None, _) => (members.iter().map(|m| m.reach).collect(), Vec::new()),
         (Some(0), _) => return Err(refused("a hole count to fit of at least 1")),
         (Some(n), Some(spec)) => {
-            let fit = kj::fit_reaches(&members, &outline_spec, spec, &vec![n; members.len()]).map_err(kernel)?;
+            let fit = kj::fit_reaches_on_faces(&members, &faces, &outline_spec, spec, &vec![n; members.len()]).map_err(kernel)?;
             for (m, &r) in members.iter_mut().zip(&fit.reaches) {
                 m.reach = r;
             }
@@ -370,7 +398,7 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let boundary = &outline.boundary;
     let (region, holes, bare) = match &hole_spec {
         Some(spec) => {
-            let holes = kj::holes(&members, boundary, spec).map_err(kernel)?;
+            let holes = kj::holes_on_faces(&members, &faces, boundary, spec).map_err(kernel)?;
             let bare = (0..members.len()).filter(|i| !holes.iter().any(|h| h.member == *i)).collect();
             let region = kj::plate_region(boundary, &holes, spec.d0).map_err(kernel)?;
             (region, holes, bare)

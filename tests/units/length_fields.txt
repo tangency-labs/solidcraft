@@ -519,11 +519,13 @@ frame.joint_plate .hole_chamfer LengthExpr
 frame.joint_plate .hole_diameter LengthExpr
 frame.joint_plate .joints[]<JointPick>.face<FacePick>.face Point3
 frame.joint_plate .joints[]<JointPick>.members[]<MemberPick>.reach LengthExpr
+frame.joint_plate .member_hole_diameter LengthExpr
 frame.joint_plate .pilot_depth LengthExpr
 frame.joint_plate .pilot_diameter LengthExpr
 frame.joint_plate .pitch LengthExpr
 frame.joint_plate .reach LengthExpr
 frame.joint_plate .setback LengthExpr
+frame.joint_plate .sharp_corner_cutback LengthExpr
 frame.joint_plate .thickness LengthExpr
 frame.joint_plate .weld<JointPlateWeld>.land LengthExpr
 frame.joint_plate .weld<JointPlateWeld>.leg LengthExpr
@@ -536,11 +538,13 @@ frame.joint_plate.check .params<JointPlateParams>.hole_chamfer LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.hole_diameter LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.joints[]<JointPick>.face<FacePick>.face Point3
 frame.joint_plate.check .params<JointPlateParams>.joints[]<JointPick>.members[]<MemberPick>.reach LengthExpr
+frame.joint_plate.check .params<JointPlateParams>.member_hole_diameter LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.pilot_depth LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.pilot_diameter LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.pitch LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.reach LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.setback LengthExpr
+frame.joint_plate.check .params<JointPlateParams>.sharp_corner_cutback LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.thickness LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.weld<JointPlateWeld>.land LengthExpr
 frame.joint_plate.check .params<JointPlateParams>.weld<JointPlateWeld>.leg LengthExpr

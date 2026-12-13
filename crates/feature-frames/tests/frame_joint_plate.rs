@@ -42,15 +42,26 @@ fn measured(brace: (f64, f64)) -> Vec<Measured> {
         outer_radius: 10.0,
         wall: 5.0,
         reach: 260.0,
+        faces: Vec::new(),
     };
     vec![body((-500.0, 500.0), (-100.0, 0.0)), body((0.0, 400.0), brace), body((0.0, 400.0), brace)]
 }
 
-const PLAIN: Settings =
-    Settings { edges: Edges::Straight, setback: 0.0, cutback: 0.0, thickness: 10.0, sides: Sides::One, holes: None, fit_holes: None, bevel: None };
+const PLAIN: Settings = Settings {
+    edges: Edges::Straight,
+    setback: 0.0,
+    cutback: 0.0,
+    sharp_corner_angle: 0.0,
+    sharp_corner_cutback: 0.0,
+    thickness: 10.0,
+    sides: Sides::One,
+    holes: None,
+    fit_holes: None,
+    bevel: None,
+};
 
 const HOLES: HoleSettings =
-    HoleSettings { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat, pilot_depth: None };
+    HoleSettings { d0: 22.0, member_d0: None, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat, pilot_depth: None };
 
 fn area(r: &Region2) -> f64 {
     r.outer.signed_area() + r.holes.iter().map(|h| h.signed_area()).sum::<f64>()
@@ -75,10 +86,13 @@ fn assert_slab(slab: &Slab, z: f64, from: f64, to: f64) {
 
 /// The kernel's layout members of `k_joint` with `measured`'s sizes.
 fn members(j: &Joint) -> Vec<kj::Member> {
-    j.axes.iter().map(|a| kj::Member { dir: a.dir, side: 0.0, width: 100.0, flat: 80.0, through: a.through, start: 0.0, reach: 260.0 }).collect()
+    j.axes
+        .iter()
+        .map(|a| kj::Member { dir: a.dir, side: 0.0, width: 100.0, flat: 80.0, through: a.through, start: 0.0, reach: 260.0, ends: None })
+        .collect()
 }
 
-const STRAIGHT: kj::OutlineSpec = kj::OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0 };
+const STRAIGHT: kj::OutlineSpec = kj::OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0, sharp_angle: 0.0, sharp_cutback: 0.0 };
 
 #[test]
 fn k_joint_one_plate() {
@@ -203,7 +217,7 @@ fn packers_lose_the_hole_circles() {
     assert_eq!(l.packers.len(), 2, "{l:?}");
     let ms = members(&j);
     let boundary = kj::outline(&ms, &STRAIGHT).unwrap().boundary;
-    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
+    let spec = kj::HoleSpec { d0: 22.0, member_d0: None, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
     let hs = kj::holes(&ms, &boundary, &spec).unwrap();
     for (i, slab) in &l.packers {
         // A brace's holes sit on its axis, 30 mm clear of the other members: wholly in its packer.
@@ -234,7 +248,7 @@ fn both_sides_and_holes() {
 fn k_holes(j: &Joint) -> Vec<kj::Hole> {
     let ms = members(j);
     let boundary = kj::outline(&ms, &STRAIGHT).unwrap().boundary;
-    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
+    let spec = kj::HoleSpec { d0: 22.0, member_d0: None, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
     kj::holes(&ms, &boundary, &spec).unwrap()
 }
 
@@ -366,6 +380,7 @@ fn bars() -> Vec<Measured> {
         outer_radius: 0.0,
         wall: side,
         reach: 260.0,
+        faces: Vec::new(),
     };
     vec![bar((-500.0, 500.0), 100.0), bar((0.0, 400.0), 80.0), bar((0.0, 400.0), 80.0)]
 }

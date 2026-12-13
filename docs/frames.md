@@ -973,7 +973,8 @@ smaller (on a narrow face the side distance a₄ can leave a big fastener no roo
 A key that doesn't apply to `prep` is kept. The weld runs are drawn in the 3D view, solid along the
 plate's edges and dashed under the overhang; they aren't modelled as solids. The checks list the
 runs' lengths and, on a plate with no hole lines, a member with no weld. Under no rule set only
-geometry is checked: the leg's 2 mm to thickness and the other limits above. Where a plate is too
+geometry is checked: the leg's 2 mm to thickness and the other limits above, with the toe, open-lap
+and galvanizing checks below. Where a plate is too
 thin for a rule set's minimum (a 3 mm throat, P3's 2 mm chamfer), the check names the plate
 thickness it needs. With Eurocode they
 also check the fillet's throat (0.7 × leg, at least 3 mm: a leg of at least 4.29 mm, refused under
@@ -984,7 +985,7 @@ laps need, and the 2 mm top chamfer edge grade P3 needs. Under AISC the leg is h
 J2.4's least by the thinner part and J2.2b's greatest along the plate's edge, the shortest run to
 4 × leg, a bevel to AWS D1.1 BTC-P4 (45°–55°, land at least 3 mm), and the flare-bevel throat is
 the rule (a radius under 10 mm makes it a reinforcing fillet only). AS has no confirmed weld
-limits: one note says so. The toe, open-lap and galvanizing checks run under every set.
+limits: one note says so. The toe, open-lap and galvanizing checks run under every set, and under none.
 
 **Fixings.** `fixing` says what goes through the holes, and so which members they cut:
 
@@ -1110,8 +1111,8 @@ them. On timber a new plate fits its reach to the holes, and an empty Pilot Dept
 out when the plate is made: half the depth under the plate (measured along the picked face's
 normal), or 0.4 of it with plates on both sides. The Checks section lists
 `frame.joint_plate.check` `{params}` for the dialog's values, each
-rule's check with its clause, edition and ✓ or ?: under Enforce every break is listed and OK is
-disabled until they're fixed or you switch to Warn only.
+rule's check with its clause, edition and "checked" or "unconfirmed": under Enforce every break
+is listed and OK is disabled until they're fixed or you switch to Warn only.
 Editing a joint plate opens the dialog with each joint on its own face. A joint whose member was
 deleted stays ticked and says which line is gone: OK is refused until you untick or remove it, so
 no joint is dropped without you seeing it.

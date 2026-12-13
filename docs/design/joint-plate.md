@@ -73,7 +73,7 @@ everything in one timeline step.
   come first. Round tubes have no flat face to lie on.
 - Replaying the plate's member holes through later frame trims. A trim or member turn placed
   *after* a joint plate that cut member holes is refused by the existing rule ("trim it before
-  the features that change it", `crates/doc/src/eval_frame_trim.rs:325–340`), exactly as after
+  the features that change it", in `crates/doc/src/eval_frame_trim.rs`), exactly as after
   `solid.hole`. *My call:* accepted, and documented in the command guide.
 - Weld *bodies*. Until the weld feature (#15131) and bead operations (#15130, #18500) land,
   welds are recorded as data and drawn as graphics, not modelled as solids.
@@ -97,7 +97,9 @@ shape this design are below.
 - **Never crash.**
   - No panics. Every input number is checked for being finite and within bounds.
   - Member counts are capped at 6, and hole scans and layouts at fixed maxima.
-  - Every kernel call goes through `solidcraft_kernel::guard`.
+  - Every feature evaluation, so every kernel call it makes, runs under `solidcraft_kernel::guard`
+    (`Model::evaluate` in `crates/doc/src/eval.rs`); previews and read-only commands run under
+    `Session::execute`'s `catch_unwind`.
 - **Layering:**
   - outline and hole-layout geometry is pure 2D and kernel-free;
   - the feature and its evaluation live in `crates/doc`;
@@ -109,7 +111,7 @@ shape this design are below.
     `pending/frame-gussets.rs`;
   - older designs need no rewrite, since nothing existing changes.
 - **Lists:**
-  - new UI strings go in `assets/locales/pending/joint-plate.json`;
+  - new UI strings go in `assets/locales/pending/frame-joint-plates.json`;
   - attribution rows, if any, in `attribution/pending/joint-plate.md`;
   - a new command icon follows `assets/AGENTS.md`, `assets/icons/ui/AGENTS.md` and the style guide.
 - **WASM:** everything below the apps builds for `wasm32-unknown-unknown`.
@@ -136,77 +138,78 @@ shape this design are below.
 **C. Extend Mounting Plate.**
 - **What it is:** add a "joint" outline mode to `frame.plate`.
 - **Rejected because:** `frame.plate` is built around one picked face and a centred rectangle or
-  round (`crates/doc/src/frame_plate.rs:90–197`). Multi-member picking, packers, member holes
-  and rule sets would make it two commands in one.
+  round (`plate_region` and `evaluate` in `crates/doc/src/frame_plate.rs`). Multi-member
+  picking, packers, member holes and rule sets would make it two commands in one.
 
 The owner chose A.
 
 ## 5. What exists to build on
 
-Found by reading the code at `origin/main` 0f7f2396e. XERJ searches confirmed the hole and
-preset hits but were stale on line numbers (its index predates this checkout). The frame member
-and sibling references below were brought up to `main` b60dc1fabc when stage 2 was ported onto
-it; the rest are from 0f7f2396e.
+Found by reading the code at `origin/main` 0f7f2396e, and brought up to `main` b60dc1fabc when
+the feature was ported onto it. References name the item, not its line, so they don't go stale.
 
 **Frame members**
 
 | What | Where |
 |---|---|
-| `FeatureKind::FrameMember` | `crates/doc/src/document.rs:1976` |
-| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs:54`, `:388` |
-| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs:679`, `:725`, `:751` |
-| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs:1319`, lookup `:2208` |
-| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs:2308` |
-| Member segments | `eval_frame.rs:2206` |
-| Face to member | `end_cap::member`, `crates/doc/src/end_cap.rs:48`; `eval_frame.rs:2609` |
-| Member axis | `end_cap.rs:60` |
+| `FeatureKind::FrameMember` | `crates/doc/src/document.rs` |
+| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs` |
+| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs` |
+| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs`, lookup `ModelState::frame_member` |
+| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs` |
+| Member segments | `eval_frame::member_segments` |
+| Face to member | `end_cap::member` (`crates/doc/src/end_cap.rs`); `eval_frame::member_of_body` |
+| Member axis | `end_cap::member_axis` |
 
 **Siblings to model on**
 - Gusset is the closest pattern: two face picks captured with `sketch::face::capture`, member
   identity kept with the plane, geometry through the kernel interface
   (`solidcraft_kernel::gusset_prepare`: the `Frames` trait in `crates/kernel-api/src/frames.rs`,
   whose solidcore backend calls `solidcore_ops::frame_gusset`), then extruded.
-  - Command: `crates/engine/src/cmd/frame_gusset.rs:11–40`
-  - Feature: `crates/doc/src/gusset.rs:13,20,120,153`
+  - Command: `COMMANDS` and `gusset` in `crates/engine/src/cmd/frame_gusset.rs`
+  - Feature: `Member`, `Support`, `evaluate` and `geometry_error` in `crates/doc/src/gusset.rs`
   - Dialog: `crates/ui-egui/src/dialogs_gusset.rs`
 - Mounting Plate is a second example of the same pieces.
-  - Command: `crates/engine/src/cmd/frame.rs:98,149`
+  - Command: `frame.plate` and `plate` in `crates/engine/src/cmd/frame.rs`
   - Feature: `crates/doc/src/frame_plate.rs`
   - Dialog: `crates/ui-egui/src/dialogs_frame_plate.rs`
 
 **Holes**
-- `FeatureKind::Hole`: `document.rs:1135`
-- `HoleKind`: `document.rs:3246`
-- `Feature.participants` limits which bodies a feature cuts: `document.rs:4001`. Evaluation is
-  in `hole_targets` (`eval.rs:11600`) and the hole scopes (`eval.rs:8007,8018`).
-- ISO 273 clearances: `crates/engine/src/cmd/features.rs:4185–4221`
-- Tap drills: `crates/doc/src/thread_catalog.rs:210,438`
-- The clearance table is in the engine crate. Joint Plate evaluation lives in `doc`, so the table
-  moves down (section 7.4).
+- `FeatureKind::Hole` and `HoleKind`: `crates/doc/src/document.rs`
+- `Feature.participants` limits which bodies a feature cuts (`document.rs`). Evaluation is in
+  `hole_targets` and `hole_scope` (`crates/doc/src/eval.rs`).
+- ISO 273 clearances: `crates/doc/src/iso273.rs` (`clearance_diameter`, `clearance_sizes`),
+  re-exported as `solidcraft_engine::cmd::clearance_diameter`.
+- Tap drills: `METRIC_DRILLS` and `metric_tap_drill` in `crates/doc/src/thread_catalog.rs`
+- The clearance table was in the engine crate. Joint Plate evaluation lives in `doc`, so the table
+  moved down (section 7.4).
 
 **Welds**
 - No weld feature exists yet.
-- Fillet beads: `solidcore/crates/solidcore-ops/src/bead.rs:22,59`. Not yet called from `crates/`.
+- Fillet beads: `Joint` and `beads` in `solidcore/crates/solidcore-ops/src/bead.rs`. Not yet called
+  from `crates/`.
 - Spot welds: `crates/doc/src/weld_spot.rs`.
 - Open work: #15131 (weld tool, PR #21664), #18500 (groove welds), #17916 (beads meeting at a
   vertex).
 
 **Dialogs**
-- Selection inputs: `SelInput` (`crates/ui-egui/src/selection.rs:94,117`)
-- Rows and sections: `crates/ui-kit/src/layout.rs:215,264,284,327,559`
-- Live preview by re-running the OK commands on a scratch session: `dialogs.rs:1581,6364`,
-  `preview.rs:743`
+- Selection inputs: `SelInput` (`crates/ui-egui/src/selection.rs`)
+- Rows and sections: `value_row`, `expr_row`, `count_row`, `checked_row` and the rest in
+  `crates/ui-kit/src/layout.rs`
+- Live preview by re-running the OK commands on a scratch session: `crates/ui-egui/src/preview.rs`
+  (`Session::preview`)
 
 **Personal rules copied into the design.** Personal Sheet Metal Rules are the exact pattern for
 company rule sets.
-- They live in preferences: `crates/ui-egui/src/prefs/fields/unpaged.rs:53`,
+- They live in preferences: `personal_sheet_rules` in `crates/ui-egui/src/prefs/fields/unpaged.rs`,
   `crates/ui-egui/src/personal_sheet_rules.rs`.
-- They are copied into the design's `SheetSettings.rules` (`crates/doc/src/sheet.rs:207`), so a
+- They are copied into the design's `SheetSettings.rules` (`crates/doc/src/sheet.rs`), so a
   design always rebuilds without the user's preferences.
 - Rule packs load from JSON with validation and bounds: `crates/doc/src/sheet_library.rs`,
   `docs/formats/sheet-rule-packs.md`.
 
-**Profiles:** the SHS, RHS and CHS catalogue is in `crates/doc/src/frame_sizes.rs:304,430,548`.
+**Profiles:** the SHS, RHS and CHS catalogue is in `SHS`, `RHS` and `CHS` in
+`crates/doc/src/frame_sizes.rs`.
 
 ## 6. Behaviour
 
@@ -421,9 +424,9 @@ user didn't touch. *My call.*
 *Decided by the owner:*
 - **Enforce:** the feature fails with the first error's text and the fix, for example "edge
   distance 22 mm is under 1.2 d₀ = 26.4 mm (EN 1993-1-8 Table 3.3): edit the plate, or switch
-  to Warn only". This is the existing failed-feature path (`crates/doc/src/eval.rs:4730`): the
-  feature is marked failed, and the rest of the design still builds. It's consistent with
-  creation, where Enforce refuses too.
+  to Warn only". This is the existing failed-feature path (`Model::evaluate`,
+  `crates/doc/src/eval.rs`): the feature is marked failed, and the rest of the design still
+  builds. It's consistent with creation, where Enforce refuses too.
 - **Warn only:** builds, and the checks list the breaks.
 - **None:** builds unless the geometry is impossible.
 
@@ -518,9 +521,13 @@ on rule values and lengths, not coordinates.
 6. Stores the weld runs for display (`ModelState.joint_welds`, from the layout's `Run`s).
 
 Doc's own geometry goes through cad-geom too: a member's width and depth are `Aabb3::size` of
-its bounds in the joint's frame.
+its bounds in the joint's frame, and the plate's top plane is `PlaneGeom::offset` of that frame.
+A cached face's loops are matched and moved to the plate with `plane_geom::{same_plane,
+remap_loops}`, the faces toward the plate are picked with `vec_geom::same_way`, and a hole's
+probe points are placed with `vec_geom::ray_point`.
 
-All kernel calls go through `guard`.
+Every evaluation runs under `kernel::guard` (`Model::evaluate`), so a kernel panic fails the
+feature instead of crashing.
 
 **Body names:** `Joint plate`, `Joint plate (2)`…, with packers named `Joint plate packer 1`….
 `body_name` is supported as on Gusset.
@@ -537,8 +544,8 @@ The JSON exchange format is documented in `docs/formats/joint-rule-sets.md`.
 
 ### 7.4 Shared fastener data
 
-ISO 273 clearances move from `crates/engine/src/cmd/features.rs:4185` into `crates/doc`, re-exported
-for `solid.hole`, so both use one table with unchanged values. Tap drills are already in
+ISO 273 clearances moved from `crates/engine/src/cmd/features.rs` into `crates/doc/src/iso273.rs`,
+re-exported for `solid.hole`, so both use one table with unchanged values. Tap drills are already in
 `thread_catalog.rs`.
 
 ### 7.5 Command (`crates/engine`)
@@ -548,7 +555,7 @@ for `solid.hole`, so both use one table with unchanged values. Tap drills are al
 - `frame.joint_plate.check`, the read-only checks.
 
 The JSON parameters mirror the stored fields. Picks are `{face, body, index, path?}` as on Gusset,
-plus `members`: picks on the members (each resolved to its Frame Member feature and line, as `TrimMemberRef` does, never kept as a body name). Unknown keys are refused, as `frame_gusset.rs:22–26` does. A hostile
+plus `members`: picks on the members (each resolved to its Frame Member feature and line, as `TrimMemberRef` does, never kept as a body name). Unknown keys are refused, as `gusset` in `frame_gusset.rs` does. A hostile
 parameters test joins `hostile_params_never_panic`.
 
 ### 7.6 Dialog (`crates/ui-egui`)
@@ -683,13 +690,13 @@ same plate. What the code already offers:
 
 - **A frame already knows its joints.** `frame_corners::find_corners` (two ends meet),
   `find_crowded` (three or more ends meet) and the layout's `Fit` (a brace end fitted against a
-  chord that runs through, the usual K or N joint) (`crates/doc/src/frame_corners.rs:169,186`,
-  `frame_layout.rs:448`). A joint plate's joints could be found from these rather than from
-  loose picks.
-- **A frame already names a joint stably.** `CornerOverride` (`frame_corners.rs:73`) names a
+  chord that runs through, the usual K or N joint) (`crates/doc/src/frame_corners.rs`,
+  `crates/doc/src/frame_layout.rs`). A joint plate's joints could be found from these rather
+  than from loose picks.
+- **A frame already names a joint stably.** `CornerOverride` (`frame_corners.rs`) names a
   corner by the line ids of the members that meet there, so it survives renames and edits.
 - **One feature with many places has a precedent.** `FrameEndCap` keeps `ends: Vec<End>`, up to
-  `MAX_FACES` = 256, and makes one body per end (`crates/doc/src/end_cap.rs:14`).
+  `MAX_FACES` = 256, and makes one body per end (`crates/doc/src/end_cap.rs`).
 
 Options:
 

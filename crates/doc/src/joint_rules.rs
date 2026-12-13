@@ -280,8 +280,9 @@ pub struct BoltRow {
 
 /// Most rows a snapshot's bolt table holds.
 pub const MAX_BOLTS: usize = 32;
-/// Longest bolt designation in a stored table, in characters.
-const MAX_BOLT_NAME_CHARS: usize = 16;
+/// Longest bolt designation in a stored table, in characters: a longer, hostile name is shown cut
+/// to it.
+pub const MAX_BOLT_NAME_CHARS: usize = 16;
 
 /// A stored bolt table, refused unless it has at most [`MAX_BOLTS`] rows, each named once in 1 to
 /// 16 characters with no control characters, with a finite positive diameter, hole and edge.
@@ -479,6 +480,11 @@ impl TimberMins<'_> {
 pub const MAX_THICKNESSES: usize = 64;
 /// Longest company set name, in characters.
 pub const MAX_NAME_CHARS: usize = 128;
+/// The least and greatest company set factor: a set only tightens its base, at most fivefold.
+pub const MIN_FACTOR: f64 = 1.0;
+pub const MAX_FACTOR: f64 = 5.0;
+/// The thickest plate (mm) a company set may list.
+pub const MAX_THICKNESS: f64 = 1000.0;
 
 /// A company's rule set (spec §6.6 "Company sets"): a built-in set made only stricter. Empty
 /// `bolts` or `thicknesses` take any.
@@ -502,9 +508,10 @@ pub struct Company {
 
 impl Company {
     /// Refuses anything that would loosen the base set, naming the set and the field: factors
-    /// finite and 1…5, bolts from the base set's once each, thicknesses finite in (0, 1000] mm once
-    /// each and at most [`MAX_THICKNESSES`], a base other than None, and a name of
-    /// 1…[`MAX_NAME_CHARS`] characters, trimmed, with no control characters or text direction marks.
+    /// finite and [`MIN_FACTOR`]…[`MAX_FACTOR`], bolts from the base set's once each, thicknesses
+    /// finite in (0, [`MAX_THICKNESS`]] mm once each and at most [`MAX_THICKNESSES`], a base other
+    /// than None, and a name of 1…[`MAX_NAME_CHARS`] characters, trimmed, with no control
+    /// characters or text direction marks.
     pub fn validate(&self) -> Result<(), String> {
         let n = self.name.chars().count();
         if n == 0 || n > MAX_NAME_CHARS || self.name.trim() != self.name || self.name.chars().any(hidden_char) {
@@ -515,14 +522,14 @@ impl Company {
             return fail("base", "must be eurocode, aisc, as or timber: the None set has no limits to tighten".into());
         };
         for (field, f) in [("edge_factor", self.edge_factor), ("pitch_factor", self.pitch_factor)] {
-            if !(1.0..=5.0).contains(&f) {
-                return fail(field, format!("must be 1 to 5, not {f}"));
+            if !(MIN_FACTOR..=MAX_FACTOR).contains(&f) {
+                return fail(field, format!("must be {MIN_FACTOR} to {MAX_FACTOR}, not {f}"));
             }
         }
         for (i, b) in self.bolts.iter().enumerate() {
             if base.bolt(b).is_none() {
                 // A hostile name is shown cut short.
-                let shown: String = b.chars().take(16).collect();
+                let shown: String = b.chars().take(MAX_BOLT_NAME_CHARS).collect();
                 return fail("bolts", format!("takes {}, not {shown:?}", base.bolt_list()));
             }
             if self.bolts.iter().take(i).any(|x| x == b) {
@@ -533,8 +540,8 @@ impl Company {
             return fail("thicknesses", format!("lists at most {MAX_THICKNESSES}"));
         }
         for (i, &t) in self.thicknesses.iter().enumerate() {
-            if !(t.is_finite() && t > 0.0 && t <= 1000.0) {
-                return fail("thicknesses", format!("must be over 0 and at most 1000 mm, not {t}"));
+            if !(t.is_finite() && t > 0.0 && t <= MAX_THICKNESS) {
+                return fail("thicknesses", format!("must be over 0 and at most {MAX_THICKNESS} mm, not {t}"));
             }
             if self.thicknesses.iter().take(i).any(|x| (x - t).abs() <= THICKNESS_TOLERANCE) {
                 return fail("thicknesses", format!("lists {t} mm twice"));
@@ -980,9 +987,19 @@ impl WeldLimits {
 
 impl Snapshot {
     /// Refuses a stored snapshot whose limits don't fit its set, naming the set: a steel set
-    /// without one of its limits or with Timber's block, Timber with a steel limit, without its
-    /// block, or with a factor, size or spacing not finite and positive.
+    /// without one of its limits, with a limit not finite and positive (an addend may be 0) or
+    /// with Timber's block, Timber with a steel limit, without its block, or with a factor, size
+    /// or spacing not finite and positive. A company set it carries is held to the bounds of a new
+    /// one ([`Company::validate`]) and must tighten this set, so a hand-edited design can't loosen
+    /// its base through it.
     pub fn validate(&self) -> Result<(), String> {
+        let name = crate::joint_plate::set_name(self.set);
+        if let Some(c) = &self.company {
+            c.validate()?;
+            if c.base != self.set {
+                return Err(format!("company set \"{}\": base {} isn't the stored rule set {name}", c.name, crate::joint_plate::set_name(c.base)));
+            }
+        }
         let steel = [
             &self.edge_min,
             &self.end_min,
@@ -993,11 +1010,18 @@ impl Snapshot {
             &self.edge_max_factor,
             &self.stagger_pair,
         ];
-        let name = crate::joint_plate::set_name(self.set);
         match &self.timber {
             None if self.set == Set::Timber => Err("the Timber rule set's stored limits are missing".into()),
             None if steel.iter().any(|l| l.is_none()) => Err(format!("the {name} rule set's stored limits are incomplete")),
-            None => Ok(()),
+            None => {
+                let optional = [&self.edge_max_cap, &self.stagger_gauge, &self.punch, &self.p3_radius, &self.setscrew_engagement];
+                let arrays = self.edge_min_cut.iter().flatten().chain(self.pitch_max_weathering.iter().flatten());
+                let positive = steel.into_iter().chain(optional).flatten().chain(arrays).all(|l| l.value.is_finite() && l.value > 0.0);
+                if !positive || self.edge_max_add.as_ref().is_some_and(|l| !(l.value.is_finite() && l.value >= 0.0)) {
+                    return Err(format!("the {name} rule set's stored limits must be finite and positive"));
+                }
+                Ok(())
+            }
             Some(_) if self.set != Set::Timber => Err(format!("the {name} rule set stores no timber limits")),
             Some(t) => {
                 let other = [&self.edge_max_add, &self.edge_max_cap, &self.stagger_gauge, &self.punch, &self.p3_radius, &self.setscrew_engagement];
@@ -1187,6 +1211,8 @@ impl Snapshot {
     }
 
     /// Whether holes of `d0` may be punched through `t`: never when the company set forbids it.
+    /// The checks word this themselves (`rule_checks`); the tests pin the rule.
+    #[cfg(test)]
     pub fn punch_allowed(&self, t: f64, d0: f64) -> bool {
         self.punch.as_ref().is_none_or(|p| t <= p.value * d0) && self.company.as_ref().is_none_or(|c| c.punching)
     }
@@ -2007,6 +2033,39 @@ mod tests {
         for s in [eurocode(), aisc(), aus(), timber()] {
             assert_eq!(s.validate(), Ok(()));
         }
+    }
+
+    /// A stored steel limit, the optional ones too, must be finite and positive (an addend may
+    /// be 0), and a stored company set is held to a new one's bounds before its factors are used:
+    /// a hand-edited design can't loosen a limit or overflow a check's text.
+    #[test]
+    fn stored_limits_are_finite_and_positive() {
+        let at = |l: &Option<Limit>, value: f64| l.clone().map(|l| Limit { value, ..l });
+        let (e, a, au) = (eurocode(), aisc(), aus());
+        let cut = |value: f64| au.edge_min_cut.clone().map(|[x, y, z]| [Limit { value, ..x }, y, z]);
+        let weathering = |value: f64| a.pitch_max_weathering.clone().map(|[x, y]| [x, Limit { value, ..y }]);
+        let positive = "rule set's stored limits must be finite and positive";
+        let bad: Vec<(Snapshot, &str)> = vec![
+            (Snapshot { edge_min: at(&e.edge_min, f64::NAN), ..eurocode() }, positive),
+            (Snapshot { pitch_max_cap: at(&e.pitch_max_cap, f64::INFINITY), ..eurocode() }, positive),
+            (Snapshot { gauge_min: at(&e.gauge_min, -2.4), ..eurocode() }, positive),
+            (Snapshot { punch: at(&e.punch, 0.0), ..eurocode() }, positive),
+            (Snapshot { p3_radius: at(&e.p3_radius, -2.0), ..eurocode() }, positive),
+            (Snapshot { edge_max_add: at(&e.edge_max_add, -40.0), ..eurocode() }, positive),
+            (Snapshot { edge_max_add: at(&e.edge_max_add, f64::INFINITY), ..eurocode() }, positive),
+            (Snapshot { edge_min_cut: cut(f64::NAN), ..aus() }, positive),
+            (Snapshot { edge_max_cap: at(&au.edge_max_cap, f64::NEG_INFINITY), ..aus() }, positive),
+            (Snapshot { pitch_max_weathering: weathering(-180.0), ..aisc() }, positive),
+            (Snapshot { company: Some(Company { edge_factor: -5.0, ..acme() }), ..eurocode() }, "edge_factor must be 1 to 5"),
+            (Snapshot { company: Some(Company { pitch_factor: f64::NAN, ..acme() }), ..eurocode() }, "pitch_factor must be 1 to 5"),
+            (Snapshot { company: Some(acme()), ..aisc() }, "base Eurocode isn't the stored rule set AISC"),
+        ];
+        for (s, want) in bad {
+            let e = s.validate().expect_err(want);
+            assert!(e.contains(want), "{e}");
+        }
+        assert_eq!(Snapshot { edge_max_add: at(&e.edge_max_add, 0.0), ..eurocode() }.validate(), Ok(()));
+        assert_eq!(Snapshot { company: Some(acme()), ..eurocode() }.validate(), Ok(()));
     }
 
     fn acme() -> Company {

@@ -87,12 +87,21 @@ pub struct JointPlateParams {
     pub cutback: Option<LengthExpr>,
     #[serde(default)]
     pub setback: Option<LengthExpr>,
+    /// Corners sharper than this angle are cut back by `sharp_corner_cutback`; 0° disables it.
+    #[serde(default)]
+    pub sharp_corner_angle: Option<AngleExpr>,
+    /// Cut-back length applied to corners sharper than `sharp_corner_angle`. Default 0 mm.
+    #[serde(default)]
+    pub sharp_corner_cutback: Option<LengthExpr>,
     #[serde(default)]
     pub lines: Lines,
     #[serde(default)]
     pub pattern: Pattern,
     #[serde(default)]
     pub hole_diameter: Option<LengthExpr>,
+    /// Hole diameter cut into the frame members (bolts and rivets); defaults to `hole_diameter`.
+    #[serde(default)]
+    pub member_hole_diameter: Option<LengthExpr>,
     #[serde(default)]
     pub edge_distance: Option<LengthExpr>,
     #[serde(default)]
@@ -271,7 +280,7 @@ fn confidence_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["checked", "unconfirmed", null]})
 }
 fn company_schema(_: &mut SchemaGenerator) -> Schema {
-    let factor = json!({"type": "number", "minimum": 1, "maximum": 5});
+    let factor = json!({"type": "number", "minimum": joint_rules::MIN_FACTOR, "maximum": joint_rules::MAX_FACTOR});
     // The steel sets' bolts and Timber's wood screws, named as its snapshot names them.
     let mut bolts: Vec<String> = joint_rules::bolt_names().into_iter().map(String::from).collect();
     bolts.extend(joint_rules::SCREWS.iter().map(|d| format!("{d} mm")));
@@ -286,7 +295,7 @@ fn company_schema(_: &mut SchemaGenerator) -> Schema {
             "pitch_factor": factor,
             "bolts": {"type": "array", "uniqueItems": true, "items": {"enum": bolts}},
             "thicknesses": {"type": "array", "uniqueItems": true, "maxItems": joint_rules::MAX_THICKNESSES,
-                "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}},
+                "items": {"type": "number", "exclusiveMinimum": 0, "maximum": joint_rules::MAX_THICKNESS}},
             "punching": {"type": "boolean"}
         }
     }, {"type": "null"}]})

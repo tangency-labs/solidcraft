@@ -2,11 +2,11 @@
 //! the joint point at the origin: its outline round the members' ends (straight or on one circle,
 //! set back and with its corners cut), the half-plane clip of a boundary of lines and arcs, the
 //! runs of that boundary on the members, the members' side edges under it, hole centre runs along
-//! a member, the area on one member and a packer's pieces, and the crossings of members' lines and
-//! the lines through a point (a frame's joints), a point on a hole's bore, the sections of the
-//! tools that bevel the plate's edge along a run, and a run's points on a plane. SolidCraft's joint
-//! plate layout (#21885) calls it and keeps the plate's choices: which members, rule values,
-//! refusal text.
+//! a member, the area on one member and a packer's pieces, the crossings of members' lines and the
+//! lines through a point (a frame's joints), a point on a hole's bore, the sections of the tools
+//! that bevel the plate's edge along a run, a run's points on a plane, a member face's cut ends at
+//! the joint and quick boxes round loops. SolidCraft's joint plate layout (#21885) calls it and
+//! keeps the plate's choices: which members, rule values, refusal text.
 //!
 //! A member's body is a [`Strip`]: a band of its width about a line, from its start out (both ways
 //! for a member running through the joint). Every function takes plain values and returns a
@@ -20,10 +20,11 @@
 //! References: I. Kåsa, "A circle fitting procedure and its error analysis", IEEE Trans. Instrum.
 //! Meas. 25(1), 1976 (the least-squares circle of [`circle_fit`]).
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
+use crate::Aabb2;
 use crate::det;
 use crate::prelude::*;
 use crate::vector::{triple_product, unit_ortho_vectors};
@@ -67,6 +68,11 @@ pub struct CornerCut {
     pub max_angle: f64,
     /// The most of the outline to the next cut corner either way that one cut takes.
     pub share: f64,
+    /// Sharp-corner angle threshold (radians, 0 = disabled): convex corners strictly sharper
+    /// than it are cut back by `sharp_cutback` instead of `cutback`.
+    pub sharp_angle: f64,
+    /// Sharp-corner cut-back, for convex corners sharper than `sharp_angle`.
+    pub sharp_cutback: f64,
 }
 
 /// How a plate outline is drawn.
@@ -76,7 +82,8 @@ pub struct OutlineShape {
     pub arc: bool,
     /// Set-back of the outside edges, inward.
     pub setback: f64,
-    /// The corner cut, applied when its cut-back is positive.
+    /// The corner cut, applied when its cut-back, or its sharp angle and sharp cut-back, are
+    /// positive.
     pub cut: CornerCut,
 }
 
@@ -92,6 +99,9 @@ pub struct OutlineLimits {
     pub open: f64,
     /// Closest (radians) two member ends may point around the joint.
     pub min_gap: f64,
+    /// Smallest angle (radians) a plate edge may make on a strip's outline, and the smallest
+    /// centreline deflection below which the plate's ends are cut square to the centrelines.
+    pub shallow_angle: f64,
 }
 
 /// Why [`plate_outline`] draws no outline.
@@ -417,12 +427,16 @@ pub fn clip_half_plane(boundary: &Loop2, origin: Vec2, normal: Vec2) -> Loop2 {
 /// limited.
 ///
 /// Every join of two segments is a corner; it is cut when it's convex with an interior angle θ of
-/// at most `cut.max_angle`. The cut is a line between the points `cut.cutback / cos(θ/2)` along the
-/// outline either side of it, limited to `cut.share` of the outline to the corners cut before and
-/// after it.
+/// at most `cut.max_angle` and its effective cut-back is positive: `cut.sharp_cutback` when
+/// `cut.sharp_angle > 0` and θ < `cut.sharp_angle`, `cut.cutback` otherwise. The cut is a line
+/// between the points `c / cos(θ/2)` along the outline either side of it, limited so adjacent cuts
+/// never overlap (leaving at least `1 - 2 cut.share` of the outline between them, or `cut.share`
+/// each when both want more) and never cross past an adjacent uncut corner.
 #[must_use]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(eff > 0)`: a NaN cut-back cuts nothing
 pub fn cut_corners(boundary: &Loop2, cut: &CornerCut) -> (Loop2, bool) {
     let segs = &boundary.segs;
+    let m = segs.len();
     let lens: Vec<f64> = segs.iter().map(seg_length).collect();
     let per: f64 = lens.iter().sum();
     // Where each segment starts along the outline.
@@ -434,34 +448,81 @@ pub fn cut_corners(boundary: &Loop2, cut: &CornerCut) -> (Loop2, bool) {
             Some(p)
         })
         .collect();
-    let before = segs.iter().cycle().skip(segs.len().saturating_sub(1));
-    let corners: Vec<(f64, f64)> = before
+    let before = segs.iter().cycle().skip(m.saturating_sub(1));
+    // Each cut corner: (arc position along outline, desired distance along each side, incident
+    // segment lengths before and after).
+    let corners: Vec<(f64, f64, f64, f64)> = before
         .zip(segs)
-        .zip(&pos)
-        .filter_map(|((s0, s1), &p)| {
-            let (u, v) = (seg_tangent(s0, 1.0), seg_tangent(s1, 0.0));
+        .enumerate()
+        .filter_map(|(k, (s0, s1))| {
+            let u = seg_tangent(s0, 1.0);
+            let v = seg_tangent(s1, 0.0);
             let theta = det::acos((-u).dot(v).clamp(-1.0, 1.0));
             // Written so a NaN tangent cuts nothing.
-            (u.cross(v) > PARALLEL && theta <= cut.max_angle).then_some((p, theta))
+            if !(u.cross(v) > PARALLEL && theta <= cut.max_angle) {
+                return None;
+            }
+            let eff = if cut.sharp_angle > 0.0 && theta < cut.sharp_angle {
+                cut.sharp_cutback
+            } else {
+                cut.cutback
+            };
+            if !(eff > 0.0) {
+                return None;
+            }
+            let want = eff / det::cos(0.5 * theta);
+            let prev_len = lens.get((k + m - 1) % m).copied().unwrap_or(0.0);
+            let next_len = lens.get(k).copied().unwrap_or(0.0);
+            let p = pos.get(k).copied().unwrap_or(0.0);
+            Some((p, want, prev_len, next_len))
         })
         .collect();
     if corners.is_empty() {
         return (boundary.clone(), false);
     }
     let gap = |x: f64| if x > 0.0 { x } else { per };
+    let n = corners.len();
+    let mut allow_back = vec![f64::INFINITY; n];
+    let mut allow_fwd = vec![f64::INFINITY; n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (Some(&(pi, wi, _, _)), Some(&(pj, wj, _, _))) = (corners.get(i), corners.get(j))
+        else {
+            continue;
+        };
+        let g = gap((pj - pi).rem_euclid(per));
+        let half = cut.share * g;
+        let budget = 2.0 * half;
+        let (fi, bj) = if wi + wj <= budget {
+            (wi, wj)
+        } else if wj <= half {
+            ((budget - wj).max(0.0), wj)
+        } else if wi <= half {
+            (wi, (budget - wi).max(0.0))
+        } else {
+            (half, half)
+        };
+        if let Some(slot) = allow_fwd.get_mut(i) {
+            *slot = fi;
+        }
+        if let Some(slot) = allow_back.get_mut(j) {
+            *slot = bj;
+        }
+    }
     let mut limited = false;
-    let prev = corners.iter().cycle().skip(corners.len().saturating_sub(1));
     let cuts: Vec<(f64, f64)> = corners
         .iter()
-        .zip(prev)
-        .zip(corners.iter().cycle().skip(1))
-        .map(|((&(p, theta), &(pb, _)), &(pa, _))| {
-            let back = gap((p - pb).rem_euclid(per));
-            let fwd = gap((pa - p).rem_euclid(per));
-            let lim = cut.share * back.min(fwd);
-            let d = cut.cutback / det::cos(0.5 * theta);
-            limited |= d > lim;
-            let d = d.min(lim);
+        .enumerate()
+        .map(|(i, &(p, want, prev_len, next_len))| {
+            let seg_cap = 2.0 * cut.share * prev_len.min(next_len);
+            let lim = allow_back
+                .get(i)
+                .copied()
+                .unwrap_or(f64::INFINITY)
+                .min(allow_fwd.get(i).copied().unwrap_or(f64::INFINITY))
+                .min(seg_cap);
+            limited |= want > lim + EPS;
+            let d = want.min(lim);
             (p - d, p + d)
         })
         .collect();
@@ -531,6 +592,27 @@ fn spans(rays: &[Ray], min_gap: f64) -> Result<Vec<f64>, OutlineRefused> {
     Ok(spans)
 }
 
+/// A ray's two end corners at its reach, offset by the strip's `side`: `(right, left)` in
+/// counter-clockwise order (the `-perp(r.dir)` side before the ray, then the `+perp(r.dir)` side
+/// after it).
+fn end_corners(r: &Ray) -> (Vec2, Vec2) {
+    let s = &r.arm.strip;
+    let base = r.dir * r.arm.reach + s.dir.perp() * s.side;
+    let half = r.dir.perp() * (0.5 * s.width);
+    (base - half, base + half)
+}
+
+/// Whether the interior angle between `member_back` (pointing back along the strip's outline) and
+/// `edge` (pointing along the crossing plate edge) is strictly positive yet shallower than
+/// `shallow_angle`, using `convex_cross > 0` so inverted/negative-area layouts are never rescued.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(cross > 0)`: a NaN is never shallow
+fn is_shallow_corner(member_back: Vec2, edge: Vec2, convex_cross: f64, shallow_angle: f64) -> bool {
+    if !(convex_cross > 0.0) {
+        return false;
+    }
+    det::acos(member_back.dot(edge).clamp(-1.0, 1.0)) < shallow_angle - 1e-9
+}
+
 /// A ray's corner: at its reach along the ray, moved by the strip's `side` along the strip's own
 /// left normal, and out to the strip's edge on an open side.
 fn corner(r: &Ray, open_before: bool, open_after: bool) -> Vec2 {
@@ -580,15 +662,22 @@ fn arc_circle(rays: &[Ray], corners: &[Vec2], tolerance: f64) -> Option<(Vec2, f
 /// than `limits.max_reach` plus the widest strip's width from the joint. Corners off one circle, or
 /// an outside edge that misses it, keep straight edges and set `arc_refused`.
 ///
+/// When every gap is open (a collinear butt joint of two rays), the outline is instead a
+/// rectangle covering both strips' full widths, with square ends at the reaches; arc edges are
+/// refused. Otherwise a ray beside a covered gap whose centreline deflection is under
+/// `limits.shallow_angle`, or whose straight edge would meet the strip's outline at under it, gets
+/// a square end, when the corner stays strictly convex; arc edges are then refused too.
+///
 /// A set-back clips the outline by each open gap's two outside edges, moved inward by it. A
-/// positive cut-back then cuts the corners ([`cut_corners`]), setting `cutback_limited` when a cut
-/// was limited.
+/// positive cut-back (or sharp angle and sharp cut-back) then cuts the corners ([`cut_corners`]),
+/// setting `cutback_limited` when a cut was limited.
 ///
 /// # Errors
 ///
 /// [`OutlineRefused::MembersTooClose`] for two rays within `limits.min_gap` of each other, and
 /// [`OutlineRefused::NoPlate`] when what is left bounds no area. It expects two rays or more: one
 /// alone is within `min_gap` of itself (`MembersTooClose`), and none bound no area (`NoPlate`).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > 0)`: a NaN is no plate, and never convex
 pub fn plate_outline(
     arms: &[Arm],
     shape: &OutlineShape,
@@ -596,72 +685,194 @@ pub fn plate_outline(
 ) -> Result<PlateOutline, OutlineRefused> {
     let widest = arms.iter().map(|a| a.strip.width).fold(0.0, f64::max);
     let rays = rays(arms);
-    let open: Vec<bool> = spans(&rays, limits.min_gap)?
-        .iter()
-        .map(|&s| s >= limits.open)
-        .collect();
-    let open_before = open.iter().cycle().skip(open.len().saturating_sub(1));
-    // Each ray's open sides: before it and after it.
-    let sides: Vec<(bool, bool)> = open_before.zip(&open).map(|(&b, &a)| (b, a)).collect();
-    let mut corners: Vec<Vec2> = rays
-        .iter()
-        .zip(&sides)
-        .map(|(r, &(before, after))| corner(r, before, after))
-        .collect();
+    let gap_spans = spans(&rays, limits.min_gap)?;
+    let open: Vec<bool> = gap_spans.iter().map(|&s| s >= limits.open).collect();
     let mut arc_refused = false;
-    let circle = if shape.arc {
-        let snapped = arc_circle(&rays, &corners, limits.arc_tolerance).and_then(|(c, radius)| {
-            rays.iter()
-                .zip(&corners)
-                .zip(&sides)
-                .map(|((ray, &p), &(b, a))| onto_circle(c, radius, p, (b || a).then_some(ray.dir)))
-                .collect::<Option<Vec<Vec2>>>()
-                .map(|moved| ((c, radius), moved))
-        });
-        if let Some((circle, moved)) = snapped {
-            corners = moved;
-            Some(circle)
-        } else {
-            arc_refused = true;
-            None
-        }
-    } else {
-        None
-    };
     let mut segs = Vec::new();
     // Each open gap's outside edges: a point on each and its outward normal.
     let mut outside = Vec::new();
-    let next = rays.iter().zip(&corners).cycle().skip(1);
-    for (((r, &a), &is_open), (rn, &b)) in rays.iter().zip(&corners).zip(&open).zip(next) {
-        match (is_open, circle) {
-            (true, _) => {
-                outside.push((a, r.dir.perp()));
-                outside.push((b, -rn.dir.perp()));
-                // Nearly parallel edges meet far away: no spike, a straight edge as if parallel.
-                match lines_meet(a, r.dir, b, rn.dir)
-                    .filter(|x| x.length() <= limits.max_reach + widest)
-                {
-                    Some(x) => {
-                        segs.push(Seg2::Line { a, b: x });
-                        segs.push(Seg2::Line { a: x, b });
-                    }
-                    None => segs.push(Seg2::Line { a, b }),
+    if open.iter().all(|&o| o) {
+        // Collinear butt-joint: two opposite rays, both gaps 180°. Build a straight rectangular
+        // splice plate covering both tubes' full outlines with square ends perpendicular to the
+        // centrelines.
+        let [r0, r1] = rays.as_slice() else {
+            return Err(OutlineRefused::NoPlate);
+        };
+        let u = r0.dir;
+        let n = u.perp();
+        let band = |r: &Ray| {
+            let c = (r.arm.strip.dir.perp() * r.arm.strip.side).dot(n);
+            let h = 0.5 * r.arm.strip.width;
+            (c - h, c + h)
+        };
+        let ((lo0, hi0), (lo1, hi1)) = (band(r0), band(r1));
+        let (y_lo, y_hi) = (lo0.min(lo1), hi0.max(hi1));
+        let p0 = u * r0.arm.reach + n * y_lo;
+        let p1 = u * r0.arm.reach + n * y_hi;
+        let p2 = -u * r1.arm.reach + n * y_hi;
+        let p3 = -u * r1.arm.reach + n * y_lo;
+        segs.push(Seg2::Line { a: p0, b: p1 });
+        segs.push(Seg2::Line { a: p1, b: p2 });
+        segs.push(Seg2::Line { a: p2, b: p3 });
+        segs.push(Seg2::Line { a: p3, b: p0 });
+        outside.push((p1, n));
+        outside.push((p3, -n));
+        if shape.arc {
+            arc_refused = true;
+        }
+    } else {
+        let open_before = open.iter().cycle().skip(open.len().saturating_sub(1));
+        // Each ray's open sides: before it and after it.
+        let sides: Vec<(bool, bool)> = open_before.zip(&open).map(|(&b, &a)| (b, a)).collect();
+        let mut corners: Vec<Vec2> = rays
+            .iter()
+            .zip(&sides)
+            .map(|(r, &(before, after))| corner(r, before, after))
+            .collect();
+        let ends: Vec<(Vec2, Vec2)> = rays.iter().map(end_corners).collect();
+        // Promote a ray with an open outside edge to a square end whenever the covered gap beside
+        // it has a shallow centreline deflection (< shallow_angle) or its straight plate edge would
+        // meet the strip's outline at under it, provided the resulting square-end corner stays
+        // strictly convex.
+        let n = rays.len();
+        let mut square = vec![false; n];
+        for i in 0..n {
+            if open.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let j = (i + 1) % n;
+            let (Some(ra), Some(rb)) = (rays.get(i), rays.get(j)) else {
+                continue;
+            };
+            let (Some(&(before_a, _)), Some(&(_, after_b))) = (sides.get(i), sides.get(j)) else {
+                continue;
+            };
+            let (Some(&a), Some(&b)) = (corners.get(i), corners.get(j)) else {
+                continue;
+            };
+            let (Some(&(_, left_a)), Some(&(right_b, _))) = (ends.get(i), ends.get(j)) else {
+                continue;
+            };
+            let span = gap_spans.get(i).copied().unwrap_or(0.0);
+            let ab = b - a;
+            let ab_len = ab.length();
+            let e = if ab_len > EPS {
+                Some(ab * (1.0 / ab_len))
+            } else {
+                None
+            };
+            let shallow_deflection = PI - span < limits.shallow_angle - 1e-9;
+            let mut sq_a = before_a
+                && (shallow_deflection
+                    || e.is_some_and(|e| {
+                        is_shallow_corner(-ra.dir, e, ra.dir.cross(e), limits.shallow_angle)
+                    }));
+            let mut sq_b = after_b
+                && (shallow_deflection
+                    || e.is_some_and(|e| {
+                        is_shallow_corner(-rb.dir, -e, e.cross(-rb.dir), limits.shallow_angle)
+                    }));
+            // Keep only promotions whose square-end transitions remain strictly convex (prevents
+            // self-intersection on narrow acute V-joints where member ends overlap).
+            for _ in 0..2 {
+                let exit_a = if sq_a { left_a } else { a };
+                let entry_b = if sq_b { right_b } else { b };
+                if sq_a && !(ra.dir.perp().cross(entry_b - left_a) > PARALLEL) {
+                    sq_a = false;
+                }
+                if sq_b && !((right_b - exit_a).cross(rb.dir.perp()) > PARALLEL) {
+                    sq_b = false;
                 }
             }
-            (false, Some((center, radius))) => {
-                let start = angle_about(center, a);
-                segs.push(Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep: (angle_about(center, b) - start).rem_euclid(TAU),
+            if let Some(slot) = square.get_mut(i) {
+                *slot |= sq_a;
+            }
+            if let Some(slot) = square.get_mut(j) {
+                *slot |= sq_b;
+            }
+        }
+        let any_square = square.iter().any(|&s| s);
+        let circle = if !shape.arc {
+            None
+        } else if any_square {
+            arc_refused = true;
+            None
+        } else {
+            let snapped =
+                arc_circle(&rays, &corners, limits.arc_tolerance).and_then(|(c, radius)| {
+                    rays.iter()
+                        .zip(&corners)
+                        .zip(&sides)
+                        .map(|((ray, &p), &(b, a))| {
+                            onto_circle(c, radius, p, (b || a).then_some(ray.dir))
+                        })
+                        .collect::<Option<Vec<Vec2>>>()
+                        .map(|moved| ((c, radius), moved))
+                });
+            if let Some((circle, moved)) = snapped {
+                corners = moved;
+                Some(circle)
+            } else {
+                arc_refused = true;
+                None
+            }
+        };
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (Some(r), Some(rn)) = (rays.get(i), rays.get(j)) else {
+                continue;
+            };
+            let (Some(&(right_i, left_i)), Some(&(right_j, _))) = (ends.get(i), ends.get(j)) else {
+                continue;
+            };
+            let sq_i = square.get(i).copied().unwrap_or(false);
+            let sq_j = square.get(j).copied().unwrap_or(false);
+            if sq_i {
+                segs.push(Seg2::Line {
+                    a: right_i,
+                    b: left_i,
                 });
             }
-            (false, None) => segs.push(Seg2::Line { a, b }),
+            let a = if sq_i {
+                left_i
+            } else {
+                corners.get(i).copied().unwrap_or(left_i)
+            };
+            let b = if sq_j {
+                right_j
+            } else {
+                corners.get(j).copied().unwrap_or(right_j)
+            };
+            let is_open = open.get(i).copied().unwrap_or(false);
+            match (is_open, circle) {
+                (true, _) => {
+                    outside.push((a, r.dir.perp()));
+                    outside.push((b, -rn.dir.perp()));
+                    // Nearly parallel edges meet far away: no spike, a straight edge as if parallel.
+                    match lines_meet(a, r.dir, b, rn.dir)
+                        .filter(|x| x.length() <= limits.max_reach + widest)
+                    {
+                        Some(x) => {
+                            segs.push(Seg2::Line { a, b: x });
+                            segs.push(Seg2::Line { a: x, b });
+                        }
+                        None => segs.push(Seg2::Line { a, b }),
+                    }
+                }
+                (false, Some((center, radius))) => {
+                    let start = angle_about(center, a);
+                    segs.push(Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep: (angle_about(center, b) - start).rem_euclid(TAU),
+                    });
+                }
+                (false, None) => segs.push(Seg2::Line { a, b }),
+            }
         }
     }
     let mut boundary = Loop2 { segs };
-    #[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(area > 0)`: a NaN area is no plate either
     let no_plate = |l: &Loop2| !(l.signed_area() > 0.0);
     if no_plate(&boundary) {
         return Err(OutlineRefused::NoPlate);
@@ -672,7 +883,7 @@ pub fn plate_outline(
         }
     }
     let mut cutback_limited = false;
-    if shape.cut.cutback > 0.0 {
+    if shape.cut.cutback > 0.0 || (shape.cut.sharp_angle > 0.0 && shape.cut.sharp_cutback > 0.0) {
         let (cut, limited) = cut_corners(&boundary, &shape.cut);
         boundary = cut;
         cutback_limited = limited;
@@ -804,7 +1015,8 @@ pub fn hole_point_valid(
 }
 
 /// The runs `(lo, hi)` along the strip `s`, of hole centres `across` its line that pass
-/// [`hole_point_valid`]. The line is sampled at `lo + i * step` for `i` in `0..samples`, and
+/// [`hole_point_valid`] and that the caller's `keep` takes (given the distance along and the
+/// point). The line is sampled at `lo + i * step` for `i` in `0..samples`, and
 /// consecutive valid samples join into runs, ascending. The caller bounds `samples`: each sample
 /// tests every boundary segment and strip.
 #[must_use]
@@ -818,12 +1030,14 @@ pub fn hole_runs(
     edge: f64,
     others: &[Strip],
     clear: f64,
+    keep: impl Fn(f64, Vec2) -> bool,
 ) -> Vec<(f64, f64)> {
     let mut runs = Vec::new();
     let mut cur: Option<(f64, f64)> = None;
     for i in 0..samples {
         let along = lo + i as f64 * step;
-        if hole_point_valid(strip_point(s, along, across), boundary, edge, others, clear) {
+        let p = strip_point(s, along, across);
+        if keep(along, p) && hole_point_valid(p, boundary, edge, others, clear) {
             cur = Some(cur.map_or((along, along), |(a, _)| (a, along)));
         } else if let Some(run) = cur.take() {
             runs.push(run);
@@ -831,6 +1045,152 @@ pub fn hole_runs(
     }
     runs.extend(cur);
     runs
+}
+
+/// The joint-facing cut ends of a branch member's face `loops`, with the member's strip `s`: the
+/// boundary segments that are not on its sides (the extreme lines across it, within `side_tol`)
+/// and whose outward normal faces back toward the joint (`outward · s.dir < 0`, the outward normal
+/// taken by each loop's orientation); plus how far the loops reach along `s.dir`. A member running
+/// through the joint (`start: None`) has no joint end; neither do loops with no width across the
+/// strip (empty, or a direction that is not finite).
+#[must_use]
+pub fn face_joint_ends(s: &Strip, loops: &[Loop2], side_tol: f64) -> (Vec<Seg2>, f64) {
+    let n = s.dir.perp();
+    let across = |p: Vec2| p.dot(n) - s.side;
+    let (mut lo, mut hi, mut far) = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for seg in loops.iter().flat_map(|lp| lp.segs.iter()) {
+        for p in [seg.start(), seg.end()] {
+            let a = across(p);
+            lo = lo.min(a);
+            hi = hi.max(a);
+            far = far.max(p.dot(s.dir));
+        }
+    }
+    if s.start.is_none() || !(lo.is_finite() && hi.is_finite() && hi > lo + side_tol) {
+        return (Vec::new(), far);
+    }
+    let ends = cut_ends(s, loops, side_tol, (lo, hi))
+        .filter(|(_, outward)| outward.dot(s.dir) < -1e-6)
+        .map(|(seg, _)| seg)
+        .collect();
+    (ends, far)
+}
+
+/// The far cut ends of a member's face `loops`, with the member's strip `s`: the boundary segments
+/// that are not on its sides (as [`face_joint_ends`] takes them) and whose outward normal faces
+/// away from the joint (`outward · s.dir > 0`); for a member running through the joint
+/// (`start: None`), whose ends are both far ones, those facing either way along it. A segment with
+/// more of the face just past it is a seam of a face in pieces, not an end.
+#[must_use]
+pub fn face_far_ends(s: &Strip, loops: &[Loop2], side_tol: f64) -> Vec<Seg2> {
+    let n = s.dir.perp();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for seg in loops.iter().flat_map(|lp| lp.segs.iter()) {
+        for p in [seg.start(), seg.end()] {
+            let a = p.dot(n) - s.side;
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+    }
+    if !(lo.is_finite() && hi.is_finite() && hi > lo + side_tol) {
+        return Vec::new();
+    }
+    cut_ends(s, loops, side_tol, (lo, hi))
+        .filter(|(seg, outward)| {
+            let along = outward.dot(s.dir);
+            let past = seg.point_at(0.5) + *outward * side_tol;
+            (along > 1e-6 || s.start.is_none() && along < -1e-6)
+                && !loops.iter().any(|lp| lp.contains(past))
+        })
+        .map(|(seg, _)| seg)
+        .collect()
+}
+
+/// The segments of face `loops` not on its sides, the lines `sides` across strip `s` within
+/// `side_tol`, each with its unit outward normal by its loop's orientation.
+fn cut_ends<'a>(
+    s: &'a Strip,
+    loops: &'a [Loop2],
+    side_tol: f64,
+    (lo, hi): (f64, f64),
+) -> impl Iterator<Item = (Seg2, Vec2)> + 'a {
+    let n = s.dir.perp();
+    let across = move |p: Vec2| p.dot(n) - s.side;
+    loops.iter().flat_map(move |lp| {
+        let sign = if lp.signed_area() >= 0.0 { 1.0 } else { -1.0 };
+        lp.segs.iter().filter_map(move |&seg| {
+            let is_side = matches!(
+                seg,
+                Seg2::Line { a, b }
+                    if ((across(a) - hi).abs() <= side_tol && (across(b) - hi).abs() <= side_tol)
+                        || ((across(a) - lo).abs() <= side_tol && (across(b) - lo).abs() <= side_tol)
+            );
+            let v = seg.end() - seg.start();
+            let len = v.length();
+            // Outward normal of a CCW loop is (v.y, -v.x); flipped by `sign` for CW loops.
+            (!is_side && len > EPS).then(|| (seg, Vec2::new(v.y, -v.x) * (sign / len)))
+        })
+    })
+}
+
+/// A quick box round a loop: a line's ends, an arc's whole circle and a curve's control points
+/// (so it holds the loop); `None` for an empty loop, or one whose every x or every y is NaN.
+/// Looser than the union of [`Seg2Geom::bounds`](crate::profile::Seg2Geom::bounds), which is
+/// exact for lines and arcs and samples curves: this one samples nothing, and keeps the plate
+/// code's boxes.
+#[must_use]
+pub fn loop_box(lp: &Loop2) -> Option<Aabb2> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut include = |p: Vec2| {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    };
+    for seg in &lp.segs {
+        match *seg {
+            Seg2::Line { a, b } => {
+                include(a);
+                include(b);
+            }
+            Seg2::Arc { center, radius, .. } => {
+                let r = radius.abs();
+                include(Vec2::new(center.x - r, center.y - r));
+                include(Vec2::new(center.x + r, center.y + r));
+            }
+            Seg2::Cubic { p0, p1, p2, p3 } => {
+                for p in [p0, p1, p2, p3] {
+                    include(p);
+                }
+            }
+            Seg2::Conic { a, apex, b, .. } => {
+                for p in [a, apex, b] {
+                    include(p);
+                }
+            }
+            Seg2::Bezier { n, p } => {
+                for q in p.iter().take(usize::from(n) + 1) {
+                    include(*q);
+                }
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some(Aabb2 {
+        min: Vec2::new(min_x, min_y),
+        max: Vec2::new(max_x, max_y),
+    })
+}
+
+/// Whether the boxes `a` and `b` meet when each side is taken `tol` farther out (never for NaN).
+#[must_use]
+pub fn boxes_overlap(a: &Aabb2, b: &Aabb2, tol: f64) -> bool {
+    a.min.x <= b.max.x + tol
+        && b.min.x <= a.max.x + tol
+        && a.min.y <= b.max.y + tol
+        && b.min.y <= a.max.y + tol
 }
 
 /// The part of `boundary` (expected counter-clockwise) lying on the strip `s`: clipped by its side
@@ -1016,6 +1376,39 @@ pub fn meets_mean(lines: &[(Vec2, Vec2, Vec2)]) -> Option<Vec2> {
         }
     }
     (count > 0.0).then(|| sum * (1.0 / count))
+}
+
+/// For a collinear butt joint, where no two of `lines` (each its two ends and its unit direction)
+/// meet: the first end, in line order, that every line passes within `tol` of (as a segment) and
+/// that at least two lines end within `tol` of, as the mean of those ends (each line's first end
+/// within `tol`, else its second). `None` when no end is.
+#[must_use]
+pub fn shared_end(lines: &[(Vec2, Vec2, Vec2)], tol: f64) -> Option<Vec2> {
+    for &(a, b, _) in lines {
+        for cand in [a, b] {
+            if !lines
+                .iter()
+                .all(|&(p, q, _)| seg_distance(&Seg2::Line { a: p, b: q }, cand) <= tol)
+            {
+                continue;
+            }
+            let mut esum = Vec2::new(0.0, 0.0);
+            let mut ecount = 0.0;
+            for &(p, q, _) in lines {
+                if p.distance(cand) <= tol {
+                    esum += p;
+                    ecount += 1.0;
+                } else if q.distance(cand) <= tol {
+                    esum += q;
+                    ecount += 1.0;
+                }
+            }
+            if ecount >= 2.0 {
+                return Some(esum * (1.0 / ecount));
+            }
+        }
+    }
+    None
 }
 
 /// Whether every one of `lines` (each its two ends and its unit direction) passes within `tol` of

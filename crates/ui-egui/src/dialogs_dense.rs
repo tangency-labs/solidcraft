@@ -1502,11 +1502,13 @@ fn cut_options(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Val
     options_section(host, "cut_options", extra, &[], OPS.get(operation) == Some(&"cut"));
 }
 
-// Endplate Connector shows the name under its Member Ends.
+// Endplate Connector shows the name under its Member Ends; Joint Plate shows it at the top.
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
     let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
-    if !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_)) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
+    if !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_) | Kind::JointPlate(_))
+        && (d.editing.is_some() && name.is_some() || names_when_new(d))
+    {
         let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
@@ -2372,7 +2374,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(host, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
-        Kind::JointPlate(_) => enter |= host.joint_plate_rows(app, d),
+        Kind::JointPlate(_) => {
+            enter |= name_row(host, &mut d.extra);
+            enter |= host.joint_plate_rows(app, d);
+        }
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {

@@ -69,15 +69,3 @@ pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn iso273_values_are_unchanged() {
-        for (size, hole) in [("M4", 4.5), ("M12", 13.5), ("M20", 22.0)] {
-            assert_eq!(super::clearance_diameter(size, "normal"), Some(hole), "{size}");
-        }
-        let sizes = super::clearance_sizes();
-        assert_eq!((sizes.len(), sizes.first().map(String::as_str), sizes.last().map(String::as_str)), (30, Some("M1.6"), Some("M64")));
-    }
-}

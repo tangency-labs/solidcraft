@@ -318,6 +318,8 @@ const CUT: CornerCut = CornerCut {
     cutback: 1.0,
     max_angle: 170.0 * PI / 180.0,
     share: 0.45,
+    sharp_angle: 0.0,
+    sharp_cutback: 0.0,
 };
 
 #[test]
@@ -369,6 +371,7 @@ const LIMITS: OutlineLimits = OutlineLimits {
     arc_tolerance: 0.5,
     open: PI - 1e-6,
     min_gap: PI / 180.0,
+    shallow_angle: 30.0 * PI / 180.0,
 };
 
 #[test]
@@ -442,6 +445,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[along_y(20.0, None)],
         10.0,
+        |_, _| true,
     );
     assert_eq!(runs, [(-90.0, -20.0), (20.0, 90.0)]);
     // Degenerate: an empty loop, or no samples.
@@ -455,6 +459,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[],
         10.0,
+        |_, _| true,
     );
     assert!(none.is_empty());
     let none = hole_runs(
@@ -467,6 +472,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[],
         10.0,
+        |_, _| true,
     );
     assert!(none.is_empty());
 }
@@ -835,6 +841,82 @@ fn bore_point_sits_on_the_bore_half_way_through_the_depth() {
     );
 }
 
+#[test]
+fn hole_runs_take_the_callers_test_too() {
+    let runs = hole_runs(
+        &along_x(10.0, None),
+        0.0,
+        -100.0,
+        0.5,
+        401,
+        &square(-100.0, 100.0),
+        10.0,
+        &[],
+        10.0,
+        |along, _| along >= 0.0,
+    );
+    assert_eq!(runs, [(0.0, 90.0)]);
+}
+
+#[test]
+fn plate_outline_of_a_butt_joint_is_a_rectangle() {
+    let o = plate_outline(&[arm(0.0, false), arm(180.0, false)], &SHAPE, &LIMITS).unwrap();
+    assert!(!o.arc_refused);
+    assert_eq!(o.boundary.segs.len(), 4, "{o:?}");
+    assert!(
+        (o.boundary.signed_area() - 520.0 * 100.0).abs() < 1e-6,
+        "{o:?}"
+    );
+    let arc = OutlineShape { arc: true, ..SHAPE };
+    assert!(
+        plate_outline(&[arm(0.0, false), arm(180.0, false)], &arc, &LIMITS)
+            .unwrap()
+            .arc_refused
+    );
+}
+
+#[test]
+fn cut_corners_cuts_sharp_corners_by_their_own_cut_back() {
+    // The right triangle (0, 0), (10, 0), (0, 10): two 45° corners and one 90° corner.
+    let c = [v(0.0, 0.0), v(10.0, 0.0), v(0.0, 10.0)];
+    let tri = Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    };
+    let sharp = CornerCut {
+        cutback: 0.0,
+        sharp_angle: 60.0 * PI / 180.0,
+        sharp_cutback: 0.5,
+        ..CUT
+    };
+    let (cut, limited) = cut_corners(&tri, &sharp);
+    assert!(!limited);
+    // Only the two 45° corners are cut: a triangle becomes a pentagon.
+    assert_eq!(cut.segs.len(), 5, "{cut:?}");
+    assert!(cut.signed_area() < 50.0);
+}
+
+#[test]
+fn shared_end_finds_a_collinear_butt_joint() {
+    let x = v(1.0, 0.0);
+    let left = (v(-10.0, 0.0), v(0.0, 0.0), x);
+    let right = (v(0.2, 0.0), v(10.0, 0.0), x);
+    let j = shared_end(&[left, right], 0.5).unwrap();
+    assert!(j.distance(v(0.1, 0.0)) < 1e-15, "{j:?}");
+    // Ends 1 apart, and side by side: no shared end.
+    let apart = (v(1.0, 0.0), v(10.0, 0.0), x);
+    assert_eq!(shared_end(&[left, apart], 0.5), None);
+    let beside = (v(-10.0, 3.0), v(0.0, 3.0), x);
+    assert_eq!(shared_end(&[left, beside], 0.5), None);
+    // Degenerate: no lines, and a NaN end.
+    assert_eq!(shared_end(&[], 0.5), None);
+    let nan = (v(f64::NAN, 0.0), v(10.0, 0.0), x);
+    assert_eq!(shared_end(&[left, nan], 0.5), None);
+}
+
 fn seg_line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
     Seg2::Line {
         a: v(a.0, a.1),
@@ -1110,4 +1192,123 @@ fn seg_midpoints_lie_in_the_middle_of_each_piece() {
         assert_eq!(*q, plane_point(&tilted(), s.point_at(0.5), 0.0));
     }
     assert!(seg_midpoints(&tilted(), &[]).is_empty());
+}
+
+/// A branch along x, mitred at the joint end: the mitre is its only joint end, and its far end is
+/// 100 out. A through member has none; an empty face set has none and no far end.
+#[test]
+fn face_joint_ends_find_the_mitre_edge_only() {
+    let c = [v(0.0, -5.0), v(100.0, -5.0), v(100.0, 5.0), v(10.0, 5.0)];
+    let mitred = Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    };
+    let mitre = Seg2::Line {
+        a: v(10.0, 5.0),
+        b: v(0.0, -5.0),
+    };
+    let branch = along_x(10.0, Some(0.0));
+    assert_eq!(
+        face_joint_ends(&branch, std::slice::from_ref(&mitred), 1e-2),
+        (vec![mitre], 100.0)
+    );
+    // Clockwise, the same edge still faces the joint.
+    let cw = Loop2 {
+        segs: mitred
+            .segs
+            .iter()
+            .rev()
+            .map(crate::profile::Seg2Geom::reversed)
+            .collect(),
+    };
+    assert_eq!(
+        face_joint_ends(&branch, &[cw], 1e-2).0,
+        vec![Seg2::Line {
+            a: v(0.0, -5.0),
+            b: v(10.0, 5.0)
+        }]
+    );
+    assert_eq!(
+        face_joint_ends(&along_x(10.0, None), &[mitred], 1e-2),
+        (Vec::new(), 100.0)
+    );
+    assert_eq!(
+        face_joint_ends(&branch, &[], 1e-2),
+        (Vec::new(), f64::NEG_INFINITY)
+    );
+    let nan = Strip { dir: NAN, ..branch };
+    assert!(
+        face_joint_ends(&nan, &[square(0.0, 1.0)], 1e-2)
+            .0
+            .is_empty()
+    );
+}
+
+/// A face cut at 45° at its far end: the cut is a branch's only far end, a through member's square
+/// near end is one too, and the seam of a face in two pieces is none.
+#[test]
+fn face_far_ends_find_the_cuts_away_from_the_joint() {
+    let face = |c: &[(f64, f64)]| Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| seg_line(a, b))
+            .collect(),
+    };
+    let whole = face(&[(0.0, -5.0), (100.0, -5.0), (90.0, 5.0), (0.0, 5.0)]);
+    let cut = seg_line((100.0, -5.0), (90.0, 5.0));
+    let near = seg_line((0.0, 5.0), (0.0, -5.0));
+    let (branch, through) = (along_x(10.0, Some(0.0)), along_x(10.0, None));
+    assert_eq!(
+        face_far_ends(&branch, std::slice::from_ref(&whole), 1e-2),
+        vec![cut]
+    );
+    assert_eq!(face_far_ends(&through, &[whole], 1e-2), vec![cut, near]);
+    let pieces = [
+        face(&[(0.0, -5.0), (50.0, -5.0), (50.0, 5.0), (0.0, 5.0)]),
+        face(&[(50.0, -5.0), (100.0, -5.0), (90.0, 5.0), (50.0, 5.0)]),
+    ];
+    assert_eq!(face_far_ends(&branch, &pieces, 1e-2), vec![cut]);
+    assert_eq!(face_far_ends(&through, &pieces, 1e-2), vec![near, cut]);
+    assert!(face_far_ends(&branch, &[], 1e-2).is_empty());
+}
+
+/// A loop's box takes a line's ends and an arc's whole circle; an empty loop has none. Boxes a
+/// little apart meet within a tolerance that spans the gap.
+#[test]
+fn loop_boxes_and_their_overlap() {
+    let b = loop_box(&square(0.0, 2.0));
+    assert_eq!(
+        b,
+        Some(crate::Aabb2 {
+            min: v(0.0, 0.0),
+            max: v(2.0, 2.0)
+        })
+    );
+    let arc = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: v(5.0, 0.0),
+            radius: -1.0,
+            start: 0.0,
+            sweep: FRAC_PI_2,
+        }],
+    };
+    assert_eq!(
+        loop_box(&arc),
+        Some(crate::Aabb2 {
+            min: v(4.0, -1.0),
+            max: v(6.0, 1.0)
+        })
+    );
+    assert_eq!(loop_box(&Loop2 { segs: Vec::new() }), None);
+    let near = loop_box(&square(2.5, 3.0));
+    let (a, n) = (b.unwrap_or_default(), near.unwrap_or_default());
+    assert!(!boxes_overlap(&a, &n, 0.1));
+    assert!(boxes_overlap(&a, &n, 0.5));
+    assert!(boxes_overlap(&n, &a, 0.5));
+    let nan = crate::Aabb2 { min: NAN, max: NAN };
+    assert!(!boxes_overlap(&a, &nan, 1.0));
 }

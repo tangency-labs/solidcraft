@@ -1,14 +1,15 @@
 use cad_geom::det;
+use cad_geom::plate_layout::seg_tangent;
 
 use super::*;
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
 fn m(deg: f64, through: bool, start: f64, reach: f64) -> Member {
     let a = deg.to_radians();
-    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, reach }
+    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, reach, ends: None }
 }
 
-const STRAIGHT: OutlineSpec = OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0 };
+const STRAIGHT: OutlineSpec = OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0, sharp_angle: 0.0, sharp_cutback: 0.0 };
 
 fn corners(l: &Loop2) -> Vec<(f64, f64)> {
     l.segs
@@ -377,7 +378,7 @@ fn clip_half_plane_cuts_arcs_exactly() {
     }
 }
 
-const HOLES: HoleSpec = HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
+const HOLES: HoleSpec = HoleSpec { d0: 22.0, member_d0: None, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
 
 /// The holes of `spec` on `ms` laid out by `outline_spec`, as (member, along, across).
 fn hole_list(ms: &[Member], outline_spec: &OutlineSpec, spec: &HoleSpec) -> Vec<(usize, f64, f64)> {
@@ -402,14 +403,14 @@ fn k_one_line() {
     let ms = k();
     let got = hole_list(&ms, &STRAIGHT, &HOLES);
     let mut want = on_axis(0, &[-210.0, -150.0, -90.0, -30.0, 30.0, 90.0, 150.0, 210.0]);
-    want.extend(on_axis(1, &[217.5, 157.5]));
-    want.extend(on_axis(2, &[217.5, 157.5]));
+    want.extend(on_axis(1, &[135.5, 195.5]));
+    want.extend(on_axis(2, &[135.5, 195.5]));
     assert_holes(&got, &want);
     let o = outline(&ms, &STRAIGHT).unwrap();
     let hs = holes(&ms, &o.boundary, &HOLES).unwrap();
     let h = hs.iter().find(|h| h.member == 1).unwrap();
-    assert!((h.at.x - 153.7957).abs() < 1e-3, "{h:?}");
-    assert!((h.at.y - 153.7957).abs() < 1e-3, "{h:?}");
+    assert!((h.at.x - 135.5 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{h:?}");
+    assert!((h.at.y - 135.5 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{h:?}");
 }
 
 #[test]
@@ -417,8 +418,8 @@ fn k_one_line_with_setback_and_cutback() {
     let spec = OutlineSpec { setback: 8.0, cutback: 15.0, ..STRAIGHT };
     let got = hole_list(&k(), &spec, &HOLES);
     let mut want = on_axis(0, &[-210.0, -150.0, -90.0, -30.0, 30.0, 90.0, 150.0, 210.0]);
-    want.extend(on_axis(1, &[214.0, 154.0]));
-    want.extend(on_axis(2, &[214.0, 154.0]));
+    want.extend(on_axis(1, &[133.75, 193.75]));
+    want.extend(on_axis(2, &[133.75, 193.75]));
     assert_holes(&got, &want);
 }
 
@@ -431,14 +432,14 @@ fn k_two_lines_staggered() {
     let got = hole_list(&k(), &STRAIGHT, &two_lines(true));
     let mut want: Vec<(usize, f64, f64)> = [-180.0, -120.0, -60.0, 0.0, 60.0, 120.0, 180.0].iter().map(|&a| (0, a, 27.5)).collect();
     want.extend([
-        (1, 212.0, -27.5),
-        (1, 152.0, -27.5),
-        (1, 122.0, 27.5),
-        (1, 182.0, 27.5),
-        (2, 212.0, 27.5),
-        (2, 152.0, 27.5),
-        (2, 122.0, -27.5),
-        (2, 182.0, -27.5),
+        (1, 146.5, -27.5),
+        (1, 206.5, -27.5),
+        (1, 116.5, 27.5),
+        (1, 176.5, 27.5),
+        (2, 146.5, 27.5),
+        (2, 206.5, 27.5),
+        (2, 116.5, -27.5),
+        (2, 176.5, -27.5),
     ]);
     assert_holes(&got, &want);
 }
@@ -446,7 +447,7 @@ fn k_two_lines_staggered() {
 #[test]
 fn k_two_lines_opposite() {
     let got = hole_list(&k(), &STRAIGHT, &two_lines(false));
-    assert_holes(&got, &[(1, 190.0, 27.5), (1, 130.0, 27.5), (1, 190.0, -27.5), (2, 190.0, 27.5), (2, 190.0, -27.5), (2, 130.0, -27.5)]);
+    assert_holes(&got, &[(1, 105.5, 27.5), (1, 165.5, 27.5), (1, 165.5, -27.5), (2, 165.5, 27.5), (2, 105.5, -27.5), (2, 165.5, -27.5)]);
 }
 
 #[test]
@@ -487,7 +488,7 @@ fn holes_follow_a_sideways_axis() {
     // in the chord's side would add a hole there).
     for i in [1, 2] {
         let alongs: Vec<f64> = hs.iter().filter(|h| h.member == i).map(|h| h.along).collect();
-        assert_reaches(&alongs, &[217.5, 167.5]);
+        assert_reaches(&alongs, &[147.5, 197.5]);
     }
     let (chord, braces): (Vec<&Hole>, Vec<&Hole>) = hs.iter().partition(|h| h.member == 0);
     assert!(!chord.is_empty() && !braces.is_empty(), "{hs:?}");
@@ -515,7 +516,7 @@ fn holes_keep_clear_of_an_arc_edge() {
 #[test]
 fn a_run_takes_at_most_its_cap() {
     let ms = [m(0.0, true, 0.0, 1500.0), m(90.0, false, 0.0, 260.0)];
-    let spec = HoleSpec { d0: 1.0, edge: 1.0, pitch: 1.0, end_clear: 1.0, ..HOLES };
+    let spec = HoleSpec { d0: 1.0, member_d0: None, edge: 1.0, pitch: 1.0, end_clear: 1.0, ..HOLES };
     let got = hole_list(&ms, &STRAIGHT, &spec);
     let chord: Vec<f64> = got.iter().filter(|h| h.0 == 0).map(|h| h.1).collect();
     assert_eq!(chord.len(), MAX_HOLES_PER_RUN, "{chord:?}");
@@ -615,6 +616,144 @@ fn a_notch_between_two_samples_holds_no_hole() {
         let edge = boundary.segs.iter().map(|s| plate_layout::seg_distance(s, h.at)).fold(f64::INFINITY, f64::min);
         assert!(boundary.contains(h.at) && edge >= spec.edge - 1e-9, "{h:?}");
     }
+}
+
+fn poly_loop(pts: &[(f64, f64)]) -> Loop2 {
+    let segs =
+        pts.iter().zip(pts.iter().cycle().skip(1)).map(|(&(ax, ay), &(bx, by))| Seg2::Line { a: Vec2::new(ax, ay), b: Vec2::new(bx, by) }).collect();
+    Loop2 { segs }
+}
+
+/// A 3-member corner with a coped 32.7° diagonal (40x40 tubes, reach 100, edge/end_clear 8,
+/// pitch 20): using actual trimmed/coped faces, the diagonal no longer projects a phantom
+/// rectangle across the bottom chord or vertical post, and the continuous chord takes holes
+/// past J into the corner.
+#[test]
+fn coped_diagonal_face_does_not_block_corner_chord_or_post() {
+    let tube = |deg: f64, start: f64| Member {
+        dir: Vec2::new(det::cos(deg.to_radians()), det::sin(deg.to_radians())),
+        side: 0.0,
+        width: 40.0,
+        flat: 28.0,
+        through: false,
+        start,
+        reach: 100.0,
+        ends: None,
+    };
+    let ang = det::atan2(300.0, 466.5).to_degrees();
+    // Chord along +X running through to x = -20; post along +Y butted at y = +20; diagonal coped outside x >= 20, y >= 20.
+    let ms = [tube(0.0, -20.0), tube(90.0, 20.0), tube(ang, 25.0)];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let spec = HoleSpec { d0: 8.0, member_d0: None, edge: 8.0, pitch: 20.0, end_clear: 8.0, lines: Lines::One, band: Band::Flat };
+    let d = ms[2].dir;
+    let n = Vec2::new(-d.y, d.x);
+    // Actual top flat faces (half-flat = 14) of the 3 trimmed/coped tubes:
+    let chord_face = poly_loop(&[(-20.0, -14.0), (500.0, -14.0), (500.0, 14.0), (-20.0, 14.0)]);
+    let post_face = poly_loop(&[(-14.0, 20.0), (14.0, 20.0), (14.0, 300.0), (-14.0, 300.0)]);
+    // Diagonal face truncated by y >= 20 and x >= 20:
+    let diag_at = |t: f64, s: f64| d * t + n * s;
+    let far_lo = diag_at(400.0, -14.0);
+    let far_hi = diag_at(400.0, 14.0);
+    let t_bot = (20.0 + 14.0 * d.x) / d.y;
+    let t_top = (20.0 + 14.0 * d.y) / d.x;
+    let diag_face = poly_loop(&[
+        (diag_at(t_bot, -14.0).x, diag_at(t_bot, -14.0).y),
+        (far_lo.x, far_lo.y),
+        (far_hi.x, far_hi.y),
+        (diag_at(t_top, 14.0).x, diag_at(t_top, 14.0).y),
+        (20.0, 20.0),
+    ]);
+    let faces = vec![vec![chord_face], vec![post_face], vec![diag_face]];
+    let hs = holes_on_faces(&ms, &faces, &o.boundary, &spec).unwrap();
+    let chord: Vec<f64> = hs.iter().filter(|h| h.member == 0).map(|h| h.along).collect();
+    let post: Vec<f64> = hs.iter().filter(|h| h.member == 1).map(|h| h.along).collect();
+    let diag: Vec<f64> = hs.iter().filter(|h| h.member == 2).map(|h| h.along).collect();
+    // Chord runs all the way into the corner ([-12, 87.5] -> 5 holes, including t < 0!).
+    assert_eq!(chord.len(), 5, "chord={chord:?}");
+    assert!(chord[0] < 0.0, "expected a corner hole past J: {chord:?}");
+    // Post starts right past chord's face (y >= 28 -> 3 holes).
+    assert_eq!(post.len(), 3, "post={post:?}");
+    assert!(post[0] < 40.0, "post={post:?}");
+    // Diagonal is centred in its valid run, closer to the chord than packing at the outer edge.
+    assert_eq!(diag.len(), 2, "diag={diag:?}");
+    assert!(diag[0] < 65.0, "diag={diag:?}");
+}
+
+/// Two 40x40 tubes mitred at 45° clear the mitre seam at 8*sqrt(2) ≈ 11.3 mm instead of 28 mm.
+#[test]
+fn mitred_corner_clears_actual_mitre_seam() {
+    let tube = |deg: f64| Member {
+        dir: Vec2::new(det::cos(deg.to_radians()), det::sin(deg.to_radians())),
+        side: 0.0,
+        width: 40.0,
+        flat: 28.0,
+        through: false,
+        start: -20.0,
+        reach: 100.0,
+        ends: None,
+    };
+    let ms = [tube(0.0), tube(90.0)];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let spec = HoleSpec { d0: 8.0, member_d0: None, edge: 8.0, pitch: 20.0, end_clear: 8.0, lines: Lines::One, band: Band::Flat };
+    // Mitre line x = y cuts both faces cleanly.
+    let f0 = poly_loop(&[(-14.0, -14.0), (400.0, -14.0), (400.0, 14.0), (14.0, 14.0)]);
+    let f1 = poly_loop(&[(-14.0, -14.0), (14.0, 14.0), (14.0, 400.0), (-14.0, 400.0)]);
+    let hs = holes_on_faces(&ms, &[vec![f0], vec![f1]], &o.boundary, &spec).unwrap();
+    let a: Vec<f64> = hs.iter().filter(|h| h.member == 0).map(|h| h.along).collect();
+    let b: Vec<f64> = hs.iter().filter(|h| h.member == 1).map(|h| h.along).collect();
+    // Run is [11.5, 68.5] (57 mm) -> 3 centred holes at [20.0, 40.0, 60.0] on each tube.
+    assert_reaches(&a, &[20.0, 40.0, 60.0]);
+    assert_reaches(&b, &[20.0, 40.0, 60.0]);
+}
+
+/// A tube's own cut end keeps `edge` from its holes even where `end_clear` is smaller: the mitre
+/// line x = y of two mitred tubes, with edge 12 and end clearance 4.
+#[test]
+fn a_cut_end_keeps_the_edge_distance_when_end_clear_is_smaller() {
+    let tube = |deg: f64| Member {
+        dir: Vec2::new(det::cos(deg.to_radians()), det::sin(deg.to_radians())),
+        side: 0.0,
+        width: 40.0,
+        flat: 28.0,
+        through: false,
+        start: -20.0,
+        reach: 100.0,
+        ends: None,
+    };
+    let ms = [tube(0.0), tube(90.0)];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let spec = HoleSpec { d0: 8.0, member_d0: None, edge: 12.0, pitch: 20.0, end_clear: 4.0, lines: Lines::One, band: Band::Flat };
+    let f0 = poly_loop(&[(-14.0, -14.0), (400.0, -14.0), (400.0, 14.0), (14.0, 14.0)]);
+    let f1 = poly_loop(&[(-14.0, -14.0), (14.0, 14.0), (14.0, 400.0), (-14.0, 400.0)]);
+    let hs = holes_on_faces(&ms, &[vec![f0], vec![f1]], &o.boundary, &spec).unwrap();
+    assert!(!hs.is_empty(), "{hs:?}");
+    for h in &hs {
+        // Distance from the mitre line x = y.
+        let d = (h.at.x - h.at.y).abs() / 2f64.sqrt();
+        assert!(d >= spec.edge - 1e-6, "{h:?} is {d} from its cut end");
+    }
+}
+
+/// Overlapping (untrimmed) member faces still enforce `end_clear` against each other.
+#[test]
+fn untrimmed_overlapping_faces_still_respect_end_clear() {
+    let tube = |deg: f64| Member {
+        dir: Vec2::new(det::cos(deg.to_radians()), det::sin(deg.to_radians())),
+        side: 0.0,
+        width: 40.0,
+        flat: 28.0,
+        through: false,
+        start: -20.0,
+        reach: 100.0,
+        ends: None,
+    };
+    let ms = [tube(0.0), tube(90.0)];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let spec = HoleSpec { d0: 8.0, member_d0: None, edge: 8.0, pitch: 20.0, end_clear: 8.0, lines: Lines::One, band: Band::Flat };
+    let f0 = poly_loop(&[(-20.0, -14.0), (400.0, -14.0), (400.0, 14.0), (-20.0, 14.0)]);
+    let f1 = poly_loop(&[(-14.0, -20.0), (14.0, -20.0), (14.0, 400.0), (-14.0, 400.0)]);
+    let hs = holes_on_faces(&ms, &[vec![f0], vec![f1]], &o.boundary, &spec).unwrap();
+    assert!(hs.iter().all(|h| h.along >= 28.0 - 1e-6), "{hs:?}");
 }
 
 const FIT_OUTLINE: OutlineSpec = OutlineSpec { setback: 8.0, cutback: 15.0, ..STRAIGHT };
@@ -909,7 +1048,7 @@ fn an_outline_whose_area_overflows_is_refused() {
 
 /// A member laid along x, its body running `along`.
 fn laid_along(through: bool, along: (f64, f64)) -> Laid {
-    let member = Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 100.0, flat: 80.0, through, start: along.0, reach: 260.0 };
+    let member = Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 100.0, flat: 80.0, through, start: along.0, reach: 260.0, ends: None };
     Laid { member, along, top: 0.0, bottom: -100.0 }
 }
 
@@ -1104,6 +1243,9 @@ fn is_simple(l: &Loop2) -> bool {
 fn a_cutback_under_the_crossing_tolerance_cuts_nothing() {
     let tiny = outline(&k(), &OutlineSpec { cutback: 1e-7, ..STRAIGHT }).unwrap();
     assert_eq!(tiny.boundary, outline(&k(), &STRAIGHT).unwrap().boundary);
+    // The sharp-corner cut-back too, with every cut corner counted sharp.
+    let sharp = outline(&k(), &OutlineSpec { sharp_angle: 3.0, sharp_cutback: 1e-7, ..STRAIGHT }).unwrap();
+    assert_eq!(sharp.boundary, outline(&k(), &STRAIGHT).unwrap().boundary);
 }
 
 const CROSSES: &str = "members offset so far from J that the plate crosses itself";
@@ -1151,6 +1293,8 @@ fn outlines_are_simple_loops() {
         with(49.0, 0.0),
         OutlineSpec { setback: 8.0, ..ARC },
         OutlineSpec { cutback: 15.0, ..ARC },
+        // The sharp-corner cut-back final's own test uses.
+        OutlineSpec { setback: 5.0, cutback: 5.0, sharp_angle: 30f64.to_radians(), sharp_cutback: 100.0, ..STRAIGHT },
     ];
     let (mut checked, mut crossing) = (0, 0);
     for ms in &layouts {
@@ -1961,4 +2105,257 @@ fn edge_points_lie_on_each_piece() {
         assert!(p.distance(seg.start()) > 1.0 && p.distance(seg.end()) > 1.0, "{p:?}");
     }
     assert!(edge_points(&tilted(), &disc, f64::INFINITY).is_err());
+}
+
+/// Interior corner angles (radians) of a CCW line-only `Loop2`.
+fn corner_angles(l: &Loop2) -> Vec<f64> {
+    let n = l.segs.len();
+    (0..n)
+        .map(|i| {
+            let prev = &l.segs[(i + n - 1) % n];
+            let curr = &l.segs[i];
+            let u = seg_tangent(prev, 1.0);
+            let v = seg_tangent(curr, 0.0);
+            let inner = det::acos((-u).dot(v).clamp(-1.0, 1.0));
+            if u.cross(v) >= 0.0 { inner } else { TAU - inner }
+        })
+        .collect()
+}
+
+#[test]
+fn collinear_beams_produce_a_straight_rectangular_connector() {
+    let f = Frame { origin: [0.0, 0.0, 20.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let l1 = (p3(-500.0, 0.0, 0.0), p3(0.0, 0.0, 0.0));
+    let l2 = (p3(500.0, 0.0, 0.0), p3(0.0, 0.0, 0.0));
+    let jf = joint_frame(&f, &[l1, l2]).unwrap();
+    assert_eq!(jf.frame.origin, [0.0, 0.0, 20.0]);
+    let a1 = axes(&jf, l1).unwrap();
+    let a2 = axes(&jf, l2).unwrap();
+    assert!(!a1.through && !a2.through);
+    assert!(a1.dir.distance(Vec2::new(-1.0, 0.0)) < 1e-12);
+    assert!(a2.dir.distance(Vec2::new(1.0, 0.0)) < 1e-12);
+
+    // Separated parallel beams or collinear beams with a gap are still refused.
+    assert!(joint_frame(&f, &[l1, (p3(0.0, 50.0, 0.0), p3(500.0, 50.0, 0.0))]).is_err());
+    assert!(joint_frame(&f, &[l1, (p3(10.0, 0.0, 0.0), p3(500.0, 0.0, 0.0))]).is_err());
+
+    let ms = [
+        Member { dir: Vec2::new(-1.0, 0.0), side: 0.0, width: 40.0, flat: 34.0, through: false, start: 0.0, reach: 150.0, ends: None },
+        Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 40.0, flat: 34.0, through: false, start: 0.0, reach: 150.0, ends: None },
+    ];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    assert_corners(&o.boundary, &[(150.0, -20.0), (150.0, 20.0), (-150.0, 20.0), (-150.0, -20.0)]);
+    assert!((area(&o.boundary) - 300.0 * 40.0).abs() < 1e-6);
+
+    // Setback clips both long edges inward symmetrically, keeping square ends.
+    let set = OutlineSpec { setback: 5.0, ..STRAIGHT };
+    let os = outline(&ms, &set).unwrap();
+    assert!((area(&os.boundary) - 300.0 * 30.0).abs() < 1e-6, "area={}", area(&os.boundary));
+    for ang in corner_angles(&os.boundary) {
+        assert!((ang - FRAC_PI_2).abs() < 1e-6, "expected 90 deg, got {}", ang.to_degrees());
+    }
+
+    // Arc edges fall back cleanly to straight with ArcRefused.
+    let oa = outline(&ms, &ARC).unwrap();
+    assert_eq!(oa.notes, [Note::ArcRefused]);
+    assert!((area(&oa.boundary) - 300.0 * 40.0).abs() < 1e-6);
+
+    // Symmetric bolt holes fit along both collinear beams.
+    let hs = HoleSpec { d0: 8.0, member_d0: None, edge: 8.0, pitch: 20.0, end_clear: 8.0, lines: Lines::One, band: Band::Flat };
+    let placed = holes(&ms, &os.boundary, &hs).unwrap();
+    let c0 = placed.iter().filter(|h| h.member == 0).count();
+    let c1 = placed.iter().filter(|h| h.member == 1).count();
+    assert!(c0 >= 6 && c0 == c1, "expected symmetric bolt runs, got {c0} and {c1}");
+}
+
+#[test]
+fn shallow_bend_and_straightconnector_frame_produce_clean_plates() {
+    // Exact 4-line shallow triangle + collinear splice from straightconnector.sc.
+    let f = Frame { origin: [0.0, 0.0, 20.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let p1 = p3(-479.6634230380417, -42.92536734275121, 0.0);
+    let p2 = p3(20.336576961958297, -42.92536734275121, 0.0);
+    let p3_pt = p3(520.3365769619583, -42.92536734275121, 0.0);
+    let p4 = p3(25.999993886892774, -142.9253673427512, 0.0);
+    let lines = [(p1, p2), (p3_pt, p2), (p1, p4), (p4, p3_pt)];
+
+    let joints = find_joints(&f, &lines, 40.0, p2).unwrap();
+    assert_eq!(joints.len(), 4, "all 4 joints including collinear splice must be found: {joints:?}");
+    assert!(joints.contains(&vec![0, 1]), "collinear joint [l1, l2] missing: {joints:?}");
+    assert!(joints.contains(&vec![2, 3]), "shallow bend [l3, l4] missing: {joints:?}");
+
+    let spec = OutlineSpec { setback: 5.0, ..STRAIGHT };
+    let hs = HoleSpec { d0: 8.0, member_d0: None, edge: 8.0, pitch: 20.0, end_clear: 8.0, lines: Lines::One, band: Band::Flat };
+    for set in &joints {
+        let jlines: Vec<_> = set.iter().map(|&i| lines[i]).collect();
+        let jf = joint_frame(&f, &jlines).unwrap_or_else(|e| panic!("joint {set:?} failed joint_frame: {e:?}"));
+        let ms: Vec<Member> = jlines
+            .iter()
+            .map(|&l| {
+                let ax = axes(&jf, l).unwrap();
+                Member { dir: ax.dir, side: 0.0, width: 40.0, flat: 34.0, through: ax.through, start: 0.0, reach: 150.0, ends: None }
+            })
+            .collect();
+        let raw = outline(&ms, &STRAIGHT).unwrap_or_else(|e| panic!("joint {set:?} raw outline failed: {e:?}"));
+        let o = outline(&ms, &spec).unwrap_or_else(|e| panic!("joint {set:?} setback outline failed: {e:?}"));
+        let placed = holes(&ms, &o.boundary, &hs).unwrap_or_else(|e| panic!("joint {set:?} holes failed: {e:?}"));
+        // For the shallow bend [2, 3] (~157.4 deg interior / 22.6 deg deflection), every corner must
+        // be well above 30 deg, both ends square (90 deg), both tubes fully covered at reach, and
+        // both members must get full bolt runs.
+        if *set == vec![2, 3] {
+            let degs: Vec<f64> = corner_angles(&raw.boundary).into_iter().map(f64::to_degrees).collect();
+            assert_eq!(degs.len(), 5, "expected 5-sided square-ended bend plate, got {degs:?}");
+            assert!(degs.iter().all(|&a| a >= 70.0), "shallow bend must have no sharp corners: {degs:?}");
+            assert_eq!(degs.iter().filter(|&&a| (a - 90.0).abs() < 1e-3).count(), 2, "both ends must be 90 deg square: {degs:?}");
+            // Every tube corner at reach must sit on or inside the default (0 setback) outline.
+            for mem in &ms {
+                let n = mem.dir.perp();
+                for s in [-1.0, 1.0] {
+                    let pt = mem.dir * mem.reach + n * (s * 0.5 * mem.width);
+                    let dist = raw.boundary.segs.iter().map(|seg| seg_distance(seg, pt)).fold(f64::INFINITY, f64::min);
+                    assert!(raw.boundary.contains(pt) || dist < 1e-6, "tube corner {pt:?} uncovered (dist={dist})");
+                }
+            }
+            let c0 = placed.iter().filter(|h| h.member == 0).count();
+            let c1 = placed.iter().filter(|h| h.member == 1).count();
+            assert!(c0 >= 5 && c1 >= 5, "expected full bolt runs on shallow bend, got {c0} and {c1}");
+        }
+    }
+
+    // Boundary check: 135 deg bend (chord angle 22.5 < 30) gets square ends; 120 deg bend (chord
+    // angle 30 deg) keeps the standard 3-corner gusset triangle.
+    let bend135 = [m(0.0, false, 0.0, 260.0), m(135.0, false, 0.0, 260.0)];
+    let o135 = outline(&bend135, &STRAIGHT).unwrap();
+    assert_eq!(o135.boundary.segs.len(), 5);
+    assert!(corner_angles(&o135.boundary).iter().all(|&a| a.to_degrees() >= 60.0));
+
+    let bend120 = [m(0.0, false, 0.0, 260.0), m(120.0, false, 0.0, 260.0)];
+    let o120 = outline(&bend120, &STRAIGHT).unwrap();
+    assert_eq!(o120.boundary.segs.len(), 3);
+
+    // T-joint with a shallow 20 deg diagonal branch promotes the far chord end to a square end.
+    let shallow_t = [
+        Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 40.0, flat: 34.0, through: true, start: 0.0, reach: 150.0, ends: None },
+        Member {
+            dir: Vec2::new(det::cos(20f64.to_radians()), det::sin(20f64.to_radians())),
+            side: 0.0,
+            width: 40.0,
+            flat: 34.0,
+            through: false,
+            start: 0.0,
+            reach: 150.0,
+            ends: None,
+        },
+    ];
+    let ot = outline(&shallow_t, &STRAIGHT).unwrap();
+    assert!(corner_angles(&ot.boundary).iter().all(|&a| a.to_degrees() >= 30.0 - 1e-6), "{:?}", corner_angles(&ot.boundary));
+}
+
+#[test]
+fn sharp_corner_cutback_trims_only_corners_below_threshold() {
+    // 11.4 deg acute V-joint (like p3 in straightconnector.sc): apex at x ~ +201 mm behind J.
+    let a = 11.4f64.to_radians();
+    let ms = [
+        Member { dir: Vec2::new(-1.0, 0.0), side: 0.0, width: 40.0, flat: 34.0, through: false, start: 0.0, reach: 220.0, ends: None },
+        Member {
+            dir: Vec2::new(-det::cos(a), -det::sin(a)),
+            side: 0.0,
+            width: 40.0,
+            flat: 34.0,
+            through: false,
+            start: 0.0,
+            reach: 220.0,
+            ends: None,
+        },
+    ];
+    let plain = outline(&ms, &OutlineSpec { setback: 5.0, ..STRAIGHT }).unwrap();
+    let max_x = |l: &Loop2| l.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
+    let apex_x = max_x(&plain.boundary);
+
+    // Disabled (sharp_angle = 0): sharp_cutback has no effect.
+    let off = outline(&ms, &OutlineSpec { setback: 5.0, sharp_angle: 0.0, sharp_cutback: 100.0, ..STRAIGHT }).unwrap();
+    assert!((max_x(&off.boundary) - apex_x).abs() < 1e-6);
+
+    // Sharp corner only (cutback = 0, sharp_angle = 30 deg, sharp_cutback = 100 mm): only the
+    // 11.4 deg apex is cut back by ~100 mm (3-sided triangle -> 4-sided trapezoid, all angles >= 80 deg).
+    let sharp_only =
+        outline(&ms, &OutlineSpec { setback: 5.0, cutback: 0.0, sharp_angle: 30f64.to_radians(), sharp_cutback: 100.0, ..STRAIGHT }).unwrap();
+    assert_eq!(sharp_only.boundary.segs.len(), 4);
+    assert!(sharp_only.notes.is_empty(), "{:?}", sharp_only.notes);
+    assert!(corner_angles(&sharp_only.boundary).iter().all(|&ang| ang.to_degrees() >= 80.0), "{:?}", corner_angles(&sharp_only.boundary));
+    // Tip shortened by ~100 mm along the bisector (bisector is nearly +X, cos(5.7 deg) ~ 0.995).
+    let cut_len = apex_x - max_x(&sharp_only.boundary);
+    assert!((cut_len - 100.0 * det::cos(0.5 * a)).abs() < 1.0, "cut_len={cut_len}");
+
+    // Combined: Corner Cut-back = 5 mm on the two ~84 deg corners, Sharp corner Cut-back = 100 mm
+    // on the 11.4 deg apex -> 6-sided polygon, no CutbackLimited.
+    let both = outline(&ms, &OutlineSpec { setback: 5.0, cutback: 5.0, sharp_angle: 30f64.to_radians(), sharp_cutback: 100.0, ..STRAIGHT }).unwrap();
+    assert_eq!(both.boundary.segs.len(), 6);
+    assert!(both.notes.is_empty(), "{:?}", both.notes);
+    assert!((max_x(&both.boundary) - max_x(&sharp_only.boundary)).abs() < 1e-6);
+
+    // Out-of-range sharp angle or negative sharp cut-back is refused.
+    assert!(outline(&ms, &OutlineSpec { sharp_angle: -0.1, ..STRAIGHT }).is_err());
+    assert!(outline(&ms, &OutlineSpec { sharp_angle: PI, ..STRAIGHT }).is_err());
+    assert!(outline(&ms, &OutlineSpec { sharp_angle: 0.5, sharp_cutback: -1.0, ..STRAIGHT }).is_err());
+}
+
+/// A member's holes keep `edge` from the far end of its own body, with or without faces: a splice
+/// of two 100 mm tubes under a plate reaching 260 mm takes holes only up to 70 mm, where tubes
+/// longer than the plate take the full row. A chord ends past J on both sides.
+#[test]
+fn holes_stop_at_a_members_own_end() {
+    let splice = |length: f64| [m(0.0, false, 0.0, 260.0), m(180.0, false, 0.0, 260.0)].map(|x| Member { ends: Some((0.0, length)), ..x });
+    let faces = |length: f64| {
+        [1.0, -1.0].map(|s: f64| {
+            let c = [(0.0, -40.0 * s), (s * length, -40.0 * s), (s * length, 40.0 * s), (0.0, 40.0 * s)];
+            vec![poly_loop(&c)]
+        })
+    };
+    let o = outline(&splice(100.0), &STRAIGHT).unwrap();
+    let full = holes(&splice(1000.0), &o.boundary, &HOLES).unwrap();
+    assert!(full.len() > 4 && full.iter().any(|h| h.along > 200.0), "{full:?}");
+    assert_eq!(holes_on_faces(&splice(1000.0), &faces(1000.0), &o.boundary, &HOLES).unwrap().len(), full.len());
+    for hs in [holes(&splice(100.0), &o.boundary, &HOLES).unwrap(), holes_on_faces(&splice(100.0), &faces(100.0), &o.boundary, &HOLES).unwrap()] {
+        assert_eq!(hs.len(), 2, "one on each tube: {hs:?}");
+        assert!(hs.iter().all(|h| h.along <= 70.0 + 1e-6), "{hs:?}");
+    }
+    let chord = [Member { ends: Some((-100.0, 1000.0)), ..m(0.0, true, 0.0, 260.0) }, m(90.0, false, 50.0, 260.0)];
+    let o = outline(&chord, &STRAIGHT).unwrap();
+    let hs = holes(&chord, &o.boundary, &HOLES).unwrap();
+    let on_chord: Vec<f64> = hs.iter().filter(|h| h.member == 0).map(|h| h.along).collect();
+    assert!(on_chord.iter().all(|a| *a >= -70.0 - 1e-6) && on_chord.iter().any(|a| *a > 100.0), "{on_chord:?}");
+}
+
+/// A member's holes under a plate reaching 260 mm, its far end cut at 45° from 200 mm along one
+/// side to 100 mm along the other (so its body's box ends at 200 and its axis at 150), each with
+/// its distance from the cut.
+fn holes_by_a_slanted_end(member: usize) -> Vec<(f64, f64)> {
+    let mut ms = [m(0.0, true, 0.0, 260.0), m(90.0, false, 50.0, 260.0)];
+    let start = if member == 0 { -1000.0 } else { 50.0 };
+    ms[member].ends = Some((start, 200.0));
+    let along = |a: f64, c: f64| ms[member].dir * a + ms[member].dir.perp() * c;
+    let cut = [(start, -40.0), (190.0, -40.0), (110.0, 40.0), (start, 40.0)].map(|(a, c)| along(a, c)).map(|p| (p.x, p.y));
+    let mut faces = vec![
+        vec![poly_loop(&[(-1000.0, -40.0), (1000.0, -40.0), (1000.0, 40.0), (-1000.0, 40.0)])],
+        vec![poly_loop(&[(40.0, 50.0), (40.0, 1000.0), (-40.0, 1000.0), (-40.0, 50.0)])],
+    ];
+    faces[member] = vec![poly_loop(&cut)];
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let hs = holes_on_faces(&ms, &faces, &o.boundary, &HOLES).unwrap();
+    // The cut's line: along + across = 150.
+    hs.iter().filter(|h| h.member == member).map(|h| (h.along, (150.0 - h.along - h.across) / SQRT_2)).collect()
+}
+
+/// A branch's holes keep `edge` from its far end's own slanted cut, not its body's box.
+#[test]
+fn a_branchs_holes_keep_the_edge_from_a_slanted_end() {
+    let hs = holes_by_a_slanted_end(1);
+    assert!(!hs.is_empty() && hs.iter().all(|h| h.1 >= HOLES.edge - 1e-6), "{hs:?}");
+}
+
+/// A through member's too.
+#[test]
+fn a_through_members_holes_keep_the_edge_from_a_slanted_end() {
+    let hs = holes_by_a_slanted_end(0);
+    assert!(hs.iter().any(|h| h.0 > 0.0) && hs.iter().all(|h| h.1 >= HOLES.edge - 1e-6), "{hs:?}");
 }

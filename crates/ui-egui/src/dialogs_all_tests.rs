@@ -824,8 +824,6 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             missing: Vec::new(),
             loaded: vec![true; 2],
         });
-        // Eurocode: every row of the Rules section, and the hole shown from the bolt.
-        k.rules.set = 1;
     }
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Cam(f)) = &mut d.kind {
         f.b = s.doc.assembly.joints[2].id;
@@ -1150,13 +1148,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
-        "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Rule Set" | "Mode" | "Bolt" | "Preset" | "Bolt Grade" | "Execution Class" | "Edge Grade"
-            if command == "frame.joint_plate" =>
-        {
-            Role::ComboBox
-        }
-        "Exposed" if command == "frame.joint_plate" => Role::CheckBox,
-        "Plate hole diameter" if command == "frame.joint_plate" => return None, // read-only under a rule set: the bolt's hole
+        "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Fixing" if command == "frame.joint_plate" => Role::ComboBox,
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
@@ -1251,15 +1243,6 @@ form_case!(
     joint_plate,
     "frame.joint_plate",
     [
-        "Rule Set",
-        "Mode",
-        "Bolt",
-        "Preset",
-        "Bolt Grade",
-        "Execution Class",
-        "Edge Grade",
-        "Holes",
-        "Exposed",
         "Edges",
         "Reach By",
         "Reach",
@@ -1269,6 +1252,7 @@ form_case!(
         "Edge Set-back",
         "Hole Lines",
         "Plate hole diameter",
+        "Member hole diameter",
         "Edge Distance",
         "Pitch",
         "End Clearance"

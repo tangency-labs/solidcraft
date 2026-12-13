@@ -1,9 +1,9 @@
 //! A joint plate as data (#21885): a joint's frame and its member lines' axes ([`Joint`],
 //! [`Axes`]), each member's body measured in its own frame ([`Measured`]), the layout asked for
-//! ([`Settings`], [`HoleSettings`], [`Band`], [`Edges`], [`Lines`], [`Sides`]) and the plates and packers
-//! laid out ([`Layout`], [`Slab`], [`Note`]), with each hole's axis and the depths it passes
-//! ([`HoleCut`]), the runs along the plates' and members' edges ([`Run`]) and the tools that cut a
-//! bevel along the edge runs ([`BevelSettings`], [`BevelFace`], [`BevelTool`]).
+//! ([`Settings`], [`HoleSettings`], [`Band`], [`Edges`], [`Lines`], [`Sides`]) and the plates and
+//! packers laid out ([`Layout`], [`Slab`], [`Note`]), with each hole's axis and the depths it
+//! passes ([`HoleCut`]), the runs along the plates' and members' edges ([`Run`]) and the tools that
+//! cut a bevel along the edge runs ([`BevelSettings`], [`BevelFace`], [`BevelTool`]).
 //!
 //! These are the plain values of the `ops::frame_joint_plate` recipe, so an application can pass
 //! them without holding the layout's types. Plain data: finding the joint, laying the plates out
@@ -37,8 +37,9 @@ pub struct Joint {
 }
 
 /// A member's body measured in its [`Axes::to_local`] frame: its exact bounds, its section's
-/// stored sides and outer corner radius, and its reach (used unless holes are fitted).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// stored sides and outer corner radius, its reach (used unless holes are fitted), and optionally
+/// the outer loop(s) of its actual trimmed planar face(s) on the plate side.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Measured {
     /// The bounds' low corner.
     pub lo: Vec3,
@@ -57,6 +58,10 @@ pub struct Measured {
     /// The plate corner's distance from J along the member. Checked even when
     /// [`Settings::fit_holes`] is set, which replaces it: pass a valid placeholder then.
     pub reach: f64,
+    /// Outer loop(s) of the member's actual planar face(s) on the plate side, in the joint
+    /// frame's 2D coordinates (empty when only the body's bounds are given).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<Loop2>,
 }
 
 /// Which sides of the joint are plated.
@@ -109,8 +114,11 @@ pub enum Band {
 /// How holes are laid out, within each member's band.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HoleSettings {
-    /// Hole diameter d0.
+    /// Hole diameter d0 in the plate.
     pub d0: f64,
+    /// The holes' diameter in the members, held within the band; `None`: `d0`.
+    #[serde(default)]
+    pub member_d0: Option<f64>,
     /// Least distance from a hole centre to the plate edge.
     pub edge: f64,
     /// Distance between holes along a line.
@@ -135,6 +143,12 @@ pub struct Settings {
     pub setback: f64,
     /// Corner cut-back c (mm).
     pub cutback: f64,
+    /// Sharp-corner angle threshold (radians; 0 = disabled).
+    #[serde(default)]
+    pub sharp_corner_angle: f64,
+    /// Sharp-corner cut-back (mm) applied to corners sharper than `sharp_corner_angle`.
+    #[serde(default)]
+    pub sharp_corner_cutback: f64,
     /// Plate thickness t (mm).
     pub thickness: f64,
     /// The sides plated.

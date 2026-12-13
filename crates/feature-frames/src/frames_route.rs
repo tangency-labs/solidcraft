@@ -16,6 +16,21 @@ pub const FRAME_VERTICAL_TOLERANCE: f64 = stock::VERTICAL_TOLERANCE;
 /// The farthest (mm) a member's end may move from its line's start.
 pub const FRAME_MAX_REACH: f64 = trim::MAX_REACH;
 
+/// Most members one joint plate's joint takes.
+pub const FRAME_JOINT_PLATE_MAX_MEMBERS: usize = joint_plate::MAX_MEMBERS;
+
+/// The farthest (mm) a joint plate's corner may be from the joint.
+pub const FRAME_JOINT_PLATE_MAX_REACH: f64 = joint_plate::MAX_REACH;
+
+/// Most holes one member of a joint plate may be fitted with.
+pub const FRAME_JOINT_PLATE_MAX_HOLES_PER_RUN: usize = joint_plate::MAX_HOLES_PER_RUN;
+
+/// Most points one joint plate weld run has.
+pub const FRAME_JOINT_PLATE_MAX_RUN_POINTS: usize = joint_plate::MAX_RUN_POINTS;
+
+/// Most segments one joint plate's outline has, so most weld runs one plate gives.
+pub const FRAME_JOINT_PLATE_MAX_OUTLINE_SEGMENTS: usize = joint_plate::MAX_OUTLINE_SEGMENTS;
+
 /// A stock path's refusal, its kind and its words.
 fn refused(why: PathRefusal) -> PathFailure {
     PathFailure::Refused { why, words: why.to_string() }

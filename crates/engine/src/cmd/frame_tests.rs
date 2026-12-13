@@ -10808,7 +10808,9 @@ fn joint_plate_check_reports_packers() {
     let id = made["feature"].as_u64().unwrap();
     let before = s.doc.to_json();
     let r = run(&mut s, "frame.joint_plate.check", json!({"feature": made["name"]}));
-    let checks: Vec<&Value> = r["checks"].as_array().unwrap().iter().filter(|c| !c["text"].as_str().unwrap().starts_with("Weld runs: ")).collect();
+    // Beside the weld checks every steel plate has.
+    let of_welds = |t: &str| t.starts_with("Weld runs: ") || t.starts_with("the fillet's toe reaches ");
+    let checks: Vec<&Value> = r["checks"].as_array().unwrap().iter().filter(|c| !of_welds(c["text"].as_str().unwrap())).collect();
     assert_eq!(checks.len(), 2, "{r}");
     for c in checks {
         assert_eq!(c["level"], "info", "{r}");
@@ -11374,7 +11376,7 @@ fn joint_plate_rules_refuse_hostile_values() {
         ("`edge_distance` is required with `rules.preset` custom", with(&|p| p["rules"]["preset"] = json!("custom"))),
         // Under AISC: a 5000-character bolt, shown cut short, and a grade no set has.
         (
-            "unknown bolt `nnnnnnnnnnnnnnnnnnnn` in `rules.bolt`: the AISC rule set takes",
+            "unknown bolt `nnnnnnnnnnnnnnnn` in `rules.bolt`: the AISC rule set takes",
             with(&|p| p["rules"] = json!({"set": "aisc", "bolt": "n".repeat(5000)})),
         ),
         ("`a999`", with(&|p| p["rules"] = json!({"set": "aisc", "bolt": "M20", "bolt_grade": "a999"}))),
@@ -11641,7 +11643,7 @@ fn joint_plate_fixings_refuse_hostile_values() {
             joint_plate_fixing(&s, &members, "plug_weld", json!({"rules": {"set": "eurocode"}})),
             true,
         ),
-        ("Hole Diameter: expression", joint_plate_fixing(&s, &members, "rivet", json!({"hole_diameter": "nan"})), true),
+        ("Plate hole diameter: expression", joint_plate_fixing(&s, &members, "rivet", json!({"hole_diameter": "nan"})), true),
         ("`rules.bolt` is for bolts and setscrews", rivet(ruled.clone()), true),
         ("`rules.preset` minimum and typical", rivet(json!({"set": "eurocode", "preset": "typical"})), true),
         (

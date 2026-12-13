@@ -1495,13 +1495,19 @@ fn dropdown_arrow(ui: &Ui, rect: egui::Rect, _visuals: &egui::style::WidgetVisua
 
 /// Native dropdown with kit arrow and scenario option handles. Tokens: `text_dim; scope control/font tokens`.
 pub fn dropdown(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, false)
+    dropdown_indexed(ui, id, selected, options, None, false)
+}
+
+/// Native dropdown with per-option enabled flags (`true` selectable, `false` greyed out and
+/// unclickable). Missing trailing flags default to `true`. Tokens: `text_dim; scope control/font tokens`.
+pub fn dropdown_enabled(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], enabled: &[bool]) -> Response {
+    dropdown_indexed(ui, id, selected, options, Some(enabled), false)
 }
 
 /// Close after keyboard or accessibility selection, return focus to the trigger, and keep
 /// the Enter that picked the option from submitting the enclosing form.
 pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, true)
+    dropdown_indexed(ui, id, selected, options, None, true)
 }
 
 /// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
@@ -1527,17 +1533,18 @@ fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Ite
     });
 }
 
-fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
+fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], enabled: Option<&[bool]>, close_on_keyboard: bool) -> Response {
     let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut restore_focus = false;
     let mut trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
-            let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            let is_enabled = enabled.and_then(|flags| flags.get(index).copied()).unwrap_or(true);
+            let response = ui.add_enabled_ui(is_enabled, |ui| ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option))).inner;
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
             // Non-pointer activation does not trigger the popup's click-to-close.
-            if close_on_keyboard && response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
+            if is_enabled && close_on_keyboard && response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
                 ui.close();
                 restore_focus = true;
             }

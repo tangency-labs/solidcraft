@@ -2385,7 +2385,7 @@ pub enum FeatureKind {
         setback: Expr,
         lines: crate::joint_plate::Lines,
         pattern: crate::joint_plate::Pattern,
-        #[walk(length = "Hole Diameter")]
+        #[walk(length = "Plate hole diameter")]
         hole_diameter: Expr,
         #[walk(length = "Edge Distance")]
         edge_distance: Expr,
@@ -2420,6 +2420,19 @@ pub enum FeatureKind {
         #[serde(default = "crate::joint_plate::no_chamfer", skip_serializing_if = "crate::joint_plate::is_no_chamfer")]
         #[walk(length = "Hole Chamfer")]
         hole_chamfer: Expr,
+        // Last: an input's parameter name is kept by its place, and these came after the others.
+        /// Corners sharper than this angle are cut back by `sharp_corner_cutback`; 0: disabled.
+        #[serde(default = "crate::joint_plate::no_sharp_angle", skip_serializing_if = "crate::joint_plate::is_no_sharp_angle")]
+        #[walk(angle = "Sharp corner < Angle")]
+        sharp_corner_angle: Expr,
+        /// Cut-back applied to corners sharper than `sharp_corner_angle`; 0: none.
+        #[serde(default = "crate::joint_plate::no_chamfer", skip_serializing_if = "crate::joint_plate::is_no_chamfer")]
+        #[walk(length = "Sharp corner Cut-back")]
+        sharp_corner_cutback: Expr,
+        /// Hole diameter cut into the frame members (bolts and rivets); omitted matches `hole_diameter`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Member hole diameter")]
+        member_hole_diameter: Option<Expr>,
     },
     /// Plates closing open ends of frame members (#4003), one body per end, each the outside of
     /// the member's profile, optionally set in from its edge.

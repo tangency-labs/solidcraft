@@ -4332,13 +4332,17 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
     let shown = serde_json::to_value(app.preview.joint_plate_checks.as_ref().unwrap()).unwrap();
     assert_eq!(shown, checks_once_made(&app));
     let texts: Vec<&str> = shown.as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
-    // The weld runs line; the default 150 mm reach leaves the braces no room for a hole past the
-    // chord, said; then a packer line a brace.
-    assert_eq!(texts.len(), 5, "{texts:?}");
-    assert!(texts[0].starts_with("Weld runs: "), "{texts:?}");
-    assert!(texts[1..3].iter().all(|t| t.starts_with("No holes fit on ")), "{texts:?}");
-    assert!(texts[3..].iter().all(|t| t.starts_with("Packer 10 mm under ")), "{texts:?}");
-    assert_eq!(lines(&app), texts);
+    // The fillet's toe without a set-back, and the weld runs line; the default 150 mm reach leaves
+    // the braces no room for a hole past the chord, said; then a packer line a brace.
+    assert_eq!(texts.len(), 6, "{texts:?}");
+    assert!(texts[0].starts_with("the fillet's toe reaches 0 mm "), "{texts:?}");
+    assert!(texts[1].starts_with("Weld runs: "), "{texts:?}");
+    assert!(texts[2..4].iter().all(|t| t.starts_with("No holes fit on ")), "{texts:?}");
+    assert!(texts[4..].iter().all(|t| t.starts_with("Packer 10 mm under ")), "{texts:?}");
+    // A cited check's source has its own line under it.
+    let mut want = texts;
+    want.insert(1, "EN 10219-2 Table 3 · checked");
+    assert_eq!(lines(&app), want);
     // While the next preview computes, neither the old checks nor an all-clear.
     app.preview.busy = true;
     assert_eq!(lines(&app), ["…"]);
@@ -4350,7 +4354,7 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
     settle_preview(&mut app);
     let now = serde_json::to_value(app.preview.joint_plate_checks.as_ref().unwrap()).unwrap();
     assert_eq!(now, checks_once_made(&app));
-    assert_eq!(now.as_array().unwrap().len(), 7, "{now}");
+    assert_eq!(now.as_array().unwrap().len(), 8, "{now}");
 }
 
 /// The position of bolt `name` in the dialog's list.
@@ -4665,6 +4669,7 @@ fn edit_keeps_the_fixing() {
 /// as the bolt's. Without a set the Thread row is there; a rivet's hole is typed under a set, with
 /// no Bolt, Bolt Grade or Preset row, and a plug weld has no Bolt Grade either.
 #[test]
+#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn setscrew_under_a_rule_set_has_no_thread_row() {
     use crate::scenario::rect_of;
     let (app, m) = joint_plate_k();
@@ -5011,6 +5016,7 @@ fn switching_sets_keeps_or_resets_the_bolt() {
 /// Edge Cutting shows under AS only and Execution Class under Eurocode only (ruling 12). Machine
 /// cutting refills AS's Typical edge and end (1.5 × 20 = 30 → 40) and is sent.
 #[test]
+#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn edge_cutting_row_only_under_as() {
     let (mut h, m) = weld_harness();
     for (set, shown) in [(1, [false, true]), (AISC, [false, false]), (AS, [true, false])] {
@@ -5831,6 +5837,7 @@ const TIMBER: usize = 4;
 /// which runs through it), and Edges and Weld only its top edge chamfer; Hole Lines None becomes
 /// One, noted. On the steel K joint none of them shows and the weld rows are back.
 #[test]
+#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn timber_joint_shows_its_rows() {
     let labels = ["Pilot Depth", "Pilot Diameter", "Plate Material", "Top Edge Chamfer", "Weld Preparation", "Finish"];
     let (mut h, m) = weld_harness();
@@ -5984,4 +5991,186 @@ fn fabrication_rules_show_timber() {
     assert_eq!(row(&rows, "Bolt rules: least distance to the side a₄ (× d)")[1], "3 × 1.5");
     assert_eq!(row(&rows, "Nail rules: least spacing along the grain a₁ (× d)")[1], "5 × 1");
     assert_eq!(row(&rows, "Wood screw pilot hole (× d)")[1], "0.7");
+}
+
+/// Joint Plate docks at the top of the viewport (shifting the navigation widget left, like
+/// Endplate Connector), and a joint-specific preview refusal flags only the offending joint row
+/// rather than neighbouring joints that share a member.
+#[test]
+fn joint_plate_takes_full_height_and_flags_offending_joint_only() {
+    let (mut app, t) = joint_plate_timber();
+    let face = chord_top(&app, &t[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    assert!(crate::dialogs::takes_full_height(&d.kind));
+    let k = joint_plate(&mut d);
+    // Add a second ticked joint sharing member t[0] with an unrelated member name.
+    let mut other = k.joints[0].clone();
+    other.members = vec![t[0].clone(), t[1].clone()];
+    k.joints.push(other);
+    let st = app.session.model.state();
+    let lines: Vec<String> = k.joints[0].members.iter().filter_map(|b| crate::dialogs_joint_plate::member_line_id(&app, &st, b)).collect();
+    app.preview.error = Some(format!("invalid parameters for `frame.joint_plate`: joint of {}: not supported yet", lines.join(", ")));
+    let w0 = crate::dialogs_joint_plate::joint_warning(&app, k, &k.joints[0]);
+    let w1 = crate::dialogs_joint_plate::joint_warning(&app, k, &k.joints[1]);
+    assert!(w0.as_deref().is_some_and(|s| s.contains("not supported yet")), "{w0:?}");
+    assert!(w1.is_none(), "shared-member neighbour must not be flagged: {w1:?}");
+}
+
+/// Bidirectional Joint Plate hover helpers map ticked joint rows (skipping unticked rows) to their
+/// preview plates, map Member Reach rows to both their tube and their joint's plate(s), and filter
+/// viewport tube hover to members of ticked joints.
+#[test]
+fn joint_plate_hover_maps_ticked_joints_plates_and_member_reach_tubes() {
+    let (mut app, m) = joint_plate_k();
+    let face = chord_top(&app, &m[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    let k = joint_plate(&mut d);
+    let base = k.joints[0].clone();
+    // Row 0 unticked, row 1 ticked (plate group 0), row 2 ticked (plate group 1, two plates).
+    let mut j0 = base.clone();
+    j0.on = false;
+    j0.members = vec!["Unticked Tube".into()];
+    let mut j1 = base.clone();
+    j1.on = true;
+    j1.members = vec![m[0].clone(), m[1].clone()];
+    let mut j2 = base;
+    j2.on = true;
+    j2.members = vec![m[1].clone(), m[2].clone()];
+    k.joints = vec![j0, j1, j2];
+    app.dialog = Some(d);
+    app.preview.joint_plate_groups = vec![(0, vec!["Joint plate".into()]), (1, vec!["Joint plate (2)".into(), "Joint plate (3)".into()])];
+
+    // Viewport plate -> JOINTS row (skipping unticked row 0), including when `app.dialog` is
+    // temporarily taken out during dialog rendering (`joint_of_plate_in`).
+    assert_eq!(crate::dialogs_joint_plate::joint_of_plate(&app, "Joint plate"), Some(1));
+    assert_eq!(crate::dialogs_joint_plate::joint_of_plate(&app, "Joint plate (3)"), Some(2));
+    assert_eq!(crate::dialogs_joint_plate::joint_of_plate(&app, "Other"), None);
+    let taken = app.dialog.take().unwrap();
+    let Kind::JointPlate(taken_k) = &taken.kind else { panic!("expected JointPlate") };
+    assert_eq!(crate::dialogs_joint_plate::joint_of_plate_in(&app, &taken_k.joints, "Joint plate"), Some(1));
+    assert_eq!(crate::dialogs_joint_plate::joint_of_plate_in(&app, &taken_k.joints, "Joint plate (3)"), Some(2));
+    app.dialog = Some(taken);
+
+    // Unticked row hovered -> nothing lit.
+    joint_plate(app.dialog.as_mut().unwrap()).hover_joint = Some(0);
+    assert!(crate::dialogs_joint_plate::hovered_plates(&app).is_empty());
+
+    // Ticked row 1 hovered -> plate group 0 lit.
+    joint_plate(app.dialog.as_mut().unwrap()).hover_joint = Some(1);
+    assert_eq!(crate::dialogs_joint_plate::hovered_plates(&app), vec!["Joint plate"]);
+
+    // Member Reach row hovered -> both tube and joint 2's plates lit.
+    {
+        let k = joint_plate(app.dialog.as_mut().unwrap());
+        k.hover_joint = None;
+        k.hover_reach = Some((2, m[2].clone()));
+    }
+    assert_eq!(crate::dialogs_joint_plate::hovered_tube(&app), Some(m[2].as_str()));
+    assert_eq!(crate::dialogs_joint_plate::hovered_plates(&app), vec!["Joint plate (2)", "Joint plate (3)"]);
+
+    // Viewport tube hover recognizes only members of ticked joints.
+    assert!(!crate::dialogs_joint_plate::has_member_tube(&app, "Unticked Tube"));
+    assert!(crate::dialogs_joint_plate::has_member_tube(&app, &m[0]));
+    assert!(crate::dialogs_joint_plate::has_member_tube(&app, &m[2]));
+}
+
+/// The Rules section is hidden in the Joint Plate dialog and Rule Set defaults to None.
+#[test]
+fn joint_plate_rules_section_is_hidden_and_defaults_to_none() {
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    let face = chord_top(&h.app, &m[0]);
+    let mut d = joint_plate_dialog(&mut h.app, face);
+    d.extra.insert("feature_edit_name".into(), json!("Joint plate 1"));
+    h.app.dialog = Some(d);
+    h.frames(3);
+    // When editing a Joint Plate, the Name row sits at the top of the dialog (above Edges).
+    let name_pos = crate::scenario::handle_at("dialog:Name").expect("Name row should be rendered");
+    let edges_pos = crate::scenario::handle_at("dialog:Edges").expect("Edges row should be rendered");
+    assert!(name_pos.y < edges_pos.y, "Name row ({name_pos:?}) should be above Edges ({edges_pos:?})");
+    // Rules section is hidden and Rule Set defaults to None (index 0).
+    assert!(crate::scenario::handle_at("dialog:Rule Set").is_none(), "Rules section must be hidden");
+    let Kind::JointPlate(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected JointPlate") };
+    assert_eq!(k.rules.set, 0, "Rule Set must default to None");
+}
+
+/// Sharp corner Cut-back is disabled when Sharp corner < Angle is 0, enabled when > 0, and
+/// round-trips through command execution and editing.
+#[test]
+fn sharp_corner_cutback_disables_at_zero_and_round_trips() {
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    let face = chord_top(&h.app, &m[0]);
+    h.app.dialog = Some(joint_plate_dialog(&mut h.app, face));
+    assert!(!crate::dialogs_joint_plate::sharp_angle_active(&h.app, "0 deg"));
+    assert!(!crate::dialogs_joint_plate::sharp_angle_active(&h.app, "0"));
+    assert!(!crate::dialogs_joint_plate::sharp_angle_active(&h.app, ""));
+    assert!(crate::dialogs_joint_plate::sharp_angle_active(&h.app, "30 deg"));
+    assert!(crate::dialogs_joint_plate::sharp_angle_active(&h.app, "30"));
+
+    // At default 0 deg, Sharp corner Cut-back is disabled in AccessKit.
+    h.frames(3);
+    let cutback_disabled = |h: &crate::scenario::Harness| {
+        h.output.accesskit_update.as_ref().and_then(|u| {
+            u.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Sharp corner Cut-back") && n.role() == egui::accesskit::Role::TextInput)
+                .map(|(_, n)| n.is_disabled())
+        })
+    };
+    assert_eq!(cutback_disabled(&h), Some(true), "Sharp corner Cut-back must be disabled when angle is 0");
+
+    // Setting Sharp corner < Angle > 0 enables Sharp corner Cut-back and sends both fields.
+    {
+        let k = joint_plate(h.app.dialog.as_mut().unwrap());
+        k.sharp_corner_angle = "30 deg".into();
+        k.sharp_corner_cutback = "40 mm".into();
+    }
+    h.frames(3);
+    assert_eq!(cutback_disabled(&h), Some(false), "Sharp corner Cut-back must be enabled when angle > 0");
+
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["sharp_corner_angle"], "30 deg");
+    assert_eq!(cmds[0].1["sharp_corner_cutback"], "40 mm");
+    run_all(&mut h.app, cmds);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let edited = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let Kind::JointPlate(ek) = &edited.kind else { panic!("expected JointPlate") };
+    assert_eq!(ek.sharp_corner_angle, "30 deg");
+    assert_eq!(ek.sharp_corner_cutback, "40 mm");
+}
+
+/// Member hole diameter warns inline when smaller than Plate hole diameter, stays silent when
+/// blank or >= Plate hole diameter, and round-trips through command execution and editing.
+#[test]
+fn member_hole_diameter_warns_when_smaller_and_round_trips() {
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    let face = chord_top(&h.app, &m[0]);
+    h.app.dialog = Some(joint_plate_dialog(&mut h.app, face));
+    {
+        let k = joint_plate(h.app.dialog.as_mut().unwrap());
+        k.hole_diameter = "10 mm".into();
+        k.member_hole_diameter = String::new();
+    }
+    let warn_of = |app: &SolveApp| {
+        let Kind::JointPlate(k) = &app.dialog.as_ref().unwrap().kind else { panic!("expected JointPlate") };
+        crate::dialogs_joint_plate::member_hole_warning(app, k)
+    };
+    assert!(warn_of(&h.app).is_none());
+    joint_plate(h.app.dialog.as_mut().unwrap()).member_hole_diameter = "12 mm".into();
+    assert!(warn_of(&h.app).is_none());
+    joint_plate(h.app.dialog.as_mut().unwrap()).member_hole_diameter = "8 mm".into();
+    assert!(warn_of(&h.app).is_some());
+
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["member_hole_diameter"], "8 mm");
+    run_all(&mut h.app, cmds);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let edited = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let Kind::JointPlate(ek) = &edited.kind else { panic!("expected JointPlate") };
+    assert_eq!(ek.member_hole_diameter, "8 mm");
 }

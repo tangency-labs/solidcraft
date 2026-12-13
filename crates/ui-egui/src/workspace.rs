@@ -2857,9 +2857,10 @@ mod tests {
     #[test]
     fn joint_plate_follows_gusset_and_its_plate_selects_weldments() {
         let specs = solidcraft_engine::command_specs();
-        let (create, _) = layout("WELDMENTS", "CREATE", &specs).unwrap();
+        let (create, promoted) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         let ids: Vec<_> = create.iter().map(|c| c.id).collect();
         assert_eq!(&ids[ids.len() - 2..], ["frame.gusset", "frame.joint_plate"], "Joint Plate follows Gusset");
+        assert!(!ids[..promoted.min(ids.len())].contains(&"frame.joint_plate"), "Joint Plate isn't promoted");
         assert_eq!(specs.iter().find(|c| c.id == "frame.joint_plate").map(|c| c.icon), Some("joint_plate"));
 
         // The K joint of the engine's joint plate tests: a chord and two braces meeting at the origin.

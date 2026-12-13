@@ -6546,7 +6546,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // into view once: on OK at once, a preview's once no field is being typed in (so the
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
+        let on_ok = d.error.as_ref() == Some(&error);
+        if (!matches!(d.kind, Kind::JointPlate(_)) || on_ok)
+            && reveal_refusal(on_ok, typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error)
+        {
             // The remedy for an unknown name sits by its editor. Scrolling to the
             // bottom error instead can hide both the editor and its action on Enter.
             if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
@@ -7350,11 +7353,12 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
-/// Endplate Connector and Frame Member start at the top of the view and take its full height:
-/// the axis view and the view's controls move left of them ([`crate::shell::navigator_clears`]).
-/// Every other dialog starts below the axis view and covers the controls it is dragged over.
+/// Endplate Connector, Frame Member and Joint Plate start at the top of the view and take its
+/// full height: the axis view and the view's controls move left of them
+/// ([`crate::shell::navigator_clears`]). Every other dialog starts below the axis view and covers
+/// the controls it is dragged over.
 pub(crate) fn takes_full_height(kind: &Kind) -> bool {
-    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_))
+    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_) | Kind::JointPlate(_))
 }
 
 /// Show the active dialog (if any), docked flush to an edge of the viewport just below the axis
@@ -7465,8 +7469,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
-    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // Endplate Connector's and Joint Plate's dialogs end above History (the shared bounds let a tool sheet cover it).
+    let drag_bounds =
+        if matches!(d.kind, Kind::EndPlate(_) | Kind::JointPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
     let dock_key = bar_dock_key(&d);
     let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0));
