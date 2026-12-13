@@ -8,6 +8,7 @@
 use super::profile::{axes, height, on_seg, to_world, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, Run};
 use super::sheet::{canonical, planar_face_regions, READ_WORK};
+use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Reason, Result, Site, SolidError, OPEN_SECTION};
 use crate::eval::Frame;
 use crate::intersect::api_intersectors::intersect_brep_with_plane;
@@ -25,10 +26,10 @@ fn refused(reason: &'static str) -> SolidError {
     }
 }
 
-/// The refusal of a section whose loop stays open at `at` (in `frame`'s plane): [`OPEN_SECTION`],
-/// sited at `at` in model space, caused by the `Unsupported` it is.
+/// The refusal of a section whose loop stays open at `at` (in `frame`'s plane):
+/// [`IntersectFailure::SectionNotClosed`], sited at `at` in model space, caused by the `Unsupported` it is.
 fn open_section(frame: &Frame, at: Point2) -> SolidError {
-    Failure::new(OP, Reason::Failed(OPEN_SECTION))
+    Failure::new(OP, Reason::Intersect(IntersectFailure::SectionNotClosed))
         .or_at(Site::point(to_world(frame, at, 0.0)))
         .caused_by(refused(OPEN_SECTION))
         .into_error()
@@ -50,7 +51,7 @@ fn open_section(frame: &Frame, at: Point2) -> SolidError {
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a section
 /// curve not read exactly in the frame, or a loop whose turning or place is not decided;
-/// [`SolidError::Failed`] ([`OPEN_SECTION`]) for a section that does not close, sited at the
+/// [`SolidError::Failed`] ([`IntersectFailure::SectionNotClosed`]) for a section that does not close, sited at the
 /// point in model space where its loop stays open and caused by the `Unsupported` it is; those of
 /// the section and of the read of the faces in the plane.
 pub fn plane_section_regions(

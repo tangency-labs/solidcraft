@@ -1014,9 +1014,10 @@ impl std::error::Error for Failure {
     }
 }
 
-/// The [`Reason::Failed`] phrase of a plane section whose curves do not join into closed loops,
-/// sited at the point where the loop stays open (#25109). Tab and Slot's plate contact refuses
-/// with it; solidcore-ops reads it as its own `SectionOpen`.
+/// What a plane section whose curves do not join into closed loops is called
+/// ([`intersect::IntersectFailure::SectionNotClosed`], sited at the point where the loop stays
+/// open, #25109). Tab and Slot's plate contact refuses with it; solidcore-ops reads it as its own
+/// `SectionOpen`.
 pub const OPEN_SECTION: &str = "a section that does not close";
 
 /// What failed, in solidcore's terms: one variant per subsystem whose errors are

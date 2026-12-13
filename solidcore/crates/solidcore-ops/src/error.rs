@@ -1945,13 +1945,13 @@ pub fn status(e: SolidError) -> Error {
 }
 
 /// Where the section `e` refuses stays open: `Some` only for
-/// [`solidcore::error::OPEN_SECTION`] sited at a point.
+/// the kernel's `IntersectFailure::SectionNotClosed` sited at a point.
 fn open_section_at(e: &SolidError) -> Option<[f64; 3]> {
     let f = e.failure()?;
     match f.reason {
-        solidcore::error::Reason::Failed(what) if what == solidcore::error::OPEN_SECTION => {
-            f.site.at.map(|p| [p.x, p.y, p.z])
-        }
+        solidcore::error::Reason::Intersect(
+            solidcore::error::intersect::IntersectFailure::SectionNotClosed,
+        ) => f.site.at.map(|p| [p.x, p.y, p.z]),
         _ => None,
     }
 }
