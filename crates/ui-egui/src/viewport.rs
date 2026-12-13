@@ -11122,7 +11122,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // would show over the resized one.
         // A letter of a sketch text lights the whole text, as a click picks it.
         Some(Hit::Profile { sketch, index }) if crate::dim_view::previewed_sketch(app) != Some(*sketch) => {
-            for index in hovered_profiles(app, *sketch, *index) {
+            // A dialog row lights its own item alone, whatever a click in the view would pick.
+            let lit = if list_hover.is_some() { vec![*index] } else { hovered_profiles(app, *sketch, *index) };
+            for index in lit {
                 if sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && *i2 == index)) {
                     continue;
                 }
