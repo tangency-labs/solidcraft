@@ -1178,7 +1178,9 @@ impl std::fmt::Display for OffsetRefusal {
             }
             OffsetRefusal::Collapses { distance, radius } => write!(
                 f,
-                "its offset by {distance} collapses (a radius of curvature {radius})"
+                "its offset by {} collapses (a radius of curvature {})",
+                Length(*distance),
+                Length(*radius)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,

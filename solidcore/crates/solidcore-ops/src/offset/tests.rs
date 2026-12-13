@@ -6321,6 +6321,14 @@ fn every_other_offset_refusal_says_why_and_where() {
         across.to_string().ends_with("wall that fits is 2.1"),
         "{across}"
     );
+    let collapses = R::Collapses {
+        distance: -2.4000000000000004,
+        radius: 2.1000000000000014,
+    };
+    assert_eq!(
+        collapses.to_string(),
+        "its offset by -2.4 collapses (a radius of curvature 2.1)"
+    );
     // the face the kernel sets on a failure whose reason names none (a draft's face without a
     // surface) is the one said
     let what = "the face has no surface or no outer face use";
