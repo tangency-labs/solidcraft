@@ -3043,8 +3043,8 @@ fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
 /// the feet at legs of 4 are proved, and a bead with a sagitta past what the faces allow is
 /// refused as `BeadCutsFace` (`FilletTooLarge`), naming a sagitta (a magnitude, smaller than
 /// the one asked for) at which the bead, with the sign asked for, builds, concave and convex.
-/// The part does not change. (The bead built there has a strip across the branch's seam,
-/// which is #29434's: with it, the bead is also sound.)
+/// The part does not change, and the bead at the sagitta named is sound (its strip across the
+/// branch's seam is #29434's).
 ///
 /// The joint is #22763's. Its feet were not proved before the chain's steps were halved up the
 /// leg (#24180 W80), and the bead was refused as `NotCertified` with no size; its foot's
@@ -3093,9 +3093,13 @@ fn a_sagitta_too_large_is_refused_with_a_sagitta_that_builds() {
             fit.size
         );
         let named = fit.size.copysign(h);
-        if let Err(e) = weld_bead_body(&mut k, &mut part, &joints, &[size], named, &[], &[], SQUARE)
-        {
-            panic!("the bead at the sagitta named, {named}: {e}");
+        match weld_bead_body(&mut k, &mut part, &joints, &[size], named, &[], &[], SQUARE) {
+            Ok(mut body) => assert_sound(
+                &mut k,
+                &mut body,
+                &format!("the bead at the sagitta named, {named}"),
+            ),
+            Err(e) => panic!("the bead at the sagitta named, {named}: {e}"),
         }
     }
     assert!(smb(&k, &part) == before, "the tubes changed");
@@ -4737,9 +4741,8 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 /// tube's turn. A bead of legs 2 round a branch of diameter 10 leaning 50 degrees on a main
 /// tube of 40 failed its first step; one of legs 6 round a branch of diameter 20 turned 45
 /// degrees about its axis failed a step near the toe. Neither is refused as not certified
-/// now, and the tubes are unchanged. (What the build meets after the proof on these joints,
-/// a foot's solve past the branch's seam and a strip across it, is #29389's and #29434's;
-/// with both, each bead builds and is sound.)
+/// now: each bead builds and is sound (with #29389's foot solve past the branch's seam and
+/// #29434's strip across it), and the tubes are unchanged.
 #[test]
 fn a_chain_step_not_proved_whole_is_halved_up_the_leg() {
     let (sin, cos) = det::sin_cos(50.0_f64.to_radians());
@@ -4766,13 +4769,9 @@ fn a_chain_step_not_proved_whole_is_halved_up_the_leg() {
         assert_eq!(joints.len(), 1, "{what}");
         let before = smb(&k, &part);
         let size = ChamferSize::Distances([legs; 2]);
-        let got = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE);
-        if let Err(e) = &got {
-            assert!(
-                !matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })),
-                "{what}, legs {legs}: {e}"
-            );
-        }
+        let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{what}, legs {legs}: {e}"));
+        assert_sound(&mut k, &mut body, &format!("{what}, legs {legs}"));
         assert!(smb(&k, &part) == before, "{what}: the tubes changed");
     }
 }
