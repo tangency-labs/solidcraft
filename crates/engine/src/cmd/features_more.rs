@@ -188,7 +188,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     // re-derive the turns from a height ten times too small in a cm design.
     let typed_height = typed_height.map(|h| s.doc.with_design_unit(&h.to_string(), Kind::Length).into());
     let sizing =
-        (size_by.is_some() || height_measure.is_some()).then(|| solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
+        (size_by.is_some() || height_measure.is_some()).then_some(solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
     let section_size = if profile_mode {
         None
     } else {
