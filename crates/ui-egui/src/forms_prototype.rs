@@ -410,6 +410,11 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
+/// Whether the Form's source curves are being prepared on their worker. Until they are, the
+/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
+pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
+    curves::busy(app)
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     selection::drain_region(app);
     repair_entry_tick(app);
@@ -1029,7 +1034,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
         let pixels = proj
             .to_screen(t.center)
             .zip(proj.to_screen(t.center + right))
-            .map_or(1.0, |(a, b)| solidcraft_kernel::services::forms_view_queries::pixel_distance(a.into(), b.into()).max(1e-6));
+            .map_or(1.0, |(a, b)| solidcraft_kernel::form_maths::pixel_distance(a.into(), b.into()).max(1e-6));
         app.forms_prototype.gizmo_drag = Some(Drag {
             indices: targets.indices,
             points: targets.points,
@@ -1098,12 +1103,10 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             .zip(&d.weights)
             .map(|(&p, &weight)| {
                 let q = match readout {
-                    transform_feedback::Value::Scale(factors) => {
-                        solidcraft_kernel::services::form_transform::scale(p, d.anchor, d.basis, factors, weight)
-                    }
-                    transform_feedback::Value::Move(delta) => solidcraft_kernel::services::form_transform::translate(p, delta, weight),
+                    transform_feedback::Value::Scale(factors) => solidcraft_kernel::form_maths::scale(p, d.anchor, d.basis, factors, weight),
+                    transform_feedback::Value::Move(delta) => solidcraft_kernel::form_maths::translate(p, delta, weight),
                     transform_feedback::Value::Rotate { axis, angle } => {
-                        solidcraft_kernel::services::form_transform::rotate(p, d.anchor, d.basis[axis], angle, weight)?
+                        solidcraft_kernel::form_maths::rotate(p, d.anchor, d.basis[axis], angle, weight)?
                     }
                 };
                 Some([q.x, q.y, q.z])
@@ -1193,11 +1196,7 @@ fn displacement(d: &Drag, pos: Pos2) -> Option<Vec3> {
         if screen.length_sq() < 1.0 {
             return None;
         }
-        Some(
-            axis * f64::from(
-                solidcraft_kernel::services::forms_view_queries::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq(),
-            ) * 10.0,
-        )
+        Some(axis * f64::from(solidcraft_kernel::form_maths::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq()) * 10.0)
     } else {
         let hit = |at| crate::gizmo::on_plane(&d.proj, at, d.anchor, d.proj.cam.back());
         Some(hit(pos)? - hit(d.start)?)
@@ -1265,7 +1264,7 @@ fn pull_with_modifiers(app: &mut SolveApp, pos: Pos2, mods: egui::Modifiers) {
         .iter()
         .zip(&d.weights)
         .map(|(&p, &weight)| {
-            let q = solidcraft_kernel::services::form_transform::translate(p, delta, weight);
+            let q = solidcraft_kernel::form_maths::translate(p, delta, weight);
             [q.x, q.y, q.z]
         })
         .collect();
@@ -1497,6 +1496,7 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {
@@ -1987,7 +1987,7 @@ mod tests {
                     }
                     transform_feedback::Value::Rotate { angle, .. } => {
                         let p = original - drag.anchor;
-                        let (sin, cos) = angle.sin_cos();
+                        let (sin, cos) = angle.det_sin_cos();
                         drag.anchor + Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
                     }
                     transform_feedback::Value::Move(_) => panic!("scale and rotation fixtures must not report a move request"),
@@ -2449,7 +2449,7 @@ mod tests {
                 .iter()
                 .zip(&targets.weights)
                 .map(|(&p, &w)| {
-                    let p = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * distance, w);
+                    let p = solidcraft_kernel::form_maths::translate(p, Vec3::Z * distance, w);
                     [p.x, p.y, p.z]
                 })
                 .collect();
@@ -2489,7 +2489,7 @@ mod tests {
             .iter()
             .zip(&targets.weights)
             .map(|(&p, &w)| {
-                let q = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * 0.1, w);
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
                 [q.x, q.y, q.z]
             })
             .collect();
