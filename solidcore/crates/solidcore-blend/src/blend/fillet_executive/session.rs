@@ -4422,6 +4422,21 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 return Ok(());
             }
+            // Not the fork's (#24779): the rims of the concave overflow trim (not the
+            // Roll-over's pass), whose walls continued trim the blends over them
+            let concave_rims: Vec<EdgeId> = if cliff_overflow
+                && executive.took_concave_overflow_trim
+                && !executive.roll_over_pass
+            {
+                executive
+                    .continued_cliffs
+                    .values()
+                    .flatten()
+                    .map(|&(rim, _)| rim)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let refusal = crate::blend::blend_corner::end::calc_end_edge_geom(
                 k,
                 target,
@@ -4429,6 +4444,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 corner,
                 &lookup,
                 cliff_overflow,
+                &concave_rims,
                 &mut note_open_end,
             )?;
             executive.open_ends.append(&mut open_ends);

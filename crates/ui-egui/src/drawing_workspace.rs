@@ -4491,6 +4491,49 @@ mod tests {
         assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
     }
 
+    /// #31852: the Projected View panel's Orientation buttons turn the view it projects from. A
+    /// projected parent cannot be turned (the command refuses), so its buttons are disabled; a base
+    /// parent's still act.
+    #[test]
+    fn projected_view_orientation_is_disabled_for_a_projected_parent() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        let projected = h.app.run("drawing.view.projected", json!({"parent": base["view"], "side": "right"})).unwrap();
+        let id = |reply: &serde_json::Value| reply["view"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+        let (base, projected) = (id(&base), id(&projected));
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        let base_direction = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let ViewKind::Base { view, .. } = drawing.view(base).unwrap().kind else { panic!("the base view") };
+            view
+        };
+
+        assert!(start_projected(&mut h.app, projected));
+        h.frames(4);
+        click(&mut h, "drawing:placement:orientation:top");
+        let tool = h.app.drawing_workspace.placement.as_ref().expect("the tool stays open");
+        assert_eq!(tool.orientation(), NamedView::Front, "a projected parent's Orientation buttons are disabled");
+        assert_eq!(base_direction(&h), ViewDirection::rotated(NamedView::Front, 0.0), "nothing was turned");
+
+        assert!(start_projected(&mut h.app, base));
+        h.frames(4);
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(base_direction(&h), ViewDirection::rotated(NamedView::Top, 0.0), "a base parent still turns");
+    }
+
     #[test]
     fn edit_view_changes_base_view_orientation_and_rotation() {
         use serde_json::json;

@@ -539,7 +539,18 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     {
         return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
     }
+    // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
+    // kernel, when it gives the result, so no record of it is made.
+    let held = if body.own().is_none()
+        && let Some(h) = body.held_body()
+        && let Some(made) = h.transformed(m)
+    {
+        Some(crate::adopt::made_of(made.map_err(KernelError::from)?, &[body])?)
+    } else {
+        None
+    };
     let exact = match Rigid::of_matrix(&m) {
+        _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
         Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
         None => crate::placement::mapped(body.kernel_record(), &m),
@@ -556,8 +567,9 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             // the paint stays as it was). A mirror image of planes and splines is the record
             // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
             // any face made again (which took minutes for a sheet of a few thousand faces).
-            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
-                Some(part) => {
+            let placed = match held.map_or_else(|| crate::placement::reflected(body.kernel_record(), &m).map(Err), |h| Some(Ok(h))) {
+                Some(Ok(held)) => held,
+                Some(Err(part)) => {
                     let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
                     Body::from_record(part.brep)?.with_history(history, &[body])?
                 }

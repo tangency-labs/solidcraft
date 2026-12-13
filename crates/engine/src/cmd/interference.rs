@@ -279,16 +279,20 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
+    // A body in several pairs is meshed for them once, not once per pair.
+    let contact = solidcraft_kernel::ContactMeshes::new(bodies.iter().map(|b| &b.body).collect(), &unknown);
     let mut need_exact = solidcraft_kernel::map_with_local_pools(&unknown, usize::MAX, |&(i, j)| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
             return Ok(true);
         };
         if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+            contact.skip(i, j);
             return Ok(false);
         }
-        a.body.meets(&b.body)
+        contact.meets(i, j)
     })
     .into_iter();
+    drop(contact);
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
