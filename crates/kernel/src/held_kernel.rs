@@ -14,7 +14,9 @@
 use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
-pub use solidcraft_kernel_api::asked::{Counts, Fallback, bypassed, counts, fallback, fallbacks, register, route, with, with_fallback};
+pub use solidcraft_kernel_api::asked::{
+    Counts, Fallback, bypassed, counts, fallback, fallbacks, first, offered, register, route, switch, with, with_fallback,
+};
 use solidcraft_kernel_api::route::Route;
 
 /// The environment variable that names the kernel a run asks first, as for the loopback and
@@ -112,6 +114,13 @@ pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
 /// over [`KERNEL_ENV`], the route given there goes over [`ROUTE_ENV`]'s, operation by operation,
 /// and the fallback named there wins over [`FALLBACK_ENV`].
 pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, route: Option<&str>, fallback: Option<&str>) -> Option<&'static str> {
+    // Every kernel this binary has may be switched to while it runs (Preferences' Kernel), the
+    // loopback too in a build with it, whichever the route below asks first.
+    #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
+    let mut offered = compiled.clone();
+    #[cfg(feature = "backend-loopback")]
+    offered.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
+    solidcraft_kernel_api::asked::offer(offered);
     if let Some(text) = fallback.map(str::to_owned).or_else(|| std::env::var(FALLBACK_ENV).ok()) {
         match fallback_of(&text) {
             Ok(f) => {

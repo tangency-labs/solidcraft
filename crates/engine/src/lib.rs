@@ -3723,6 +3723,18 @@ impl Session {
         }
     }
 
+    /// Builds the design again from its first feature, every result made anew and none reused:
+    /// after the kernel the router asks first changed (Preferences' Kernel,
+    /// `solidcraft_kernel::held_kernel::switch`), so its bodies are the new kernel's. A result
+    /// reused by its fingerprint would stay the old kernel's: the fingerprint does not name a
+    /// kernel.
+    pub fn rebuild_on_kernel(&mut self) {
+        let mut model = Model::new();
+        model.set_validation(self.validation());
+        self.model = model;
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
