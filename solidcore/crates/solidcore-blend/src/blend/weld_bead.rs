@@ -4076,7 +4076,7 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
 
 /// The stretches of one edge that `keep` takes, in order, each with whether its start and its
 /// end face another stretch taken: a gap in the joint ([`CutShort::gaps`]). A stretch left out
-/// is no joint, so an end facing only that is where the bead stops, not a gap (CodeRabbit on
+/// is no joint, so an end facing only that is where the bead stops, not a gap (`CodeRabbit` on
 /// #29090).
 fn kept_with_gaps<T>(
     stretches: Vec<T>,
@@ -4101,7 +4101,7 @@ mod tests {
     use super::{kept_with_gaps, overlap_in_part, turned_gap, Profile};
 
     /// A gap is told only between stretches that are kept: an end facing a stretch that is no
-    /// joint is where the bead stops (CodeRabbit on #29090).
+    /// joint is where the bead stops (`CodeRabbit` on #29090).
     #[test]
     fn a_gap_is_only_between_stretches_kept() {
         let flags = |keep: [bool; 3]| -> Vec<(usize, [bool; 2])> {
