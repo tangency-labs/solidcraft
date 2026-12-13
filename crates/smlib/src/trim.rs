@@ -97,8 +97,12 @@ impl Brep {
     /// face when they are extended `distance` together as `how` says, in the order of the points:
     /// the distance, or farther for a face whose trimmed edge moves on to meet its neighbour's at
     /// a side they share, so both end on one point of it (solidcore's `trim_extend::corner`).
-    /// Each face is then extended alone by its distance ([`Brep::extend_sheet`]). A corner that
-    /// cannot be solved is [`crate::Error::Unported`] with the reason.
+    /// Each face is then extended alone by its distance ([`Brep::extend_sheet`]). A corner the
+    /// solve does not take (unsupported geometry, faces that part) is [`crate::Error::Unported`]
+    /// with the reason; one it takes but does not settle within the kernel's tolerance (the
+    /// secant rule not converging, an offset not met to the kernel's stop) is
+    /// [`crate::Error::NotExact`]; bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::Argument`].
     pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
     }

@@ -433,9 +433,11 @@ fn distance_through(k: &Kernel, picked: &Use, normal: Vec3, p: Point3, tol: f64)
 }
 
 /// The distance [`extend_trim`] moves the straight edge `e` (on its outer loop) of face `f` of
-/// `b`, on a plane, so that the moved edge passes through `p`: the face [`extend_trim`] then
-/// makes is the one [`extend_trim_through`] makes through `p`. Exact: `p`'s distance from the
-/// edge's line within the plane.
+/// `b`, on a plane, so that the moved edge's line passes through `p`: `p`'s distance from the
+/// edge's line within the plane, outward (its projection on the edge's in-plane normal), exact.
+/// Only the distance: it does not check that the moved edge or a carried side reaches `p`
+/// (`p` may lie past the edge's ends, where [`extend_trim_through`] refuses it); the caller
+/// grows the face by it and checks the corner it wants (the corner solve does).
 ///
 /// # Errors
 ///

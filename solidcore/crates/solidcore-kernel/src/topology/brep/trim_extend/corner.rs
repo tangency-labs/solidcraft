@@ -103,7 +103,8 @@ struct Pick {
 ///   another face, or another face's);
 /// - `Unsupported`: two picked edges of one face at a solved corner (not supported yet); a picked
 ///   edge whose face shares the side at its end with a face whose edge at that corner is not
-///   picked, or with more than one face; faces picked at the two ends of a side they share; a
+///   picked, or with more than one face, and faces picked at the two ends of a side they share
+///   (each only where a trimmed face is at that side: an untrimmed pick's sides are no corners); a
 ///   face's grown trim that does not keep the side or carry it on, or whose corner does not move
 ///   on along it as the face's edge moves out; a face that would have to move more than
 ///   [`STRETCH`] times the distance; two faces that carry their side along different curves
@@ -159,12 +160,12 @@ pub fn corner_distances(
         // an untrimmed face whose loops the trim's model cannot read (a vertex loop: an apex)
         // only takes no part in a corner
         found.push(match pick_at(k, b, f, e) {
-            Ok(p) => Some(p),
+            Ok(p) => p,
             Err(err) if t || err.is_unported_or_cancelled() => return Err(err),
             Err(_) => None,
         });
     }
-    let corners: Vec<Corner> = corners_of(b, &found)?
+    let corners: Vec<Corner> = corners_of(b, &found, trimmed)?
         .into_iter()
         .filter(|c| trimmed.get(c.a) == Some(&true) || trimmed.get(c.b) == Some(&true))
         .collect();
@@ -256,8 +257,9 @@ fn grown_of(made: &[Option<TrimExtension>], i: usize) -> Result<&TrimExtension> 
 }
 
 /// Pick `e` of face `f`: the edges before and after it in the face's outer loop (the sides at
-/// its start and end), and whether it is straight.
-fn pick_at(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId) -> Result<Pick> {
+/// its start and end), and whether it is straight; `None` for an outer loop of fewer than three
+/// edges (a closed rim, a half disc), which has no side at a corner: its distance is left.
+fn pick_at(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId) -> Result<Option<Pick>> {
     let loops = loops_of(k, b, f)?;
     let outer = loops
         .first()
@@ -268,7 +270,7 @@ fn pick_at(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId) -> Result<Pick> {
         .position(|u| u.edge == e)
         .ok_or_else(|| SolidError::invalid_input(OP, "an edge not on its face's outer loop"))?;
     if n < 3 {
-        return Err(unsupported("an outer loop of fewer than three edges"));
+        return Ok(None);
     }
     // the loop's neighbours of `at`, round its end (no division: `at` < `n`)
     let before = outer
@@ -280,12 +282,12 @@ fn pick_at(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId) -> Result<Pick> {
     let picked = outer
         .get(at)
         .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
-    Ok(Pick {
+    Ok(Some(Pick {
         face: f,
         edge: e,
         sides: [before.edge, after.edge],
         straight: is_straight(&picked.curve, b.tolerance())?,
-    })
+    }))
 }
 
 /// The end of `side` that edge `e` shares, and its other end.
@@ -307,7 +309,7 @@ fn shared_end(b: &Brep, e: EdgeId, side: EdgeId) -> Result<(Point3, Point3)> {
 
 /// The corners of the picks: each side at a picked edge's end that another face shares, with
 /// that face's pick at the same end of it. A side only the picked face bounds is free.
-fn corners_of(b: &Brep, picks: &[Option<Pick>]) -> Result<Vec<Corner>> {
+fn corners_of(b: &Brep, picks: &[Option<Pick>], trimmed: &[bool]) -> Result<Vec<Corner>> {
     let mut out: Vec<Corner> = Vec::new();
     for (i, p) in picks.iter().enumerate() {
         let Some(p) = p else { continue };
@@ -319,23 +321,33 @@ fn corners_of(b: &Brep, picks: &[Option<Pick>]) -> Result<Vec<Corner>> {
                 .into_iter()
                 .filter(|&g| g != p.face)
                 .collect();
+            // an untrimmed pick's side is no corner to solve (its face grows its surface past a
+            // side of its box, as it does alone): refused only where a trimmed face is at it
+            let trims = |i: usize| trimmed.get(i) == Some(&true);
             let g = match others.as_slice() {
                 [] => continue,
                 [g] => *g,
+                _ if !trims(i) => continue,
                 _ => {
                     return Err(unsupported(
                         "a side at a picked edge's end that three faces share",
                     ))
                 }
             };
-            let j = picks
-                .iter()
-                .position(|q| q.as_ref().is_some_and(|q| q.face == g && q.sides.contains(&side)))
-                .ok_or_else(|| {
-                    unsupported(
-                        "a side the picked edge's face shares with a face whose edge at that corner is not picked",
-                    )
-                })?;
+            let Some(j) = picks.iter().position(|q| {
+                q.as_ref()
+                    .is_some_and(|q| q.face == g && q.sides.contains(&side))
+            }) else {
+                if !trims(i) {
+                    continue;
+                }
+                return Err(unsupported(
+                    "a side the picked edge's face shares with a face whose edge at that corner is not picked",
+                ));
+            };
+            if !trims(i) && !trims(j) {
+                continue;
+            }
             let (at, far) = shared_end(b, p.edge, side)?;
             let other = pick_of(picks, j)?;
             let (other_at, _) = shared_end(b, other.edge, side)?;
@@ -599,10 +611,16 @@ mod tests {
     /// edges against its neighbour's.
     fn flat_corner(k: &mut Kernel) -> Brep {
         let mut nb = sheet(k);
+        flat_corner_faces(k, &mut nb);
+        stitched(k, nb)
+    }
+
+    /// [`flat_corner`]'s three faces, built into `nb`.
+    fn flat_corner_faces(k: &mut Kernel, nb: &mut Brep) {
         let third = 40.0 / 3.0;
         plane_face(
             k,
-            &mut nb,
+            nb,
             Vec3::X,
             Vec3::Y,
             &[
@@ -615,7 +633,7 @@ mod tests {
         );
         plane_face(
             k,
-            &mut nb,
+            nb,
             Vec3::Y,
             Vec3::Z,
             &[
@@ -627,7 +645,7 @@ mod tests {
         );
         plane_face(
             k,
-            &mut nb,
+            nb,
             Vec3::Z,
             Vec3::X,
             &[
@@ -637,7 +655,6 @@ mod tests {
                 p(20.0, 0.0, 0.0),
             ],
         );
-        stitched(k, nb)
     }
 
     /// The edge of `b` through `at`.
@@ -739,6 +756,77 @@ mod tests {
             corner_distances(&mut k, &b, &[a, bb], &[true; 2], 5e-6, natural).unwrap(),
             vec![5e-6, 5e-6]
         );
+    }
+
+    /// An untrimmed pick's sides are no corners: wall A's top flagged untrimmed beside wall B's
+    /// (not picked), with the floor's slanted edge from (20, 40/3) to (10, 20) flagged trimmed
+    /// (both its sides free), is no corner to solve, refused or not: both keep the distance.
+    #[test]
+    fn an_untrimmed_pick_beside_an_unpicked_face_is_no_corner() {
+        let mut k = Kernel::default();
+        let b = flat_corner(&mut k);
+        let a = face_at(&k, &b, p(0.0, 10.0, 5.0));
+        let slant = face_at(&k, &b, p(15.0, 50.0 / 3.0, 0.0));
+        let d = corner_distances(
+            &mut k,
+            &b,
+            &[a, slant],
+            &[false, true],
+            5.0,
+            Continuity::Natural,
+        )
+        .unwrap();
+        assert_eq!(d, vec![5.0, 5.0]);
+    }
+
+    /// The flat corner's walls with a disc of radius 3 about (50, 50, 0) in the same sheet, its
+    /// rim two half circles: a loop of fewer than three edges has no side at a corner, so the
+    /// rim keeps the distance while the walls meet as they do alone (5 and 5 sqrt(1.09 / 1.04)).
+    #[test]
+    fn a_rim_of_fewer_than_three_edges_keeps_its_distance() {
+        let mut k = Kernel::default();
+        let mut nb = sheet(&mut k);
+        flat_corner_faces(&mut k, &mut nb);
+        let surface = Surface::from(Plane::new(
+            p(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+        ));
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let half = |a: f64, z: f64| NewCurve {
+            from: None,
+            curve: Curve::from(create_arc(p(50.0, 50.0, 0.0), 3.0, a, z).unwrap()),
+            orientation: OrientType::Same,
+        };
+        let g = Grown {
+            surface,
+            domain,
+            counts: vec![2],
+            curves: vec![half(0.0, 180.0), half(180.0, 360.0)],
+            tol: TOL,
+        };
+        build_into(&mut k, &mut nb, g).unwrap();
+        let b = stitched(&mut k, nb);
+        let a = face_at(&k, &b, p(0.0, 10.0, 5.0));
+        let bb = face_at(&k, &b, p(10.0, 0.0, 6.0));
+        let rim = face_at(&k, &b, p(50.0, 53.0, 0.0));
+        let d = corner_distances(
+            &mut k,
+            &b,
+            &[a, bb, rim],
+            &[true; 3],
+            5.0,
+            Continuity::Natural,
+        )
+        .unwrap();
+        assert!((d[0] - 5.0).abs() < 1e-12, "{d:?}");
+        assert!(
+            (d[1] - 5.0 * (1.09f64 / 1.04).sqrt()).abs() < 1e-12,
+            "{d:?}"
+        );
+        assert_eq!(d[2], 5.0);
     }
 
     /// Two flat walls at a corner, wall A on x = 0 four wide with its top falling 1 a unit of y
