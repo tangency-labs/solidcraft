@@ -2911,6 +2911,28 @@ fn a_planes_offset_or_origin_beside_a_parameter_is_in_the_designs_unit() {
     }
 }
 
+/// #31221: a sketch on a box's top offset by `1 - w` in an inch design (`w` at 0.2 in): its face
+/// attachment status gives the plane where the sketch is built, 0.8 in (20.32 mm) above the top,
+/// not at the millimetre reading (-4.08 mm).
+#[test]
+fn a_sketch_on_a_face_offset_beside_a_parameter_reports_its_plane_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 1}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let corner = |i: usize, end: &str| m["bodies"][0]["bbox"][end][i].as_f64().unwrap_or(f64::NAN);
+    let top = corner(2, "max");
+    let at = [(corner(0, "min") + corner(0, "max")) / 2.0, (corner(1, "min") + corner(1, "max")) / 2.0, top];
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": at}, "offset": "1 - w", "project_edges": false}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let solidcraft_doc::FaceAttachmentStatus::Healthy { plane, .. } = s.placed_document().sketch_face_attachment(id, &s.model) else {
+        panic!("the sketch stays on the box's top")
+    };
+    let above = plane.origin.z - top;
+    assert!((above - 20.32).abs() < 1e-6, "the attachment's plane is {above} mm above the top");
+}
+
 /// #31221: `plane-offset-beside-parameter-0.62.0.sc`, saved by 0.62.0: an inch design with `w` at
 /// 0.2 in, a plane Shelf on XY offset by `1 - w`, and a 10 mm square sketched on XY offset by
 /// `1 - w`, extruded 1 in as Block. 0.62.0 read the bare 1 in millimetres: Shelf and Block's

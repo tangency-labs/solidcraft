@@ -7865,7 +7865,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
     let pull = p.get("pull").and_then(direction3).unwrap_or_else(|| pl.normal());
     add_face_feature(

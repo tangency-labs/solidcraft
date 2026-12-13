@@ -1128,7 +1128,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(_)) => {
             let reference = super::features::mirror_plane(s, p, CMD)?;
-            let (values, _) = s.doc.param_values();
+            let values = s.doc.evaluation_values();
             let picked = args.plane.as_ref().is_some_and(|plane| plane.0.get("face").is_some());
             let component = plane_component(s, &reference, picked);
             let frame = super::features::shown_frame(s, component);
