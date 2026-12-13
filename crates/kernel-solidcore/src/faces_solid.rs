@@ -33,12 +33,13 @@ pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
 /// `body` when SMLib's check passes it, fails only warning tests of its curves, or does not run
 /// on it. A body that fails any other test (a face whose edges partly coincide, an edge beside a
 /// face's seam) is refused here, naming the tests, with the Standard method as the way round:
-/// every feature after Convert Mesh, and Repair Part, would refuse it anyway (#31225). The import
-/// already ran the check and keeps it with the body, so it is not run again.
+/// the modelling features after Convert Mesh (a split, a cut), and Repair Part, refuse it anyway
+/// (#31225). The import has run this check and keeps it with the body ([`crate::step_import`]
+/// waits for it), so it is not run again here.
 fn usable(body: Body) -> Result<Body> {
     match crate::validation::failing_check(&body)? {
         crate::validation::Checked::Failed(failure) if crate::validation::fails_beyond_warnings(&failure) => Err(KernelError::Invalid(format!(
-            "the reconstructed solid fails SMLib's check, so no feature could use it ({failure}): convert the mesh with the Standard method instead"
+            "the reconstructed solid fails SMLib's check, so modelling features would refuse it ({failure}): convert the mesh with the Standard method instead"
         ))),
         _ => Ok(body),
     }
