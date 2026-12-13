@@ -1432,6 +1432,14 @@ impl Body {
         }
     }
 
+    /// The exact area of face `face` (canonical index) to within `accuracy` as the kernel holding
+    /// the body answers ([`solidcraft_kernel_api::HeldBody::face_area`]): `Some(None)` when it
+    /// cannot tell, or the face is past the body's. `None` when no other kernel holds it, or it
+    /// gives no topology or no answer (an error or a panic is logged): the record answers then.
+    pub(crate) fn held_face_area(&self, face: usize, accuracy: f64) -> Option<Option<f64>> {
+        self.held_item_answer("face area", face, crate::topology::Numbering::face_id, |b, id| b.face_area(id, accuracy)).unwrap_or(Some(None))
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -2242,6 +2250,12 @@ impl Body {
     /// revolution is flat when the kernel finds it so, which [`Body::planar_face`] does not ask,
     /// so the other callers keep their answers. The other kinds answer as [`Body::planar_face`].
     pub fn sketch_plane_of_face(&self, index: usize) -> SketchPlane {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        if let Some(given) = self.held_face_answer("sketch plane", index, None, |b, id| b.sketch_plane(id)) {
+            return given.map_or(SketchPlane::NotFlat, |p| {
+                SketchPlane::Flat(solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) })
+            });
+        }
         let Some(face) = self.record.faces.get(index) else { return SketchPlane::NotFlat };
         if !matches!(face.surface, Surface::Blend { .. } | Surface::PlacedRevolution { .. }) {
             return self.planar_face(index).map_or(SketchPlane::NotFlat, SketchPlane::Flat);
