@@ -175,17 +175,317 @@ fn the_definitions_partials_at_feet_models_hold_its_partials_at_every_point() {
     }
 }
 
+/// The feet's Taylor models of a round rolling on a round built on its definition
+/// (tangency-labs/solidcraft#28339) hold the true feet. `wr698`'s round is the definition
+/// face (a `GnDefFace`); a ball of radius 0.2 rolls between it and the plane z = 10.5 (a
+/// NURBS face) that cuts across it half a millimetre above the plate, on the round's own
+/// centre line as the leader. Pieces of the spans between stations along the round (the
+/// whole span, a quarter, a sixteenth, as the certificate's levels halve them) are enclosed by
+/// [`crate::blend::fillet_section::feet_tm::gn_enclose_tm`] with the round's partials from
+/// its definition (`definition_partials_tm`). At 41 stations solved in floating point on the
+/// definition itself (never its net) along each proved piece, every foot parameter and its
+/// Taylor coefficients in s, and the feet's points and the ball's centre, lie in the models'
+/// ranges, and the models pin each foot parameter to within twice its run over the piece.
+/// Then the same with the faces in the other order (the definition in the other slot, the
+/// radii, sides and feet swapped with it), so a definition paired with the other face's net,
+/// knots or feet fails. Both orders prove the models on 16 pieces.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn feet_models_on_a_round_built_on_its_definition_hold_the_sampled_feet() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(check_feet_models_on_a_definition)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+fn check_feet_models_on_a_definition() {
+    use crate::blend::fillet_section::certificate::{gn_enclose, NurbsCurve, SpanAt};
+    use crate::blend::fillet_section::feet_tm::gn_enclose_tm;
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::series::{Trunc, TAYLOR};
+    use crate::blend::fillet_section::station::{gn_solve_station, GnStation};
+    use crate::surface::surface::SurfaceKind;
+    // the second ball, of radius 0.2, between wr698's round (by its definition) and the
+    // plane z = 10.5 that cuts across the round half a millimetre above the plate, on the
+    // first round's centre line as its leader (the leader only gives the planes the
+    // sections lie in)
+    let (k, def) = wr698_circle_root();
+    let SurfaceKind::ProceduralBlend(pb) = def.kind() else {
+        unreachable!("wr698's round is a procedural blend")
+    };
+    let leader = pb.leader();
+    let ln = NurbsCurve::of(leader).unwrap();
+    let (x0, x1, y0, y1, zq) = (-20.0, 80.0, -10.0, 50.0, 10.5);
+    let plane = Surface::from(
+        crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+            crate::Point3::new(x0, y0, zq),
+            crate::Point3::new(x1, y0, zq),
+            crate::Point3::new(x0, y1, zq),
+            crate::Point3::new(x1, y1, zq),
+        )
+        .unwrap(),
+    );
+    let faces = [&def, &plane];
+    let rho = 0.2;
+    let r = [rho, rho];
+    let gd = gn_def_face_of(&k, &def).unwrap();
+    let nets = faces.map(|f| Nurbs::of(&as_b_spline(&k, f).unwrap().unwrap()).unwrap());
+    // the feet's first guesses: on the round at the leader's s and a share t across its
+    // section (its definition's map), on the plane below the first ball's centre
+    let round_uv = |s: f64, t: f64| {
+        let (p, q) = ((s - gd.a[0]) / gd.b[0], (t - gd.a[1]) / gd.b[1]);
+        if gd.swapped {
+            (q, p)
+        } else {
+            (p, q)
+        }
+    };
+    let pn = &nets[1];
+    let (pu0, pu1) = (pn.u[0], pn.u[pn.u.len() - 1]);
+    let (pv0, pv1) = (pn.v[0], pn.v[pn.v.len() - 1]);
+    let plane_uv = |x: crate::Point3| {
+        (
+            pu0 + (x.x - x0) / (x1 - x0) * (pu1 - pu0),
+            pv0 + (x.y - y0) / (y1 - y0) * (pv1 - pv0),
+        )
+    };
+    // stations along the middle of the round (its s is the leader's: `a` 0, `b` 1), at
+    // the leader's knots there and between them
+    assert!(
+        gd.a == [0.0, 0.0] && gd.b == [1.0, 1.0] && !gd.swapped,
+        "{:?} {:?}",
+        gd.a,
+        gd.b
+    );
+    let rn = &nets[0];
+    let (r0, r1) = (rn.u[0], rn.u[rn.u.len() - 1]);
+    let (l0, l1) = (r0 + 0.2 * (r1 - r0), r1 - 0.2 * (r1 - r0));
+    let lk = leader.knots(None).unwrap().0;
+    let mut sigma: Vec<f64> = (0..=8)
+        .map(|i| l0 + (l1 - l0) * f64::from(i) / 8.0)
+        .chain(lk.iter().copied().filter(|&x| x > l0 && x < l1))
+        .collect();
+    sigma.sort_by(f64::total_cmp);
+    sigma.dedup();
+    let point = Trunc::new(0, 0).unwrap();
+    // both sides +1, the foot on the round started a tenth of the way across its section
+    // from the pipe's side: a ball of radius 0.2 touching both faces at every station
+    let (side, t_seed) = ([1.0, 1.0], 0.1);
+    for &s in &sigma {
+        let (ru, rv) = round_uv(s, t_seed);
+        let (qu, qv) = plane_uv(leader.evaluate_point(s).unwrap());
+        let st = gn_solve_station(
+            &k,
+            faces,
+            leader,
+            s,
+            [ru, rv, qu, qv],
+            r,
+            side,
+            point,
+            1e-12,
+        )
+        .unwrap_or_else(|e| panic!("the ball at s {s}: {e}"));
+        let [p, q] = st.f.map(|f| f.a.map(|c| c.c[0][0]));
+        let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+        let apart = (dx * dx + dy * dy + dz * dz).sqrt();
+        assert!(apart <= 2.0 * rho + 1e-9, "feet {p:?} {q:?} at s {s}");
+        assert!((q[2] - zq).abs() < 1e-9, "feet {p:?} {q:?} at s {s}");
+    }
+    let seeds_at = |s: f64| {
+        let (ru, rv) = round_uv(s, t_seed);
+        let (qu, qv) = plane_uv(leader.evaluate_point(s).unwrap());
+        [(ru, rv), (qu, qv)]
+    };
+    let order = 4 + TAYLOR;
+    let mut proved = [0_usize; 2];
+    let mut judged = 0_usize;
+    // `swap`: the faces in the other order, the definition with them
+    for swap in [false, true] {
+        let (fa, fb) = if swap { (1, 0) } else { (0, 1) };
+        let fs = [faces[fa], faces[fb]];
+        let ns = [&nets[fa], &nets[fb]];
+        let rs = [r[fa], r[fb]];
+        let sd = [side[fa], side[fb]];
+        let defs_of = || GnDefs {
+            faces: fs.map(|f| definition_enclosable(f).then(|| gn_def_face_of(&k, f).unwrap())),
+        };
+        let mut defs = defs_of();
+        assert_eq!(
+            defs.faces.iter().filter(|d| d.is_some()).count(),
+            1,
+            "one face is the first round by its definition"
+        );
+        assert!(
+            defs.faces[usize::from(swap)].is_some(),
+            "the round in slot {}",
+            usize::from(swap)
+        );
+        let seed_at = |s: f64| {
+            let p = seeds_at(s);
+            let [pa, pb] = [p[fa], p[fb]];
+            [pa.0, pa.1, pb.0, pb.1]
+        };
+        let solve = |s: f64, seed: [f64; 4], tr: Trunc| {
+            gn_solve_station(&k, fs, leader, s, seed, rs, sd, tr, 1e-12)
+        };
+        let x_of = |st: &GnStation| [0, 1, 2, 3].map(|c| st.x[c].c[0][0]);
+        for w in sigma.windows(2) {
+            let (s0, s1) = (w[0], w[1]);
+            for (parts, at) in [(1_u32, 0_u32), (4, 1), (16, 9)] {
+                let sa = s0 + (s1 - s0) * f64::from(at) / f64::from(parts);
+                let sb = s0 + (s1 - s0) * f64::from(at + 1) / f64::from(parts);
+                let m = 0.5 * (sa + sb);
+                let (Ok(a), Ok(bst), Ok(smid)) = (
+                    solve(sa, seed_at(sa), point),
+                    solve(sb, seed_at(sb), point),
+                    solve(m, seed_at(m), point),
+                ) else {
+                    continue;
+                };
+                let Ok(Some(e4)) = gn_enclose(
+                    &k,
+                    ns,
+                    &ln,
+                    &smid,
+                    &smid,
+                    rs,
+                    sd,
+                    0,
+                    order - 1,
+                    None,
+                    Some(&mut defs),
+                ) else {
+                    continue;
+                };
+                let (xa, xb) = (x_of(&a), x_of(&bst));
+                let mut ku = [0; 2];
+                let mut kv = [0; 2];
+                for f in 0..2 {
+                    let n = ns[f];
+                    ku[f] = span(&n.u, n.p, n.nu, 0.5 * (xa[2 * f] + xb[2 * f]));
+                    kv[f] = span(&n.v, n.q, n.nv, 0.5 * (xa[2 * f + 1] + xb[2 * f + 1]));
+                }
+                let span_at = SpanAt {
+                    s: Ivl::new(sa, sb),
+                    xa,
+                    xb,
+                    ku,
+                    kv,
+                    leader: None,
+                    piecewise: false,
+                };
+                let [d0, d1] = &mut defs.faces;
+                // a refused model leaves the piece its interval terms in the certificate:
+                // nothing to judge here
+                let Ok(Some(tm)) = gn_enclose_tm(
+                    &k,
+                    ns,
+                    &ln,
+                    &span_at,
+                    rs,
+                    sd,
+                    0,
+                    order,
+                    None,
+                    m,
+                    &e4.x,
+                    [d0.as_mut(), d1.as_mut()],
+                ) else {
+                    continue;
+                };
+                proved[usize::from(swap)] += 1;
+                // the floating solve's jets go as far as the leader's evaluation does
+                let top = (0..=order)
+                    .rev()
+                    .find(|&o| solve(sa, xa, Trunc::new(o, 0).unwrap()).is_ok())
+                    .unwrap();
+                assert!(top >= 3, "{top}");
+                let jets = Trunc::new(top, 0).unwrap();
+                let slack = |x: f64| 1e-8 * (1.0 + x.abs());
+                let holds = |iv: Ivl, x: f64| iv.lo - slack(x) <= x && x <= iv.hi + slack(x);
+                let mut seed = xa;
+                for i in 0..=40 {
+                    let s = sa + (sb - sa) * f64::from(i) / 40.0;
+                    let st = solve(s, seed, jets).unwrap();
+                    seed = x_of(&st);
+                    for (q, (xs, xe)) in st.x.iter().zip(&tm.x).enumerate() {
+                        for o in 0..=top {
+                            let (x, iv) = (xs.c[o][0], xe.c[o][0]);
+                            assert!(
+                                holds(iv, x),
+                                "swap {swap} [{sa}, {sb}] s {s}: x{q} c[{o}] {x:e} outside {iv:?}"
+                            );
+                            judged += 1;
+                        }
+                    }
+                    let pts = st.f.iter().chain([&st.v]).zip(tm.f.iter().chain([&tm.v]));
+                    for (p, (vs, ve)) in pts.enumerate() {
+                        for (cs, ce) in vs.a.iter().zip(&ve.a) {
+                            for o in 0..=top {
+                                let (x, iv) = (cs.c[o][0], ce.c[o][0]);
+                                assert!(
+                                    holds(iv, x),
+                                    "swap {swap} [{sa}, {sb}] s {s}: point {p} c[{o}] {x:e} outside {iv:?}"
+                                );
+                                judged += 1;
+                            }
+                        }
+                    }
+                }
+                // the models' range is not the whole line: the feet's values are pinned
+                // to well under the piece's own extent
+                for (q, xe) in tm.x.iter().enumerate() {
+                    let iv = xe.c[0][0];
+                    let spread = (xa[q] - xb[q]).abs();
+                    assert!(
+                        iv.hi - iv.lo <= 2.0 * spread + 1e-6,
+                        "swap {swap} [{sa}, {sb}]: x{q} {iv:?} wider than its feet's run {spread:e}"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("pieces proved {proved:?}, {judged} coefficients judged");
+    assert!(
+        proved.iter().all(|&p| p >= 3),
+        "the models hold on too few pieces to judge: {proved:?}"
+    );
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_circle_root() -> (Kernel, Surface) {
+    let (k, b) = wr698_rounded();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| is_wr698_round(s))
+        .expect("the round, a definition on the pipe and the plate")
+        .clone();
+    (k, def)
+}
+
+/// Whether `s` is `wr698`'s round: a blend by its definition on two supports.
+fn is_wr698_round(s: &Surface) -> bool {
+    s.procedural_blend()
+        .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
+}
+
+/// `wr698`'s body, its pipe's root rounded r 2 ([`wr698_circle_root`]).
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_rounded() -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::query::api_queries::{edge_closest_point, get_edges};
-    use crate::topology::face;
     let mut k = Kernel::default();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
     let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
@@ -211,15 +511,5 @@ fn wr698_circle_root() -> (Kernel, Surface) {
         .expect("the root edge")
         .0;
     fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-    let def = b
-        .faces()
-        .ids()
-        .filter_map(|f| face::p2::surface(&b, f).unwrap())
-        .find(|s| {
-            s.procedural_blend()
-                .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
-        })
-        .expect("the round, a definition on the pipe and the plate")
-        .clone();
-    (k, def)
+    (k, b)
 }
