@@ -7359,6 +7359,45 @@ mod strip_step {
         }
     }
 
+    /// Just past the radius at which the end face last touches the ball section at the smooth
+    /// edge (own1: 0.9398270979230066; own2: 1.459159173662254) the end face crosses the section
+    /// nowhere and both feet of the section are far behind it, but the arc between them is
+    /// within the tolerance of it: 1.06e-6 at own1's radius here and 1.16e-6 at own2's, from
+    /// the closed form, against the 4e-5 the pass has on these bodies. That the end face is
+    /// clear of the section is not certified there, the end is not planned, and the outcome is
+    /// main's. 1e-4 past the radius the arc is 1.06e-4 off, the end is planned, and the body is
+    /// the definition's.
+    #[test]
+    fn an_end_face_within_the_tolerance_of_a_ball_section_at_the_smooth_edge_is_built_as_on_main() {
+        use solidcore::error::ErrorKind;
+        for (what, part, r, class) in [
+            ("own1", &OWN1, 0.939_828_097_923_006_6, ErrorKind::TrimLeaks),
+            (
+                "own1u",
+                &OWN1U,
+                0.939_828_097_923_006_6,
+                ErrorKind::CornerEdgesNotComputed,
+            ),
+            ("own2", &OWN2, 1.459_160_173_662, ErrorKind::TrimLeaks),
+        ] {
+            let got = round(part, Side::Convex, B, ORDER, None, r);
+            assert!(
+                matches!(&got, Err(Error::BlendFailed { class: c, status: 1001, .. }) if *c == class),
+                "{what} {r}: {:?}",
+                got.err()
+            );
+        }
+        let made = round(&OWN1, Side::Convex, B, ORDER, None, 0.939_927_097_923_006_5).unwrap();
+        assert_definition(
+            "own1 B 0.9399270979230065",
+            &made,
+            Side::Convex,
+            30298.4351240449,
+            1e-5,
+            &[],
+        );
+    }
+
     /// A chain past its event and an ordinary round far from it in one call are the two rounds
     /// made apart: the volume is the two volumes less the part's, whichever is picked first.
     /// (The end past the smooth edge is cut by the merge of the whole call's sheet with the

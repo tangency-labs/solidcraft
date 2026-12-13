@@ -684,14 +684,26 @@ struct Walk {
 }
 
 /// The cutting plane against the ball section `section`: the signed distances of the side
-/// foot and of the fixed foot (negative on the start's side), and the crossings strictly
-/// between them by `tol`.
+/// foot and of the fixed foot (negative on the start's side), the largest signed distance of
+/// the arc between them, and the crossings strictly between them by `tol`.
 #[derive(Debug)]
 struct SeamCut {
     side_foot: f64,
     fixed_foot: f64,
+    /// The largest signed distance over the arc from the side foot to the fixed foot: the
+    /// circle's extremum along the plane's normal where its angle lies in the arc, else the
+    /// larger of the feet's.
+    highest: f64,
     crossings: Vec<(f64, Point3)>,
     reach: f64,
+}
+
+impl SeamCut {
+    /// Whether the whole arc, its feet and every point between them, is before the plane by
+    /// more than `tol`.
+    fn clear(&self, tol: f64) -> bool {
+        self.crossings.is_empty() && self.highest < -tol
+    }
 }
 
 /// `section`'s arc from the side foot to the fixed foot against the plane through `point`
@@ -729,9 +741,22 @@ fn seam_cut(
         }
         crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
     }
+    let (side_foot, fixed_foot) = (
+        normal.dot(side_foot - point),
+        normal.dot(fixed_foot - point),
+    );
+    // the distance along the arc is `a cos t + b sin t - d`: largest at `atan2(b, a)`, where
+    // it is `sqrt(a^2 + b^2) - d`, or at a foot where that angle is not in the arc
+    let turn = det::atan2(b, a);
+    let highest = if r2 > 0.0 && turn > 0.0 && turn < reach {
+        r2.sqrt() - d
+    } else {
+        side_foot.max(fixed_foot)
+    };
     Some(SeamCut {
-        side_foot: normal.dot(side_foot - point),
-        fixed_foot: normal.dot(fixed_foot - point),
+        side_foot,
+        fixed_foot,
+        highest,
         crossings,
         reach,
     })
@@ -741,11 +766,14 @@ fn seam_cut(
 /// cuts in walk order (`cuts`), where the rail on the fixed face ends after `fixed_place` of
 /// them: a chain where each section from the first one met on is crossed once, with the fixed
 /// rail ending before them (or after them all where none is met); twice where only the last
-/// is met, crossed twice with both its feet before the plane. `None` for any other.
+/// is met, crossed twice with both its feet before the plane. A section is not met where its
+/// whole arc is before the plane by more than `tol` ([`SeamCut::clear`]): one whose feet are
+/// but whose arc comes nearer between them is met, and crossed by neither count. `None` for
+/// any other.
 fn run_out_of(cuts: &[SeamCut], fixed_place: usize, tol: f64) -> Option<RunOut> {
     let met = cuts
         .iter()
-        .position(|c| !(c.crossings.is_empty() && c.side_foot < -tol && c.fixed_foot < -tol))
+        .position(|c| !c.clear(tol))
         .unwrap_or(cuts.len());
     let tail = cuts.get(met..).unwrap_or_default();
     let once = |c: &SeamCut| c.crossings.len() == 1 && c.side_foot < -tol && c.fixed_foot > tol;
@@ -1317,7 +1345,7 @@ fn finish_plan(
     let Some(far) = seam_cut(&walk.far, walk.side, cutting.point, normal, tol) else {
         return Ok(Err(NoPlan::RunOut));
     };
-    if far.side_foot > -tol || far.fixed_foot > -tol || !far.crossings.is_empty() {
+    if !far.clear(tol) {
         return Ok(Err(NoPlan::RunOut));
     }
     // the pattern
@@ -1576,6 +1604,64 @@ mod tests {
                 assert_eq!(pattern, Some(RunOut::Chain { ks: Vec::new() }), "{r}");
             }
         }
+    }
+
+    /// The cut's own closed form against values worked out apart from the kernel (the same
+    /// formula at 50 digits, and a scan of the definition's section arc): just past `r_t` the
+    /// end face has both feet of the seam's section behind it by far more than the tolerance
+    /// and crosses it nowhere, yet the arc between the feet comes within 1.06e-6 of it (own
+    /// part 1; 1.16e-6 on the drafted one), under the tolerance (2e-5 here; the pass has 4e-5
+    /// on the bodies of the strip-step tests, with the same outcomes). Such a section is
+    /// not clear and the pattern is none, so the end is not planned; 1e-4 past `r_t` the arc
+    /// is 1.06e-4 off and the section is clear.
+    #[test]
+    fn a_section_whose_arc_comes_within_the_tolerance_of_the_end_face_is_not_clear() {
+        let tol = 2.0e-5;
+        for (step, r, clearance, clear) in [
+            (&SQUARE, 0.939_828_097_923_006_6, 1.064_025_502e-6, false),
+            (&SQUARE, 0.939_927_097_923_006_5, 1.064_025_502e-4, true),
+            (&SQUARE, 1.0, 0.064_025_502_36, true),
+            (&DRAFTED, 1.459_160_173_662, 1.159_782_492e-6, false),
+            (&DRAFTED, 1.459_259_173_662, 1.159_782_784e-4, true),
+            (&DRAFTED, 1.5, 0.047_366_487_37, true),
+        ] {
+            let (cut, pattern) = step.run_out(r);
+            assert!(cut.crossings.is_empty(), "{r}: {cut:?}");
+            assert!(
+                cut.side_foot < -0.5 && cut.fixed_foot < -0.02,
+                "{r}: {cut:?}"
+            );
+            assert!(
+                (-cut.highest - clearance).abs() < 1e-9 * clearance.max(1e-3),
+                "{r}: {cut:?}"
+            );
+            assert_eq!(cut.clear(tol), clear, "{r}: {cut:?}");
+            let expected = clear.then(|| RunOut::Chain { ks: Vec::new() });
+            assert_eq!(pattern, expected, "{r}");
+        }
+    }
+
+    /// Where the extremum of the circle along the plane's normal is not in the arc, the
+    /// largest distance is a foot's.
+    #[test]
+    fn the_largest_distance_of_an_arc_whose_extremum_is_outside_it_is_at_a_foot() {
+        let centre = Point3::new(0.0, 0.0, 0.0);
+        let section = Section {
+            centre,
+            feet: [Point3::new(0.0, 1.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            station: 0.0,
+        };
+        // the plane x = 3 with its normal along -x - y: the extremum is opposite the arc
+        let normal = Vec3::new(-1.0, -1.0, 0.0).unitize().unwrap();
+        let cut = seam_cut(&section, 1, Point3::new(-3.0, 0.0, 0.0), normal, 2.0e-5).unwrap();
+        assert!((cut.side_foot - cut.fixed_foot).abs() < 1e-15);
+        assert!((cut.highest - cut.side_foot).abs() < 1e-15, "{cut:?}");
+        // along +x + y it is at the arc's middle, a radius from the centre
+        let cut = seam_cut(&section, 1, Point3::new(3.0, 0.0, 0.0), -normal, 2.0e-5).unwrap();
+        let middle = 1.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((cut.highest - middle).abs() < 1e-15, "{cut:?}");
+        assert!(cut.highest > cut.side_foot + 0.29 && cut.clear(2.0e-5));
     }
 
     /// The end face square to the strip: `r_e = 1 / (5/13 + sqrt 2)`, `r1 = 1 / (5/13 + 1 /
