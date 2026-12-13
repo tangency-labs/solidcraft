@@ -382,6 +382,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         out
     };
+    // Tests stand in for a mesher that leaves faces out.
+    #[cfg(test)]
+    let placed_meshes = unmeshed_tests::leave_out(placed_meshes, &solid);
     let compute_box = |&i: &usize| -> (Aabb3, bool) {
         let (Some(b), Some((m, transform))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
             return (Aabb3::EMPTY, false);
@@ -434,6 +437,26 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             *slot = is_incomplete;
         }
     }
+    // The faces each such body's mesh left out, and a box that holds them.
+    let unmeshed: Vec<Option<Unmeshed>> = (0..n)
+        .map(|i| {
+            if !flag(&incomplete, i) {
+                return None;
+            }
+            let (b, (m, _)) = (solid.get(i)?, placed_meshes.get(i)?.as_ref()?);
+            let found = Unmeshed::of(b, m);
+            if let Some(&mask) = initial_forms.get(i) {
+                b.body.release_kernel_forms_since(mask);
+            }
+            Some(found)
+        })
+        .collect();
+    // Whether faces left out of body `i`'s mesh may come within the clearance of body `j`: only
+    // then does the mesh miss something the pair's answer depends on.
+    let unmeshed_near = |i: usize, j: usize| match (unmeshed.get(i).and_then(Option::as_ref), boxes.get(j)) {
+        (Some(u), Some(other)) => u.may_reach(other, gap),
+        _ => flag(&incomplete, i),
+    };
 
     // Pairs whose boxes, grown by half the clearance each, meet.
     let half = cad_values::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
@@ -587,8 +610,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let pa = PlacedMeshRef { mesh: ma, transform: *ta, mesh_bounds: a.mesh_bounds() };
             let pb = PlacedMeshRef { mesh: mb, transform: *tb, mesh_bounds: b.mesh_bounds() };
-            let incomplete_pair = flag(&incomplete, i) || flag(&incomplete, j);
-            Ok(measure_pair(
+            let unmeshed_pair = flag(&incomplete, i) || flag(&incomplete, j);
+            let incomplete_pair = unmeshed_near(i, j) || unmeshed_near(j, i);
+            let mut r = measure_pair(
                 (i, &ba.body, &pa),
                 a,
                 (j, &bb.body, &pb),
@@ -597,9 +621,19 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 min_volume,
                 tolerance,
                 incomplete_pair,
+                unmeshed_pair,
                 ba.is_surface() || bb.is_surface(),
                 &masses,
-            ))
+            );
+            // Which faces were not checked, and where.
+            if r.unchecked.as_deref() == Some(MESH_INCOMPLETE) {
+                let named = [(i, j), (j, i)].into_iter().filter(|&(x, y)| unmeshed_near(x, y));
+                let said: Vec<String> = named.filter_map(|(x, _)| Some(unmeshed.get(x)?.as_ref()?.describe(&solid.get(x)?.name))).collect();
+                if !said.is_empty() {
+                    r.unchecked = Some(format!("{MESH_INCOMPLETE}: {}", said.join("; ")));
+                }
+            }
+            Ok(r)
         });
         if let Ok(mut cache) = s.clearance_cache.lock() {
             for (&k, r) in chunk.iter().zip(&measured) {
@@ -794,6 +828,76 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// The reason a pair gets when faces left out of a mesh may hide part of its answer
+/// ([`measure_pair`]); the faces in doubt follow it.
+const MESH_INCOMPLETE: &str = "mesh incomplete: clearance could not be verified on unmeshed faces";
+
+/// Most faces of one body an unchecked pair's reason names one by one.
+const NAMED_FACES: usize = 8;
+
+/// The faces a body's display mesh left out (no triangle with finite corners), as the boxes of
+/// [`clearance`] find them.
+struct Unmeshed {
+    /// Their indices, in the body's face order.
+    faces: Vec<usize>,
+    /// How many faces the body has.
+    of: usize,
+    /// A box holding them all: the kernel's box of each face, grown by twice the body's tolerance.
+    /// `None` when the kernel boxes none of them, or one of them it cannot: the whole body is then
+    /// in doubt.
+    bounds: Option<Aabb3>,
+}
+
+impl Unmeshed {
+    fn of(b: &solidcraft_doc::ModelBody, m: &Mesh) -> Self {
+        let of = b.body.face_count();
+        let mut seen = vec![false; of];
+        for (t, &f) in m.triangle_indices().iter().zip(&m.tri_face) {
+            if m.tri(t).is_some_and(|p| p.iter().all(|v| v.is_finite()))
+                && let Some(s) = seen.get_mut(f as usize)
+            {
+                *s = true;
+            }
+        }
+        let faces: Vec<usize> = seen.iter().enumerate().filter(|&(_, &s)| !s).map(|(f, _)| f).collect();
+        let bounds = if faces.is_empty() {
+            None
+        } else {
+            b.body
+                .face_boxes()
+                .and_then(|all| faces.iter().try_fold(Aabb3::EMPTY, |held, &f| all.get(f).filter(|x| !x.is_empty()).map(|x| held.union(x))))
+                .map(|held| held.inflated(2.0 * b.body.tolerance()))
+                .filter(|held| !held.is_empty() && held.min.is_finite() && held.max.is_finite())
+        };
+        Self { faces, of, bounds }
+    }
+
+    /// Whether some of the faces may lie within `gap` of a body inside `other`.
+    fn may_reach(&self, other: &Aabb3, gap: f64) -> bool {
+        self.bounds.is_none_or(|held| !(box_gap(&held, other) > gap))
+    }
+
+    /// Which faces of `body` were left out, and where.
+    fn describe(&self, body: &str) -> String {
+        let Some(&first) = self.faces.first() else {
+            return format!("the mesh of `{body}` is incomplete");
+        };
+        let mut named: Vec<String> = self.faces.iter().take(NAMED_FACES).map(usize::to_string).collect();
+        if self.faces.len() > NAMED_FACES {
+            named.push(format!("{} more", self.faces.len() - NAMED_FACES));
+        }
+        let faces = if self.faces.len() == 1 { format!("face {first}") } else { format!("faces {}", named.join(", ")) };
+        let at = match self.bounds {
+            Some(held) => format!(
+                ", within [{:.3}, {:.3}, {:.3}] to [{:.3}, {:.3}, {:.3}]",
+                held.min.x, held.min.y, held.min.z, held.max.x, held.max.y, held.max.z
+            ),
+            None => String::new(),
+        };
+        format!("{faces} of `{body}` ({} of its {} faces) not meshed{at}", self.faces.len(), self.of)
+    }
+}
+
 struct PairContext<'a> {
     names: &'a [&'a str],
     subjects: &'a [usize],
@@ -898,7 +1002,9 @@ fn collect_pair_results(
 }
 
 /// One pair: its overlap when the meshes meet or one holds the other, otherwise its distance
-/// when it may be closer than `gap`.
+/// when it may be closer than `gap`. `unmeshed_pair`: a body's mesh left faces out, so the meshes
+/// alone cannot rule an overlap out; `incomplete_pair`: those faces may come within `gap` of the
+/// other body, so a distance measured on the meshes is not the pair's.
 #[allow(clippy::too_many_arguments)]
 fn measure_pair(
     (ia, ka, pa): (usize, &solidcraft_kernel::Body, &PlacedMeshRef<'_>),
@@ -909,6 +1015,7 @@ fn measure_pair(
     min_volume: f64,
     tolerance: f64,
     incomplete_pair: bool,
+    unmeshed_pair: bool,
     open_pair: bool,
     masses: &[super::interference::MassSlot],
 ) -> PairResult {
@@ -941,7 +1048,7 @@ fn measure_pair(
         outer.mesh.contains(local_p)
     };
     let touching = mesh.is_some_and(|m| m.distance <= slack);
-    let may_overlap = touching || holds(pa, pb) || holds(pb, pa) || (incomplete_pair && !solidcraft_kernel::apart(ka, kb).unwrap_or(false));
+    let may_overlap = touching || holds(pa, pb) || holds(pb, pa) || (unmeshed_pair && !solidcraft_kernel::apart(ka, kb).unwrap_or(false));
     if may_overlap && open_pair {
         // An open body (surface body, open shell) encloses no volume: the intersection boolean
         // measures none, and an empty result would read as clear. Reported, with the distance
@@ -956,7 +1063,7 @@ fn measure_pair(
         return out;
     }
     if may_overlap {
-        intersect_pair((ia, ka, a), (ib, kb, b), min_volume, tolerance, incomplete_pair, masses, &mut out);
+        intersect_pair((ia, ka, a), (ib, kb, b), min_volume, tolerance, unmeshed_pair, masses, &mut out);
         if out.unchecked.is_some() {
             return out;
         }
@@ -1667,3 +1774,7 @@ fn count_allowed_pairs(
 #[cfg(test)]
 #[path = "clearance_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "clearance_unmeshed_tests.rs"]
+mod unmeshed_tests;
