@@ -3,7 +3,6 @@
 //! ([`solidcore::eval::plan`]). The CPU evaluates it ([`TessPlan::evaluate`]); a GPU evaluates
 //! the same plan in a compute shader.
 
-use solidcore::Vec3 as K;
 use solidcore::eval::plan::EvalSurface;
 use solidcore_record::Vec3;
 
@@ -35,12 +34,11 @@ impl cad_mesh::DisplayPlan for TessPlan {
 
     fn surface(&self, i: usize) -> Option<cad_mesh::PlanSurface<'_>> {
         use cad_mesh::{PlanCurve, PlanSurface};
-        use solidcore_convert::record_vec3;
         Some(match self.surfaces.get(i)? {
             EvalSurface::Plane { origin, du, dv } => PlanSurface::Plane {
-                origin: record_vec3(*origin),
-                du: record_vec3(*du),
-                dv: record_vec3(*dv),
+                origin: *origin,
+                du: *du,
+                dv: *dv,
             },
             EvalSurface::Nurbs {
                 degree,
@@ -67,8 +65,8 @@ impl cad_mesh::DisplayPlan for TessPlan {
                     knots: &profile.knots,
                     ctrl: &profile.ctrl,
                 },
-                origin: record_vec3(*origin),
-                axis: record_vec3(*axis),
+                origin: *origin,
+                axis: *axis,
                 transform: *transform,
                 swap: *swap,
             },
@@ -127,14 +125,13 @@ impl TessPlan {
 /// Surfaces in the plan evaluator's form as plain data, every value copied as it is.
 fn data_surfaces(surfaces: &[EvalSurface]) -> Vec<cad_mesh::plan::Surface> {
     use cad_mesh::plan::{Curve, Surface};
-    use solidcore_convert::record_vec3;
     surfaces
         .iter()
         .map(|s| match s {
             EvalSurface::Plane { origin, du, dv } => Surface::Plane {
-                origin: record_vec3(*origin),
-                du: record_vec3(*du),
-                dv: record_vec3(*dv),
+                origin: *origin,
+                du: *du,
+                dv: *dv,
             },
             EvalSurface::Nurbs {
                 degree,
@@ -161,8 +158,8 @@ fn data_surfaces(surfaces: &[EvalSurface]) -> Vec<cad_mesh::plan::Surface> {
                     knots: profile.knots.clone(),
                     ctrl: profile.ctrl.clone(),
                 },
-                origin: record_vec3(*origin),
-                axis: record_vec3(*axis),
+                origin: *origin,
+                axis: *axis,
                 transform: *transform,
                 swap: *swap,
             },
@@ -175,14 +172,13 @@ fn data_surfaces(surfaces: &[EvalSurface]) -> Vec<cad_mesh::plan::Surface> {
 fn eval_surfaces(surfaces: &[cad_mesh::plan::Surface]) -> Vec<EvalSurface> {
     use cad_mesh::plan::Surface;
     use solidcore::eval::plan::EvalCurve;
-    use solidcore_convert::vec3;
     surfaces
         .iter()
         .map(|s| match s {
             Surface::Plane { origin, du, dv } => EvalSurface::Plane {
-                origin: vec3(*origin),
-                du: vec3(*du),
-                dv: vec3(*dv),
+                origin: *origin,
+                du: *du,
+                dv: *dv,
             },
             Surface::Nurbs {
                 degree,
@@ -209,8 +205,8 @@ fn eval_surfaces(surfaces: &[cad_mesh::plan::Surface]) -> Vec<EvalSurface> {
                     knots: profile.knots.clone(),
                     ctrl: profile.ctrl.clone(),
                 },
-                origin: vec3(*origin),
-                axis: vec3(*axis),
+                origin: *origin,
+                axis: *axis,
                 transform: *transform,
                 swap: *swap,
             },
@@ -267,22 +263,27 @@ impl TessPlan {
         for (k, uv) in f.uv.iter().enumerate() {
             let (p, n) = match surface {
                 Some(s) => {
-                    solidcore_convert::record_pair(if let Some(pn) = s.regular(uv[0], uv[1]) {
+                    if let Some(pn) = s.regular(uv[0], uv[1]) {
                         pn
                     } else {
                         let ks = kernel.get_or_insert_with(|| crate::mesher::poles::kernel_form(s));
-                        ks.eval(uv[0], uv[1]).unwrap_or_else(|e| {
-                            if failure.is_none() && !f.poles.iter().any(|p| p.node as usize == k) {
-                                failure = Some(format!(
-                                    "node {k} at ({}, {}): {}",
-                                    uv[0],
-                                    uv[1],
-                                    crate::eval_message(e)
-                                ));
+                        match ks.eval(uv[0], uv[1]) {
+                            Ok(pn) => solidcore_convert::record_pair(pn),
+                            Err(e) => {
+                                if failure.is_none()
+                                    && !f.poles.iter().any(|p| p.node as usize == k)
+                                {
+                                    failure = Some(format!(
+                                        "node {k} at ({}, {}): {}",
+                                        uv[0],
+                                        uv[1],
+                                        crate::eval_message(e)
+                                    ));
+                                }
+                                s.eval(uv[0], uv[1])
                             }
-                            s.eval(uv[0], uv[1])
-                        })
-                    })
+                        }
+                    }
                 }
                 None => (Vec3::ZERO, f.normals.get(k).copied().unwrap_or(Vec3::Z)),
             };
@@ -551,18 +552,13 @@ impl TessPlan {
             )
         };
         let point = |p: Vec3| vector(p) + Vec3::new(m[3][0], m[3][1], m[3][2]);
-        // The same on the evaluator's surfaces, in the kernel's vectors.
-        let (kvector, kpoint) = (
-            |v: K| solidcore_convert::vec3(vector(solidcore_convert::record_vec3(v))),
-            |p: K| solidcore_convert::vec3(point(solidcore_convert::record_vec3(p))),
-        );
         let surfaces = surfaces
             .iter()
             .map(|s| match s {
                 EvalSurface::Plane { origin, du, dv } => EvalSurface::Plane {
-                    origin: kpoint(*origin),
-                    du: kvector(*du),
-                    dv: kvector(*dv),
+                    origin: point(*origin),
+                    du: vector(*du),
+                    dv: vector(*dv),
                 },
                 EvalSurface::Nurbs {
                     degree,
@@ -689,8 +685,8 @@ mod tests {
         );
         let revolved = EvalSurface::Revolved {
             profile: line(Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 1.0)),
-            origin: K::ZERO,
-            axis: K::Z,
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
             transform: [
                 [1.0, 0.0, 0.0, 1.0],
                 [0.0, 0.0, -1.0, 2.0],
@@ -727,9 +723,9 @@ mod tests {
     fn evaluate_uses_fixed_points_and_drops_bad_indices() {
         let plan = TessPlan {
             surfaces: vec![EvalSurface::Plane {
-                origin: K::ZERO,
-                du: K::X,
-                dv: K::Y,
+                origin: Vec3::ZERO,
+                du: Vec3::X,
+                dv: Vec3::Y,
             }],
             faces: vec![FacePlan {
                 face: 3,
@@ -797,8 +793,8 @@ mod tests {
         );
         let revolved = EvalSurface::Revolved {
             profile: line(Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 1.0)),
-            origin: K::ZERO,
-            axis: K::Z,
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
             transform: [
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
@@ -807,14 +803,14 @@ mod tests {
             swap: false,
         };
         let plane = EvalSurface::Plane {
-            origin: K::ZERO,
-            du: K::X,
-            dv: K::Y,
+            origin: Vec3::ZERO,
+            du: Vec3::X,
+            dv: Vec3::Y,
         };
         let degenerate = EvalSurface::Plane {
-            origin: K::ZERO,
-            du: K::ZERO,
-            dv: K::ZERO,
+            origin: Vec3::ZERO,
+            du: Vec3::ZERO,
+            dv: Vec3::ZERO,
         };
         let grid_uv: Vec<[f64; 2]> = (0..64u32)
             .map(|k| {

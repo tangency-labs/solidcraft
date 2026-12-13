@@ -1,8 +1,8 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
-//! record and paint.
+//! colours, layers and physical materials, written by solidcore-step
+//! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
-use solidcore_step::write::product::{self, Colour, ExportError};
+use solidcore_step::write::product::{self, Colour, ExportError, Material};
 
 use solidcore_record::brep::Brep;
 
@@ -73,8 +73,8 @@ fn product_header(h: &StepHeader) -> product::Header {
 }
 
 /// The body as solidcore-step writes it: its record, its colour with the paint's opacity and
-/// name, and its faces' own colours. A colour's name is cleaned as an imported one is
-/// ([`colour_name`]).
+/// name, its faces' own colours, and its material ([`Body::material`]). A colour's name is
+/// cleaned as an imported one is ([`colour_name`]).
 fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
     let paint = b.body.paint();
     let colour = |rgb: [f32; 3], opacity: f32, name: Option<&str>| Colour { rgb, opacity, name: name.and_then(colour_name).unwrap_or_default() };
@@ -84,6 +84,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
         color: b.color.map(|c| colour(c, paint.map_or(1.0, |p| p.opacity), paint.and_then(|p| p.name.as_deref()))),
         faces: paint.map(|p| p.faces.iter().map(|f| (f.face, colour(f.color, f.opacity, f.name.as_deref()))).collect()).unwrap_or_default(),
         layer: paint.and_then(|p| p.layer.clone()).unwrap_or_default(),
+        material: b.body.material().map(|m| Material { name: m.name.clone(), density: m.density }),
     }
 }
 
@@ -96,6 +97,7 @@ fn kernel_error(e: ExportError) -> KernelError {
         | ExportError::NotRigid
         | ExportError::Colour { .. }
         | ExportError::Face { .. }
+        | ExportError::Material { .. }
         | ExportError::NotFinite { .. } => KernelError::Invalid(e.to_string()),
     }
 }
@@ -162,6 +164,7 @@ pub fn step_export_bodies_with_pmi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_step::p21;
     use solidcraft_geom::prelude::*;
@@ -348,7 +351,7 @@ mod tests {
 
         let r = 5.0_f64;
         let side = 40.0_f64;
-        let expected = side.powi(3) - 2.0 * PI * r * r * side + 16.0 * r.powi(3) / 3.0;
+        let expected = side.det_powi(3) - 2.0 * PI * r * r * side + 16.0 * r.det_powi(3) / 3.0;
 
         // Case 1: primitive cylinders along Z and X through the block centre.
         let block = crate::box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();

@@ -16,6 +16,7 @@ use super::paint::Group;
 use super::par::par_map;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
 /// A group lies on a surface when every vertex is within this many times its own fit's largest deviation of it (it
@@ -63,7 +64,7 @@ pub(crate) fn faces_along(tris: &[usize], mesh: &Mesh, s: &Surface) -> bool {
 /// Only for a group painted as the surface's type, or exactly on it (lies_on): elsewhere, on coarse gears, it lets
 /// wrong surfaces through.
 pub(crate) fn faces_along_coarse(tris: &[usize], mesh: &Mesh, s: &Surface) -> bool {
-    let base = tolerances(mesh).1.acos();
+    let base = tolerances(mesh).1.det_acos();
     tris.iter().all(|&t| {
         if mesh.degenerate[t] {
             return true;
@@ -71,9 +72,9 @@ pub(crate) fn faces_along_coarse(tris: &[usize], mesh: &Mesh, s: &Surface) -> bo
         let c = mesh.centroids[t];
         // the widest angle between the surface's normals at the corners
         let n = [0, 1, 2].map(|k| s.normal(mesh.corner(t, k)));
-        let spread = (0..3).map(|k| dot(n[k], n[(k + 1) % 3]).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
+        let spread = (0..3).map(|k| dot(n[k], n[(k + 1) % 3]).clamp(-1.0, 1.0).det_acos()).fold(0.0, f64::max);
         let tilt = base.max(spread).min(MAX_CHORD_TILT.to_radians());
-        dot(mesh.normals[t], s.normal(c)).abs() >= tilt.cos()
+        dot(mesh.normals[t], s.normal(c)).abs() >= tilt.det_cos()
     })
 }
 
@@ -108,7 +109,7 @@ fn on_tol(own: f64, mesh: &Mesh) -> f64 {
 }
 
 fn parallel(a: V3, b: V3, angle: f64) -> bool {
-    dot(a, b).abs() >= angle.cos()
+    dot(a, b).abs() >= angle.det_cos()
 }
 
 /// A surface described about a candidate axis: what a rotation about the axis keeps (shape, the height and distance
@@ -150,7 +151,7 @@ fn place(s: &Surface, p: V3, a: V3, len: f64, angle: f64) -> Option<Placed> {
     } else {
         let d = d?;
         let perp = sub(d, scale(a, dot(d, a)));
-        if norm(perp) < angle.sin() {
+        if norm(perp) < angle.det_sin() {
             return None;
         }
         normalize(perp)

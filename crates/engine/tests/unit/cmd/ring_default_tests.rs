@@ -33,7 +33,7 @@ fn assert_close(got: f64, want: f64, what: &str) {
 
 #[test]
 fn sweeping_a_ring_without_profiles_keeps_the_hole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     ring(&mut s, "R", "XY", 0.0, [0.0, 0.0]);
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
     // The XZ sketch's y runs down world Z.
@@ -45,7 +45,7 @@ fn sweeping_a_ring_without_profiles_keeps_the_hole() {
 
 #[test]
 fn revolving_a_ring_without_profiles_keeps_the_hole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     ring(&mut s, "R", "XZ", 0.0, [30.0, 0.0]);
     run(&mut s, "solid.revolve", json!({"sketch": "R", "axis": "y", "operation": "new", "body_name": "Torus"}));
     assert_close(volume(&s, "Torus"), PI * 75.0 * 2.0 * PI * 30.0, "revolve");
@@ -53,7 +53,7 @@ fn revolving_a_ring_without_profiles_keeps_the_hole() {
 
 #[test]
 fn lofting_rings_without_profiles_pairs_the_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     ring(&mut s, "A", "XY", 0.0, [0.0, 0.0]);
     ring(&mut s, "B", "XY", 20.0, [0.0, 0.0]);
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "A"}, {"sketch": "B"}], "operation": "new", "body_name": "Pipe"}));
@@ -62,7 +62,7 @@ fn lofting_rings_without_profiles_pairs_the_holes() {
 
 #[test]
 fn an_explicit_all_still_fills_the_disc() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     ring(&mut s, "R", "XZ", 0.0, [30.0, 0.0]);
     run(&mut s, "solid.revolve", json!({"sketch": "R", "axis": "y", "profiles": "all", "operation": "new", "body_name": "Full"}));
     assert_close(volume(&s, "Full"), PI * 100.0 * 2.0 * PI * 30.0, "profiles all");

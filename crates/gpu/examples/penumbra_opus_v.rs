@@ -1,5 +1,8 @@
 //! Opus V: four additive benchmarks and a private native derivative of Opus IV.
 //! Builds and renders additions without presenting their previews as the full scene.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 #[path = "penumbra_opus_v/stations.rs"]
 mod stations;
 #[path = "penumbra_opus_v/vehicle.rs"]
@@ -554,6 +557,7 @@ fn check_whole_scene(session: &mut Session, out: &Path, host: R<ImageHost>) -> (
 }
 
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if !(a.len() == 4 || a.len() == 5) {
         return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc".into());

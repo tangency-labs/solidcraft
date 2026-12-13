@@ -9,6 +9,7 @@
 //! Coordinates are read as they are stored in millimetres (KiCad models are authored in its
 //! 3D frame); the footprint transform is applied by the caller.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -23,6 +24,13 @@ pub const MAX_VRML_BYTES: usize = 64 << 20;
 const MAX_TOKENS: usize = 2_000_000;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 500_000;
+/// Most tokens the uses of definitions may repeat. A use shares its definition's node, but every
+/// walk reads the node's point and index lists whole, so a use costs what its definition's
+/// tokens cost: without this bound a few megabytes of `USE` of one long list take minutes.
+/// The bound leaves room for a model that fills the vertex and triangle limits through uses of
+/// plain point and index lists: about 60 million tokens (four a point and eight a triangle,
+/// commas included).
+const MAX_USE_TOKENS: usize = 32 * MAX_TOKENS;
 const MAX_VERTICES: usize = 5_000_000;
 const MAX_TRIANGLES: usize = 5_000_000;
 const MAX_NUMBER: f64 = 1.0e9;
@@ -55,7 +63,7 @@ pub fn read_vrml(bytes: &[u8], file: &str) -> Result<VrmlMesh> {
         return Err(IoError::Invalid("VRML 1.0 models are not supported; convert the model to VRML 2.0".into()));
     }
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, next: 0, nodes: 0, defs: HashMap::new() };
+    let mut parser = Parser { tokens, next: 0, nodes: 0, used: 0, defs: HashMap::new() };
     let mut roots = Vec::new();
     while parser.next < parser.tokens.len() {
         if let Some(node) = parser.node(0)? {
@@ -231,9 +239,12 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     next: usize,
     nodes: usize,
+    /// Tokens repeated so far by the uses that were read.
+    used: usize,
     /// Each definition shares an immutable node with its uses. The expanded
-    /// node count still charges the work of traversing each referenced subtree.
-    defs: HashMap<String, (Rc<Node>, usize)>,
+    /// node count and the tokens of the definition (with those its own uses
+    /// repeat) still charge the work of traversing each referenced subtree.
+    defs: HashMap<String, (Rc<Node>, usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -271,19 +282,24 @@ impl<'a> Parser<'a> {
         };
         if first.eq_ignore_ascii_case("DEF") {
             let Some(name) = self.word() else { return Ok(None) };
-            let before = self.nodes;
+            let (before, start, used) = (self.nodes, self.next, self.used);
             let node = self.node(depth + 1)?.ok_or_else(|| IoError::Invalid("DEF without a node in VRML model".into()))?;
-            self.defs.insert(name, (Rc::clone(&node), self.nodes.saturating_sub(before)));
+            let tokens = self.next.saturating_sub(start).saturating_add(self.used.saturating_sub(used));
+            self.defs.insert(name, (Rc::clone(&node), self.nodes.saturating_sub(before), tokens));
             return Ok(Some(node));
         }
         if first.eq_ignore_ascii_case("USE") {
             let Some(name) = self.word() else { return Ok(None) };
             // Sharing avoids copying potentially large point and index lists.
             // Still charge the expanded subtree to bound the later traversal.
-            let Some((node, size)) = self.defs.get(&name).cloned() else { return Ok(None) };
+            let Some((node, size, tokens)) = self.defs.get(&name).cloned() else { return Ok(None) };
             self.nodes = self.nodes.saturating_add(size);
             if self.nodes > MAX_NODES {
                 return Err(IoError::Invalid(format!("VRML model has more than {MAX_NODES} nodes")));
+            }
+            self.used = self.used.saturating_add(tokens);
+            if self.used > MAX_USE_TOKENS {
+                return Err(IoError::Invalid(format!("VRML model repeats more than {MAX_USE_TOKENS} tokens through USE")));
             }
             return Ok(Some(node));
         }
@@ -662,7 +678,7 @@ impl Reader {
             for lon in 0..n {
                 let p0 = std::f64::consts::TAU * lon as f64 / n as f64;
                 let p1 = std::f64::consts::TAU * (lon + 1) as f64 / n as f64;
-                let at = |t: f64, p: f64| Vec3::new(r * t.sin() * p.cos(), r * t.cos(), r * t.sin() * p.sin());
+                let at = |t: f64, p: f64| Vec3::new(r * t.det_sin() * p.det_cos(), r * t.det_cos(), r * t.det_sin() * p.det_sin());
                 self.quad(at(t0, p0), at(t1, p0), at(t1, p1), at(t0, p1), transform);
             }
         }
@@ -677,7 +693,7 @@ impl Reader {
         let z1 = h * 0.5;
         let ring = |z: f64, radius: f64, i: usize| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            Vec3::new(radius * a.cos(), z, radius * a.sin())
+            Vec3::new(radius * a.det_cos(), z, radius * a.det_sin())
         };
         for i in 0..n {
             let (a0, a1) = (ring(z0, r, i), ring(z0, r, i + 1));
