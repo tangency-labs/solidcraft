@@ -977,6 +977,26 @@ fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
     assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
     assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
     assert!(!s.moved_uncaptured(), "the view still reads as shown");
+    // Still only the view shown, so a save keeps the design's model (#30315).
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive");
+}
+
+/// #30315: after a joint solve with a view shown, the followed entry can differ in its last bit
+/// from the view's placement worked out again (as for these numbers), so the view no longer reads
+/// as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_joint_solve_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0.3, 0, 0.13]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5.92}));
+    // The last bit depends on the platform's float results, so the mismatch is noted, not
+    // asserted: where the two agree, the save below must keep the cache all the same.
+    if crate::cmd::motion::shows_exploded_view(&s) {
+        eprintln!("note: on this platform the entry equals the view worked out again; the mismatch is not exercised");
+    }
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive-rounding");
 }
 
 #[test]
@@ -3099,8 +3119,6 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
-    // Author the study and route before driving any joint. In particular, a rebuild during
-    // authoring must not consume the new value stored by a drive that didn't move the turret.
     let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
     run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let fixed = Vec3::new(0.0, 0.0, 2.0);
@@ -3113,16 +3131,19 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         ]}),
     );
     assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
     assert!(r.get("dof").is_none() && r.get("fixed").is_none(), "quiet: {r}");
-    // The value is set and answered in degrees, as asked; the turret stays where it was.
-    assert!((r["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 30.0).abs() < 1e-9 && r["values"][0]["unit"] == "deg", "{r}");
+    // The joint started at zero and the drive could not turn it.
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(30.0), &json!(0.0)), "{r}");
+    assert_eq!(r["values"][0]["unit"], "deg");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "a refused drive changed the design");
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
-    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    // Editing a route changes no joint inputs.
     let placed = s.doc.occurrences.clone();
     run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
     assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
@@ -3138,6 +3159,11 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
     }
     assert_eq!(s.doc.cable_routes.len(), 1);
+    // #30841: an unrelated parameter forces a fresh solve, unlike a route rename.
+    run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1"}));
+    assert!(near(place(&s, "Turret", corner), start), "adding an unused parameter moved the turret");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(place(&reopened, "Turret", corner), start), "reopening moved the turret");
     // A study keying both joints moves the arm and says the turret can't move.
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
@@ -3148,6 +3174,9 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     // Playback and a sampled check must agree about the floating part after the
     // command's refresh, not just in the reply built before the refresh.
     assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let after_play = s.doc.occurrences.clone();
+    run(&mut s, "parameters.add", json!({"name": "another", "expression": "2"}));
+    assert_eq!(s.doc.occurrences, after_play, "a rebuild must keep both the driven arm and the floating turret in place");
     let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
     let lengths = checked["lengths_mm"].as_array().unwrap();
     assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
@@ -3168,6 +3197,29 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(r["moved"] == true && r.get("reason").is_none() && r.get("unconnected").is_none() && r["dof"].is_array(), "{r}");
     assert!(!near(place(&s, "Turret", corner), start));
     assert_eq!(run(&mut s, "joint.list", json!({}))["floating"], json!([]));
+}
+
+#[test]
+fn a_refused_drive_keeps_the_joint_expression_and_does_not_report_reaching_a_limit() {
+    let mut s = two_cubes();
+    pin(&mut s, "revolute", "Base", "A", "B", Vec3::ZERO, Vec3::Z);
+    part(&mut s, "Stand", [50.0, 0.0, 0.0]);
+    part(&mut s, "Dial", [50.0, 0.0, 2.0]);
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "15 deg"}));
+    let at = |name: &str| json!({"occurrence": name, "point": [51, 1, 2], "z": [0, 0, 1]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "name": "Pivot", "type": "revolute", "a": at("Stand"), "b": at("Dial"), "value": "tilt", "limits": [[-45, 45]]
+        }),
+    );
+    let r = run(&mut s, "joint.drive", json!({"joint": "Pivot", "index": 0, "value": 90}));
+    assert_eq!(r["unconnected"], "Stand:1", "{r}");
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(90.0), &json!(15.0)), "{r}");
+    assert!(r["held"].is_null() && r["warnings"].is_null(), "{r}");
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "25 deg"}));
+    assert!((values_of(&s, "Pivot")[0].to_degrees() - 25.0).abs() < 1e-9);
 }
 
 /// Two floating chains whose joints share a name: a filter keeps the chain of the joint it keeps,
@@ -7905,4 +7957,144 @@ fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
         let at = box_b_min(&mut host);
         assert!(near(at, shown), "grounded A: {grounded}: inserted at {at:?}, the session shows {shown:?}");
     }
+}
+
+/// A solve of joints that all fail between grounded parts says which parts hold each, from lookups
+/// made once: a search of the design for each conflict took seconds.
+#[test]
+fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let n = 100_000u64;
+    // Every placement grounded, i mm along X; 10,000 hinges between the last pairs, none met.
+    let hinge = |k: u64| Joint {
+        id: n + 1 + k,
+        name: format!("J{k}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(n - 2 * k, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(n - 2 * k - 1, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            let name = format!("O{id}");
+            Occurrence {
+                id,
+                component: id,
+                parent: 0,
+                name,
+                transform,
+                base_transform: None,
+                grounded: true,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..10_000).map(hinge).collect();
+    let r = run(&mut s, "joint.solve", json!({"quiet": true}));
+    let r2 = run(&mut s, "joint.solve", json!({}));
+    for r in [&r, &r2] {
+        let conflicts = r["conflicts"].as_array().expect("conflicts");
+        assert_eq!(conflicts.len(), 10_000);
+        assert_eq!(conflicts[0]["why"], json!("both its parts are grounded (O100000, O99999), so it can move neither"), "{}", conflicts[0]);
+    }
+    let first = &r2["conflicts"][9_999];
+    assert_eq!(first["occurrences"], json!([{"id": 80_002, "name": "O80002"}, {"id": 80_001, "name": "O80001"}]), "{first}");
+}
+
+/// `joint.list` resolves each row's frames and names each floating chain's parts from lookups made
+/// once: a search of the design for each took 4.8 s for 10,000 joints among 100,000 placements.
+#[test]
+fn listing_the_most_joints_looks_their_parts_up_once() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let n = 100_000u64;
+    // 10,000 floating pairs among the last placements, placement i at i mm along X.
+    let hinge = |k: u64| Joint {
+        id: n + 1 + k,
+        name: format!("J{k}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(n - 2 * k, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(n - 2 * k - 1, Snap::Frame { origin: Vec3::new(1.0, 2.0, 3.0), z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            let name = format!("O{id}");
+            Occurrence {
+                id,
+                component: id,
+                parent: 0,
+                name,
+                transform,
+                base_transform: None,
+                grounded: id == 1,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..10_000).map(hinge).collect();
+    let r = run(&mut s, "joint.list", json!({}));
+    let joints = r["joints"].as_array().expect("joints");
+    assert_eq!(joints.len(), 10_000);
+    assert_eq!(joints[0]["frame_a"]["origin"], json!([100_000.0, 0.0, 0.0]), "{}", joints[0]);
+    assert_eq!(joints[0]["frame_b"]["origin"], json!([100_000.0, 2.0, 3.0]), "{}", joints[0]);
+    assert_eq!(joints[9_999]["frame_b"]["origin"], json!([80_002.0, 2.0, 3.0]), "{}", joints[9_999]);
+    let floating = r["floating"].as_array().expect("floating");
+    // The solve keeps one pair of them where it is; the others float.
+    assert_eq!(floating.len(), 9_999);
+    assert_eq!(floating[0], json!({"occurrences": ["O80001", "O80002"], "joints": ["J9999"]}));
+}
+
+/// A plane object given by a name that the root and a part both hold, neither of them the active
+/// one, is refused as the bare name is. It must not settle on the root's plane.
+#[test]
+fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Post", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Beam", "parent": "root", "activate": true}));
+    let why = s.execute("joint.origin", &json!({"name": "O", "plane": "Mid"})).unwrap_err().to_string();
+    assert!(why.contains("several planes or axes"), "{why}");
+    assert!(s.doc.assembly.origins.is_empty());
 }

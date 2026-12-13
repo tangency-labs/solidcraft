@@ -1082,6 +1082,28 @@ fn join_of_two_overlapping_equal_spheres_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+/// Refs #7112: the default cylinder cuts the upper half from a centred sphere.
+#[test]
+fn cylinder_cut_at_sphere_equator_leaves_a_valid_hemisphere() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"diameter": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "20 mm", "height": "20 mm", "operation": "cut"}));
+    // Cylinder radius 10 covers every sphere section above z=0. The lower half
+    // remains: V = (2/3) pi r^3, with centroid z = -3r/8.
+    let got = volume(&mut s);
+    let want = 2.0 * PI * 1000.0 / 3.0;
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.bbox.min.z + 10.0).abs() < 1e-6);
+    assert!(measured.bbox.max.z.abs() < 1e-6);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., -5.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., 5.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+}
+
 /// Area two discs of radii `r1`, `r2` with centres `d` apart have in common.
 fn disc_overlap(r1: f64, r2: f64, d: f64) -> f64 {
     if d >= r1 + r2 {
