@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.drawing_panel.role": "Role",
+    "ui.drawing_panel.role_and_tolerance": "Role and tolerance",
+    "ui.drawing_panel.role_auxiliary": "Reference",
+    "ui.drawing_panel.role_exact": "Basic",
+    "ui.drawing_panel.role_normal": "Normal",
+    "ui.drawing_panel.tolerance": "Tolerance",
+    "ui.drawing_panel.tolerance_deviations": "Deviations",
+    "ui.drawing_panel.tolerance_fit": "Fit",
+    "ui.drawing_panel.tolerance_limits": "Limits",
+    "ui.drawing_panel.tolerance_lower": "Lower limit",
+    "ui.drawing_panel.tolerance_minus": "Minus",
+    "ui.drawing_panel.tolerance_plus": "Plus",
+    "ui.drawing_panel.tolerance_upper": "Upper limit",
+    "ui.drawing_panel.tolerance_with_role": "A reference or basic dimension shows no tolerance."
+  }
+}

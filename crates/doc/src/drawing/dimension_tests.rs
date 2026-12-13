@@ -85,6 +85,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             decimals: 2,
             override_text: None,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
@@ -395,6 +396,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,
@@ -438,6 +440,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,
@@ -468,6 +471,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     assert_eq!(zero, rule("the direction to measure along is zero or not finite"));
     let instead = refused(&d, |v| dim(v, &chain_id)["override_text"] = json!("60"));
     assert_eq!(instead, rule("a chain shows its members' numbers, never a text instead"));
+    let auxiliary = refused(&d, |v| dim(v, &chain_id)["role"] = json!("auxiliary"));
+    assert_eq!(auxiliary, rule("a chain's members are normal dimensions, never auxiliary or exact"));
     let reading = refused(&d, |v| dim(v, &chain_id)["kind"]["chain"]["reading"] = json!("projected"));
     assert!(reading.starts_with("damaged drawing: "), "{reading}");
 }
@@ -495,6 +500,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,
@@ -557,6 +563,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,
@@ -610,6 +617,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             decimals: 1,
             override_text: None,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
@@ -754,6 +762,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         decimals: 1,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,
@@ -1377,6 +1386,36 @@ fn a_dimension_tolerance_saves_validates_and_formats() {
     assert_eq!(fit_v["dimensions"][i]["tolerance"], json!({"fit": "H7"}));
 }
 
+/// A dimension's role saves only when it is auxiliary or exact, roundtrips, reads as normal in an
+/// older drawing, takes no tolerance, and an auxiliary dimension's number reads in parentheses.
+#[test]
+fn a_dimension_role_saves_refuses_a_tolerance_and_reads_in_parentheses() {
+    let (mut d, [linear, length, _]) = measured();
+    let linear_id = ids::encode(linear);
+    let length_id = ids::encode(length);
+    assert_eq!(dim(&mut file(&d), &linear_id).get("role"), None, "normal: not written");
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).role = DimensionRole::Auxiliary;
+    let j = d.dimension_index(length).unwrap();
+    Arc::make_mut(&mut d.dimensions[j]).role = DimensionRole::Exact;
+    d.validate().unwrap();
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &linear_id)["role"], json!("auxiliary"));
+    assert_eq!(dim(&mut v, &length_id)["role"], json!("exact"));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    dim(&mut v, &linear_id).as_object_mut().unwrap().remove("role");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimension(linear).unwrap().role, DimensionRole::Normal);
+
+    let toleranced = refused(&d, |v| dim(v, &length_id)["tolerance"] = json!({"plus": 0.1, "minus": 0.1}));
+    assert!(toleranced.contains("an auxiliary or exact dimension takes no tolerance"), "{toleranced}");
+    assert!(refused(&d, |v| dim(v, &linear_id)["role"] = json!("reference")).starts_with("damaged drawing:"));
+
+    assert_eq!(in_role(DimensionRole::Auxiliary, "80".into()), "(80)");
+    assert_eq!(in_role(DimensionRole::Exact, "80".into()), "80", "a box, drawn around it, not text");
+    assert_eq!(in_role(DimensionRole::Normal, "80 ±0.1".into()), "80 ±0.1");
+}
+
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
 /// and enforces validation and unknown-field rules on both lines.
@@ -1401,6 +1440,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         decimals: 2,
         override_text: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
         text_height: None,

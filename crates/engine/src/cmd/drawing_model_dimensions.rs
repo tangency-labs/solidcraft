@@ -176,6 +176,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         text_height: None,
         length_format: None,
         tolerance: None,
+        role: None,
         choose_diameter: false,
         fit_sheet,
     };

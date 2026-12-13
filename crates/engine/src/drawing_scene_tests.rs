@@ -3975,6 +3975,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 decimals: 2,
                 override_text: None,
                 tolerance: None,
+                role: Default::default(),
                 last_good: None,
                 from_model: None,
                 text_height: None,

@@ -17,6 +17,7 @@ use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide}
 
 use super::Point2;
 use super::drawing_view::ViewIdParam;
+use super::sketch_dimension::RoleParam;
 use crate::params;
 
 /// The most edges a corner given by its edges may list before it is refused unread.
@@ -567,6 +568,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// `normal` (the default), `auxiliary`, a reference dimension shown in parentheses, or `exact`, a
+    /// basic dimension shown in a box; not a chain's or a set's, and never with a tolerance.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is.
@@ -638,6 +644,11 @@ pub struct DimensionSet {
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
+    /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
+    /// boxed); an auxiliary or exact one takes no tolerance.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
