@@ -3188,13 +3188,12 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
             && surface.face()?.is_some()
             && cache.reads_leave_unchanged()?;
         if lends {
-            let shared = match lent {
-                Some(shared) => Arc::clone(shared),
-                None => {
-                    let shared = Arc::new(copy()?);
-                    *lent = Some(Arc::clone(&shared));
-                    shared
-                }
+            let shared = if let Some(shared) = lent {
+                Arc::clone(shared)
+            } else {
+                let shared = Arc::new(copy()?);
+                *lent = Some(Arc::clone(&shared));
+                shared
             };
             let mut face_context = TrimmedFaceContext {
                 cache: shared,
