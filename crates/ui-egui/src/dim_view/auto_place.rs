@@ -146,7 +146,7 @@ pub(super) fn choose(
         // the fallback tier (#29997 review).
         let inside = match frame {
             DimFrame::Linear { .. } => spot == Vec2::new(0.0, 0.0),
-            DimFrame::ArcLength { radius, .. } => spot.x.hypot(spot.y) < *radius,
+            DimFrame::ArcLength { radius, .. } => spot.x * spot.x + spot.y * spot.y < radius * radius,
             _ => false,
         };
         // The pointer's side is the user's choice: the other side only when a row or two
