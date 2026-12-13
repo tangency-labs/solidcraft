@@ -4,6 +4,7 @@
 //! unchanged; the weld along a flush joint found between two plates (as on its picks, following the
 //! plates turned, moved and read back; an inside corner or a third part refused).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use cad_values::Vec3;
@@ -32,8 +33,8 @@ fn close(a: f64, b: f64, rel: f64, what: &str) {
 fn segment(w: f64, h: f64) -> f64 {
     let c = w / 2.0;
     let r = (c * c + h * h) / (2.0 * h);
-    let th = 2.0 * (c / r).asin();
-    r * r / 2.0 * (th - th.sin())
+    let th = 2.0 * (c / r).det_asin();
+    r * r / 2.0 * (th - th.det_sin())
 }
 
 fn plate(x0: f64, x1: f64, top: f64) -> Body {
@@ -109,12 +110,12 @@ fn outer_moment(face: EdgeFace) -> f64 {
         EdgeFace::Flush => FLUSH_MARK * 9.0 / 2.0,
         EdgeFace::Convex { height: h } => {
             let r = (9.0 + h * h) / (2.0 * h);
-            (r.powi(3) - (r * r - 9.0).powf(1.5)) / 3.0 - (r - h) * 9.0 / 2.0
+            (r.det_powi(3) - (r * r - 9.0).det_powf(1.5)) / 3.0 - (r - h) * 9.0 / 2.0
         }
         EdgeFace::Concave { depth: d } => {
             // the toes FLUSH_MARK + d high, the arc's centre above the dip
             let r = (9.0 + d * d) / (2.0 * d);
-            (FLUSH_MARK + r) * 9.0 / 2.0 - (r.powi(3) - (r * r - 9.0).powf(1.5)) / 3.0
+            (FLUSH_MARK + r) * 9.0 / 2.0 - (r.det_powi(3) - (r * r - 9.0).det_powf(1.5)) / 3.0
         }
         // the corner test takes the three plain faces; NaN fails any comparison
         EdgeFace::Crowned { .. } => f64::NAN,
@@ -140,7 +141,7 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             check(&sharp.body, "sharp corner");
             assert_eq!(sharp.body.lumps().unwrap().len(), 1);
             assert_eq!(sharp.notices, wrap.notices);
-            let more = (2.0 * (turn / 2.0).tan() - turn) * outer_moment(face);
+            let more = (2.0 * (turn / 2.0).det_tan() - turn) * outer_moment(face);
             close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
             if square {
                 // the plates' square corner is covered sharp, not wrapped
@@ -152,7 +153,7 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
                 let top = |b: &Body| {
                     b.face_hits_by_ray([2.0, 29.5, 10.0], [0.0, 0.0, -1.0]).unwrap().iter().fold(f64::NEG_INFINITY, |m, h| m.max(h.point[2]))
                 };
-                let want = 3.95 - (3.75_f64.powi(2) - 0.25).sqrt();
+                let want = 3.95 - (3.75_f64.det_powi(2) - 0.25).sqrt();
                 for b in [&sharp.body, &wrap.body] {
                     close(top(b), want, 1e-6, "inner side at the mitre");
                 }
@@ -292,7 +293,7 @@ fn a_leaning_end_gives_a_notice() {
     // plate 2 turned 2 degrees about the y axis through the middle of its end
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
     let th = 2.0_f64.to_radians();
-    let (c, s) = (th.cos(), th.sin());
+    let (c, s) = (th.det_cos(), th.det_sin());
     let turn = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [4.5 - 4.5 * c, 0.0, 4.5 * s, 1.0]];
     let b = solidcraft_kernel::transform_matrix(&b, turn).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];

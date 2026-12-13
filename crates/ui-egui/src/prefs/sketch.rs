@@ -448,6 +448,7 @@ fn marks(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         });
+        check(ui, "sketch_state_marks", "prefs.sketch_state_marks", Some("prefs.sketch_state_marks_note"), &mut app.preferences.sketch_state_marks);
         // Larger constraint glyphs, readable at any zoom (#10794).
         let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.constraint_glyph_size"));
         ui_kit::settings_form(ui, label_width, |ui| {

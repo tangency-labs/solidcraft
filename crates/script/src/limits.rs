@@ -18,7 +18,8 @@ pub enum Limit {
     ExpressionDepth,
     /// The bytes of one string, or of all strings inside one value.
     StringSize,
-    /// The items of one array, or of all arrays inside one value.
+    /// The items of one array, or of all arrays inside one value. The values a closure captured
+    /// count as items.
     ArraySize,
     /// The entries of one map, or of all maps inside one value.
     MapSize,
@@ -26,7 +27,7 @@ pub enum Limit {
     Variables,
     /// The script's source, in bytes.
     SourceSize,
-    /// Arrays and maps inside each other.
+    /// Arrays, maps and closures inside each other.
     ValueDepth,
     /// What `print` and `debug` wrote, in bytes.
     Output,
@@ -62,7 +63,7 @@ impl Limit {
             Limit::MapSize => format!("a map holds more than {value} entries"),
             Limit::Variables => format!("it has more than {value} variables at once"),
             Limit::SourceSize => format!("the script is longer than {value} bytes"),
-            Limit::ValueDepth => format!("a value nests arrays or maps more than {value} deep"),
+            Limit::ValueDepth => format!("a value nests arrays, maps or closures more than {value} deep"),
             Limit::Output => format!("print and debug wrote more than {value} bytes"),
             Limit::HostCalls => format!("it made more than {value} host calls"),
         }
@@ -111,7 +112,9 @@ pub const CEILING: Limits = Limits {
 
 impl Limits {
     /// A part generator (docs/design/scripting.md, section 4): parameters in, a configuration
-    /// out. The values are #23175's, plus a 100 ms wall time.
+    /// out. The values are #23175's. The operation and host-call limits bound the work, so a
+    /// valid code gives the same answer on any machine; the wall time is only a backstop for a
+    /// host call that never returns, long enough that a busy machine never reaches it.
     pub fn generator() -> Limits {
         Limits {
             operations: 100_000,
@@ -126,7 +129,7 @@ impl Limits {
             value_depth: 16,
             output_bytes: 16 * 1024,
             host_calls: 10_000,
-            wall_ms: 100,
+            wall_ms: 5_000,
         }
     }
 

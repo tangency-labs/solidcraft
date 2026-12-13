@@ -171,8 +171,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ("ui.template_for_new_assembly_drawings", "pref_assembly_drawing_template", &mut p.assembly_drawing_template, true),
                 ] {
                     let file = super::is_template_file(chosen).then(|| chosen.clone());
-                    let mut names: Vec<String> =
-                        template::BUILT_INS.iter().copied().filter(|name| super::is_template_for(name, assembly)).map(str::to_string).collect();
+                    let mut names: Vec<String> = super::templates_for(assembly).into_iter().map(str::to_string).collect();
                     let mut titles: Vec<String> = names.iter().filter_map(|name| template::title(name)).collect();
                     if let Some(file) = &file {
                         let shown = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
@@ -217,6 +216,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 let label = tr!(app, "ui.sheet_page.colour").to_owned();
                 ui_kit::row(ui, &label, |ui| crate::drawing_sheet_page::colour_choice(app, ui));
+                crate::drawing_sheet_page::line_colour_rows(app, ui);
                 let label = tr!(app, "ui.drawing_sheets.visibility").to_string();
                 ui_kit::row(ui, &label, |ui| crate::drawing_workspace::sheets_visibility_choice(app, ui));
                 setting::drawing_calibration(app, ui);

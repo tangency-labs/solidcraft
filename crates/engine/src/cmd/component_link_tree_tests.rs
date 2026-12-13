@@ -620,6 +620,8 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let floating = run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
     assert_eq!((floating["moved"].clone(), floating["unconnected"].clone()), (json!(false), json!("hinge:2")), "{floating}");
     run(&mut s, "occurrence.ground", json!({"occurrence": second, "grounded": true}));
+    assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50])), "grounding must not replay the refused drive");
+    run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
     let down = mm(&[[0, 0, 0, 40, 20, 5], [-2, -20, 5, 2, 10, 9]]);
     assert_eq!(boxes(&s), together(shifted(&up, [0, 0, 50]), shifted(&down, [0, 100, 50])), "the two stand in different poses");
     // What reads the design reads each where it stands: physical properties, and a STEP file.
@@ -698,6 +700,38 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     assert!(s.execute("component.link_mode", &json!({"component": top, "occurrence": first})).is_err(), "an occurrence needs `flexible`");
     assert!(s.execute("component.link_mode", &json!({"component": top, "occurrence": base, "flexible": true})).is_err(), "not an occurrence of it");
     assert!(s.execute("component.insert_design", &json!({"path": hinge, "flexible": "yes", "structure": true})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The placement `occurrence.properties` reports for a part of a flexible occurrence is where its
+/// pose shows it and its totals are measured, as `assembly.mass_properties` frames it: the hinge
+/// driven to 90 degrees turns the arm a quarter turn about +Z to (2, 10, 5) in the hinge, which
+/// stands at z 50. The design's own placement of the arm, (0, 8, 5) unturned, is not where it is.
+#[test]
+fn a_flexible_occurrences_part_reports_the_placement_its_pose_shows() {
+    let dir = scratch("flexible-placement");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
+    let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    let arm = placements(&s, component(&s, "arm"), top)[0];
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let r = run(&mut s, "occurrence.properties", json!({"occurrence": arm, "path": [first, arm]}));
+    let rounded = |v: &Value| -> Vec<i64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e3).round() as i64).collect() };
+    // The arm, 30 x 4 x 4 mm, turned up: x -2..2, y 10..40, z 55..59, its centre at (0, 25, 57).
+    assert_eq!(rounded(&r["total"]["center_of_mass"]), [0, 25000, 57000], "{r}");
+    let (local, world) = (&r["placement"]["in_parent"], &r["placement"]["world"]);
+    assert_eq!((rounded(&local["position"]), rounded(&world["position"])), (vec![2000, 10000, 5000], vec![2000, 10000, 55000]), "{r}");
+    assert_eq!((rounded(&local["axis"]), (local["angle_deg"].as_f64().unwrap() * 1e3).round() as i64), (vec![0, 0, 1000], 90000), "{r}");
+    // The same frame as the mass properties give the arm.
+    let mass = run(&mut s, "assembly.mass_properties", json!({}));
+    let framed = mass["occurrences"].as_array().unwrap().iter().find(|o| o["occurrence"] == arm).unwrap();
+    assert_eq!(rounded(&framed["frame"]["origin"]), rounded(&world["position"]), "{mass}");
+    for (row, k) in [(0, "x"), (1, "y"), (2, "z")] {
+        let column: Vec<i64> = (0..3).map(|i| (world["matrix"][i][row].as_f64().unwrap() * 1e3).round() as i64).collect();
+        assert_eq!(column, rounded(&framed["frame"][k]), "{k} axis: {r}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2793,5 +2827,203 @@ fn a_linked_assembly_shows_each_placement_as_it_saved_it() {
         run(&mut s, "browser.visibility", json!({"visible": true, "paths": placement}));
         assert_eq!(shown(&s), shifted(&all, [100, 0, 0]));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29450: a linked subassembly's pin, a component placed three times in it, keeps its body's
+/// name in the design that links it, and its other placements are named from it, not from the
+/// subassembly's name.
+#[test]
+fn a_linked_subassembly_keeps_the_names_of_its_components_bodies() {
+    let dir = scratch("placed-names");
+    let sub = dir.join("sub.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 4, "height": 4, "body_name": "Tube"}));
+    run(&mut source, "component.create", json!({"name": "Pin"}));
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+    run(&mut source, "component.activate", json!({"component": "root"}));
+    run(&mut source, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+    run(&mut source, "file.save", json!({"path": &sub}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": true}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Tube", "Body1", "Body1 (SUB:1/Pin:2)", "Body1 (SUB:1/Pin:3)"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29575: when intermediate assemblies are saved without linked bodies (`linked_bodies: false`),
+/// adding or removing bodies in a leaf part or adding a component to a reused subassembly must
+/// propagate to every placement of that subassembly when opened or updated from a deeper assembly.
+#[test]
+fn update_links_propagates_added_bodies_and_components_through_left_out_reused_subassemblies() {
+    let dir = scratch("left-out-reused-chain");
+    let (p_path, s_path, l1_path, l2_path, l3_path, l3_kept_path) =
+        (dir.join("P.sc"), dir.join("S.sc"), dir.join("L1.sc"), dir.join("L2.sc"), dir.join("L3.sc"), dir.join("L3_kept.sc"));
+
+    // P: one box B1 at [0..10, 0..10, 0..10].
+    let mut p = Session::default();
+    run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B1"}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    // S: places P (structured), saved without linked bodies.
+    let mut s_asm = Session::default();
+    run(&mut s_asm, "component.insert_design", json!({"path": p_path, "name": "P", "structure": true}));
+    run(&mut s_asm, "file.save", json!({"path": s_path, "linked_bodies": false}));
+
+    // L1: places S twice (reused, second translated +100 X), saved without linked bodies.
+    let mut l1 = Session::default();
+    run(&mut l1, "component.insert_design", json!({"path": s_path, "name": "S", "structure": true}));
+    run(&mut l1, "component.insert_design", json!({"path": s_path, "reuse": true, "translate": [100, 0, 0]}));
+    run(&mut l1, "file.save", json!({"path": l1_path, "linked_bodies": false}));
+
+    // L2: places L1 (structured), saved without linked bodies.
+    let mut l2 = Session::default();
+    run(&mut l2, "component.insert_design", json!({"path": l1_path, "name": "L1", "structure": true}));
+    run(&mut l2, "file.save", json!({"path": l2_path, "linked_bodies": false}));
+
+    // L3: places L2 (structured), saved both without and with linked bodies.
+    let mut l3 = Session::default();
+    run(&mut l3, "component.insert_design", json!({"path": l2_path, "name": "L2", "structure": true}));
+    let initial = mm(&[[0, 0, 0, 10, 10, 10], [100, 0, 0, 110, 10, 10]]);
+    assert_eq!(boxes(&l3), initial);
+    run(&mut l3, "file.save_as", json!({"path": l3_path, "linked_bodies": false}));
+    run(&mut l3, "file.save_as", json!({"path": l3_kept_path, "linked_bodies": true}));
+
+    // 1. Add a second body B2 to P.sc without re-saving S, L1, or L2.
+    run(&mut p, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B2"}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    let with_b2 = mm(&[[0, 0, 0, 10, 10, 10], [20, 0, 0, 30, 10, 10], [100, 0, 0, 110, 10, 10], [120, 0, 0, 130, 10, 10]]);
+    let mut l3_reopened = open(&l3_path);
+    assert_eq!(boxes(&l3_reopened), with_b2, "opening L3 must place B2 at both S:1 and S:2");
+    run(&mut l3_reopened, "component.update_links", json!({}));
+    assert_eq!(boxes(&l3_reopened), with_b2, "Update Links on reopened L3 keeps all four bodies");
+
+    let mut l3_kept = open(&l3_kept_path);
+    assert_eq!(boxes(&l3_kept), initial, "L3 with kept bodies holds the pre-update snapshot before Update Links");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), with_b2, "Update Links on L3_kept must place B2 at both S:1 and S:2");
+    let again = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(again["unchanged"], json!(["L2"]), "a second Update Links finds nothing else changed: {again}");
+    assert_eq!(boxes(&l3_kept), with_b2);
+
+    // 2. Remove B2 from P.sc without re-saving S, L1, or L2: both S:1 and S:2 drop B2.
+    run(&mut p, "selection.delete", json!({"items": [{"type": "body", "name": "B2"}]}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    let l3_after_delete = open(&l3_path);
+    assert_eq!(boxes(&l3_after_delete), initial, "opening L3 drops deleted B2 from both placements");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), initial, "Update Links on L3_kept drops deleted B2 from both placements");
+
+    // 3. Add a new child component Extra (with body E1) to S.sc without re-saving L1 or L2.
+    let mut s_edit = open(&s_path);
+    run(&mut s_edit, "component.update_links", json!({}));
+    run(&mut s_edit, "component.create", json!({"name": "Extra"}));
+    run(&mut s_edit, "solid.box", json!({"corner": [0, 30, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "E1"}));
+    run(&mut s_edit, "file.save", json!({"path": s_path, "linked_bodies": false}));
+
+    let with_extra = mm(&[[0, 0, 0, 10, 10, 10], [0, 30, 0, 5, 35, 5], [100, 0, 0, 110, 10, 10], [100, 30, 0, 105, 35, 5]]);
+    let l3_with_extra = open(&l3_path);
+    assert_eq!(boxes(&l3_with_extra), with_extra, "opening L3 must place Extra at both S:1 and S:2");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), with_extra, "Update Links on L3_kept must place Extra at both S:1 and S:2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plain number for Insert Design's angle is radians, where joints, patterns and
+/// `joint.drive` read degrees: the turn stays radians, and the reply says so and gives the turn
+/// in degrees, for a new link, one more occurrence of a reused one and a design held in memory.
+/// An angle expression, a zero turn or no turn gets no note.
+#[test]
+fn a_plain_number_angle_is_named_as_radians_in_the_insert_reply() {
+    let dir = scratch("radians");
+    let part = dir.join("part.sc");
+    save_part(&part, [10.0, 20.0, 5.0], "Plate", "P-1");
+    let mut s = Session::default();
+    let turned = run(&mut s, "component.insert_design", json!({"path": part, "axis": [0, 0, 1], "angle": 180}));
+    let note = turned["angle_note"].as_str().unwrap_or_else(|| panic!("no angle_note: {turned}"));
+    assert!(note.contains("angle 180 was read as radians (10313.2403 deg)") && note.contains("\"180 deg\""), "{note}");
+    let id = turned["occurrence"].as_u64().unwrap();
+    let placed = s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform;
+    // cos(180 rad) = -0.59846...: still a turn of 180 radians, not half a turn.
+    assert!((placed[0][0] + 0.598_460_069).abs() < 1e-6, "{placed:?}");
+    let reused = run(&mut s, "component.insert_design", json!({"path": part, "reuse": true, "axis": [0, 0, 1], "angle": 0.5}));
+    assert!(reused["angle_note"].as_str().is_some_and(|n| n.starts_with("angle 0.5 was read as radians")), "{reused}");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+    let held = run(&mut s, "component.insert_design", json!({"document": source.doc.to_json(), "angle": 1.5}));
+    assert!(held["angle_note"].as_str().is_some_and(|n| n.starts_with("angle 1.5 was read as radians")), "{held}");
+    for quiet in [
+        json!({"path": part, "axis": [0, 0, 1], "angle": "180 deg"}),
+        json!({"path": part, "axis": [0, 0, 1], "angle": 0}),
+        json!({"path": part, "translate": [40, 0, 0]}),
+        json!({"path": part, "reuse": true, "angle": "30 deg"}),
+    ] {
+        let reply = run(&mut s, "component.insert_design", quiet);
+        assert!(reply.get("angle_note").is_none(), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30982: updating a suppressed structured link must not re-place a visible body that another
+/// link built under the same name: the body stays on the component of the link that builds it.
+#[test]
+fn updating_a_suppressed_structured_link_leaves_a_same_named_body_of_another_link_alone() {
+    let dir = scratch("suppressed-same-name");
+    let first = dir.join("first.sc");
+    let second = dir.join("second.sc");
+    for (path, length) in [(&first, 5.0), (&second, 10.0)] {
+        let mut src = Session::default();
+        run(&mut src, "component.create", json!({"name": "Child"}));
+        run(&mut src, "solid.box", json!({"body_name": "Block", "length": length, "width": 2, "height": 2}));
+        run(&mut src, "file.save_as", json!({"path": path}));
+    }
+    let mut host = Session::default();
+    let one = run(&mut host, "component.insert_design", json!({"path": first, "translate": [0, 0, 0], "structure": true}));
+    run(&mut host, "timeline.suppress", json!({"feature": one["feature"], "suppressed": true}));
+    run(&mut host, "component.insert_design", json!({"path": second, "translate": [40, 0, 0], "structure": true}));
+    let owner = host.doc.body_components.get("Block").copied();
+    let offset = host.doc.body_offsets.get("Block").copied();
+
+    // The first design changes on disk; only its (suppressed) link is updated.
+    let mut src = Session::default();
+    run(&mut src, "component.create", json!({"name": "Child"}));
+    run(&mut src, "solid.box", json!({"body_name": "Block", "length": 6, "width": 2, "height": 2}));
+    run(&mut src, "file.save_as", json!({"path": first}));
+    run(&mut host, "component.update_links", json!({"component": one["component"]}));
+
+    assert_eq!(host.doc.body_components.get("Block").copied(), owner, "Block stays on the second link's component");
+    assert_eq!(host.doc.body_offsets.get("Block").copied(), offset);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exploded view moves a part of a flexible occurrence from where its pose shows it: the hinge
+/// driven to 90 degrees turns the arm up to y 10..40, and a view that lifts it 30 mm shows it
+/// there at z 85..89, not turned back to the arm as the design was saved (y 8..12, x 0..30).
+#[test]
+fn an_exploded_view_lifts_a_flexible_occurrences_part_from_its_pose() {
+    let dir = scratch("flexible-explode");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
+    let top = inserted["component"].as_u64().unwrap();
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    let arm = placements(&s, component(&s, "arm"), top)[0];
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let up = mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 55, 2, 40, 59]]);
+    assert_eq!(boxes(&s), up);
+    run(&mut s, "explode.create", json!({"name": "Lift", "moves": [{"occurrence": arm, "translate": [0, 0, 30]}]}));
+    run(&mut s, "explode.show", json!({"view": "Lift"}));
+    assert_eq!(boxes(&s), mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 85, 2, 40, 89]]), "the arm stays turned up");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(boxes(&s), up);
     let _ = std::fs::remove_dir_all(&dir);
 }

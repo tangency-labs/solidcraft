@@ -597,6 +597,13 @@ impl Plane {
             + step_uv.y * self.position.y_axis() * self.uv_scale.y
     }
 
+    /// Not upstream (#29960): the domain [`Plane::evaluate`] clamps `uv` into, the analytic
+    /// domain; `None` where out-of-bounds evaluation is enabled.
+    #[must_use]
+    pub fn evaluation_domain(&self) -> Option<Extent2d> {
+        (!self.base.is_out_of_bounds_enabled()).then_some(self.anal_uv_domain)
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`): `D[i][j]` is the
     /// derivative `i` times in `u` and `j` times in `v`; only the point and the first
     /// derivatives are nonzero. `uv` is clamped as in [`Plane::evaluate_point`].
@@ -627,38 +634,47 @@ impl Plane {
             ));
         }
 
-        // local
-        let mut s_uv = uv;
-
-        // when appropriate - clamp uncontained points
-        if !self.base.is_out_of_bounds_enabled() && !self.anal_uv_domain.contains_point(s_uv, 0.0) {
-            s_uv = self.anal_uv_domain.clamp_point(s_uv);
-        }
+        let [point, du, dv] = self.first_partials(uv);
 
         // init output - every entry zero
         let mut d = vec![vec![Vec3::ZERO; highest_v_deriv + 1]; highest_u_deriv + 1];
 
         // position
         if let Some(p) = d.get_mut(0).and_then(|r| r.get_mut(0)) {
-            *p = self.position.origin()
-                + s_uv.x * self.position.x_axis() * self.uv_scale.x
-                + s_uv.y * self.position.y_axis() * self.uv_scale.y;
+            *p = point;
         }
 
         // 1st derivs
         if highest_v_deriv > 0 {
             if let Some(p) = d.get_mut(0).and_then(|r| r.get_mut(1)) {
-                *p = self.position.y_axis() * self.uv_scale.y;
+                *p = dv;
             }
         }
         if highest_u_deriv > 0 {
             if let Some(p) = d.get_mut(1).and_then(|r| r.get_mut(0)) {
-                *p = self.position.x_axis() * self.uv_scale.x;
+                *p = du;
             }
         }
 
         // higher order derivatives already set to zero - no more work to do.
         Ok(d)
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` that [`Plane::evaluate`] writes at `uv`,
+    /// without its arrays (the model check evaluates planes millions of times).
+    #[must_use]
+    pub fn first_partials(&self, uv: Point2) -> [Vec3; 3] {
+        // when appropriate - clamp uncontained points
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        [
+            self.position.origin()
+                + s_uv.x * self.position.x_axis() * self.uv_scale.x
+                + s_uv.y * self.position.y_axis() * self.uv_scale.y,
+            self.position.x_axis() * self.uv_scale.x,
+            self.position.y_axis() * self.uv_scale.y,
+        ]
     }
 
     /// [`Plane::evaluate`] (`EvaluateSimple`).
@@ -684,22 +700,16 @@ impl Plane {
 
     /// `SmSurface::Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` of the plane: the point,
     /// `S_u` and `S_v` of [`Plane::evaluate`] (upper half, non-zero tangents).
-    fn evaluate_1st_derivatives(&self, uv: Point2) -> Result<(Point3, Vec3, Vec3)> {
-        let m = self.evaluate(uv, 1, 1, true)?;
-        let at = |i: usize, j: usize| {
-            m.get(i)
-                .and_then(|r| r.get(j))
-                .copied()
-                .unwrap_or(Vec3::ZERO)
-        };
-        Ok((at(0, 0), at(1, 0), at(0, 1)))
+    fn evaluate_1st_derivatives(&self, uv: Point2) -> (Point3, Vec3, Vec3) {
+        let [point, du, dv] = self.first_partials(uv);
+        (point, du, dv)
     }
 
     /// `SmTol::MapTo2d(SmTol3d(tol_3d), uv, *this)`: the 3D tolerance mapped to the
     /// UV space of the plane in the direction of its larger first derivative.
-    fn map_to_2d(&self, tol_3d: f64, uv: Point2) -> Result<f64> {
+    fn map_to_2d(&self, tol_3d: f64, uv: Point2) -> f64 {
         // evaluate SurfacePt = rSurface(rUVTrimCurve(dParam))
-        let (_, du, dv) = self.evaluate_1st_derivatives(uv)?;
+        let (_, du, dv) = self.evaluate_1st_derivatives(uv);
 
         // pick the max 1st deriv direction
         let uv_dir = if du.length_squared() > dv.length_squared() {
@@ -709,7 +719,7 @@ impl Plane {
         };
 
         // pass the call along for Max 1st deriv (yields Min Tol2d value)
-        let (_, du, dv) = self.evaluate_1st_derivatives(uv)?;
+        let (_, du, dv) = self.evaluate_1st_derivatives(uv);
 
         // locals
         let uv_domain = self.natural_uv_domain();
@@ -731,11 +741,11 @@ impl Plane {
 
         // get directional Tol2d value when [dDirU dDirV] is not the zero vector
         let size = sqrt(uv_dir.x * uv_dir.x + uv_dir.y * uv_dir.y);
-        Ok(if size < scaled_zero {
+        if size < scaled_zero {
             min2(scaled_u, scaled_v)
         } else {
             uv_dir.x.abs() / size * scaled_u + uv_dir.y.abs() / size * scaled_v
-        })
+        }
     }
 
     /// The UV coordinates of `point` projected onto the infinite plane
@@ -1050,7 +1060,7 @@ impl Plane {
 
         // when NORMALIZING - only use project solutions within the plane domain
         if operation == SolverOperation::Normalize {
-            let tol_uv = self.map_to_2d(tol3d(distance_tolerance), uv_found)?;
+            let tol_uv = self.map_to_2d(tol3d(distance_tolerance), uv_found);
             if !uv_domain.contains_point(uv_found, tol_uv) {
                 return Ok(solutions); // No answer found
             }

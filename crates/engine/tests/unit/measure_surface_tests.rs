@@ -2,6 +2,7 @@
 //! display mesh's triangles, which run inside a curve (#9086, #12372).
 #![allow(clippy::unwrap_used)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -391,7 +392,7 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     assert_eq!(b["closed"], false, "{r}");
     assert_eq!(b["face_types"]["cylinder"], 1, "{r}");
     assert!(close(&b["area_mm2"], (10.0 * TAU / 4.0 + 5.0) * 20.0, 1e-5), "{r}");
-    assert!(close(&b["bbox"]["min"][0], -10.0 * 0.5_f64.sin(), 1e-6), "{r}");
+    assert!(close(&b["bbox"]["min"][0], -10.0 * 0.5_f64.det_sin(), 1e-6), "{r}");
     assert!(close(&b["bbox"]["min"][2], 0.0, 1e-6), "{r}");
     assert!(close(&b["bbox"]["max"][2], 20.0, 1e-6), "{r}");
     let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));

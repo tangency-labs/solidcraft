@@ -4,6 +4,7 @@
 //! times its area), the picks in both orders, the parts only read; a tube off the axis, a tube
 //! turned only half way, an inside weld, and a tube whose seam is turned about the axis.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -25,7 +26,7 @@ fn tube(corners: &[(f64, f64)], axis_y: f64, turn: f64) -> Body {
 /// The tube of [`tube`] (on the axis, a whole turn) with its seam turned `by` about x: its
 /// section drawn in the plane through x that the XY plane turns into.
 fn turned_tube(corners: &[(f64, f64)], by: f64) -> Body {
-    let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, by.cos(), by.sin()) };
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, by.det_cos(), by.det_sin()) };
     let pts: Vec<Vec2> = corners.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
     let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
     let mut made = revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), TAU).unwrap();
@@ -35,7 +36,7 @@ fn turned_tube(corners: &[(f64, f64)], by: f64) -> Body {
 
 /// The bevel's run across the wall: (8 - 2) tan 30°.
 fn bevel() -> f64 {
-    6.0 * 30.0_f64.to_radians().tan()
+    6.0 * 30.0_f64.to_radians().det_tan()
 }
 
 /// Two tubes end to end with a 60° V, a land 2 and a gap 2; the right one's axis `lift` above the
