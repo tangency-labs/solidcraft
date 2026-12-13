@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
+use super::features::{add_feature, built_length, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
@@ -245,7 +245,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          left between the bend's sides, 180° less it; the bend table gives both, and a flange's `angle` is always the bend angle); \
          unfold_method?: k_factor|deduction|allowance (where the bends' K-factor comes from: k_factor, default, or worked out from \
          unfold_value, a press brake chart's 90° bend deduction or allowance for this thickness and radius); unfold_value? (length expression); \
-         active?: bool; delete?: bool; material?: text (the material the rule is for, a label saved with it); \
+         active?: bool; delete?: bool (refused while a sheet metal feature uses the rule); material?: text (the material the rule is for, a label saved with it); \
          gauge?: with material, a gauge (16 ga) or metric thickness (1.5 mm) of the standard library (sheet.rule_library): the rule takes its thickness and keeps its own bend radius; \
          its K-factor is the bend model's estimate at the rule's R/T for bend_method?: air|bottoming|coining (default air), said in notes, \
          unless k_factor is given; notes also say when the radius is under the material's published minimum",
@@ -1094,7 +1094,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
             // A bare number is in the design's unit, as `add_feature` will write it: check what it stores.
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
             check_expr(s, &e, Kind::Length, cmd, "length")?;
-            let mm = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("length: {err}")))?;
+            let mm = built_length(s, &e).map_err(|err| bad(cmd, format!("length: {err}")))?;
             if !(mm.is_finite() && mm > 0.0 && mm <= LONGEST_HARDWARE) {
                 return Err(bad(cmd, format!("`length` must be more than 0 and at most {LONGEST_HARDWARE} mm, not {mm}")));
             }
@@ -1107,7 +1107,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         Some(e) => {
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
             check_expr(s, &e, Kind::Length, cmd, "diameter")?;
-            let mm = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("diameter: {err}")))?;
+            let mm = built_length(s, &e).map_err(|err| bad(cmd, format!("diameter: {err}")))?;
             let (low, high) = (size.hole, size.hole + HOLE_TOLERANCE);
             if !(mm.is_finite() && mm >= low - 1e-9 && mm <= high + 1e-9) {
                 return Err(bad(cmd, format!("an {} {} takes a hole of {low} to {high} mm, not {mm}", thread, kind.label())));
@@ -1155,7 +1155,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
     let info = HardwareInfo {
         kind: kind_param(kind),
         thread: size.thread.to_string(),
-        length: length.and_then(|e| s.doc.eval(&e, Kind::Length).ok()),
+        length: length.and_then(|e| built_length(s, &e).ok()),
         part: size.part(),
         hole_diameter: size.hole,
         min_sheet_thickness: size.min_sheet,
@@ -1641,7 +1641,12 @@ fn measure_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => Some(super::face::face_ref(s, f, Some(&body), cmd)?),
         None => None,
     };
-    let m = measure(s, cmd, &body, face, &[])?;
+    // The body as it is shown, each placement of a component its own (`body` and `face` are not
+    // mapped into the component's frame): the surface point is where the body is, so it picks
+    // the same side again.
+    let world = s.world_state()?;
+    let mb = world.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let m = solidcraft_doc::measure_sheet_body(mb, face, &[], &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = SheetBodyMeasure {
         thickness_mm: m.thickness,
         bend_radii_mm: m.radii,
@@ -1659,6 +1664,19 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.manage_rules";
     let name = sheet_rule_name(p.get("name").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?.to_string();
     if bool_(p, "delete").unwrap_or(false) {
+        // A feature that kept using a deleted rule would quietly take another rule's thickness.
+        let users = s.doc.sheet_rule_users(&name);
+        if !users.is_empty() && s.doc.sheet.rules.iter().any(|r| r.name == name) {
+            let shown = users.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if users.len() > 5 { format!(" and {} more", users.len() - 5) } else { String::new() };
+            return Err(bad(
+                cmd,
+                format!(
+                    "the sheet metal rule `{name}` is used by {shown}{more}: give them another rule first \
+                     (a feature that names no rule uses the active rule)"
+                ),
+            ));
+        }
         let doc = s.doc_mut();
         let before = doc.sheet.rules.len();
         doc.sheet.rules.retain(|r| r.name != name);
@@ -1673,9 +1691,12 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
     let picked = library_material(cmd, p, &mut rule)?;
-    for (k, slot) in rule.fields_mut() {
+    // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
+    // `0.05 in` in an inch design.
+    let kinds = rule.fields().map(|(_, _, kind)| kind);
+    for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
-            *slot = e.into();
+            *slot = s.doc.with_design_unit(&e, kind);
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());

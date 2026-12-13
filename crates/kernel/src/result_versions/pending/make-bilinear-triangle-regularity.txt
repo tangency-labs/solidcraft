@@ -1,0 +1,1 @@
+make: the loft regularity check can prove an exact bilinear triangle regular at its apex (tangency-labs/solidcore#3685)

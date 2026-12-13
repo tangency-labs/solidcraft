@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every body); the smallest radius of curvature of each and where it is"),
+        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -107,8 +107,14 @@ fn teeth_exact(teeth: &[crate::kernel::CombTooth]) -> Vec<(Vec3, f64, Vec3)> {
 }
 
 /// The comb of the body edge whose exact curve passes nearest `at`, over the model's B-rep bodies
-/// (mesh bodies have no curves): `density` exact teeth along it.
-fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
+/// (mesh bodies have no curves): `density` exact teeth along it. `None` when there is none, or
+/// it is on a body `shown` leaves out.
+fn edge_teeth(
+    st: &solidcraft_doc::ModelState,
+    at: Vec3,
+    density: usize,
+    shown: impl Fn(&solidcraft_doc::ModelBody) -> bool,
+) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
     let mut best: Option<(f64, &solidcraft_doc::ModelBody, usize)> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         if let Some((d, edge)) = crate::kernel::comb_edge_near(&b.body, at)?
@@ -117,7 +123,9 @@ fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Resu
             best = Some((d, b, edge));
         }
     }
-    match best {
+    // The nearest edge is the one picked; one of a body `shown` leaves out is no edge there, not
+    // the next shown body's.
+    match best.filter(|(_, b, _)| shown(b)) {
         Some((_, b, edge)) => Ok(Some(teeth_exact(&crate::kernel::edge_comb(&b.body, edge, density)?))),
         None => Ok(None),
     }
@@ -143,7 +151,7 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
         CombPick::Edge { at } => {
             // The edge as it is shown: a placed component's where its occurrence puts it.
             let world = s.world_state()?;
-            let teeth = edge_teeth(&world, *at, density)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, *at, density, |_| true)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             Ok(vec![(format!("edge@{},{},{}", at.x, at.y, at.z), teeth)])
         }
         CombPick::Face { at, count } => {
@@ -266,10 +274,10 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face of a body at `at` (nearest triangle): (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3) -> Option<(usize, u32)> {
+/// The face at `at` (nearest triangle) of a body `shown` takes: (body index, face index).
+fn face_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
-    for (bi, b) in st.bodies.iter().enumerate() {
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
         let m = b.mesh();
         for (ti, t) in m.triangles.iter().enumerate() {
             let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
@@ -346,7 +354,8 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
     // Curves, edges and faces are read, and every face listed, as they are shown: a placed
-    // component's where its occurrence puts it, each body placement once.
+    // component's where its occurrence puts it, each body placement once. A hidden body's edges
+    // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
@@ -364,7 +373,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
-            let teeth = edge_teeth(&world, at, 400)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, at, 400, |b| s.body_visible(&b.name))?.ok_or_else(|| bad(cmd, "no edge there"))?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
         }
     }
@@ -373,13 +382,13 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
+        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
         items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body, each body's faces in one pass over its mesh.
-        for b in &world.bodies {
+        for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
             for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
@@ -486,6 +495,11 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
+    // A name that is no body is refused, as inspect.interference refuses it: left out, the answer
+    // was the centre of the other bodies alone.
+    if let Some(n) = names.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
     let mut out = Vec::new();
     let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
@@ -530,8 +544,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             match skipped.first() {
                 Some(why) => format!("no body to measure: `{}`: {}", why.body, why.reason),
-                None if names.is_empty() => "there are no bodies".to_string(),
-                None => "no such bodies".to_string(),
+                None => "there are no bodies".to_string(),
             },
         ));
     }
@@ -728,6 +741,41 @@ mod tests {
             assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
             assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
         }
+    }
+
+    /// Minimum Radius Analysis leaves a hidden body out, as Isocurve Analysis and the other
+    /// analyses do: with nothing picked it listed the hidden body's faces and answered its smaller
+    /// radius, and a point on the hidden body picked one of its edges or faces. Shown again, it is
+    /// measured.
+    #[test]
+    fn minimum_radius_leaves_hidden_bodies_out() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 10, "body_name": "Wide"})).unwrap();
+        s.execute("solid.cylinder", &json!({"base": [50, 0, 0], "radius": 2, "height": 10, "operation": "new_body", "body_name": "Thin"})).unwrap();
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": false})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 8.0).abs() < 0.4, "the shown cylinder's radius: {r}");
+        let listed: Vec<&str> = r["items"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
+        assert!(!listed.is_empty() && listed.iter().all(|i| i.starts_with("Wide:")), "{listed:?}");
+        assert!(s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).is_err(), "no shown face there");
+        assert!(s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).is_err(), "no shown edge there");
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": true})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "shown again: {r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "{r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "the rim's radius: {r}");
+    }
+
+    /// A body name that is no body is refused, not left out of the answer.
+    #[test]
+    fn center_of_mass_refuses_a_name_that_is_no_body() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block", "Blokc"]}));
+        let why = r.expect_err("a misspelled body is not left out").to_string();
+        assert!(why.contains("Blokc"), "{why}");
     }
 
     /// A placed component's sketch curves are combed and measured where the sketch is shown, as

@@ -178,7 +178,7 @@ mod tests {
         for label in ["Transform selection", "Repeat Transform Face"] {
             let ctx = egui::Context::default();
             let item = Item::action("test.radial_transform", label, "");
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
                 radial_menu(ui, egui::pos2(300.0, 300.0), std::slice::from_ref(&item), None);
             });
             let text = output
@@ -199,7 +199,7 @@ mod tests {
     fn wheel_backgrounds_do_not_cover_previous_wedge_labels() {
         let ctx = egui::Context::default();
         let items = vec![Item::action("test.radial_transform", "Repeat Transform Face", ""); 8];
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
             radial_menu(ui, egui::pos2(300.0, 300.0), &items, None);
         });
         let first_label = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Text(_))).unwrap();

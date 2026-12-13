@@ -1,0 +1,1 @@
+offset: derive the analytic cone meridian frame before NURB normal checks in ruling_frame so small cylinders far from the origin pass seam test 36 (#31833)
