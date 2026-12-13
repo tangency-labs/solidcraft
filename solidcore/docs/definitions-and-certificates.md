@@ -610,7 +610,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    grading read S, or B only inside a `NetScope` that asks for at least ε.
    The volume enclosure (the solid test and the local operation's gate) reads a round of one
    radius between NURBS faces on its S, by the rows of its arc, where its map takes the net onto
-   the leader's knots; until it widens the other certified faces by their ε, it reads them on
+   the leader's knots, its feet stay on its supports' domains and its trims lie on the net's
+   domain; until it widens the other certified faces by their ε, it reads them on
    their net B, so for those it decides on the body as stored.
 3. **A refusal names the size that fits.** A construction that cannot be certified returns a typed
    error with the cause and, where one exists, the largest size that builds (`FitSize`,

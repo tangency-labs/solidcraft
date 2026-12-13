@@ -39,7 +39,7 @@ use core::array::from_fn;
 
 use super::super::certificate::{
     arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, ArcRows,
-    Enclosure, SpanAt,
+    Enclosure, NurbsCurve, SpanAt,
 };
 use super::super::form::binom;
 use super::super::interval::{cmax, cmin, Ivl};
@@ -486,6 +486,38 @@ pub fn on_the_leader(d: &GnDefFace<'_>, net: &Nurbs) -> bool {
         return false;
     };
     st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| s.lo >= first && s.hi <= last)
+}
+
+/// Whether the round `d`'s feet stay on its supports' domains as its seeds lay them out (the
+/// feet's `(u, v)` on each support over s, which every station's solve starts from): each
+/// seed's control points, enclosed, inside its support's net's domain in every direction
+/// the support's kind does not continue past it ([`super::super::certificate::EndContinuation`]).
+/// A round whose feet run past such an end (a round across a cylinder's seam: a cylinder
+/// continues along its lines only) has no definition the feet's enclosure proves there,
+/// however short the part of s: a cell there is never proved on it and is cut again and
+/// again (on `blend_seam_band`'s centred hole of radius 0.5, 6 003 refusals of a foot past
+/// its support's end before the test was stopped at 902 s). Such a round is read on its net,
+/// as one whose map leaves its leader's knots is ([`on_the_leader`]).
+#[must_use]
+pub fn feet_on_supports(d: &GnDefFace<'_>) -> bool {
+    (0..2).all(|i| {
+        let (Some(seed), Some(n), Some(ends)) = (d.def.seed(i), d.sup_n.get(i), d.ends.get(i))
+        else {
+            return false;
+        };
+        let Ok(c) = NurbsCurve::of(seed) else {
+            return false;
+        };
+        let (u0, u1) = (knot(&n.u, n.p as isize), knot(&n.u, n.nu as isize));
+        let (v0, v1) = (knot(&n.v, n.q as isize), knot(&n.v, n.nv as isize));
+        c.pw.chunks_exact(4).all(|p| match *p {
+            [xw, yw, _, w] => {
+                let (x, y) = (Ivl::from(xw) / Ivl::from(w), Ivl::from(yw) / Ivl::from(w));
+                (ends.u || (x.lo >= u0 && x.hi <= u1)) && (ends.v || (y.lo >= v0 && y.hi <= v1))
+            }
+            _ => false,
+        })
+    })
 }
 
 impl Proved {
