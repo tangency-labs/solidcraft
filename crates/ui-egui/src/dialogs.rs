@@ -6523,10 +6523,13 @@ fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'
 fn refused_kind_id(kind: solidcraft_engine::doc::RefusedKind) -> &'static str {
     use solidcraft_engine::doc::RefusedKind as K;
     match kind {
-        K::Flat => "refused_faces.kind_flat",
-        K::Curved => "refused_faces.kind_curved",
-        K::Rounded => "refused_faces.kind_rounded",
-        _ => "refused_faces.kind_freeform",
+        K::Wall => "refused_faces.kind_wall",
+        K::TaperedWall => "refused_faces.kind_tapered_wall",
+        K::HoleWall => "refused_faces.kind_hole_wall",
+        K::RoundWall => "refused_faces.kind_round_wall",
+        K::Round => "refused_faces.kind_round",
+        K::CornerRound => "refused_faces.kind_corner_round",
+        _ => "refused_faces.kind_face",
     }
 }
 
@@ -6592,7 +6595,26 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
             }
         })
         .collect();
-    Some(RefusedList { body: refused.body.clone(), head: refused.head.clone(), groups })
+    Some(RefusedList { body: refused.body.clone(), head: refused_head(&refused.head, refused.groups.iter().map(|g| g.faces.len()).sum()), groups })
+}
+
+/// The short line above a refusal's list, in the prototype's words: "Can't draft one face at
+/// 20°." The kernel's own words stay in its hover text and in Create Issue.
+pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: usize) -> String {
+    use solidcraft_engine::doc::RefusedHead as H;
+    match head {
+        H::Draft { degrees } => {
+            let d = format!("{degrees:.3}");
+            let angle = format!("{}°", d.trim_end_matches('0').trim_end_matches('.'));
+            if count == 1 {
+                tr!("refused_faces.head_draft_one", angle = &angle).to_string()
+            } else {
+                let count = count.to_string();
+                tr!("refused_faces.head_draft_many", count = &count, angle = &angle).to_string()
+            }
+        }
+        _ => tr!("refused_faces.head_other").to_string(),
+    }
 }
 
 /// How the Fillet dialog shows a kernel refusal ([`fillet_plain_error`]).

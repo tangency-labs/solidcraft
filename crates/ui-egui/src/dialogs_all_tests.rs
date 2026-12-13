@@ -6331,6 +6331,16 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
 
+/// A refusal's head line is the short sentence of the agreed design, not the kernel's words:
+/// "Can't draft one face at 20°.", the count for more than one, the angle without trailing zeros.
+#[test]
+fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+}
+
 /// A refused face is ringed where the model has it now: found again by its name after a later
 /// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
 /// face has the name.

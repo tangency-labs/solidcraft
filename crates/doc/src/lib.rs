@@ -425,13 +425,22 @@ pub enum DocError {
 }
 
 /// Faces a feature refused ([`DocError::RefusedFaces`]), as faces of the body before the feature.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RefusedFaces {
     /// The body the faces are on.
     pub body: String,
-    /// The refusal as the feature's error words it: the line the dialog shows above the list.
-    pub head: String,
+    /// What the feature was asked to do, for the short line a dialog shows above the list
+    /// ("Can't draft one face at 20°."); the error's own words stay its message.
+    pub head: RefusedHead,
     pub groups: Vec<RefusedGroup>,
+}
+
+/// What a feature that refused faces was asked to do ([`RefusedFaces`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RefusedHead {
+    /// Draft faces by `degrees`.
+    Draft { degrees: f64 },
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).
@@ -462,18 +471,26 @@ pub enum RefusedWhy {
     Other,
 }
 
-/// What kind of face a refused face is, by its surface ([`RefusedFace`]).
+/// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
+/// from its surface and how it lies against the pull, as the kernel reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefusedKind {
-    /// A plane.
-    Flat,
-    /// A cylinder or a cone.
-    Curved,
-    /// A sphere or a torus.
-    Rounded,
-    /// Any other surface.
-    Freeform,
+    /// A plane along the pull.
+    Wall,
+    /// A plane at a slant to the pull (one already tilted).
+    TaperedWall,
+    /// A plane across the pull, or a surface with no analytic form.
+    Face,
+    /// A cylinder across the pull with the material outside it: a hole or an inside round.
+    HoleWall,
+    /// A cylinder or cone along the pull: a hole's wall or a boss's (the kernel doesn't say
+    /// which side its material is on yet).
+    RoundWall,
+    /// A fillet or edge round, a torus, or any other cylinder.
+    Round,
+    /// A sphere: where three rounds meet.
+    CornerRound,
 }
 
 /// One refused face ([`RefusedGroup`]).
@@ -485,7 +502,7 @@ pub struct RefusedFace {
     pub name: String,
     /// The feature that made it, when the design has it.
     pub feature: Option<String>,
-    /// What kind of face it is, by its surface.
+    /// What kind of face it is.
     pub kind: RefusedKind,
 }
 

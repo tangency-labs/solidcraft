@@ -8885,7 +8885,7 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
 /// kind and why) and keeps the kernel call's failure code; nothing changes.
 #[test]
 fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
-    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
     let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
@@ -8896,7 +8896,9 @@ fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
     assert_eq!(group.why, RefusedWhy::EdgeVanishes);
     let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
-    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Flat));
+    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Wall));
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
     let state = s.model.state();
     let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
     assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
