@@ -2,6 +2,9 @@
 //! onto it in ([`solidcore::surface::cylinder_wall`]).
 
 pub use solidcore::surface::cylinder_wall::WallFrame;
+use solidcore_record::cell_grid_wall::{
+    CylinderWall, SectorMaster, WallCell, WallCellPlan, WallDepth, WallSector,
+};
 
 /// The frame of the plane with unit `normal`, through the point `w` from a point of the axis
 /// (unit direction `axis`), on the wall of radius `radius` ([`solidcore::surface::cylinder_wall::wall_frame`]);
@@ -94,9 +97,345 @@ pub fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> [f64; 4
     solidcore::surface::cylinder_wall::wave_bounds(xa, xb, r, zc, p, q)
 }
 
+/// The whole-turn cylinder wall that is face `face` (record order, by `order`) of `body`, outside
+/// or bore, measured to the length tolerance `tol`
+/// ([`solidcore::query::cylinder_wall::cylinder_wall`]), as the record's wall. The inner `Err` is
+/// the kernel's refusal in its words: the face is not a cylinder, is a part of a turn, has
+/// openings or is split.
+///
+/// # Errors
+/// [`crate::Error::Argument`] for a face index past the faces; those of the session.
+pub fn wall_of_face(
+    body: &crate::body::Body,
+    order: &crate::order::Order,
+    face: usize,
+    tol: f64,
+) -> crate::Result<Result<CylinderWall, String>> {
+    let id = crate::order::face(order, face)?;
+    let wall = crate::session::read_body("cylinder_wall", body, |k, b| {
+        Ok(Some(solidcore::query::cylinder_wall::cylinder_wall(
+            k, b, id, tol,
+        )))
+    })?;
+    match wall {
+        Some(Ok(w)) => Ok(Ok(CylinderWall {
+            axis_point: w.axis_point,
+            axis: w.axis,
+            x_dir: w.x_dir,
+            tangent: w.tangent,
+            radius: w.radius,
+            convex: w.convex,
+            z_lo: w.z_lo,
+            z_hi: w.z_hi,
+            facing_radius: w.facing_radius,
+            open_lo: w.open_lo,
+            open_hi: w.open_hi,
+            tol: w.tol,
+        })),
+        Some(Err(e)) => Ok(Err(e.0)),
+        None => Err(crate::Error::Exception),
+    }
+}
+
+/// The record's wall as the kernel's.
+fn kernel_wall(w: &CylinderWall) -> solidcore::query::cylinder_wall::CylinderWall {
+    solidcore::query::cylinder_wall::CylinderWall {
+        axis_point: w.axis_point,
+        axis: w.axis,
+        x_dir: w.x_dir,
+        tangent: w.tangent,
+        radius: w.radius,
+        convex: w.convex,
+        z_lo: w.z_lo,
+        z_hi: w.z_hi,
+        facing_radius: w.facing_radius,
+        open_lo: w.open_lo,
+        open_hi: w.open_hi,
+        tol: w.tol,
+    }
+}
+
+/// The point `p` on the unrolled `wall`: x the arc length from `x_dir` along `tangent`, in
+/// `[0, 2 pi r)`, y the distance along the axis from `axis_point`
+/// ([`solidcore::surface::wall_sectors::unroll_point`]).
+///
+/// # Errors
+/// In words: the wall is refused, `p` is not finite, or `p` lies on the axis.
+pub fn unroll_point(wall: &CylinderWall, p: [f64; 3]) -> Result<[f64; 2], String> {
+    solidcore::surface::wall_sectors::unroll_point(&kernel_wall(wall), p)
+}
+
+/// Whether cells can be cut into `wall` to `depth`, asked before any cell is known
+/// ([`solidcore::surface::wall_sectors::check_depth`]).
+///
+/// # Errors
+/// In words: a refused wall, or a depth the wall cannot take.
+pub fn check_depth(wall: &CylinderWall, depth: WallDepth) -> Result<(), String> {
+    let depth = match depth {
+        WallDepth::Through => None,
+        WallDepth::Blind(d) => Some(d),
+    };
+    solidcore::surface::wall_sectors::check_depth(&kernel_wall(wall), depth)
+}
+
+/// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+/// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do
+/// ([`solidcore::surface::cylinder_wall::closing_steps`]).
+///
+/// # Errors
+/// In words, when the steps are parallel.
+pub fn closing_steps(
+    v1: [f64; 2],
+    v2: [f64; 2],
+    circumference: f64,
+) -> Result<Option<[i64; 2]>, String> {
+    solidcore::surface::cylinder_wall::closing_steps(v1, v2, circumference).map_err(str::to_string)
+}
+
+/// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
+/// of side `size`) into the wall to `depth`: one sector per cell, each a master shape placed by
+/// a rotation about the axis and a shift along it
+/// ([`solidcore::surface::wall_sectors::wall_sectors`]). The plan's `round` and `warnings` are
+/// the caller's. With no cells nothing is cut and only the wall is checked.
+///
+/// # Errors
+/// In words: a refused wall, a depth the wall cannot take, a cell that is not a rectangle along
+/// the wall, or cells reaching an end of the wall that meets another face.
+pub fn wall_sectors(
+    wall: &CylinderWall,
+    depth: WallDepth,
+    size: f64,
+    cells: &[WallCell],
+) -> Result<WallCellPlan, String> {
+    let depth = match depth {
+        WallDepth::Through => None,
+        WallDepth::Blind(d) => Some(d),
+    };
+    let cells: Vec<solidcore::surface::wall_sectors::WallCell> = cells
+        .iter()
+        .map(|c| solidcore::surface::wall_sectors::WallCell {
+            i: c.i,
+            j: c.j,
+            whole: c.whole,
+            center: c.center,
+            lines: c.lines.clone(),
+            area: c.area,
+        })
+        .collect();
+    let cut =
+        solidcore::surface::wall_sectors::wall_sectors(&kernel_wall(wall), depth, size, &cells)?;
+    Ok(WallCellPlan {
+        masters: cut
+            .masters
+            .into_iter()
+            .map(|m| SectorMaster {
+                plane_origin: m.plane_origin,
+                plane_x: m.plane_x,
+                plane_y: m.plane_y,
+                section_lo: m.section_lo,
+                section_hi: m.section_hi,
+                sweep: m.sweep,
+            })
+            .collect(),
+        sectors: cut
+            .sectors
+            .into_iter()
+            .map(|s| WallSector {
+                master: s.master,
+                placement: s.placement,
+                i: s.i,
+                j: s.j,
+            })
+            .collect(),
+        open_area: cut.open_area,
+        ..WallCellPlan::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tube() -> CylinderWall {
+        CylinderWall {
+            axis_point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            x_dir: [1.0, 0.0, 0.0],
+            tangent: [0.0, 1.0, 0.0],
+            radius: 20.0,
+            convex: true,
+            z_lo: 0.0,
+            z_hi: 30.0,
+            facing_radius: Some(17.0),
+            open_lo: true,
+            open_hi: true,
+            tol: 1e-6,
+        }
+    }
+
+    /// A quarter turn round, 5 up: (0, 20, 5) on radius 20 unrolls to (10 pi, 5); a bore's
+    /// tangent turns the other way, so the same point is three quarters round; a point on the
+    /// axis and a hostile wall are refused in words.
+    #[test]
+    fn a_point_unrolls_to_its_arc_length_and_height() {
+        let wall = tube();
+        let [x, y] = unroll_point(&wall, [0.0, 20.0, 5.0]).unwrap();
+        assert!((x - 10.0 * std::f64::consts::PI).abs() < 1e-9 && (y - 5.0).abs() < 1e-12);
+        assert_eq!(unroll_point(&wall, [20.0, 0.0, 0.0]).unwrap(), [0.0, 0.0]);
+        let bore = CylinderWall {
+            tangent: [0.0, -1.0, 0.0],
+            convex: false,
+            ..wall
+        };
+        let [x, _] = unroll_point(&bore, [0.0, 20.0, 5.0]).unwrap();
+        assert!((x - 30.0 * std::f64::consts::PI).abs() < 1e-9);
+        assert_eq!(
+            unroll_point(&wall, [0.0, 0.0, 3.0]).unwrap_err(),
+            "the point is on the wall's axis"
+        );
+        assert!(unroll_point(&wall, [f64::NAN, 0.0, 0.0]).is_err());
+        let bad = CylinderWall {
+            radius: f64::NAN,
+            ..wall
+        };
+        assert!(unroll_point(&bad, [0.0, 20.0, 5.0])
+            .unwrap_err()
+            .starts_with("the wall: "));
+    }
+
+    /// Steps 6.2 along x and y go 18 times round a wall 111.6 round; turned a quarter, the
+    /// second step goes round, backwards; skew steps (2, 1) and (0, 2) close a wall 20 round by
+    /// 10 and -5 steps and a wall 10 round by none; a wall 100 round is not a whole number of
+    /// 6.2 steps; parallel steps are refused in words.
+    #[test]
+    fn a_lattice_goes_round_by_whole_steps_or_not_at_all() {
+        let c = 18.0 * 6.2;
+        assert_eq!(closing_steps([6.2, 0.0], [0.0, 6.2], c), Ok(Some([18, 0])));
+        assert_eq!(
+            closing_steps([0.0, 6.2], [-6.2, 0.0], c),
+            Ok(Some([0, -18]))
+        );
+        // steps (2, 1) and (0, 2): 5 (2, 1) - 2.5 (0, 2) = (10, 0) is no whole step, twice it is
+        assert_eq!(closing_steps([2.0, 1.0], [0.0, 2.0], 10.0), Ok(None));
+        assert_eq!(
+            closing_steps([2.0, 1.0], [0.0, 2.0], 20.0),
+            Ok(Some([10, -5]))
+        );
+        assert_eq!(closing_steps([6.2, 0.0], [0.0, 6.2], 100.0), Ok(None));
+        assert_eq!(
+            closing_steps([1.0, 2.0], [2.0, 4.0], c),
+            Err("the lattice's steps are parallel".to_string())
+        );
+    }
+
+    fn square_cell(i: i64, x0: f64, z0: f64, s: f64) -> WallCell {
+        let c = [[x0, z0], [x0 + s, z0], [x0 + s, z0 + s], [x0, z0 + s]];
+        WallCell {
+            i,
+            j: 0,
+            whole: true,
+            center: [x0 + s / 2.0, z0 + s / 2.0],
+            lines: (0..4).map(|k| [c[k], c[(k + 1) % 4]]).collect(),
+            area: s * s,
+        }
+    }
+
+    fn apply(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
+    }
+
+    /// Two whole 4 mm cells through a tube (outside 20, bore 17: overlap 0.2 * 3 = 0.6) share one
+    /// master: section [16.4, 20.6] x [0, 4], sweep 4 / 20. Each placement turns the master's
+    /// start (angle 0, on `x_dir`) to the cell's start x0 and lifts it to the cell's z0.
+    #[test]
+    fn whole_cells_share_one_master_placed_at_each_cells_start() {
+        let wall = tube();
+        let cells = [
+            square_cell(0, 10.0, 8.0, 4.0),
+            square_cell(1, 16.0, 8.0, 4.0),
+        ];
+        let plan = wall_sectors(&wall, WallDepth::Through, 4.0, &cells).unwrap();
+        assert_eq!(plan.masters.len(), 1);
+        let m = &plan.masters[0];
+        assert!((m.section_lo[0] - 16.4).abs() < 1e-12 && (m.section_hi[0] - 20.6).abs() < 1e-12);
+        assert_eq!(
+            (m.section_lo[1], m.section_hi[1], m.sweep),
+            (0.0, 4.0, 4.0 / 20.0)
+        );
+        assert_eq!(plan.sectors.len(), 2);
+        assert!((plan.open_area - 32.0).abs() < 1e-12);
+        for (s, x0) in plan.sectors.iter().zip([10.0_f64, 16.0]) {
+            let got = apply(&s.placement, [20.0, 0.0, 0.0]);
+            // the placed start is the cell's start on the unrolled wall (the kernel's own test
+            // checks the point itself; ops does no trigonometry)
+            let [x, z] = unroll_point(&wall, got).unwrap();
+            assert!((x - x0).abs() < 1e-9 && (z - 8.0).abs() < 1e-9, "{x} {z}");
+        }
+    }
+
+    /// A depth past the wall's 3 mm, a rod cut through with no bore, a cell that is not a
+    /// rectangle, and a cell at a closed end are refused in words; no cells checks only the wall.
+    #[test]
+    fn what_the_wall_cannot_take_is_refused_in_words() {
+        let wall = tube();
+        let cells = [square_cell(0, 10.0, 8.0, 4.0)];
+        let deep = wall_sectors(&wall, WallDepth::Blind(5.0), 4.0, &cells).unwrap_err();
+        assert!(
+            deep.starts_with("depth 5 is more than the wall's 3 mm"),
+            "{deep}"
+        );
+        let rod = CylinderWall {
+            facing_radius: None,
+            ..wall
+        };
+        let no_bore = wall_sectors(&rod, WallDepth::Through, 4.0, &cells).unwrap_err();
+        assert_eq!(
+            no_bore,
+            "the body has no bore under this wall; give a `depth`"
+        );
+        let mut skew = square_cell(0, 10.0, 8.0, 4.0);
+        skew.lines[0][1] = [14.0, 9.0];
+        assert!(wall_sectors(&wall, WallDepth::Through, 4.0, &[skew])
+            .unwrap_err()
+            .contains("not a rectangle"));
+        let closed = CylinderWall {
+            open_lo: false,
+            ..wall
+        };
+        let mut at_end = square_cell(0, 10.0, 0.0, 4.0);
+        at_end.whole = false;
+        assert!(wall_sectors(&closed, WallDepth::Through, 4.0, &[at_end])
+            .unwrap_err()
+            .starts_with("cells reach the wall's end"));
+        assert_eq!(
+            wall_sectors(&wall, WallDepth::Through, 4.0, &[]).unwrap(),
+            WallCellPlan::default()
+        );
+        let bad = CylinderWall { tol: 0.0, ..wall };
+        assert!(wall_sectors(&bad, WallDepth::Through, 4.0, &[]).is_err());
+    }
+
+    /// A rod (radius 5, height 10) has one outside wall and no facing wall; its caps are refused
+    /// in words, and a face index past the faces is an argument error.
+    #[test]
+    fn a_rod_reads_as_an_outside_wall_and_its_caps_are_refused() {
+        let rod = crate::body::make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let (record, order) = rod.to_record().unwrap();
+        let mut walls = 0;
+        for face in 0..record.faces.len() {
+            match wall_of_face(&rod, &order, face, 1e-6).unwrap() {
+                Ok(w) => {
+                    walls += 1;
+                    assert!((w.radius - 5.0).abs() < 1e-9 && w.convex);
+                    assert!(((w.z_hi - w.z_lo).abs() - 10.0).abs() < 1e-9);
+                    assert_eq!(w.facing_radius, None);
+                }
+                Err(words) => assert!(!words.is_empty()),
+            }
+        }
+        assert_eq!(walls, 1);
+        assert!(wall_of_face(&rod, &order, record.faces.len(), 1e-6).is_err());
+    }
 
     #[test]
     fn an_outside_wall_and_a_bore_wrap_the_same_way_about_their_own_normals() {

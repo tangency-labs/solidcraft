@@ -46,6 +46,7 @@ pub mod end_plate;
 pub mod end_plate_mating;
 mod envelope;
 mod eval;
+mod eval_cell_grid_wall;
 pub mod expr;
 pub mod face_anchor;
 mod feature_geometry;
