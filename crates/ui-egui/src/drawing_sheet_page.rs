@@ -1261,46 +1261,66 @@ pub(crate) struct Marks {
     source: Option<Arc<Scene>>,
     /// Why the sheet is drawn coarser than asked, or not at all.
     error: Option<String>,
-    /// The marks as the window last painted them all, tessellated, for the frames after that paint
-    /// them the same way ([`InkKey`]): while only the pointer moves, the sheet's lines aren't
-    /// stroked and tessellated again each frame. Only for marks with no pictures, which are painted
-    /// from their textures in their place among the marks.
-    ink: std::sync::Mutex<Option<(InkKey, Vec<egui::Shape>)>>,
-    /// What a sheet drag moves, as its first frame tessellated it ([`Marks::paint_dragged`]): the
-    /// frames after that move the same meshes as far as the drag has gone, so a long table isn't
-    /// stroked and tessellated again each frame (#30731).
-    dragged: std::sync::Mutex<Option<DraggedInk>>,
+    /// Every mark as the window paints them, tessellated and kept ([`KeptInk`]): while only the
+    /// pointer moves or the sheet pans, the sheet's lines aren't stroked and tessellated again each
+    /// frame. Only for marks with no pictures, which are painted from their textures in their place
+    /// among the marks.
+    ink: std::sync::Mutex<Option<KeptInk>>,
+    /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
+    /// first move the same meshes as far as the drag has gone (#30731).
+    dragged: std::sync::Mutex<Option<KeptInk>>,
 }
 
-/// What a sheet's tessellated marks were painted for: where the sheet is on screen and at what
-/// scale, what of it shows, in which colours, at how many pixels a point, inside which clip, with
-/// which tessellation options.
-#[derive(Clone, Copy, PartialEq)]
+/// What kept marks were tessellated for: which marks (every one, or the groups of some objects and
+/// labels, as [`Only`] picks them), at what scale, in which colours, at how many pixels a point,
+/// with which tessellation options. Where the sheet is on screen isn't part of it: a pan or a drag
+/// moves the kept meshes.
+#[derive(Clone, PartialEq)]
 struct InkKey {
-    centre: Pos2,
-    target: [u64; 2],
+    only: Option<(Vec<u64>, Vec<u64>)>,
     scale: u64,
-    visible: [u64; 4],
     colours: [Color32; 5],
     ppp: u32,
-    clip: Rect,
     options: egui::epaint::TessellationOptions,
 }
 
-/// A sheet drag's tessellated marks ([`Marks::dragged`]): of which objects and labels, at what
-/// scale, in which colour, at how many pixels a point, with which tessellation options; where the
-/// sheet was on screen when they were made, and what of the paper they cover.
-struct DraggedInk {
-    owners: Vec<u64>,
-    labels: Vec<u64>,
-    scale: u64,
-    accent: Color32,
-    ppp: u32,
-    options: egui::epaint::TessellationOptions,
+/// Marks tessellated for an [`InkKey`] and kept between frames (#30733). The marks are in runs that
+/// lie together on the paper, each tessellated the first time it shows. A frame moves the kept
+/// meshes as far as the sheet has moved since `made_at` and sends only the runs on screen, so a long
+/// table mostly off the canvas isn't sent every frame.
+struct KeptInk {
+    key: InkKey,
     made_at: OnScreen,
-    covers: Aabb2,
+    runs: Vec<InkRun>,
+    /// The meshes of the runs made so far, as [`InkRun::lines`] and [`InkRun::fills`] index them.
     meshes: Vec<egui::Shape>,
 }
+
+/// Marks next to each other in the sheet's order and on the paper, by group and mark index, and
+/// where they lie on screen at [`KeptInk::made_at`].
+struct InkRun {
+    marks: Vec<(usize, usize)>,
+    area: Rect,
+    made: Option<MadeRun>,
+}
+
+/// A run as tessellated: which kept meshes hold its lines and which its fills, and the clip it was
+/// tessellated within, placed as at [`KeptInk::made_at`]. The tessellator leaves out what lies wholly
+/// outside the clip, so the meshes serve a later frame with the same clip, or any frame if the run
+/// lay wholly inside it.
+#[derive(Clone)]
+struct MadeRun {
+    lines: std::ops::Range<usize>,
+    fills: std::ops::Range<usize>,
+    clip: Rect,
+}
+
+/// The most marks one [`InkRun`] holds.
+const RUN_MARKS: usize = 512;
+/// How far one [`InkRun`] may reach across the screen each way, in points.
+const RUN_POINTS: f32 = 256.0;
+/// All the paper: once a run shows, its marks are tessellated whole.
+const ALL_PAPER: Aabb2 = Aabb2 { min: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: Vec2::new(f64::INFINITY, f64::INFINITY) };
 
 /// Which of the sheet's groups [`Marks::paint_some`] paints: every group of `owners`, and of the
 /// views in `labels` only their labels.
@@ -1332,9 +1352,13 @@ struct GroupMarks {
 impl GroupMarks {
     /// Each mark with its colour of `colours` (ink, hidden, centre, line, text), by its role (#18989).
     fn inked(&self, colours: [Color32; 5]) -> impl Iterator<Item = (&Mark, Color32)> {
+        self.marks.iter().enumerate().map(move |(index, mark)| (mark, self.ink_of(index, colours)))
+    }
+
+    /// The colour of mark `index` of `colours`, by its role.
+    fn ink_of(&self, index: usize, colours: [Color32; 5]) -> Color32 {
         let [base, hidden, centre, line, text] = colours;
-        let ink = move |index: usize| self.roles.get(index).map_or(base, |role| role.colour(base, [hidden, centre, line, text]));
-        self.marks.iter().enumerate().map(move |(index, mark)| (mark, ink(index)))
+        self.roles.get(index).map_or(base, |role| role.colour(base, [hidden, centre, line, text]))
     }
 }
 
@@ -1429,32 +1453,137 @@ impl Marks {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
             return;
         }
-        let key = InkKey {
-            centre: at.centre,
-            target: [at.target.x.to_bits(), at.target.y.to_bits()],
-            scale: at.scale.to_bits(),
-            visible: [visible.min.x.to_bits(), visible.min.y.to_bits(), visible.max.x.to_bits(), visible.max.y.to_bits()],
-            colours,
-            ppp: ppp.to_bits(),
-            clip: painter.clip_rect(),
-            options: painter.ctx().tessellation_options(|options| *options),
-        };
         let Ok(mut kept) = self.ink.lock() else {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
             return;
         };
-        if let Some((_, meshes)) = kept.as_ref().filter(|(was, _)| *was == key) {
-            painter.extend(meshes.iter().cloned());
-            return;
-        }
-        let meshes = tessellated(self.ink_shapes(at, visible, colours, ppp, None, false), key.clip, ppp, key.options);
-        painter.extend(meshes.iter().cloned());
-        *kept = Some((key, meshes));
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false);
     }
 
-    /// The shapes of the lines and fills among the marks, or with `only` the marks of those
-    /// objects, each in its role's colour of `colours`, as [`Marks::paint_some`] paints them;
-    /// pictures are left out.
+    /// Paints the marks `only` picks (every mark without it) from `kept`, made anew when it was kept
+    /// for other marks, another scale, colours, pixels a point or tessellation options: the runs that
+    /// meet `visible`, each tessellated the first time it shows, moved as far as the sheet has moved
+    /// since. Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints
+    /// them in.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_kept(
+        &self,
+        kept: &mut Option<KeptInk>,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        colours: [Color32; 5],
+        ppp: f32,
+        only: Option<Only<'_>>,
+        skip_callouts: bool,
+    ) {
+        let options = painter.ctx().tessellation_options(|options| *options);
+        let key = InkKey {
+            only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
+            scale: at.scale.to_bits(),
+            colours,
+            ppp: ppp.to_bits(),
+            options,
+        };
+        if kept.as_ref().is_none_or(|ink| ink.key != key) {
+            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new() });
+        }
+        let Some(ink) = kept.as_mut() else { return };
+        compact(ink);
+        // Whole physical pixels, so lines the tessellator put on pixels stay on them.
+        let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
+        let screen = at.rect(&visible);
+        let clip = painter.clip_rect().translate(-by);
+        let hair = 1.0 / ppp.max(0.1);
+        let mut shown = Vec::new();
+        for run in &mut ink.runs {
+            if !run.area.translate(by).intersects(screen) {
+                continue;
+            }
+            let made = match &run.made {
+                Some(made) if made.clip == clip || made.clip.contains_rect(run.area) => made.clone(),
+                _ => {
+                    let (shapes, mesh) = self.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, colours, hair);
+                    let first = ink.meshes.len();
+                    ink.meshes.extend(tessellated(shapes, clip, ppp, options));
+                    let lines = first..ink.meshes.len();
+                    if !mesh.is_empty() {
+                        ink.meshes.push(egui::Shape::mesh(mesh));
+                    }
+                    let made = MadeRun { fills: lines.end..ink.meshes.len(), lines, clip };
+                    run.made = Some(made.clone());
+                    made
+                }
+            };
+            shown.push(made);
+        }
+        let meshes = &ink.meshes;
+        let lines = shown.iter().map(|made| made.lines.clone());
+        let order = lines.chain(shown.iter().map(|made| made.fills.clone()));
+        let painted = order.flat_map(|range| meshes.get(range).unwrap_or_default());
+        if by == egui::Vec2::ZERO {
+            painter.extend(painted.cloned());
+        } else {
+            painter.extend(painted.cloned().map(|mut mesh| {
+                mesh.translate(by);
+                mesh
+            }));
+        }
+    }
+
+    /// The marks `only` picks (every mark without it), pictures left out, in runs for [`KeptInk`]:
+    /// marks next to each other in the sheet's order, a run ending at [`RUN_MARKS`] marks or before
+    /// it would reach past [`RUN_POINTS`] across the screen at `at`.
+    fn ink_runs(&self, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, skip_callouts: bool) -> Vec<InkRun> {
+        // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
+        let edge = 2.0 / ppp.max(0.1);
+        let mut runs: Vec<InkRun> = Vec::new();
+        for (g, group) in self.picked(only, skip_callouts) {
+            for (index, mark) in group.marks.iter().enumerate() {
+                let reach = match mark {
+                    Mark::Line { width_mm, bounds, .. } => bounds.inflated(*width_mm),
+                    Mark::Fill { bounds, .. } => *bounds,
+                    Mark::Picture { .. } => continue,
+                };
+                let area = at.rect(&reach).expand(edge);
+                let joins = runs.last().is_some_and(|run| {
+                    let both = run.area.union(area);
+                    run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS
+                });
+                match runs.last_mut() {
+                    Some(run) if joins => {
+                        run.marks.push((g, index));
+                        run.area = run.area.union(area);
+                    }
+                    _ => runs.push(InkRun { marks: vec![(g, index)], area, made: None }),
+                }
+            }
+        }
+        runs
+    }
+
+    /// The groups `only` picks (every group without it), by index, a detail view's callout left out
+    /// with `skip_callouts`.
+    fn picked<'a>(&'a self, only: Option<Only<'a>>, skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
+        let keeps = move |group: &GroupMarks| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group));
+        self.groups.iter().enumerate().filter(move |(_, group)| keeps(group))
+    }
+
+    /// The shapes of `marks` (by group and mark index) that meet `visible`, each in its role's
+    /// colour of `colours`: their lines, and their fills' triangles in one mesh.
+    fn shapes_of(&self, marks: &[(usize, usize)], at: &OnScreen, visible: Aabb2, colours: [Color32; 5], hair: f32) -> (Vec<egui::Shape>, egui::Mesh) {
+        let mut shapes = Vec::new();
+        let mut mesh = egui::Mesh::default();
+        for &(group, index) in marks {
+            let Some((group, mark)) = self.groups.get(group).and_then(|g| g.marks.get(index).map(|mark| (g, mark))) else { continue };
+            ink_mark(&mut shapes, &mut mesh, mark, at, visible, group.ink_of(index, colours), hair);
+        }
+        (shapes, mesh)
+    }
+
+    /// The shapes of the lines and fills among the marks `only` picks, as a kept run makes them:
+    /// lines, then fills; pictures left out.
+    #[cfg(test)]
     fn ink_shapes(
         &self,
         at: &OnScreen,
@@ -1464,13 +1593,9 @@ impl Marks {
         only: Option<Only<'_>>,
         skip_callouts: bool,
     ) -> Vec<egui::Shape> {
-        let hair = 1.0 / ppp.max(0.1);
-        let mut shapes = Vec::new();
-        let mut mesh = egui::Mesh::default();
-        let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)));
-        for (mark, ink) in groups.flat_map(|group| group.inked(colours)) {
-            ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair);
-        }
+        let marks: Vec<(usize, usize)> =
+            self.picked(only, skip_callouts).flat_map(|(g, group)| (0..group.marks.len()).map(move |index| (g, index))).collect();
+        let (mut shapes, mut mesh) = self.shapes_of(&marks, at, visible, colours, 1.0 / ppp.max(0.1));
         flush(&mut shapes, &mut mesh);
         shapes
     }
@@ -1533,38 +1658,7 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        let options = painter.ctx().tessellation_options(|options| *options);
-        let fits = |ink: &DraggedInk| {
-            (ink.owners.as_slice(), ink.labels.as_slice(), ink.scale, ink.accent, ink.ppp, ink.options)
-                == (owners, labels, at.scale.to_bits(), accent, ppp.to_bits(), options)
-                && ink.covers.contains(visible.min)
-                && ink.covers.contains(visible.max)
-        };
-        if !kept.as_ref().is_some_and(fits) {
-            // What shows and as much again on every side: the drag goes a way before more is needed.
-            let size = visible.size();
-            let covers = visible.inflated(size.x.max(size.y));
-            let shapes = self.ink_shapes(at, covers, [accent; 5], ppp, Some(only), true);
-            let meshes = tessellated(shapes, Rect::EVERYTHING, ppp, options);
-            *kept = Some(DraggedInk {
-                owners: owners.to_vec(),
-                labels: labels.to_vec(),
-                scale: at.scale.to_bits(),
-                accent,
-                ppp: ppp.to_bits(),
-                options,
-                made_at: *at,
-                covers,
-                meshes,
-            });
-        }
-        if let Some(ink) = kept.as_ref() {
-            let by = at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO);
-            painter.extend(ink.meshes.iter().cloned().map(|mut mesh| {
-                mesh.translate(by);
-                mesh
-            }));
-        }
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -1677,12 +1771,17 @@ fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, a
             if !bounds.meets(&visible) {
                 return;
             }
+            // Each corner once: a glyph's neighbouring triangles share theirs (#30733).
+            let mut corners: HashMap<[u32; 2], u32> = HashMap::new();
             for tri in triangles {
-                let base = mesh.vertices.len() as u32;
-                for p in tri {
-                    mesh.colored_vertex(at.screen(*p), ink);
-                }
-                mesh.add_triangle(base, base + 1, base + 2);
+                let [a, b, c] = (*tri).map(|p| {
+                    let p = at.screen(p);
+                    *corners.entry([p.x.to_bits(), p.y.to_bits()]).or_insert_with(|| {
+                        mesh.colored_vertex(p, ink);
+                        mesh.vertices.len() as u32 - 1
+                    })
+                });
+                mesh.add_triangle(a, b, c);
             }
             for outline in outlines {
                 let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
@@ -1726,6 +1825,26 @@ fn round_line(shapes: &mut Vec<egui::Shape>, points: &[Pos2], closed: bool, stro
     if let Some(end) = runs.last().filter(|run| !run.closed && run.points.len() > 1).and_then(|run| run.points.last()) {
         shapes.push(egui::Shape::circle_filled(on_screen(end), r, stroke.color));
     }
+}
+
+/// Lets go of the kept meshes no run uses any more (a run made again within a new clip leaves its old
+/// ones behind) once they outnumber the ones in use.
+fn compact(ink: &mut KeptInk) {
+    let KeptInk { runs, meshes, .. } = ink;
+    let used: usize = runs.iter().filter_map(|run| run.made.as_ref()).map(|made| made.lines.len() + made.fills.len()).sum();
+    if meshes.len() <= 2 * used + 64 {
+        return;
+    }
+    let mut kept = Vec::with_capacity(used);
+    for made in runs.iter_mut().filter_map(|run| run.made.as_mut()) {
+        let lines = kept.len();
+        kept.extend(meshes.get(made.lines.clone()).unwrap_or_default().iter().cloned());
+        let fills = kept.len();
+        kept.extend(meshes.get(made.fills.clone()).unwrap_or_default().iter().cloned());
+        made.lines = lines..fills;
+        made.fills = fills..kept.len();
+    }
+    *meshes = kept;
 }
 
 /// Adds the fills gathered so far into `mesh` to `shapes`, and empties it.

@@ -3877,6 +3877,118 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     assert!(fresh.iter().zip(&second).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "what stroking it there paints");
 }
 
+/// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
+/// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
+/// half off the canvas isn't sent every frame.
+#[test]
+fn a_sheet_paints_only_the_runs_of_marks_on_screen() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 10.0, 0.0), Vec2::new(x + 10.0, 10.0), Vec2::new(x, 10.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // One square inside the canvas, one across its right edge at 100 mm, one far off it.
+    let scene = Scene {
+        size_mm: Vec2::new(1000.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![square(0.0), square(95.0), square(600.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let xs = |shapes: &[egui::epaint::ClippedShape]| -> Vec<f32> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>()).collect()
+    };
+    let kept_xs = || -> Vec<f32> {
+        let kept = marks.ink.lock().unwrap();
+        let meshes = kept.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+        meshes
+            .iter()
+            .filter_map(|m| if let egui::Shape::Mesh(mesh) = m { Some(mesh.clone()) } else { None })
+            .flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>())
+            .collect()
+    };
+    // 10 points a millimetre from the paper's origin: the canvas shows 0 to 100 mm.
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(0.0, -50.0), max: Vec2::new(100.0, 50.0) };
+    let painted = xs(&run(&|painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures)));
+    assert!(painted.iter().any(|x| (-5.0..=105.0).contains(x)), "the square inside is painted: {painted:?}");
+    assert!(painted.iter().any(|x| (945.0..=1055.0).contains(x)), "the square across the edge is painted: {painted:?}");
+    assert!(painted.iter().all(|x| *x < 2000.0), "the square far off the canvas is not painted: {painted:?}");
+    assert!(kept_xs().iter().all(|x| *x < 2000.0), "nor tessellated");
+    // Panned to the far square: it is tessellated now, and painted where it shows.
+    let panned = OnScreen { target: Vec2::new(600.0, 0.0), ..at };
+    let there = Aabb2 { min: Vec2::new(550.0, -50.0), max: Vec2::new(650.0, 50.0) };
+    let painted = xs(&run(&|painter| marks.paint(painter, &panned, there, [Color32::BLACK; 5], 1.0, &pictures)));
+    assert!(painted.iter().any(|x| (-5.0..=105.0).contains(x)), "the far square shows at the canvas's centre: {painted:?}");
+    assert!(painted.iter().all(|x| *x > -1000.0), "the first square, now far off, is not painted: {painted:?}");
+    assert!(kept_xs().iter().any(|x| *x > 5000.0), "the far square is kept, where it was tessellated");
+}
+
+/// A fill's triangles share their corners in its mesh: the same triangles as its triangulation,
+/// each corner once, not three new corners a triangle (#30733).
+#[test]
+fn a_fills_triangles_share_their_corners() {
+    let outer = Loop2::polygon(&[
+        Vec2::new(0.0, 0.0),
+        Vec2::new(30.0, 0.0),
+        Vec2::new(30.0, 10.0),
+        Vec2::new(10.0, 10.0),
+        Vec2::new(10.0, 25.0),
+        Vec2::new(0.0, 25.0),
+    ]);
+    let region = Region2 { outer, holes: vec![] };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Fill { region: region.clone() }] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+        marks.paint_some(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+    })
+    .shapes;
+    let meshes: Vec<std::sync::Arc<egui::Mesh>> =
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect();
+    let [mesh] = meshes.as_slice() else { panic!("the fill is one mesh: {meshes:?}") };
+    let key = |p: Pos2| [p.x.to_bits(), p.y.to_bits()];
+    let mut painted: Vec<[[u32; 2]; 3]> = mesh
+        .indices
+        .chunks(3)
+        .map(|t| {
+            let mut tri = [0, 1, 2].map(|k| key(mesh.vertices[t[k] as usize].pos));
+            tri.sort();
+            tri
+        })
+        .collect();
+    let mut expected: Vec<[[u32; 2]; 3]> = region
+        .triangulate(0.01)
+        .iter()
+        .map(|tri| {
+            let mut tri = tri.map(|p| key(at.screen(p)));
+            tri.sort();
+            tri
+        })
+        .collect();
+    painted.sort();
+    expected.sort();
+    assert_eq!(painted, expected, "the same triangles");
+    let mut corners: Vec<[u32; 2]> = mesh.vertices.iter().map(|v| key(v.pos)).collect();
+    let all = corners.len();
+    corners.sort();
+    corners.dedup();
+    assert_eq!(corners.len(), all, "each corner once");
+    assert!(all < 3 * expected.len(), "{all} corners for {} triangles", expected.len());
+}
 /// A chain line whose dot is one line width long keeps its dots: under round caps the dot is a
 /// dash 0 long, drawn as a disc. 0.5 mm wide, 12, 1.5, 0.5, 1.5 is stroked 11.5, 2, 0, 2 from
 /// 15.25: along 31 mm, dashes from 0.25 and 15.75 and dots at 13.75 and 29.25.
