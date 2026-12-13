@@ -6124,6 +6124,7 @@ dependencies = [
  "solidcore-blend",
  "solidcore-deform",
  "solidcore-develop",
+ "solidcore-faceted",
  "solidcore-forms",
  "solidcore-hlr",
  "solidcore-kernel",
@@ -6177,6 +6178,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-faceted"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcore-failure"
 version = "0.1.0"
 
@@ -6208,6 +6218,7 @@ dependencies = [
  "serde",
  "solidcore-failure",
  "solidcore-nurbs",
+ "solidcore-par",
  "spade",
  "thiserror 2.0.21",
 ]
@@ -6223,6 +6234,7 @@ dependencies = [
 name = "solidcore-meshfit"
 version = "1.0.1"
 dependencies = [
+ "solidcore-faceted",
  "solidcore-kernel",
  "spade",
 ]
@@ -6262,6 +6274,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-par"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-record"
 version = "0.1.0"
 dependencies = [
@@ -6298,6 +6314,7 @@ dependencies = [
  "serde",
  "solidcore",
  "solidcore-convert",
+ "solidcore-par",
  "solidcore-record",
  "spade",
  "thiserror 2.0.21",
@@ -6978,6 +6995,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-ops",
+ "solidcore-par",
  "solidcore-record",
  "solidcore-step",
  "solidcore-tess",

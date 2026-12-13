@@ -2133,6 +2133,15 @@ fn bodies_hidden(app: &SolveApp) -> bool {
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
+/// Show All Sketches would bring a sketch back: one still here but hidden itself, or a Sketches
+/// folder or group of sketches hidden. The id of a sketch that is gone does not count.
+fn sketches_hidden(app: &SolveApp) -> bool {
+    let s = &app.session;
+    let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
+    s.visibility.hidden_sketches.iter().any(|id| s.doc.feature(*id).is_some())
+        || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
+}
+
 /// A category row whose entries open in a flyout.
 fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     let mut item = act(&format!("ui.group.{}", label.to_lowercase()), label, icon).on(children.iter().any(|c| c.enabled));
@@ -2150,6 +2159,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     let visibility_bodies = crate::browser::selected_component_bodies(app, id);
     let hidden = !visibility_bodies.is_empty() && visibility_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let names = json!(bodies);
+    // What Physical Material and the Export rows take: on a row among several picked components,
+    // the bodies of every one of them, as Show/Hide does; otherwise this component's.
+    let picked = &app.tree.picked_components;
+    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    // Show/Hide's list reaches every placement of each picked component; this one's alone is `bodies`.
+    let selected_bodies = if several { visibility_bodies.clone() } else { bodies.clone() };
+    let selected_names = json!(selected_bodies);
+    let has_selected_bodies = !selected_bodies.is_empty();
     // The clipboard: Copy takes the selection (the row right-clicked); Paste puts what was copied
     // inside this component (never a component inside itself or what it holds); Paste New pastes
     // copied components as independent copies.
@@ -2249,7 +2266,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             .with(if id == 0 { json!({ "bodies": names }) } else { json!({"component": id}) })
             .on(id != 0 || !bodies.is_empty()),
     );
-    own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })).on(!bodies.is_empty()));
+    own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": selected_names })).on(has_selected_bodies));
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
         // The way back from a colour of its own, which the Browser marks the component with
@@ -2271,11 +2288,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         "Export",
         "export",
         vec![
-            act("ui.export", "Export…", "export").with(json!({ "bodies": names, "component": id })).on(!bodies.is_empty()),
-            act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })).on(!bodies.is_empty()),
+            // The component names the exported file only while it is exported alone.
+            act("ui.export", "Export…", "export")
+                .with(if several { json!({ "bodies": selected_names }) } else { json!({ "bodies": names, "component": id }) })
+                .on(has_selected_bodies),
+            act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": selected_names })).on(has_selected_bodies),
             act("ui.sendToSlicer", "Send to Slicer", "export")
-                .with(json!({ "bodies": names }))
-                .on(!bodies.is_empty() && crate::dialogs_save_mesh::available(app)),
+                .with(json!({ "bodies": selected_names }))
+                .on(has_selected_bodies && crate::dialogs_save_mesh::available(app)),
         ],
     ));
     v.push(Item::sep());
@@ -2311,6 +2331,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
+        // The matching way back at the same scope, shown when a sketch is hidden (#31115).
+        if sketches_hidden(app) {
+            v.push(cmd(app, "browser.visibility", tr!(app, "ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));
+        }
     }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
         v.push(item);
@@ -2320,8 +2344,6 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     // New Group makes a group for this component's bodies; no group holds components. With several
     // components selected, this one among them, it is left out: there it read as a way to group
     // the selection, and added an empty group to this component instead (#27732).
-    let picked = &app.tree.picked_components;
-    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
     if id != 0 && picked.contains(&id) {
         delete_selected(app, &mut v);
     }

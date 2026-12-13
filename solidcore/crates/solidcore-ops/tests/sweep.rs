@@ -2707,6 +2707,96 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
     );
 }
 
+/// A loft from a face to a section that shares a straight line with it, as lofting from the top
+/// of a block to a sketch on its back face, whose top edge lies on the block's top edge
+/// (tangency-labs/solidcore#3676). The wall paired between the two segments on that line runs
+/// from one segment to the other along the line itself: it has no area. The skin built it as a
+/// face whose normal is zero everywhere, which the check refused ("the binormal stays zero after
+/// every step-off") and a boolean with the loft failed on ("`Vec3::angle_between`: invalid input:
+/// zero-length vector").
+///
+/// The loft is the solid the other walls and the two sections bound, which meet along the line.
+/// Its volume is the closed form of the ruled solid, by the divergence theorem over its bilinear
+/// walls and planar caps (the wall of no area adds nothing). The top is x in [0, 10], y in
+/// [0, 6] at z = 10; the back section spans x in [from, to], z in [0, 10] at y = 0, so both
+/// share the line y = 0, z = 10. Each loft has five faces (the two sections, the slanted wall and
+/// the two ends) and one shell; each of the two edges on the line is split where the other ends:
+/// - from -1 to 10: 315; from 1 to 10: 285 (one end shared: ten edges, seven vertices);
+/// - from 1 to 9: 270 (no end shared: eleven edges, eight vertices).
+///
+/// Two segments on the line of the same length (from -1 to 9, or the same edge) make a wall that
+/// the skin refuses as it builds it ("surface degenerates to a curve"), before the walls on the
+/// line are left out; that refusal is not this test's.
+///
+/// Joined to the block it was lofted from (x from the smaller of `from` and 0 to 10, y in
+/// [0, 6], z in [0, 10]), whose top and back faces carry the two sections, the loft lies inside
+/// the block (each wall is a bilinear patch in the hull of its corners, which the block holds),
+/// so the union is the block: six faces, twelve edges, eight vertices, its volume.
+///
+/// A shape like the report's has five corners on top, one of them 0.01 off the shared line, and a
+/// back section from x = -0.4 whose left edge has a corner 0.01 below its top: six faces (four
+/// walls), thirteen edges, nine vertices and 14763083/60000, the same closed form.
+#[test]
+fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    let top = polygon(&[
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 6.0, 10.0],
+        [0.0, 6.0, 10.0],
+    ]);
+    let well_made = |b: &Body, case: &str, counts: [usize; 3], volume: f64| {
+        assert_eq!(b.counts().unwrap(), counts, "{case}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        assert!(rel(b.volume(1e-8).unwrap(), volume) < 1e-9, "{case}");
+    };
+    for (from, to, volume, counts) in [
+        (-1.0, 10.0, 315.0, [5, 10, 7]),
+        (1.0, 10.0, 285.0, [5, 10, 7]),
+        (1.0, 9.0, 270.0, [5, 11, 8]),
+    ] {
+        let case = format!("back from x = {from} to {to}");
+        let back = polygon(&[
+            [from, 0.0, 10.0],
+            [to, 0.0, 10.0],
+            [to, 0.0, 0.0],
+            [from, 0.0, 0.0],
+        ]);
+        let b = loft(&[top.clone(), back], 1, true).unwrap_or_else(|e| panic!("{case}: {e}"));
+        well_made(&b, &case, counts, volume);
+        let x0 = f64::min(from, 0.0);
+        let block = make_box([x0, 0.0, 0.0], [10.0 - x0, 6.0, 10.0]).unwrap();
+        let joined = boolean(block, b, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{case}, joined: {e}"))
+            .unwrap_or_else(|| panic!("{case}, joined: nothing"));
+        well_made(
+            &joined,
+            &format!("{case}, joined"),
+            [6, 12, 8],
+            (10.0 - x0) * 60.0,
+        );
+    }
+    let top = polygon(&[
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 6.0, 10.0],
+        [6.0, 6.0, 10.0],
+        [0.0, 0.01, 10.0],
+    ]);
+    let back = polygon(&[
+        [-0.4, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 0.0, 0.0],
+        [-0.4, 0.0, 0.0],
+        [-0.4, 0.0, 9.99],
+    ]);
+    let b = loft(&[top, back], 1, true).unwrap_or_else(|e| panic!("five corners: {e}"));
+    well_made(&b, "five corners", [6, 13, 9], 14_763_083.0 / 60_000.0);
+}
+
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
 /// make the sides bilinear B-spline surfaces), and the frustum's volume.
 #[test]
@@ -4567,6 +4657,69 @@ fn full_revolve_closes_a_circular_arc_at_the_axis() {
     // and the squared radius by at most 4.01 times that. The volume change is
     // below 7e-9 mm^3, within the bound for the requested 1e-9 relative accuracy.
     let expected = PI * (236.0 / 3.0 - 75.0 * 0.8_f64.asin());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
+/// The chord is the rotation axis. The first arc endpoint is exact, while the
+/// other falls short of its joint by 1e-10 mm in the input circle's coordinates.
+#[test]
+fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::eval_surface::ExactSurface;
+
+    rig_fixes();
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI / 2.0 - 2e-11,
+        },
+        line([0.0, 5.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    let body = revolve(&profile, [5.0, 0.0, 0.0], [-1.0, 1.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    // The chord sweeps no face. The wall has a single seam between its two poles.
+    assert_eq!(body.counts().unwrap(), [1, 1, 2]);
+    {
+        let native = body.kernel();
+        let face = native.face(*native.face_list().first().unwrap()).unwrap();
+        assert!(matches!(
+            face.surface.as_ref().unwrap().kind(),
+            SurfaceKind::SurfOfRevolution(_)
+        ));
+    }
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let wall = record.faces.first().unwrap();
+    let [[u0, u1], [v0, v1]] = wall.domain;
+    let surface = ExactSurface::new(&wall.surface).unwrap();
+    let rounding = 32.0 * f64::EPSILON * 5.0;
+    let poles = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|uv| {
+        assert!(surface.pole(uv).unwrap().into_iter().any(|pole| pole));
+        let p = surface.point(uv).unwrap();
+        assert!((p.x + p.y - 5.0).abs() <= rounding && p.z.abs() <= rounding);
+        p
+    });
+    // Projection cannot increase the distance to the joint. The shortened
+    // endpoint misses it by at most the missing arc length, 5 * 2e-11 mm.
+    assert!(poles.iter().any(|p| (p.x - 5.0).abs() <= rounding));
+    assert!(poles.iter().any(|p| (p.y - 5.0).abs() <= 1e-10 + rounding));
+
+    // At distance x along the chord from its midpoint, the radius is
+    // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square
+    // from -d to d. The missing end angle affects only the pole within the
+    // body tolerance, smaller than the accuracy bound for the volume.
+    let d = 5.0 / 2.0_f64.sqrt();
+    let expected = 25.0 * PI * d * (5.0 / 3.0 - PI / 2.0);
     let volume = body.volume(1e-9).unwrap();
     assert!(
         (volume - expected).abs() < 1e-8 * expected,
