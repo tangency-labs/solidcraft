@@ -167,8 +167,8 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
-    max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI,
-    TWO_PI,
+    max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT,
+    HALF_PI, PI, TWO_PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -582,7 +582,7 @@ impl PolarConversion {
     /// `start_nurb`/`start_angle_deg` to `end_nurb`/`end_angle_deg` whose first and last
     /// weights are `end_weights` (`AngleParamToNurbParam`): the root `s` in `[0, 1]` of
     /// the span's quadratic, taken to the span's own weights and scaled to the span.
-    /// Angles within `SM_EFF_ZERO_DEG` of an end give that end.
+    /// Endpoint angles return `start_nurb` / `end_nurb` directly.
     ///
     /// The quadratic is that of a span in standard form, its end weights equal
     /// (Hoschek/Lasser; see [`PolarConversion`]). Not upstream, which uses `s` for every
@@ -593,19 +593,23 @@ impl PolarConversion {
     /// s)`, so `B(u)` is `((1 - s)^2, 2 l s (1 - s), l^2 s^2)` over the common factor
     /// `((1 - s) + l s)^2`, which cancels, and in `s` the weights are `(w0, l w1, l^2
     /// w2)`. With `l = sqrt(w0 / w2)` the end weights are equal: the span in `s` is in
-    /// standard form, the quadratic's root is its parameter, and `u = l s / ((1 - s) + l
-    /// s)` is the span's own. Equal end weights give `l = 1` and `u = s` exactly
-    /// (`(1 - s) + s` rounds to 1 for `s` in `[0, 1]`). On arcs 3e-5 to 1.2e-4 long
-    /// split off a sphere's crossing circles (a box's corner cut off by a ball), `s` put
-    /// the point up to 1.4e-6 off, and the point inversion that refines it stopped
-    /// 3.6e-10 off, beyond the check's conversion test (Ellipse test 1, 1e-10); `u` puts
-    /// it within 3e-18.
+    /// standard form, and the angle `a` measured from `start_angle_deg` satisfies
+    /// `tan(a / 2) = s sin(theta) / ((1 - s) + s cos(theta))`, which rearranges to
+    /// `s / (1 - s) = sin(a / 2) / sin(theta - a / 2)` and combines directly with the
+    /// end-weight reparameterization into
+    /// `u = l sin(a / 2) / (sin(theta - a / 2) + l sin(a / 2))`. Writing both half-angles
+    /// directly from the endpoints (`(angle - start) / 2` and `(end - angle) / 2`) avoids
+    /// the `1 - cos(theta)` cancellation that a direct quadratic in `cos(a)` and
+    /// `cos(theta)` suffers on short arcs (such as a `0.0018` deg seam span on a large
+    /// sphere, where the quadratic loses ~10 digits and leaves point inversion off beyond
+    /// Ellipse test 1's tolerance). Equal end weights give `l = 1` and `u = s`.
     ///
     /// # Errors
     ///
-    /// `SM_ERR` when the angle is outside the span, the quadratic has no real root or
-    /// no root in `[0, 1]`; `InvalidInput` when an end weight is not positive and finite
-    /// (not an arc).
+    /// `SM_ERR` when the angle is outside the span, the span is at least a half turn
+    /// (`>= 180` deg, which has no positive-weight rational quadratic arc), or the
+    /// parameter does not land in `[0, 1]`; `InvalidInput` when an end weight is not
+    /// positive and finite (not an arc).
     pub fn angle_param_to_nurb_param(
         start_nurb: f64,
         end_nurb: f64,
@@ -616,7 +620,6 @@ impl PolarConversion {
     ) -> Result<f64> {
         // locals
         let theta = (end_angle_deg - start_angle_deg) / 2.0 * PI / 180.0;
-        let angle_tol = EFF_ZERO_DEG;
 
         // watch out for periodicity
         let ivl = Extent1d::from_min_max(
@@ -648,50 +651,40 @@ impl PolarConversion {
             ));
         }
 
-        // quick convert end parameters
-        if (angle_deg - start_angle_deg).abs() < angle_tol {
+        // quick convert exact end parameters (avoid snapping interior angles on short
+        // arcs to an endpoint — EFF_ZERO_DEG is 1e-4 deg, which is 0.07 mm on R = 40_000)
+        if angle_deg == start_angle_deg {
             return Ok(start_nurb);
-        } else if (angle_deg - end_angle_deg).abs() < angle_tol {
+        } else if angle_deg == end_angle_deg {
             return Ok(end_nurb);
         }
 
-        // shift angle to measure from StartAngle
-        let angle_rad = (angle_deg - start_angle_deg) * PI / 180.0;
-
-        // get coefficients of quadratic equation
-        let cos_angle = det::cos(angle_rad);
-        let cos_theta = det::cos(theta);
-        let a = 2.0 * cos_angle * (1.0 - cos_theta) - 1.0 + 2.0 * cos_theta - det::cos(2.0 * theta);
-        let b = 2.0 * cos_angle * (-1.0 + cos_theta) + 2.0 - 2.0 * cos_theta;
-        let c = cos_angle - 1.0;
-
-        // quadratic equation determinate
-        let mut d = b * b - 4.0 * a * c;
-
-        // check determinate for error condition
-        if d < 0.0 {
+        // A positive-weight rational quadratic circular arc has middle weight cos(theta) > 0,
+        // so its angular span is strictly less than 180 deg (|theta| < pi / 2).
+        if !theta.is_finite() || theta.abs() >= HALF_PI {
             return Err(SolidError::curve(
                 OP_ANGLE,
                 CurveFailure::AngleHasNoNurbParameter { angle_deg },
             ));
         }
 
-        // Solve quadratic Equation for Normalized T - get solution in region [0.0 to 1.0]
-        d = d.sqrt();
-        let mut t = (-b + d) / (2.0 * a);
+        // Exact half-angle inversion of the rational quadratic arc combined with the
+        // end-weight reparameterization u = lambda * s / ((1 - s) + lambda * s):
+        // s / (1 - s) = sin(half_start) / sin(half_end), where half_start and half_end
+        // share the sign of theta so both sine terms add without cancellation.
+        let half_deg_to_rad = 0.5 * PI / 180.0;
+        let s_start = det::sin((angle_deg - start_angle_deg) * half_deg_to_rad);
+        let s_end = det::sin((end_angle_deg - angle_deg) * half_deg_to_rad);
+        let num = lambda * s_start;
+        let denom = s_end + num;
+        let t = num / denom;
 
-        if !(0.0..=1.0).contains(&t) {
-            t = (-b - d) / (2.0 * a);
-
-            if !(0.0..=1.0).contains(&t) {
-                return Err(SolidError::curve(
-                    OP_ANGLE,
-                    CurveFailure::AngleHasNoNurbParameter { angle_deg },
-                ));
-            }
+        if !denom.is_finite() || denom == 0.0 || !(0.0..=1.0).contains(&t) {
+            return Err(SolidError::curve(
+                OP_ANGLE,
+                CurveFailure::AngleHasNoNurbParameter { angle_deg },
+            ));
         }
-
-        let t = lambda * t / ((1.0 - t) + lambda * t);
 
         // scale normalized T to Nurb interval
         Ok((end_nurb - start_nurb) * t + start_nurb)
@@ -808,8 +801,14 @@ impl PolarConversion {
                 polar_deg = angle_range.clamp_value(polar_deg);
             }
 
+            let strictly_inside = angle_range.contains_value(polar_deg, 0.0);
+            let at_knot = |knot_angle: f64| {
+                polar_deg == knot_angle
+                    || (!strictly_inside && are_same_to_tol(polar_deg, knot_angle, angle_tol))
+            };
+
             // check first angle boundary
-            if are_same_to_tol(polar_deg, first_angle, angle_tol) {
+            if at_knot(first_angle) {
                 nurbs_guess = first_knot;
                 *written = Some(nurbs_guess);
             } else {
@@ -819,7 +818,7 @@ impl PolarConversion {
                     let angle = table(&self.angles, ii, OP_TO_NURBS)?;
 
                     // check interval other bound
-                    if are_same_to_tol(polar_deg, angle, angle_tol) {
+                    if at_knot(angle) {
                         nurbs_guess = table(&self.natural_knots, ii, OP_TO_NURBS)?;
                         *written = Some(nurbs_guess);
                         break;
@@ -4027,6 +4026,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression for #31839: a short rational quadratic arc split off a larger circle
+    /// (e.g. a ~0.0018 deg seam meridian on a sphere of radius `40_000`, with unequal end
+    /// weights) must convert polar angles to NURB parameters without `1 - cos(theta)`
+    /// cancellation in both forward and reversed spans, and spans of a half turn or more
+    /// are rejected.
+    #[test]
+    fn angle_param_conversion_is_exact_on_tiny_arc_with_unequal_end_weights() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = [[1.0, 0.0, 1.0], [c, c, c], [0.0, 1.0, 1.0]];
+        let lerp =
+            |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|i| (1.0 - t) * a[i] + t * b[i]);
+        // Split a tiny prefix (f ~ 1.4e-5 -> ~0.0018 deg, matching #31839's sphere seam
+        // arc) and an even shorter arc (f = 1e-8 -> ~1.3e-6 deg) off the quarter circle.
+        for f in [1.414_213_56e-5_f64, 1.0e-8_f64] {
+            let q1 = lerp(quarter[0], quarter[1], f);
+            let q2 = lerp(q1, lerp(quarter[1], quarter[2], f), f);
+            let span = [quarter[0], q1, q2];
+            let (w0, w2) = (span[0][2], span[2][2]);
+            let end_deg = det::atan2(q2[1], q2[0]).to_degrees();
+            let point = |u: f64, rev: bool| {
+                let s = if rev { 1.0 - u } else { u };
+                let b = [(1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s), s * s];
+                let h =
+                    [0, 1, 2].map(|i| b[0] * span[0][i] + b[1] * span[1][i] + b[2] * span[2][i]);
+                (h[0] / h[2], h[1] / h[2])
+            };
+
+            for rev in [false, true] {
+                let (a0, a1, weights) = if rev {
+                    (end_deg, 0.0, (w2, w0))
+                } else {
+                    (0.0, end_deg, (w0, w2))
+                };
+                let mut worst_unit = 0.0_f64;
+                for i in 1..20 {
+                    let angle_deg = end_deg * f64::from(i) / 20.0;
+                    let u = PolarConversion::angle_param_to_nurb_param(
+                        0.0, 1.0, a0, a1, angle_deg, weights,
+                    )
+                    .expect("u");
+                    let (x, y) = point(u, rev);
+                    let a = angle_deg.to_radians();
+                    worst_unit = worst_unit.max(det::hypot(x - det::cos(a), y - det::sin(a)));
+                }
+                // On R = 40_000 this keeps 3D error well below 1e-10 (Ellipse test 1).
+                assert!(
+                    worst_unit < 1e-15,
+                    "f={f}, rev={rev}: worst unit-circle distance {worst_unit}"
+                );
+            }
+        }
+
+        // A half-turn (or wider) span has no single positive-weight quadratic Bezier arc.
+        for (a0, a1, ang) in [
+            (0.0, 180.0, 90.0),
+            (0.0, 200.0, 180.0),
+            (0.0, 360.0, 90.0),
+            (360.0, 0.0, 90.0),
+            (0.0, 400.0, 100.0),
+        ] {
+            let err = PolarConversion::angle_param_to_nurb_param(0.0, 1.0, a0, a1, ang, (1.0, 1.0))
+                .unwrap_err();
+            assert_eq!(
+                err.curve_failure(),
+                Some(&CurveFailure::AngleHasNoNurbParameter { angle_deg: ang })
+            );
+        }
+
+        // Even when an interior sample lies within EFF_ZERO_DEG (1e-4 deg) of an end on
+        // a large-radius circle (e.g. a 0.00028 deg arc on R = 40_000, ~0.2 mm long),
+        // convert_to_nurbs_parameter must not snap the guess to the endpoint.
+        let k = kernel();
+        let mut tiny_large = circle(&k, 0.0, 0.000_28, 40_000.0, false);
+        assert!(
+            tiny_large
+                .assert_valid(
+                    &k,
+                    None,
+                    false,
+                    crate::geom::assert_array::ObjectKey(0),
+                    crate::geom::assert_array::ObjectKey(0),
+                )
+                .expect("valid"),
+            "tiny large-radius arc must pass Ellipse::assert_valid (Test #1 and #2)"
+        );
     }
 
     #[test]
