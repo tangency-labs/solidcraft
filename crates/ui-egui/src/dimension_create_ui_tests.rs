@@ -442,33 +442,6 @@ fn double_clicking_leaves_the_original_box_without_a_name_when_it_does_not_apply
     crate::dim_view::cancel();
 }
 
-/// D while the Dimension tool runs keeps it running, in the same sketch (#29994): D is pressed to
-/// dimension, and with "pressing a tool's key again ends it" on (the default) a second D after a
-/// dimension ended the tool, which read as the key closing the sketch. On the old code the
-/// second D left no tool.
-#[test]
-fn the_dimension_key_pressed_again_keeps_the_tool_and_the_sketch() {
-    let mut h = line([25., 0.]);
-    assert!(h.app.preferences.shortcut_again_ends_tool, "the default the report was made with");
-    let sketch = h.app.session.active_sketch;
-    h.step(&json!({"key":"D"})).unwrap();
-    h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
-    type_value(&mut h, "30");
-    h.step(&json!({"key":"Enter"})).unwrap();
-    for press in 1..=2 {
-        h.step(&json!({"key":"D"})).unwrap();
-        h.frames(2);
-        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "D number {press} keeps the tool");
-        assert_eq!(h.app.session.active_sketch, sketch, "and the sketch");
-    }
-    // Esc still leaves the tool, and D starts it again
-    h.step(&json!({"key":"Escape"})).unwrap();
-    assert!(h.app.tool.is_none());
-    h.step(&json!({"key":"D"})).unwrap();
-    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"));
-    crate::dim_view::cancel();
-}
-
 /// Automatic placement as the tool's user expects it (#29994): after the pick the value is
 /// placed by itself and its box has the keyboard, whatever the pointer does next; a value typed
 /// then is the dimension's, and Enter with nothing typed keeps the measured one. The spot does

@@ -142,7 +142,13 @@ pub(super) fn choose(
         let lay = dim_layout_reaching(frame, Some(spot), px, half, reach);
         let Some(cost) = cost(&lay, size, px, to, scene) else { continue };
         let linear = matches!(frame, DimFrame::Linear { .. });
-        let inside = linear && spot == Vec2::new(0.0, 0.0);
+        // Between the lines of a linear dimension, or inside the arc of an arc length: both are
+        // the fallback tier (#29997 review).
+        let inside = match frame {
+            DimFrame::Linear { .. } => spot == Vec2::new(0.0, 0.0),
+            DimFrame::ArcLength { radius, .. } => spot.x.hypot(spot.y) < *radius,
+            _ => false,
+        };
         // The pointer's side is the user's choice: the other side only when a row or two
         // further out on it is no better.
         let other_side = linear && !inside && (spot.y < 0.0) != (pointer.y < 0.0);
@@ -219,6 +225,8 @@ fn cost(lay: &DimLayout, size: egui::Vec2, px: f64, to: &dyn Fn(Vec2) -> Option<
                 let (a, b) = (pos(*a), pos(*b));
                 scene.lines.iter().any(|(s, extension)| !extension && segs_cross(a, b, s[0], s[1]))
                     || scene.texts.iter().any(|r| seg_hits_rect(a, b, r.expand(size.y * 0.25)))
+                    // Nor its own value: painted over the arrowhead, it would hide part of it.
+                    || seg_hits_rect(a, b, text)
             }) {
                 return None;
             }

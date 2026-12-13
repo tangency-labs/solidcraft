@@ -354,7 +354,7 @@ pub fn cancel() {
     CONSUMED_OUTSIDE_PRESS.set(false);
     MENU_OVER_PLACEMENT.set(false);
     PAD_AT.set(None);
-    PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
+    PALETTE_ORIENTATION_RECTS.with(|r| r.borrow_mut().clear());
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
     // A value drag under way ends with the tool: the press must not go on moving the value
@@ -457,10 +457,18 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         // click in another sector, handled before the preview is laid out again, has the same
         // key, and the opposite sector of two lines can have the same kind (two right angles),
         // so the previous sector's spot would make the command measure that sector (#29997
-        // review).
+        // review). A length clicked on the other side of its line, before the preview caught up,
+        // takes the click's side too; one with no frame yet in the sketch (between midpoints
+        // the command adds) keeps the spot the preview showed.
         let in_clicked_sector = |kind: &ConstraintKind, stored: Vec2| {
-            let clicked = unsolved_frame(app, kind).map(|frame| solidcraft_engine::sketch::encode_text(&frame, at));
-            clicked.is_some_and(|clicked| keeps_sector(kind, unsolved_sector(app, kind, clicked), stored))
+            let angle = matches!(kind, ConstraintKind::Angle { .. });
+            let Some(frame) = unsolved_frame(app, kind) else { return !angle };
+            let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
+            if angle {
+                keeps_sector(kind, unsolved_sector(app, kind, clicked), stored)
+            } else {
+                !matches!(frame, DimFrame::Linear { .. }) || (clicked.y < 0.0) == (stored.y < 0.0)
+            }
         };
         if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored| in_clicked_sector(&kind, stored))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
@@ -1071,19 +1079,19 @@ thread_local! {
     /// dimension in the Dimension tool (`None` keeps circle=diameter / arc=radius default).
     static RADIAL_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Bounds of the Dimension orientation row in the Sketch Palette, with its list while open (#26398).
-    static PALETTE_ORIENTATION_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    static PALETTE_ORIENTATION_RECTS: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Record the Sketch Palette's orientation row (and its open list) so clicking it does not close an open
 /// dimension value box before the click is handled (#26398).
-pub(crate) fn set_palette_orientation_rect(rect: Option<Rect>) {
-    PALETTE_ORIENTATION_RECT.with(|r| r.set(rect));
+pub(crate) fn set_palette_orientation_rects(rects: Vec<Rect>) {
+    PALETTE_ORIENTATION_RECTS.with(|r| *r.borrow_mut() = rects);
 }
 
 /// Whether `pos` lies on the Sketch Palette's Dimension orientation row or its open list (#26398),
 /// or on its Automatic placement row (#29994): a click there leaves a value being typed open.
 pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
-    PALETTE_ORIENTATION_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
+    PALETTE_ORIENTATION_RECTS.with(|r| r.borrow().iter().any(|rect| rect.expand(2.0).contains(pos)))
 }
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
@@ -1757,6 +1765,11 @@ struct Drag {
     /// The drag's view got a new canvas since its last step (see [`value_drag_in`]): the same
     /// pointer then stands over another sketch point, so the next step rebases, as after a pan.
     relaid: bool,
+    /// Where the pointer stood on screen at the drag's last step in its view: a lift whose place
+    /// the pointer's way does not tell, after the view moved, carries on from this point seen in
+    /// the new view, so a value the pointer did not move stays where it is on screen (#29997
+    /// review).
+    screen: Option<Pos2>,
 }
 
 /// Whether the Dimension tool `tool` lets a press on an existing dimension edit or move it: only
@@ -1938,6 +1951,7 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
         if let Some(drag) = g.borrow_mut().as_mut() {
             drag.view = Some((view, app.cam));
             drag.tile = app.viewport.tile;
+            drag.screen = Some(press);
         }
     });
     true
@@ -1980,6 +1994,13 @@ pub(crate) fn drag_view_moved(cam: solidcraft_viewport::Camera) -> bool {
     })
 }
 
+/// Whether the drag's view has a camera other than `cam` or a new canvas since its last step,
+/// as [`drag_view_moved`] tells, without taking it as the last step's: a check that must leave
+/// the step to the path that rebases.
+pub(crate) fn drag_view_differs(cam: solidcraft_viewport::Camera) -> bool {
+    DRAG.with(|g| g.borrow().as_ref().is_some_and(|d| d.relaid || d.view.as_ref().is_some_and(|(_, before)| *before != cam)))
+}
+
 /// Start dragging `dragged`'s text, which is at `text` now, from the pointer at `press` (both in
 /// the sketch's coordinates, or on paper for a drawing's).
 pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Vec2) {
@@ -1993,8 +2014,17 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
         return;
     }
     DRAG.with(|g| {
-        *g.borrow_mut() =
-            Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None, tile: None, relaid: false })
+        *g.borrow_mut() = Some(Drag {
+            items,
+            depth: app.session.undo.len(),
+            press,
+            moved: Vec2::ZERO,
+            applied: Vec2::ZERO,
+            view: None,
+            tile: None,
+            relaid: false,
+            screen: None,
+        })
     });
 }
 
@@ -2007,6 +2037,21 @@ pub(crate) fn rebase_drag(at: Vec2) {
             d.press = at - d.applied;
         }
     });
+}
+
+/// Record where on screen the pointer stood at the value drag's step just taken (see
+/// [`Drag::screen`]).
+pub(crate) fn note_drag_screen(at: Pos2) {
+    DRAG.with(|g| {
+        if let Some(d) = g.borrow_mut().as_mut() {
+            d.screen = Some(at);
+        }
+    });
+}
+
+/// Where on screen the pointer stood at the value drag's last step (see [`Drag::screen`]).
+pub(crate) fn drag_screen() -> Option<Pos2> {
+    DRAG.with(|g| g.borrow().as_ref().and_then(|d| d.screen))
 }
 
 /// Is a dimension text being dragged?
@@ -2496,7 +2541,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let Some(tc) = to(lay.text) else { continue };
         let r = Rect::from_center_size(tc, size);
-        if is_draft {
+        // Only Automatic placement makes the glyphs keep off the value being placed: with it
+        // off, the glyphs stay where they are until the value is committed, as on main.
+        if is_draft && auto_place() {
             DRAFT_TEXT.with(|d| d.set(Some(r)));
         }
         placed.push(r);

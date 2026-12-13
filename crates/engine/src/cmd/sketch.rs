@@ -5438,7 +5438,8 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // not silently become an omitted value and drive the current measurement.
     let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
     let text_at = p.get("text_at").and_then(vec2);
-    let text_offset = p.get("text_offset").and_then(vec2);
+    // An explicit offset that does not parse is refused, never read as left out.
+    let text_offset = crate::params::opt_vec2(cmd, p, "text_offset")?;
     let mut driven = bool_(p, "driven").unwrap_or(false);
     let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // On an annotation plane every dimension measures the model and never drives it (RFC 0025).

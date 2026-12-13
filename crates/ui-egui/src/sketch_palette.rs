@@ -891,8 +891,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A part wholly out of view is no rect at all, so it adds nothing to the union.
         let fold_bottom = content_top.unwrap_or_else(|| ui.min_rect().bottom());
         let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom).intersect(ui.clip_rect());
-        crate::dim_view::set_palette_orientation_rect(
-            [dim_controls, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).reduce(|a, b| a.union(b)),
+        // Each row is kept on its own, never their union: the union would also cover the rows
+        // between them (Construction mode), where a value being typed must not stay open.
+        crate::dim_view::set_palette_orientation_rects(
+            [dim_controls, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {

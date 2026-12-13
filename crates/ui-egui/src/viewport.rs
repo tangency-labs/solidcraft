@@ -5795,11 +5795,14 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
     // The axis navigator over the canvas takes its own presses, as on the canvas's usual path,
     // where its widget answers first (#29997 review).
     let navigator = axis_rect(app, resp.rect);
+    // So does the navigation bar, whose widgets are on the canvas's own layer.
+    let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ui.ctx(), resp.rect).rect } else { Rect::NOTHING };
     at.is_some_and(|p| {
         resp.rect.contains(p)
             && ui.ctx().layer_id_at(p) == Some(resp.layer_id)
             && !crate::shell::covered(app, p)
             && !(navigator.is_positive() && navigator.contains(p))
+            && !(navigation.is_positive() && navigation.contains(p))
     })
 }
 
@@ -12320,6 +12323,32 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // review); a Middle pan marks it from its first camera step on.
         primary_nav.is_some() || (mode.is_some() && app.cam != cam_before),
     );
+    // Whether the frame's last release moved a value: egui may still report it as a click (a
+    // pen lift that reports its place only with the release), which must not then also pick
+    // what lies under it (#29997 review). A later press and release in the frame is a click of
+    // its own and stays one.
+    let mut last_release_moved_value = false;
+    // A value already captured whose release is the frame's first Primary event, in a frame that
+    // also holds another press released in it: the captured drag ends here at its own release,
+    // so the batched gestures below take the later press as a drag of its own, rather than
+    // leaving it unhandled while the first is still captured (#29997 review). A view that moved
+    // under the drag is left to the captured path below, which rebases first.
+    let finished_captured = matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
+        && crate::dim_view::value_drag_owned_by(ui.ctx().viewport_id())
+        && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile)
+        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+        && primary_nav.is_none()
+        && mode.is_none()
+        && primary_first_event_is_release(ui)
+        && pressed_in_frame
+        && primary_release_ends_press(ui)
+        && !crate::dim_view::drag_view_differs(app.cam)
+        && primary_first_released_at(ui).and_then(|p| active_sketch_point(app, &proj, p)).is_some_and(|q| {
+            crate::dim_view::drag_to(app, q);
+            crate::dim_view::drag_end();
+            app.viewport.tool_click = false;
+            true
+        });
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
         && app.dialog.is_none()
         && !ink_drag
@@ -12333,13 +12362,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // when a release follows it. A move, a release, a press and a release batched in one
         // frame are two drags, and the first is not lost (#29997 review).
         let released_first = primary_first_event_is_release(ui);
-        let first =
-            (released_first && !declined_before && (!consumed || held_was_fresh)).then(|| held_before.zip(primary_first_released_at(ui))).flatten();
+        let first = (released_first && !finished_captured && !declined_before && (!consumed || held_was_fresh))
+            .then(|| held_before.zip(primary_first_released_at(ui)))
+            .flatten();
         let last =
             (pressed_in_frame && primary_release_ends_press(ui) && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id()) && !editor_press)
                 .then(|| held_from.zip(primary_released_at(ui)))
                 .flatten();
-        for (a, r) in first.into_iter().chain(last) {
+        let gestures = usize::from(first.is_some()) + usize::from(last.is_some());
+        let had_first = first.is_some();
+        let later_release = pressed_in_frame && primary_release_ends_press(ui);
+        for (n, (a, r)) in first.into_iter().chain(last).enumerate() {
+            // the frame's last press, released in it, or the held press ended first
+            let is_last_press = n == 1 || !had_first;
             if solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
                 .is_ok_and(|d| d.value > f64::from(click_reach))
                 && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
@@ -12352,6 +12387,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::dim_view::drag_to(app, to);
                     crate::dim_view::drag_end();
                     app.viewport.tool_click = false;
+                    // the frame's last release: the last gesture, unless a press released later
+                    // in the frame was declined as a drag and is a click of its own
+                    last_release_moved_value = n + 1 == gestures && (is_last_press || !later_release);
                 }
             }
         }
@@ -12657,6 +12695,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_accept
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
+            && !last_release_moved_value
         {
             if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
@@ -13272,11 +13311,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // dropped its drag response, so `drag_at` has neither hover nor a canvas drag there.
             // On the release frame the value goes where Primary was released: pointer motion later
             // in the same frame moves egui's pointer on, but not the value.
-            && let Some(q) = primary_first_released_at(ui)
+            && let Some((at, q)) = primary_first_released_at(ui)
                 .filter(|_| !started_in_frame)
                 .or(drag_at)
                 .or(pointer.filter(|_| over_panel))
-                .and_then(|p| active_sketch_point(app, &proj, p))
+                .and_then(|p| active_sketch_point(app, &proj, p).map(|q| (p, q)))
         {
             if crate::dim_view::drag_view_moved(app.cam) {
                 // The release in the same frame as a zoom or pan: the value is rebased where the
@@ -13291,9 +13330,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     None => {
                         // The pointer's way here is unknown (a pen or touch lift drops it with
-                        // the release): a release still takes the value to where it was let go,
-                        // then rebases (#29997 review).
+                        // the release): a release carries on from the last step's screen point,
+                        // seen in the new view, so a lift where the pointer stood leaves the
+                        // value in place, and only the way from there moves it; then it rebases
+                        // (#29997 review).
                         if ui.input(|i| i.pointer.primary_released()) {
+                            if let Some(from) = crate::dim_view::drag_screen().and_then(|s| active_sketch_point(app, &proj, s)) {
+                                crate::dim_view::rebase_drag(from);
+                            }
                             crate::dim_view::drag_to(app, q);
                         }
                         crate::dim_view::rebase_drag(q);
@@ -13302,6 +13346,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 crate::dim_view::drag_to(app, q);
             }
+            crate::dim_view::note_drag_screen(at);
         }
         // The release ends the drag whatever tool is on by then: a tool picked by key during the
         // drag must not leave it held, to move the value again on a later drag. On the release
