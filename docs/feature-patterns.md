@@ -8,6 +8,15 @@ Feature copies replay the source operations: a patterned hole cuts the target
 solid, and an additive feature adds material. The mirror's New Body / Join
 selector belongs to body copying and is hidden for feature replays.
 
+Pattern copies of a feature that made a new body are named after that body, as
+body-pattern copies are: patterning a feature that made `mount` gives `mount`,
+`mount (2)`, `mount (3)`, skipping names already in use. A pattern given its own
+body name numbers its copies after that name instead. A body that never got a
+name of its own keeps counted `BodyN` copies. A copy's stored or
+renamed name stays with it, and a copy added by raising the quantity is numbered
+after the highest stored `mount (n)`. A feature that makes no body changes the
+bodies it names, as a copied hole cuts its target.
+
 Select the mirror plane, rectangular directions or circular axis using the
 selection inputs. Click an input to pick into it; click a selected item again to
 remove it, or use its clear button. The preview uses the same commands as OK.

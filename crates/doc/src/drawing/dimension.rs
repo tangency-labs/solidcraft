@@ -45,7 +45,8 @@
 //! The rules, beside the record's: a dimension is on one of the drawing's views; a reference names
 //! a body and its feature, 1 to [`MAX_REFERENCE_NAME_BYTES`] bytes in the body's and a face's name
 //! and 1 to [`MAX_REFERENCE_EDGE_NAME_BYTES`] in an edge's, without control characters; a corner
-//! names 2 to [`MAX_VERTEX_EDGES`] edges, a centre one; a chain has 3 to
+//! names 2 to [`MAX_VERTEX_EDGES`] edges, or one with `end_of_first` alone (the end of it no other
+//! edge reaches, such as where a revolved face closes on its axis), a centre one; a chain has 3 to
 //! [`MAX_CHAIN_POINTS`] points, a baseline set 2 to [`MAX_SET_TARGETS`] targets and an ordinate set 1
 //! to [`MAX_SET_TARGETS`], and each shows its members' numbers, never a text instead; an occurrence
 //! path is at most [`MAX_PLACEMENT_DEPTH`] ids, none 0; a true length is measured aligned; a
@@ -59,7 +60,8 @@
 //!
 //! [`Document::resolve_dimensions`] finds what a dimension measures again, strictly: an edge by
 //! its name, or the one edge between the faces it names, never the piece nearest an old pick; a
-//! corner where all its named edges meet, never the nearer of two; a centre the centre of its one
+//! corner where all its named edges meet, never the nearer of two, or of one named edge the one end
+//! of it no other edge of the body reaches, by the body's topology; a centre the centre of its one
 //! named edge, which must be a circle or an arc; a cylinder the faces its named face is now, all
 //! on one cylinder, with the silhouettes it measures on them; a flat face the faces its named face
 //! is now, all on one oriented plane and not split on purpose. What it can't decide it says
@@ -87,7 +89,7 @@ use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, format_value, unit_scale};
+use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -122,38 +124,32 @@ pub enum LabelKind {
     SphericalDiameter,
 }
 
-/// A length in model millimetres, written in `units` with exactly `decimals` places.
-///
-/// A dimension asks for the places it shows, in inches as in any other unit. The shared length
-/// helper keeps extra inch digits for labels that did not ask; a dimension did (#25623).
-fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
-    let (scale, unit) = unit_scale(units);
-    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, mm * scale)
-}
-
-/// `value` (millimetres or radians) in `unit` with exactly `decimals` places, rounded on its
-/// decimal digits as the tolerance beside it is ([`format_value`]): a half-way value rounds to
-/// even whichever way the unit's conversion left its last binary digit, so 3/8 in (9.525 mm,
-/// 0.37499999999999994 in) reads 0.38 as 2 3/8 in reads 2.38. What that formatter can't show
-/// (not finite, too large) is `converted`, written as it always was. A minus is a hyphen-minus,
-/// as the drawing's other numbers write it (#15539).
-fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64) -> String {
-    match format_value(value, kind, unit, decimals, &NumberFormat::default()) {
-        Ok(shown) => shown.text.replace('\u{2212}', "-"),
+/// Round a length or angle on its decimal digits as the tolerance beside it is, then apply the
+/// profile's number format. At two places, 3/8 in reads 0.38 even if the unit conversion left it
+/// a fraction below 0.375. The default format keeps the drawing's hyphen-minus (#15539).
+fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64, number: NumberFormat) -> String {
+    let default = number == NumberFormat::default();
+    match format_value(value, kind, unit, decimals, &number) {
+        Ok(shown) if default => shown.text.replace('\u{2212}', "-"),
+        Ok(shown) => shown.text,
+        Err(_) if !default && converted.is_finite() => {
+            decimal_text(&format!("{:.*}", usize::from(decimals), converted.abs()), converted.is_sign_negative(), &number)
+        }
         Err(_) => format!("{:.*}", usize::from(decimals), converted),
     }
 }
 
-/// [`length_as_asked`], or fractional inches when `format` asks for them and `units` is the inch.
-/// In any other unit, and for what a fraction cannot show, it is the decimal, as it always was.
-fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+/// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
+fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
+    let (scale, unit) = unit_scale(units);
+    let value = mm * scale;
     if let LengthFormat::FractionalInch { denominator } = format
-        && unit_scale(units).0 == unit_scale("in").0
-        && let Some(text) = fractional_inches(mm * unit_scale("in").0, denominator)
+        && scale == unit_scale("in").0
+        && let Some(text) = fractional_inches(value, denominator)
     {
         return text;
     }
-    length_as_asked(mm, units, decimals)
+    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, value, number)
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
@@ -165,18 +161,26 @@ pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> 
 
 /// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+    profiled_label(kind, value, units, decimals, format, NumberFormat::default())
+}
+
+fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
     let length = || {
-        let zero = length_in_format(0.0, units, decimals, format);
         // A length before its origin that reads as zero is at it: `0`, never `-0`.
-        if value <= 0.0 && length_in_format(-value, units, decimals, format) == zero {
-            zero
-        } else {
-            length_in_format(value, units, decimals, format)
+        if value <= 0.0 {
+            let zero = length_in_format(0.0, units, decimals, format, number);
+            if length_in_format(-value, units, decimals, format, number) == zero {
+                return zero;
+            }
         }
+        length_in_format(value, units, decimals, format, number)
     };
     match kind {
         LabelKind::Length => length(),
-        LabelKind::Angle => format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees())),
+        LabelKind::Angle => {
+            let number = NumberFormat { trailing_zeros: true, ..number };
+            format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
+        }
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
         LabelKind::SphericalRadius => format!("SR{}", length()),
@@ -299,6 +303,15 @@ pub struct Dimension {
     /// Shown instead of the number, which is still worked out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_text: Option<String>,
+    /// The height of its capitals on paper, in millimetres, when it sets its own; otherwise the
+    /// drawing's height ([`super::Drawing::text_height`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height: Option<f64>,
+    /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
+    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
+    /// always a decimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_format: Option<LengthFormat>,
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
@@ -524,6 +537,12 @@ impl Drawing {
         };
         require(is_paper_coordinate(d.offset_mm) && text, off_paper)?;
         require(d.decimals <= MAX_DECIMALS, || format!("it shows at most {MAX_DECIMALS} decimals"))?;
+        require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
+            format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())
+        })?;
+        require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
+            "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
+        })?;
         require(d.last_good.is_none_or(is_last_good), || format!("its last good value is from 0 to {MAX_REAL}"))?;
         let name_fits = |model: &ModelDimension| {
             let name = model.name();
@@ -603,14 +622,18 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
     match point {
         ModelPoint::Body(point) => {
             check_body(&point.body, point.origin_feature, &point.path)?;
+            // A corner of one named edge is the end of it no other edge reaches, saved as such (#30320).
+            let alone = point.end_of_first == Some(EdgeEnd::Alone);
             if point.centre {
                 require(point.edges.len() == 1, || "a centre is of one named circle or arc".into())?;
+            } else if alone {
+                require(point.edges.len() == 1, || "the end no other edge reaches is of a corner of one named edge".into())?;
             } else {
                 require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || {
                     format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet")
                 })?;
             }
-            require(point.end_of_first.is_none() || (!point.centre && point.edges.len() == 2), || {
+            require(point.end_of_first.is_none() || (!point.centre && (alone || point.edges.len() == 2)), || {
                 "the end of the first edge is of a corner of two edges".into()
             })?;
             point.edges.iter().try_for_each(|name| check_edge_name(name))
@@ -908,6 +931,33 @@ impl Document {
         Ok((apply_point(&frame, plane.origin), apply_vector(&frame, plane.normal())))
     }
 
+    /// Why no exact body called `body` is among `bodies` (#30345): a mesh body of that name has no
+    /// exact faces; otherwise there is no body of that name, and the message names the bodies there
+    /// are, and says so when `body` is the name of a feature rather than of a body.
+    fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
+        if bodies.iter().any(|b| b.name == body) {
+            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+        }
+        const SHOWN: usize = 8;
+        let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
+        names.dedup();
+        let more = names.len().saturating_sub(SHOWN);
+        names.truncate(SHOWN);
+        let mut there = match names.len() {
+            0 => "the design has no exact body".to_string(),
+            _ => format!("the bodies are {}", names.join(", ")),
+        };
+        if more > 0 {
+            there.push_str(&format!(" and {more} more"));
+        }
+        let feature = if self.features.iter().any(|f| crate::same_feature_name(&f.name, body)) {
+            format!("`{body}` is a feature, not a body; ")
+        } else {
+            String::new()
+        };
+        DocError::Invalid(format!("no body `{body}`: {feature}{there}"))
+    }
+
     /// The dimension for the overall width (`vertical` false: along the view's horizontal) or height
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
@@ -918,11 +968,7 @@ impl Document {
     /// ([`Document::overall_round`], #25951).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
-        let b = state
-            .bodies
-            .iter()
-            .find(|b| b.name == body && !b.body.is_mesh())
-            .ok_or_else(|| DocError::Invalid(format!("no body `{body}` to measure (a mesh body has no exact faces)")))?;
+        let b = state.bodies.iter().find(|b| b.name == body && !b.body.is_mesh()).ok_or_else(|| self.no_exact_body(&state.bodies, body))?;
         let frame = self.body_frame_at(b, path)?;
         let axis: [f64; 3] = (if vertical { basis.y } else { basis.x }).into();
         let tol = surface_tolerance(b);
@@ -1221,7 +1267,8 @@ impl Document {
 
     /// The point `pick` names, as [`Document::edge_reference`] names an edge: a corner by the edges
     /// that meet there, a centre by its circle or arc, or the virtual sharp where two lines meet.
-    /// A point must be the end of 2 to [`MAX_VERTEX_EDGES`] edges of one body, edges given must
+    /// A point must be the end of 2 to [`MAX_VERTEX_EDGES`] edges of one body, or the end of one
+    /// open edge that no other edge reaches (and not its other end too), edges given must
     /// meet at one point, and a centre's edge must be a circle or an arc. Every placed body counts.
     /// A view that hides one of them uses [`Document::corner_reference_drawn`].
     pub fn corner_reference(&self, model: &Model, pick: &CornerPick, path: &[u64]) -> Result<ModelPoint> {
@@ -1257,7 +1304,10 @@ impl Document {
                 let body = picked.first().map_or(0, |(b, _)| *b);
                 require(picked.iter().all(|(b, _)| *b == body), || "a corner's edges are on one body".into())?;
                 let edges: Vec<usize> = picked.iter().map(|(_, e)| *e).collect();
-                picker.meeting(body, &edges)?;
+                // One edge names the end of it no other edge reaches, checked below.
+                if edges.len() != 1 {
+                    picker.meeting(body, &edges)?;
+                }
                 (body, edges)
             }
             CornerPick::Centre(pick) => {
@@ -1269,7 +1319,25 @@ impl Document {
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let (body, origin_feature, edges) = picker.names(body, &edges)?;
-        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first: None, path: path.to_vec() };
+        // A corner of one edge is the end of it no other edge reaches (#30320), saved as such.
+        let alone = !centre && edges.len() == 1;
+        let end_of_first = alone.then_some(EdgeEnd::Alone);
+        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first, path: path.to_vec() };
+        // It must find one point, and a point picked must be that one.
+        if alone {
+            let found = Lookup::new(self, model).corner(&point);
+            let why = match (&found, pick) {
+                (Err(Status::Lost(why, _)), _) => Some(why.clone()),
+                (Err(_), _) => Some("its end isn't found".to_string()),
+                (Ok((q, _)), CornerPick::Point(p)) if q.dist(*p) > point_tolerance(*p) => {
+                    Some(format!("its lone end isn't {}", at(&EdgePick::Point(*p))))
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                return Err(DocError::Invalid(format!("one edge names a corner only where it ends and no other edge does: {why}")));
+            }
+        }
         Ok(ModelPoint::Body(match pick {
             CornerPick::Point(at) => self.which_end(model, point, *at),
             _ => point,
@@ -1330,13 +1398,14 @@ impl Document {
     /// drawing doesn't have, or a damaged record.
     pub fn resolve_dimensions(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let units = self.drawing_units(drawing);
+        let number = drawing.dimension_number_format(units);
         let mut lookup = Lookup::new(self, model);
         wanted
             .iter()
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units, drawing.length_format))
+                Ok(lookup.resolve(d, &basis, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }
@@ -1665,7 +1734,7 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat) -> Resolved {
+    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
         let (status, found) = match self.measure(d, basis) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
@@ -1676,8 +1745,8 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| reading_label_in(LabelKind::Length, m.value, units, d.decimals, format);
-        let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
+        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
+        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
         Resolved {
@@ -2086,6 +2155,9 @@ impl<'a> Lookup<'a> {
         if point.centre {
             return self.centre(point);
         }
+        if point.end_of_first == Some(EdgeEnd::Alone) {
+            return self.lone_corner(point);
+        }
         let (i, frame) = self.body(&point.body, point.origin_feature, &point.path)?;
         let names = self.names(i)?;
         let mut exact = true;
@@ -2107,6 +2179,7 @@ impl<'a> Lookup<'a> {
                     match end {
                         EdgeEnd::Start => line.first(),
                         EdgeEnd::End => line.last(),
+                        EdgeEnd::Alone => None,
                     }
                     .copied()
                 });
@@ -2121,6 +2194,30 @@ impl<'a> Lookup<'a> {
             [p] => Ok((apply_point(&frame, *p), exact)),
             several if let Some(p) = several.iter().find(chosen) => Ok((apply_point(&frame, *p), exact)),
             several => Err(Status::Ambiguous(several.iter().take(MAX_CANDIDATES).map(|p| Candidate::Corner(apply_point(&frame, *p))).collect())),
+        }
+    }
+
+    /// The corner of one named edge (or of its pieces): the end of it that no other edge of the
+    /// body reaches, read from the body's topology, as where a revolved face closes on its axis
+    /// (#30320). Lost when it has no such end, or two, since then it names no one corner.
+    fn lone_corner(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
+        let (i, frame) = self.body(&point.body, point.origin_feature, &point.path)?;
+        let state = Arc::clone(&self.state);
+        let name = point.edges.first().ok_or_else(|| Status::lost("its corner names no edge"))?;
+        let names = self.names(i)?;
+        let found = match names.matching(name) {
+            Some(EdgeMatch::Edge(e)) => Some((vec![e], names.verified(e))),
+            Some(EdgeMatch::Pieces(pieces)) => Some((pieces, false)),
+            None => None,
+        };
+        let Some((indices, exact)) = found else { return Err(self.lost_edge(i, name)) };
+        let b = state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        match lone_vertices(&b.body, &indices).as_slice() {
+            [v] => {
+                b.body.vertex_point(*v).map(|p| (apply_point(&frame, p), exact)).ok_or_else(|| Status::lost(format!("edge `{name}`'s end is gone")))
+            }
+            [] => Err(Status::lost(format!("edge `{name}` no longer has an end that no other edge reaches"))),
+            _ => Err(Status::lost(format!("no other edge reaches either end of edge `{name}`: it names no one corner"))),
         }
     }
 
@@ -2801,6 +2898,24 @@ fn edges_at_vertex(body: &solidcraft_kernel::Body, p: Vec3, tol: f64) -> (Vec<us
     (at, exact)
 }
 
+/// The vertices of `body` at an end of one of `edges` (an edge, or its pieces) that are the end of
+/// no other edge, each once, from the body's topology: where that edge ends alone. A closed
+/// edge's one vertex is both its ends, and a joint between two pieces is the end of both, so
+/// neither counts.
+fn lone_vertices(body: &solidcraft_kernel::Body, edges: &[usize]) -> Vec<usize> {
+    let topology = body.topology();
+    let ends_at = |v: u32| -> usize {
+        (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).map(|[a, b]| usize::from(a == v) + usize::from(b == v)).sum()
+    };
+    let mut lone: Vec<u32> = Vec::new();
+    for v in edges.iter().filter_map(|e| topology.edge_vertices(*e)).flatten() {
+        if ends_at(v) == 1 && !lone.contains(&v) {
+            lone.push(v);
+        }
+    }
+    lone.into_iter().filter_map(|v| usize::try_from(v).ok()).collect()
+}
+
 /// One command's picks on the bodies placed through one occurrence path. Each body's edges are
 /// placed in the design's frame once, and only the body picked has its edge names worked out.
 struct Picker<'a> {
@@ -2956,12 +3071,20 @@ impl<'a> Picker<'a> {
             found = shown;
         }
         let corner = at(&EdgePick::Point(p));
+        // The end of one open edge that no other edge reaches is a corner too: where a revolved
+        // face closes on its axis (#30320). A closed edge's one vertex is only where it starts.
+        let open = |body: usize, edge: usize| {
+            let b = self.state.bodies.get(body);
+            b.and_then(|b| b.body.topology().edge_vertices(edge)).is_some_and(|[start, end]| start != end)
+        };
         match found.pop() {
             Some(_) if !found.is_empty() => Err(DocError::Invalid(format!("{corner} is a corner of more than one body: give its edges"))),
             Some((body, edges)) if (2..=MAX_VERTEX_EDGES).contains(&edges.len()) => Ok((body, edges)),
-            Some((_, edges)) => {
-                Err(DocError::Invalid(format!("{corner} is the end of {} edges: a corner is where 2 to {MAX_VERTEX_EDGES} edges meet", edges.len())))
-            }
+            Some((body, edges)) if matches!(edges.as_slice(), [e] if open(body, *e)) => Ok((body, edges)),
+            Some((_, edges)) => Err(DocError::Invalid(format!(
+                "{corner} is the end of {} edges: a corner is where 2 to {MAX_VERTEX_EDGES} edges meet, or where one edge ends alone",
+                edges.len()
+            ))),
             None => Err(DocError::Invalid(format!("no corner at {corner}"))),
         }
     }
