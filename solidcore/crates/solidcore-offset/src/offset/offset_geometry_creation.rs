@@ -3999,6 +3999,75 @@ pub struct OffsetGeometryCreation {
     make_analytics: bool,
 }
 
+/// Not upstream: bounds on how far a UV trim lies from its edge's line ([`line_trim_gap`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrimGap {
+    /// Below the distance from the line of a point of the trim (an end of the UV curve on the
+    /// surface): the trim is at least this far from the edge somewhere, however it is measured.
+    below: f64,
+    /// Above the distance between the trim and the line at the same fraction of their natural
+    /// intervals, where that is proved: on a plane, with the UV curve a line.
+    above: Option<f64>,
+}
+
+/// Not upstream: bounds on how far the UV curve `uv` on `surface` lies from the 3D line `c3`
+/// ([`TrimGap`]); `None` where `c3` is not a line, its ends are not apart, or an evaluation is
+/// not finite. Each end of `uv` is put on `surface` (`S(uv(a))`, `S(uv(b))`). `below` is the
+/// larger of their distances from the infinite line through `c3`'s ends, less an allowance for
+/// rounding: each is a distance from a point of the trim to the nearest point of the edge or
+/// nearer. `above` holds where the surface is a plane and `uv` a line (a [`CurveKind::Line`],
+/// or a B-spline of degree 1 with two control points, not rational): `S(uv(t)) - c3(t)` is then
+/// affine in `t` over the two curves' natural intervals, so its length is largest at an end,
+/// and `above` is the larger end gap with the allowance.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Result<Option<TrimGap>> {
+    if !matches!(c3.kind(), CurveKind::Line(_)) {
+        return Ok(None);
+    }
+    let uv_is_line = match uv.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(b) => {
+            b.degree()? == 1 && b.control_points()?.len() == 2 && !b.is_rational()?
+        }
+        _ => false,
+    };
+    let (c3_ivl, uv_ivl) = (c3.natural_interval(), uv.natural_interval());
+    // each end of the trim on the surface, and the line's point at the same end
+    let end = |t3: f64, tuv: f64| -> Result<(Point3, Point3)> {
+        let p = uv.evaluate_point(k, tuv)?;
+        Ok((
+            surface.evaluate_point(k, Point2::new(p.x, p.y))?,
+            c3.evaluate_point(k, t3)?,
+        ))
+    };
+    let (on0, at0) = end(c3_ivl.min(), uv_ivl.min())?;
+    let (on1, at1) = end(c3_ivl.max(), uv_ivl.max())?;
+    let size = [on0, on1, at0, at1]
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.length()));
+    // each evaluated point is within a few units of rounding of its magnitude
+    let rounding = 64.0 * f64::EPSILON * (1.0 + size);
+    let along = at1 - at0;
+    let length = along.length();
+    if length.is_nan() || length <= rounding || !length.is_finite() {
+        return Ok(None);
+    }
+    let from_line = |p: Point3| (p - at0).cross(along).length() / length;
+    let below = from_line(on0).max(from_line(on1)) - rounding;
+    let above = uv_is_line && matches!(surface.kind(), SurfaceKind::Plane(_));
+    let above = above.then(|| on0.distance(at0).max(on1.distance(at1)) + rounding);
+    if !below.is_finite() || above.is_some_and(|a| !a.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(TrimGap {
+        below: below.max(0.0),
+        above,
+    }))
+}
+
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
@@ -4983,9 +5052,41 @@ impl OffsetGeometryCreation {
             brep.set_edge_interval(edge, natural)?;
         } // end rp3DCurve existence check
 
-        // Update Edgeuse UVTrimCurve = rpUVCurve (TRUE = delete existing UVTrimCurve)
+        // Update Edgeuse UVTrimCurve = rpUVCurve (TRUE = delete existing UVTrimCurve). Upstream
+        // passes the edge's tolerance as the trim's distance from the surface, unmeasured, so
+        // the edge is raised to twice its tolerance at every replacement. Not upstream: where
+        // the new 3D curve is a line, the trim's distance from it is bounded
+        // ([`line_trim_gap`]): a trim proved within the edge's tolerance passes its bound, so
+        // an exact edge keeps its tolerance; a trim proved farther from the line than twice
+        // the tolerance (the face's trim from before the move, put on with the new curve and
+        // dropped again from it later, as `extend_result_faces_prefix` does) is not covered by
+        // upstream's raise either, and raises nothing. Doubled, the edges of four sides drafted
+        // until the top face is two tolerances wide had the corners across it glued into one
+        // when the faces were stitched (a top face 0.00002 wide).
         let edge_tol = brep.edge_tolerance(edge)?;
-        brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, edge_tol, extended)?;
+        let mut gap = edge_tol;
+        if let (Some(c3), Some(uv)) = (curve_3d, uv_curve) {
+            let surface = match brep.edgeuse_face(edgeuse)? {
+                Some(face) => brep.face_surface(face)?,
+                None => None,
+            };
+            if let Some(surface) = surface {
+                let bounds = line_trim_gap(
+                    k,
+                    surface_of(brep, surface)?,
+                    curve_of(brep, c3)?,
+                    curve_of(brep, uv)?,
+                )?;
+                if let Some(TrimGap { below, above }) = bounds {
+                    if let Some(above) = above.filter(|&above| above < edge_tol) {
+                        gap = above;
+                    } else if below > 2.0 * edge_tol {
+                        gap = 0.0;
+                    }
+                }
+            }
+        }
+        brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, gap, extended)?;
 
         // when given a 3DCurve - Update pEdgeuse Start and End Vertex->Positions = rp3DCurve->Evals
         if curve_3d.is_some() {

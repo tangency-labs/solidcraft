@@ -773,7 +773,11 @@ fn mapped(
         let n = points.len();
         let degree = k.len().checked_sub(n + 1).ok_or_else(|| invalid("UV trim knots"))?;
         let (a, z) = (at(&k, degree, "UV trim knots")?, at(&k, n, "UV trim knots")?);
-        let rounding = 1e-9 * t0.abs().max(t1.abs());
+        // The remap's rounding, never more than a quarter of the interval: 1e-9 of a parameter in
+        // the tens of thousands is wider than a short edge's whole interval, and snapped both
+        // ends of its trim onto its start (a top face drafted down to 0.00002 wide on a block
+        // 60000 long).
+        let rounding = (1e-9 * t0.abs().max(t1.abs())).min(0.25 * (t1 - t0).abs());
         // Each end's slack: the rounding, or the gap where it is one point of the edge (less
         // than a quarter of the interval, so the two ends' slacks never meet).
         let end = |x: f64, t: f64| {

@@ -586,6 +586,27 @@ mod mapped_tests {
         }
     }
 
+    /// A 2e-5 edge at a parameter in the tens of thousands (the short side of a top face drafted
+    /// down to 0.00002 wide on a block 60000 long): 1e-9 of the
+    /// parameter, the remap's rounding, is 3e-5, wider than the edge's interval, and snapped both
+    /// ends of its trim onto its start, an empty domain the record refuses. The rounding is at
+    /// most a quarter of the interval: the trim maps onto its edge as a valid record, unchanged
+    /// on it, whether its ends are the edge's or a rounding off them.
+    #[test]
+    fn a_short_edges_trim_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let line = |a: f64, b: f64| b::Curve2::Spline { knots: vec![a, a, b, b], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+        for trim in [line(t0, t1), line(t0 - 1e-11, t1 + 1e-11)] {
+            let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+            check_curve2(&out, &mut Budget::input()).unwrap();
+            assert_eq!(out.interval(), Some([t0, t1]));
+            for s in [t0, t1] {
+                let (got, want) = (eval(&out, s).unwrap(), eval(&trim, s).unwrap());
+                assert!((got[0] - want[0]).abs() <= 1e-6, "{out:?} at {s}");
+            }
+        }
+    }
+
     /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
     /// SMLib's check takes its trim's end knots for one ("Bad Knot Count") and its mass properties
     /// find a trim of fewer than two knots. Such a trim is refused, its interval named, even when
