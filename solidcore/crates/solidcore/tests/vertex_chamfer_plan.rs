@@ -315,6 +315,24 @@ fn distance_equal_to_edge_length_places_cut_point_at_far_vertex() {
         [6.0, 4.0, 25.0],
     ));
     assert_eq!(shifted.points[2], far_z_ulp);
+    // An unrelated large coordinate along an orthogonal axis (x = 1e8 on a Z edge of length 25)
+    // must not widen the Z tolerance: shorter distances still interpolate and overshoots still
+    // refuse.
+    let far_x_at = v(1e8, 0.0, 0.0);
+    let far_x_edges = [
+        v(1e8 + 60.0, 0.0, 0.0),
+        v(1e8, 40.0, 0.0),
+        v(1e8, 0.0, 25.0),
+    ];
+    let translated_short = one(corner(0, far_x_at, &far_x_edges, [6.0, 4.0, 24.999999]));
+    assert!((translated_short.points[2].z - 24.999999).abs() < 1e-12);
+    assert!(matches!(
+        plan(
+            &[corner(0, far_x_at, &far_x_edges, [6.0, 4.0, 25.000001])],
+            1e-6
+        ),
+        Err(Refusal::TooLong { .. })
+    ));
     // A genuine overshoot past the edge is still refused.
     assert!(matches!(
         plan(

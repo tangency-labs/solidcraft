@@ -210,19 +210,21 @@ fn side(a: Vec3, b: Vec3, c: Vec3, inside: Vec3) -> Option<(Vec3, f64)> {
 }
 
 /// Floating-point rounding slack when comparing a distance against an edge's length `a.dist(b)`.
-/// Rotating or translating a body moves its vertices by a few ULPs of their coordinate magnitude,
-/// so an exact `d == length` can read a few ULPs above `far.dist(at)`. Capped at a tiny share of
-/// `length` so a genuinely shorter distance or a zero-length edge is never absorbed.
+/// Projects each coordinate's ULP magnitude onto the edge's own direction so an unrelated large
+/// coordinate along an orthogonal axis (e.g. `x = 1e8` on a Z-aligned edge) does not widen the
+/// slack, while a rotated/translated edge whose computed length reads a few ULPs short of `d`
+/// still matches. Capped at a tiny share of `length` so a zero-length edge or genuinely shorter
+/// distance is never absorbed.
 fn length_round_tol(a: Vec3, b: Vec3, length: f64) -> f64 {
-    let coord =
-        a.x.abs()
-            .max(a.y.abs())
-            .max(a.z.abs())
-            .max(b.x.abs())
-            .max(b.y.abs())
-            .max(b.z.abs())
-            .max(length);
-    (64.0 * f64::EPSILON * coord).min(1e-7 * length)
+    if length <= 0.0 {
+        return 0.0;
+    }
+    let d = b - a;
+    let axis_err = d.x.abs() * a.x.abs().max(b.x.abs())
+        + d.y.abs() * a.y.abs().max(b.y.abs())
+        + d.z.abs() * a.z.abs().max(b.z.abs());
+    let dir_scale = (axis_err / length).max(length);
+    (64.0 * f64::EPSILON * dir_scale).min(1e-7 * length)
 }
 
 /// One corner's cut, the distances already checked.
@@ -252,7 +254,7 @@ fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
                 length,
             });
         }
-        *slot = if d >= length - tol {
+        *slot = if d >= length {
             far
         } else {
             at + (far - at) * (d / length)
