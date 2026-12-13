@@ -170,6 +170,12 @@ impl<'a> RowFace<'a> {
         }
     }
 
+    /// Whether the round's s runs along its net's v (its t along u), as [`GnDefFace::swapped`].
+    #[must_use]
+    pub fn swapped(&self) -> bool {
+        self.def.swapped
+    }
+
     /// The leaves of the net's piece `kk` along s, built on the first read.
     fn leaves_of(&mut self, k: &Kernel, net: &Nurbs, kk: usize) -> Result<&[Leaf]> {
         // a piece the net has (`kk + 1` one of its knots), before anything is sized by it

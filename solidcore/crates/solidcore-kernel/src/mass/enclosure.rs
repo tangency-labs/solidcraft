@@ -40,7 +40,7 @@
 //! certified face holds within its bound of the definition (that bound is not added here),
 //! except a round of one radius between NURBS faces ([`definition_enclosable`]) whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
-//! domains ([`feet_on_supports`]) and whose trims lie on its net's domain
+//! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
 //! definition, read by the rows of its arc ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
@@ -3273,11 +3273,14 @@ pub struct FaceGeo {
     /// -1 where the face's material side is its upward face use's (`Same`), as the
     /// integrator signs it ([`super::integrator::properties::boundary_properties`]).
     sign: f64,
-    /// Whether the control points of the face's trims lie on `cn`'s domain: then every point
-    /// of its trims, cells, closing segments and strips does (a curve lies in the hull of its
-    /// control points, its weights positive), and a box past the domain by its roundings
-    /// stands for no point past it ([`Work::definition_partials`]).
-    trims_on_domain: bool,
+    /// Whether the control points of the face's trims lie on `cn`'s domain in u and in v:
+    /// then every point of its trims, cells, closing segments and strips does in that
+    /// parameter (a curve lies in the hull of its control points, its weights positive), and
+    /// a box past the domain there by its roundings stands for no point past it
+    /// ([`Work::definition_partials`]). A round needs it only along its s, where its rows end
+    /// at the leader's ends; along its arc's t they read `A / W` past `[0, 1]` as the net's
+    /// end spans read the net (a trim's end 1e-16 below `t = 0`).
+    trims_on_domain: [bool; 2],
 }
 
 /// A pcurve piece of one face's loop, integrated from `t.0` to `t.1` along its parameter
@@ -3746,10 +3749,12 @@ impl<'a> Work<'a> {
             .faces
             .iter()
             .map(|fg| match face2::surface(b, fg.id)? {
-                Some(s) if fg.trims_on_domain && definition_enclosable(s) => {
+                Some(s) if definition_enclosable(s) => {
                     let d = gn_def_face_of(k, s)?;
-                    Ok((on_the_leader(&d, &fg.cn) && feet_on_supports(&d))
-                        .then(|| core::cell::RefCell::new(RowFace::new(d))))
+                    let [on_u, on_v] = fg.trims_on_domain;
+                    let along_s = if d.swapped { on_v } else { on_u };
+                    let read = along_s && on_the_leader(&d, &fg.cn) && feet_on_supports(&d);
+                    Ok(read.then(|| core::cell::RefCell::new(RowFace::new(d))))
                 }
                 _ => Ok(None),
             })
@@ -3890,10 +3895,10 @@ impl<'a> Work<'a> {
                 vhi = vhi.max(v.hi);
             }
         }
-        let trims_on_domain = ulo >= knot(&cn.u, cn.p as isize)
-            && uhi <= knot(&cn.u, cn.nu as isize)
-            && vlo >= knot(&cn.v, cn.q as isize)
-            && vhi <= knot(&cn.v, cn.nv as isize);
+        let trims_on_domain = [
+            ulo >= knot(&cn.u, cn.p as isize) && uhi <= knot(&cn.u, cn.nu as isize),
+            vlo >= knot(&cn.v, cn.q as isize) && vhi <= knot(&cn.v, cn.nv as isize),
+        ];
         if vlo
             .partial_cmp(&vhi)
             .is_none_or(|o| o == core::cmp::Ordering::Greater)
@@ -3906,13 +3911,11 @@ impl<'a> Work<'a> {
             });
         }
         // a round read by its definition is cut about its leader's knots as well, where it
-        // is not smooth ([`leader_cuts`]); one whose trims leave its net's domain is read on
-        // its net ([`FaceGeo::trims_on_domain`])
-        let (cuts_v, cuts) = if trims_on_domain {
-            cuts
-        } else {
-            (false, Vec::new())
-        };
+        // is not smooth ([`leader_cuts`]); one whose trims leave its net's domain along s is
+        // read on its net ([`FaceGeo::trims_on_domain`])
+        let [on_u, on_v] = trims_on_domain;
+        let along_s = if cuts.0 { on_v } else { on_u };
+        let (cuts_v, cuts) = if along_s { cuts } else { (false, Vec::new()) };
         let mut levels = vec![vlo];
         let mut lines_v: Vec<f64> = cn.v.clone();
         if cuts_v {
@@ -4522,12 +4525,13 @@ impl<'a> Work<'a> {
     /// enclosed), else the hull over the box's parts. `None` too where the definition is not
     /// enclosed over the box, as for a net whose weights are not proved positive over it.
     ///
-    /// The box is met with the net's domain first. A face read by its definition has its
-    /// trims on that domain ([`FaceGeo::trims_on_domain`]), so every point a box stands for
-    /// lies on it, while the box may reach past it by its roundings (a trim's end at the
-    /// domain's corner `(0, 0)` is enclosed as `[-9e-300, 9e-300]` in both): the net is
-    /// continued there ([`span_range`]), the definition is not, and its leaves and the
-    /// direct enclosure refuse a box past the leader's knots.
+    /// The box is met with the net's domain along s first. A face read by its definition has
+    /// its trims on that domain along s ([`FaceGeo::trims_on_domain`]), so every point a box
+    /// stands for lies on it there, while the box may reach past it by its roundings (a
+    /// trim's end at the domain's corner `(0, 0)` is enclosed as `[-9e-300, 9e-300]` in
+    /// both): the net is continued there ([`span_range`]), the definition is not, and its
+    /// leaves and the direct enclosure refuse a box past the leader's knots. Along t the
+    /// rows read the arc past its ends, and the box is kept.
     ///
     /// # Errors
     ///
@@ -4545,6 +4549,9 @@ impl<'a> Work<'a> {
     ) -> Result<Option<Partials<Ivl>>> {
         let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
         let cn = &fg.cn;
+        let mut d = def
+            .try_borrow_mut()
+            .map_err(|_| defect("a definition read while it is read"))?;
         let on_domain = |x: Ivl, knots: &[f64], p: usize, n: usize| {
             let (lo, hi) = (
                 x.lo.max(knot(knots, p as isize)),
@@ -4552,15 +4559,14 @@ impl<'a> Work<'a> {
             );
             (lo <= hi).then(|| Ivl::new(lo, hi))
         };
-        let (Some(u), Some(v)) = (
-            on_domain(u, &cn.u, cn.p, cn.nu),
-            on_domain(v, &cn.v, cn.q, cn.nv),
-        ) else {
+        let (u, v) = if d.swapped() {
+            (Some(u), on_domain(v, &cn.v, cn.q, cn.nv))
+        } else {
+            (on_domain(u, &cn.u, cn.p, cn.nu), Some(v))
+        };
+        let (Some(u), Some(v)) = (u, v) else {
             return Ok(None);
         };
-        let mut d = def
-            .try_borrow_mut()
-            .map_err(|_| defect("a definition read while it is read"))?;
         match rows_partials(self.k, &mut d, &fg.cn, (ku, kv), u, v, lk, smooth) {
             Ok(p) => Ok(p),
             Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
