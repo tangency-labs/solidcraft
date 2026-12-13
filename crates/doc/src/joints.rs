@@ -2531,7 +2531,10 @@ fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat, turn: f64) -> Option<
     let axial: f64 = (0..3).map(|n| (got[3][n] - want[3][n]) * want[2][n]).sum();
     let mut hints = Vec::new();
     if axial.abs() > CONFLICT_MM {
-        hints.push(format!("the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)", axial.abs()));
+        hints.push(format!(
+            "the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)",
+            axial.abs()
+        ));
     }
     if (turn - std::f64::consts::PI).abs() < 1e-3 {
         hints.push("a half turn apart means Flip is the other way round from the other joints'".to_string());
