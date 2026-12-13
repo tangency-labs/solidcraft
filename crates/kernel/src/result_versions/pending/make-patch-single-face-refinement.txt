@@ -1,0 +1,1 @@
+make: surface patches try another single-face fit when the projected trim fails or its curvature needs refinement

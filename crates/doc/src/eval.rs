@@ -21790,6 +21790,16 @@ pub(crate) fn kernel_rail_fit(fit: crate::RailFit) -> kernel::RailFit {
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_curves(doc, st, rails, consumer)?
+        .iter()
+        .map(|curves| match path_points(curves, start)? {
+            Some(path) => Ok(path.points()),
+            None => Ok(kernel::path_polyline(&path_segments_at(curves, start, None)?)?),
+        })
+        .collect()
+}
+
+pub(crate) fn rail_curves(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64) -> Result<Vec<Vec<PathCurve>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -21810,10 +21820,7 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
-            match path_points(&curves, start)? {
-                Some(path) => Ok(path.points()),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
-            }
+            Ok(curves)
         })
         .collect()
 }

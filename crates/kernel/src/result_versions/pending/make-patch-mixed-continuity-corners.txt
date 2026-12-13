@@ -1,0 +1,1 @@
+make: blend tangent constraints locally at one-face patch corners where a matched edge meets a position-only edge

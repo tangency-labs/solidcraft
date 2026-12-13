@@ -140,6 +140,12 @@ impl TensorBasis {
             rational,
         })
     }
+    /// Degrees, knot vectors and control counts of the tensor axes.
+    pub fn axes(&self) -> [(usize, &[f64], usize); 2] {
+        self.axes
+            .each_ref()
+            .map(|axis| (axis.degree, axis.knots.as_slice(), axis.count))
+    }
     /// The fixed weights, U varying fastest.
     pub fn weights(&self) -> &[f64] {
         &self.weights

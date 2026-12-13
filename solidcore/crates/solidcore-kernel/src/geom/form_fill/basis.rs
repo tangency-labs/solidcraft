@@ -1,7 +1,13 @@
 //! Fixed tensor weights and one-sided rational derivative rows for guided fitting, moved to
 //! [`solidcore_nurbs::form_fill::basis`]; the kernel's [`TensorBasis`] wraps it in its vectors.
 use super::error;
-use crate::{Result, Vec3};
+use crate::eval::vec::VecExt as _;
+use crate::geom::assert_array::ObjectKey;
+use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_basic::Surface as NurbSurface;
+use crate::surface::surface::Surface;
+use crate::{Kernel, Result, SolidError, Vec3};
 use solidcore_nurbs::form_fill::basis as moved;
 
 /// The U index, V index and scalar coefficient of a tensor derivative row.
@@ -17,7 +23,103 @@ impl std::fmt::Debug for TensorBasis {
     }
 }
 
+fn bad(reason: &'static str) -> SolidError {
+    SolidError::InvalidInput {
+        operation: "geom::form_fill::basis",
+        reason,
+    }
+}
+
+/// A frozen linear row for normal curvature perpendicular to a tensor side.
+pub struct TransverseRow {
+    /// Unit normal, oriented toward the optional reference.
+    pub normal: Vec3,
+    /// Control coefficients of the unit transverse second derivative.
+    pub terms: Vec<Term>,
+    /// Squared transverse speed before normalization.
+    pub speed_squared: f64,
+    /// Signed normal curvature at the current control net.
+    pub curvature: f64,
+}
+
 impl TensorBasis {
+    /// Validate the corrected tensor surface, including its control net and knot joins.
+    pub fn valid_surface<C>(&self, points: &[C], point: impl Fn(&C) -> Vec3) -> Result<bool> {
+        if points.len() != self.0.weights().len() {
+            return Err(bad("tensor net dimensions"));
+        }
+        let [(du, ku, cu), (dv, kv, cv)] = self.0.axes();
+        // The modelling kernel's net has U as its outer index.
+        let controls = (0..cu)
+            .map(|i| {
+                (0..cv)
+                    .map(|j| {
+                        let at = j * cu + i;
+                        let p = points.get(at).ok_or_else(|| bad("tensor control index"))?;
+                        let w = self
+                            .weight(i, j)
+                            .ok_or_else(|| bad("missing tensor weight"))?;
+                        Ok(CPoint::weighted(point(p), w))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let surface = NurbSurface::new(controls, du, dv, ku.to_vec(), kv.to_vec())?;
+        let surface = Surface::from(BSplineSurface::from_gw_nurb(&surface));
+        surface.assert_valid(&Kernel::default(), None, 0, ObjectKey(1))
+    }
+    /// Cancel the along-side component of the cross derivative and normalize its speed.
+    /// With the resulting tangent direction fixed, curvature is the normal projection of
+    /// the directional second derivative. A supplied normal orients both sides alike.
+    pub fn transverse_row<C>(
+        &self,
+        points: &[C],
+        uv: [f64; 2],
+        along_u: bool,
+        reference: Option<Vec3>,
+        point: impl Fn(&C) -> Vec3,
+    ) -> Result<Option<TransverseRow>> {
+        let u = self.apply(points, &self.row(uv, [1, 0], [false; 2])?, &point)?;
+        let v = self.apply(points, &self.row(uv, [0, 1], [false; 2])?, &point)?;
+        let Some(mut normal) = u.cross(v).normalized() else {
+            return Ok(None);
+        };
+        if reference.is_some_and(|n| normal.dot(n) < 0.0) {
+            normal = -normal;
+        }
+        let (edge, cross, along, across) = if along_u {
+            (u, v, [2, 0], [0, 2])
+        } else {
+            (v, u, [0, 2], [2, 0])
+        };
+        let Some(tangent) = edge.normalized() else {
+            return Ok(None);
+        };
+        let speed = cross.dot(normal.cross(tangent));
+        let speed_squared = speed * speed;
+        if !speed_squared.is_finite()
+            || speed_squared <= f64::MIN_POSITIVE
+            || speed.abs() <= 1e-8 * cross.length()
+        {
+            return Ok(None);
+        }
+        let shift = -cross.dot(tangent) / edge.length();
+        let mut terms = Vec::new();
+        let mut curvature = 0.0;
+        for (orders, scale) in [(across, 1.0), ([1, 1], 2.0 * shift), (along, shift * shift)] {
+            let row = self.row(uv, orders, [false; 2])?;
+            let factor = scale / speed_squared;
+            curvature += factor * normal.dot(self.apply(points, &row, &point)?);
+            terms.extend(row.into_iter().map(|(i, j, c)| (i, j, c * factor)));
+        }
+        Ok(curvature.is_finite().then_some(TransverseRow {
+            normal,
+            terms,
+            speed_squared,
+            curvature,
+        }))
+    }
+
     /// Own bounded clamped axes and positive weights once, independently of coordinates.
     pub fn new(degree: [usize; 2], knots: [Vec<f64>; 2], weights: Vec<f64>) -> Result<Self> {
         moved::TensorBasis::new(degree, knots, weights)
@@ -59,6 +161,24 @@ impl TensorBasis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrected_surface_check_detects_a_crease_at_an_internal_knot() {
+        let basis = TensorBasis::new(
+            [1, 1],
+            [vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            vec![1.0; 6],
+        )
+        .unwrap();
+        let flat: Vec<_> = (0..2)
+            .flat_map(|j| (0..3).map(move |i| Vec3::new(i as f64 * 0.5, j as f64, 0.0)))
+            .collect();
+        let mut creased = flat.clone();
+        creased[2].z = 0.5;
+        creased[5].z = 0.5;
+        assert!(basis.valid_surface(&flat, |p| *p).unwrap());
+        assert!(!basis.valid_surface(&creased, |p| *p).unwrap());
+    }
 
     fn rational() -> TensorBasis {
         TensorBasis::new(

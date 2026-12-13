@@ -15,7 +15,9 @@ categories = ["mathematics"]
 # bound rounds outward with; `cad-geom`, the other open maths crate below it, gives `det` (the
 # transcendental functions with the same bits on every platform) and the cross product the
 # evaluator uses.
+# The ordered solver uses faer for its bounded sparse factorization.
 [dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["sparse-linalg"] }
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 cad-values = { version = "0.1.0", path = "../cad-values" }
 cad-geom = { version = "0.1.0", path = "../cad-geom" }

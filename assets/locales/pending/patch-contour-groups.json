@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.patch_group": "Group number",
+    "ui.patch_split_edge": "Divide edge",
+    "ui.patch_split_fraction": "Split fraction",
+    "ui.patch_second_group": "Second group number",
+    "ui.patch_second_continuity": "Second segment continuity",
+    "ui.patch_second_strength": "Second segment tangent strength"
+  },
+  "it": {
+    "ui.patch_group": "Numero del gruppo",
+    "ui.patch_split_edge": "Dividi spigolo",
+    "ui.patch_split_fraction": "Posizione del taglio (0–1)",
+    "ui.patch_second_group": "Numero del secondo gruppo",
+    "ui.patch_second_continuity": "Continuità del secondo tratto",
+    "ui.patch_second_strength": "Intensità di tangenza del secondo tratto"
+  }
+}

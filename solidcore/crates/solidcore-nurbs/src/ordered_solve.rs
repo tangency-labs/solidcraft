@@ -58,6 +58,8 @@ impl std::error::Error for LinearSolveFailure {}
 
 /// Maximum scalar unknowns: three coordinates for 6000 free control points.
 pub const MAX_COORDINATES: usize = 18_000;
+/// Maximum scalar unknowns for the sparse solve.
+pub const MAX_SPARSE_COORDINATES: usize = 54_000;
 /// Maximum shared scalar unknowns, retaining the existing dense Schur bound.
 pub const MAX_SHARED_UNKNOWNS: usize = 4000;
 type Result<T> = core::result::Result<T, LinearSolveFailure>;
@@ -215,12 +217,25 @@ impl Band {
 pub struct Normal(Storage);
 
 enum Storage {
+    Sparse(SparseNormal),
     Band(Band),
     Dense(Vec<f64>, usize),
     Blocks(BlockNormal),
 }
 
 impl Normal {
+    /// Use a sparse factorization for normal equations beyond the banded solve's budget.
+    pub fn sparse(n: usize) -> Result<Normal> {
+        if n == 0 || n > MAX_SPARSE_COORDINATES {
+            return refuse(LinearSolveFailure::TooLarge);
+        }
+        Ok(Normal(Storage::Sparse(SparseNormal {
+            n,
+            upper: std::collections::BTreeMap::new(),
+            failure: None,
+        })))
+    }
+
     /// Choose banded or dense storage using the existing bandwidth threshold.
     pub fn new(n: usize, bw: usize) -> Result<Normal> {
         dimension(n)?;
@@ -242,6 +257,7 @@ impl Normal {
     /// Add `v` at `(r, s)` (callers add both halves of a symmetric matrix).
     pub fn add(&mut self, r: usize, s: usize, v: f64) {
         match &mut self.0 {
+            Storage::Sparse(m) => m.add(r, s, v),
             Storage::Band(b) => b.add(r, s, v),
             Storage::Dense(a, n) => {
                 if let Some(x) = (r < *n && s < *n)
@@ -258,10 +274,155 @@ impl Normal {
     /// Solve using the retained representation and deterministic reduction order.
     pub fn solve(self, b: Vec<f64>) -> Result<Vec<f64>> {
         match self.0 {
+            Storage::Sparse(m) => m.solve(b),
             Storage::Band(m) => m.factor_rows()?.substitute(b),
             Storage::Dense(a, n) => cholesky(a, b, n),
             Storage::Blocks(m) => m.solve(&b),
         }
+    }
+}
+
+const MAX_SPARSE_ENTRIES: usize = 2_000_000;
+const MAX_FACTOR_VALUES: usize = 16_000_000;
+const MAX_FACTOR_WORK_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FACTOR_OPERATIONS: f64 = 10_000_000_000.0;
+
+struct SparseNormal {
+    n: usize,
+    upper: std::collections::BTreeMap<(u32, u32), f64>,
+    failure: Option<LinearSolveFailure>,
+}
+
+impl SparseNormal {
+    fn add(&mut self, r: usize, s: usize, v: f64) {
+        if self.failure.is_some() {
+            return;
+        }
+        if r >= self.n || s >= self.n {
+            self.failure = Some(LinearSolveFailure::InvalidShape);
+        } else if !v.is_finite() {
+            self.failure = Some(LinearSolveFailure::PatchNonFinite);
+        } else if r <= s && v != 0.0 {
+            let room = self.upper.len() < MAX_SPARSE_ENTRIES;
+            match self.upper.entry((r as u32, s as u32)) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => *entry.get_mut() += v,
+                std::collections::btree_map::Entry::Vacant(entry) if room => {
+                    entry.insert(v);
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {
+                    self.failure = Some(LinearSolveFailure::TooLarge);
+                }
+            }
+        }
+    }
+
+    fn solve(self, mut b: Vec<f64>) -> Result<Vec<f64>> {
+        use faer::dyn_stack::{MemBuffer, MemStack};
+        use faer::sparse::linalg::amd;
+        use faer::sparse::linalg::cholesky::{factorize_symbolic_cholesky, SymmetricOrdering};
+        use faer::sparse::{CreationError, FaerError, SparseColMat, Triplet};
+        use faer::{Conj, MatMut, Par, Side};
+
+        if let Some(failure) = self.failure {
+            return refuse(failure);
+        }
+        let n = self.n;
+        if b.len() != n {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        if b.iter().chain(self.upper.values()).any(|x| !x.is_finite()) {
+            return refuse(LinearSolveFailure::PatchNonFinite);
+        }
+        let map_error = |failure| {
+            error(match failure {
+                FaerError::IndexOverflow => LinearSolveFailure::TooLarge,
+                FaerError::OutOfMemory => LinearSolveFailure::Allocation,
+                _ => LinearSolveFailure::InvalidShape,
+            })
+        };
+        let allocate = |req: faer::dyn_stack::StackReq| {
+            if req.size_bytes() > MAX_FACTOR_WORK_BYTES {
+                return refuse(LinearSolveFailure::TooLarge);
+            }
+            MemBuffer::try_new(req).map_err(|_| error(LinearSolveFailure::Allocation))
+        };
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.upper.len())
+            .map_err(|_| error(LinearSolveFailure::Allocation))?;
+        entries.extend(
+            self.upper
+                .into_iter()
+                .filter(|(_, v)| *v != 0.0)
+                .map(|((r, s), v)| Triplet::new(r, s, v)),
+        );
+        let matrix =
+            SparseColMat::<u32, f64>::try_new_from_triplets(n, n, &entries).map_err(|failure| {
+                match failure {
+                    CreationError::Generic(failure) => map_error(failure),
+                    CreationError::OutOfBounds { .. } => error(LinearSolveFailure::InvalidShape),
+                }
+            })?;
+        let count = entries.len();
+        drop(entries);
+
+        // Check the ordering's estimated fill and work before allocating the symbolic factor.
+        // Keep the symbolic storage bound below as well, since supernodes can add padding.
+        let (mut order, mut inverse) = (filled(n, 0u32)?, filled(n, 0u32)?);
+        let mut workspace = allocate(amd::order_scratch::<u32>(n, count))?;
+        let cost = amd::order(
+            &mut order,
+            &mut inverse,
+            matrix.symbolic(),
+            Default::default(),
+            MemStack::new(&mut workspace),
+        )
+        .map_err(map_error)?;
+        drop(workspace);
+        if cost.n_div + n as f64 > MAX_FACTOR_VALUES as f64
+            || cost.n_mult_subs_ldl > MAX_FACTOR_OPERATIONS
+        {
+            return refuse(LinearSolveFailure::TooLarge);
+        }
+        let ordering =
+            SymmetricOrdering::Custom(faer::perm::PermRef::new_checked(&order, &inverse, n));
+        let symbolic = factorize_symbolic_cholesky(
+            matrix.symbolic(),
+            Side::Upper,
+            ordering,
+            Default::default(),
+        )
+        .map_err(map_error)?;
+        if symbolic.len_val() > MAX_FACTOR_VALUES {
+            return refuse(LinearSolveFailure::TooLarge);
+        }
+        let mut values = filled(symbolic.len_val(), 0.0)?;
+        let par = Par::Seq;
+        let mut workspace =
+            allocate(symbolic.factorize_numeric_llt_scratch::<f64>(par, Default::default()))?;
+        let factor = symbolic
+            .factorize_numeric_llt(
+                &mut values,
+                matrix.as_ref(),
+                Side::Upper,
+                Default::default(),
+                par,
+                MemStack::new(&mut workspace),
+                Default::default(),
+            )
+            .map_err(|_| error(LinearSolveFailure::PatchSingular))?;
+        drop(workspace);
+        let mut workspace = allocate(symbolic.solve_in_place_scratch::<f64>(1, par))?;
+        factor.solve_in_place_with_conj(
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut b, n, 1),
+            par,
+            MemStack::new(&mut workspace),
+        );
+        if b.iter().any(|x| !x.is_finite()) {
+            return refuse(LinearSolveFailure::PatchNonFinite);
+        }
+        Ok(b)
     }
 }
 
@@ -546,4 +707,43 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
         return refuse(LinearSolveFailure::PatchNonFinite);
     }
     Ok(b)
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_solve_above_the_banded_limit() {
+        let n = MAX_COORDINATES + 1;
+        let mut matrix = Normal::sparse(n).unwrap();
+        let mut rhs = vec![2.0; n];
+        rhs[0] = 3.0;
+        rhs[n - 1] = 3.0;
+        for i in 0..n {
+            matrix.add(i, i, 4.0);
+            if i + 1 < n {
+                matrix.add(i, i + 1, -1.0);
+                matrix.add(i + 1, i, -1.0);
+            }
+        }
+        let result = matrix.solve(rhs).unwrap();
+        assert_eq!(result.len(), n);
+        assert!(result.iter().all(|x| (x - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn sparse_solve_refuses_invalid_or_singular_input() {
+        assert!(Normal::sparse(MAX_SPARSE_COORDINATES + 1).is_err());
+        let mut invalid = Normal::sparse(2).unwrap();
+        invalid.add(2, 0, 1.0);
+        assert!(invalid.solve(vec![1.0, 1.0]).is_err());
+        let mut singular = Normal::sparse(2).unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                singular.add(i, j, 1.0);
+            }
+        }
+        assert!(singular.solve(vec![1.0, 1.0]).is_err());
+    }
 }

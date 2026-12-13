@@ -5,7 +5,9 @@
 use crate::error::nurbs::{LinearSolveFailure, NurbsFailure};
 use crate::SolidError;
 
-pub use solidcore_nurbs::ordered_solve::{Band, Normal, MAX_COORDINATES, MAX_SHARED_UNKNOWNS};
+pub use solidcore_nurbs::ordered_solve::{
+    Band, Normal, MAX_COORDINATES, MAX_SHARED_UNKNOWNS, MAX_SPARSE_COORDINATES,
+};
 
 const OP: &str = "geom::ordered_solve";
 
