@@ -133,9 +133,8 @@ fn a_body_pattern_of_a_placed_part_counts_each_copy_as_a_part() {
 #[test]
 fn a_body_mirror_of_a_placed_part_counts_its_image_as_a_part() {
     let (mut s, bolt, component) = bolted();
-    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"]
-        .as_u64()
-        .unwrap();
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
     assert_eq!(bolt_bodies(&s, component), 4, "the images joined the bolt, placed once");
     let r = run(&mut s, "assembly.bom", json!({}));
     assert_eq!(summary(&r), bolts_and_plates(2), "{r}");
