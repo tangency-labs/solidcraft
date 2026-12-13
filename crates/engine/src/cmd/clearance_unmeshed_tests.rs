@@ -1,6 +1,6 @@
-//! `inspect.clearance` on a body whose display mesh leaves a face out: the pair is measured on
-//! the meshed faces unless the faces left out may come within the clearance of the other body,
-//! and a pair left unchecked names those faces and where they are.
+//! `inspect.clearance` on a body whose display mesh leaves a face out: the pair is answered from
+//! the exact B-rep faces of both bodies, so the face left out is checked like any other and the
+//! pair is not left unchecked.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{MESH_INCOMPLETE, PlacedSource};
+use super::PlacedSource;
 use crate::Session;
 
 thread_local! {
@@ -47,69 +47,98 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
-/// A 100 x 20 x 20 bar `A` from the origin and a 20 x 10 x 20 plate `B` 3 mm off its y = 20 face,
-/// over x 0 to 20; with A's face through `at` left out of its mesh.
-fn bar_and_plate(at: Vec3) -> (Session, usize) {
+/// A 100 x 20 x 20 bar `A` from the origin and a 20 x 10 x `height` plate `B` from `corner`, with
+/// A's face through `at` left out of its mesh.
+fn bar_and_plate(corner: [f64; 3], height: f64, at: Vec3) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
-    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 23, 0], "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": height, "corner": corner, "operation": "new", "body_name": "B"}));
     let face = {
         let st = s.model.state();
         st.body("A").and_then(|b| b.body.face_at_point(at).ok().flatten()).expect("a face of A there")
     };
     LEFT_OUT.with_borrow_mut(|left| *left = vec![("A".to_string(), face)]);
-    (s, face)
+    s
 }
 
-fn clearance(s: &mut Session) -> Value {
-    run(s, "inspect.clearance", json!({"bodies": ["A"], "against": ["B"], "clearance": 5, "min_volume": 0.001}))
+/// The bar's far end face (x = 100).
+const END: Vec3 = Vec3::new(100.0, 10.0, 10.0);
+/// The bar's side face at y = 20, the one the plates face.
+const SIDE: Vec3 = Vec3::new(50.0, 20.0, 10.0);
+
+fn clearance(s: &mut Session, nearest: usize) -> Value {
+    run(s, "inspect.clearance", json!({"bodies": ["A"], "against": ["B"], "clearance": 5, "min_volume": 0.001, "nearest": nearest}))
 }
 
-/// The bar's far end face (x = 100) does not mesh: it lies 80 mm from the plate, so the pair is
-/// still measured, on the faces that did mesh, and the plate is 3 mm off.
-#[test]
-fn a_face_left_out_of_the_mesh_far_from_the_other_body_keeps_the_pair_measured() {
-    let (mut s, _) = bar_and_plate(Vec3::new(100.0, 10.0, 10.0));
-    let r = clearance(&mut s);
-    assert_eq!(r["unchecked_count"], json!(0), "{r}");
+/// The one near pair's distance, measured on the exact faces (no `exact: false`).
+fn near_distance(r: &Value) -> f64 {
     let near = r["near"].as_array().cloned().unwrap_or_default();
     assert_eq!(near.len(), 1, "{r}");
-    let d = near.first().and_then(|n| n["distance_mm"].as_f64()).unwrap_or(f64::NAN);
+    let row = near.first().cloned().unwrap_or_default();
+    assert!(row["exact"].is_null(), "measured on the exact faces: {r}");
+    row["distance_mm"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// The bar's far end face does not mesh: the pair is still measured, and the plate is 3 mm off.
+#[test]
+fn a_face_left_out_of_the_mesh_far_from_the_other_body_keeps_the_pair_measured() {
+    let mut s = bar_and_plate([0.0, 23.0, 0.0], 20.0, END);
+    let r = clearance(&mut s, 0);
+    assert_eq!(r["unchecked_count"], json!(0), "{r}");
+    let d = near_distance(&r);
     assert!((d - 3.0).abs() < 1e-6, "3 mm expected: {r}");
     assert!(r["overlaps"].as_array().is_some_and(Vec::is_empty), "{r}");
 }
 
-/// The bar's face facing the plate does not mesh: the meshes cannot tell how near the plate is,
-/// so the pair is unchecked with no distance, and the reason names the face and where it is.
+/// A plate 3 mm off the middle of the bar's side face, which does not mesh: the faces that did
+/// mesh come no nearer than its top and bottom edges, sqrt(3² + 5²) = 5.83 mm, beyond the 5 mm
+/// clearance, so only the side face measured on the B-rep finds the plate, 3 mm off.
 #[test]
-fn a_face_left_out_of_the_mesh_near_the_other_body_is_named_in_the_unchecked_pair() {
-    let (mut s, face) = bar_and_plate(Vec3::new(50.0, 20.0, 10.0));
-    let r = clearance(&mut s);
-    assert_eq!(r["unchecked_count"], json!(1), "{r}");
-    assert!(r["near"].as_array().is_some_and(Vec::is_empty), "no distance from the meshes alone: {r}");
-    let row = &r["unchecked"][0];
-    assert!(row["distance_mm"].is_null(), "{r}");
-    let reason = row["reason"].as_str().unwrap_or("");
-    assert!(reason.starts_with(MESH_INCOMPLETE), "{reason}");
-    assert!(reason.contains(&format!("face {face} of `A` (1 of its 6 faces) not meshed, within [")), "{reason}");
+fn a_face_left_out_of_the_mesh_facing_the_other_body_is_measured_on_the_b_rep() {
+    let mut s = bar_and_plate([40.0, 23.0, 5.0], 10.0, SIDE);
+    let r = clearance(&mut s, 0);
+    assert_eq!(r["unchecked_count"], json!(0), "{r}");
+    let d = near_distance(&r);
+    assert!((d - 3.0).abs() < 1e-6, "3 mm expected: {r}");
+    assert!(r["overlaps"].as_array().is_some_and(Vec::is_empty), "{r}");
 }
 
-/// A face left out far from the plate does not hide an overlap: a plate sunk 2 mm into the bar's
-/// meshed face is still an overlap of 20 x 2 x 20 mm³.
+/// The plate sits 4 mm off the bar along y and z: each box comes within the 5 mm clearance of the
+/// other along every axis, but the bodies are 5.66 mm apart (edge to edge). With the bar's side
+/// face left out of its mesh, the pair is clear, not unchecked.
 #[test]
-fn a_face_left_out_of_the_mesh_far_from_an_overlap_keeps_the_overlap() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
-    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 18, 0], "operation": "new", "body_name": "B"}));
-    let face = {
-        let st = s.model.state();
-        st.body("A").and_then(|b| b.body.face_at_point(Vec3::new(100.0, 10.0, 10.0)).ok().flatten()).expect("a face of A there")
-    };
-    LEFT_OUT.with_borrow_mut(|left| *left = vec![("A".to_string(), face)]);
-    let r = clearance(&mut s);
+fn a_face_left_out_of_the_mesh_beyond_the_clearance_leaves_the_pair_clear() {
+    let mut s = bar_and_plate([0.0, 24.0, 24.0], 20.0, SIDE);
+    let r = clearance(&mut s, 0);
+    assert_eq!(r["unchecked_count"], json!(0), "{r}");
+    assert!(r["near"].as_array().is_some_and(Vec::is_empty), "5.66 mm is beyond the 5 mm clearance: {r}");
+    assert!(r["overlaps"].as_array().is_some_and(Vec::is_empty), "{r}");
+}
+
+/// The plate is sunk 2 mm into the bar's side face, which does not mesh: the overlap is still
+/// found, of 20 x 2 x 20 mm³.
+#[test]
+fn a_face_left_out_of_the_mesh_where_the_other_body_sinks_in_keeps_the_overlap() {
+    let mut s = bar_and_plate([0.0, 18.0, 0.0], 20.0, SIDE);
+    let r = clearance(&mut s, 0);
     assert_eq!(r["unchecked_count"], json!(0), "{r}");
     let overlaps = r["overlaps"].as_array().cloned().unwrap_or_default();
     assert_eq!(overlaps.len(), 1, "{r}");
     let v = overlaps.first().and_then(|o| o["volume_mm3"].as_f64()).unwrap_or(f64::NAN);
     assert!((v - 800.0).abs() < 1e-3, "800 mm³ expected: {r}");
+}
+
+/// A plate 6 mm off the middle of the bar's side face, which does not mesh, beyond the 5 mm
+/// clearance: the bar's nearest neighbour is the plate at 6 mm, measured on the B-rep, not the
+/// sqrt(6² + 5²) = 7.81 mm the faces that did mesh give.
+#[test]
+fn a_face_left_out_of_the_mesh_keeps_the_nearest_distance_exact() {
+    let mut s = bar_and_plate([40.0, 26.0, 5.0], 10.0, SIDE);
+    let r = clearance(&mut s, 1);
+    assert_eq!(r["unchecked_count"], json!(0), "{r}");
+    assert!(r["near"].as_array().is_some_and(Vec::is_empty), "{r}");
+    let row = &r["nearest"]["A"][0];
+    assert_eq!(row["body"], json!("B"), "{r}");
+    let d = row["distance_mm"].as_f64().unwrap_or(f64::NAN);
+    assert!((d - 6.0).abs() < 1e-6, "6 mm expected: {r}");
 }
