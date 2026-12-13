@@ -2638,6 +2638,34 @@ fn tilted_circular_nurbs_edges_project_as_ellipses() {
     assert!((curves[0]["minor_radius"].as_f64().unwrap() - 6.4).abs() < 1e-7, "{curves:?}");
 }
 
+/// A Split Face edge across a cylinder, projected into a sketch on the splitting plane, is that
+/// edge: its ellipse, half-axes 10 along x and 10 / cos 30° along y. The edge lies between two
+/// pieces of one smooth surface, so the projection's pick passed it over and took the nearest
+/// other edge, the cylinder's top rim, when that was close enough (the 30 mm cylinder: an ellipse
+/// through (10, 5), #31921), and refused the pick when it was not (the 40 mm one).
+#[test]
+fn a_split_face_edge_on_a_cylinder_projects_as_itself() {
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
+    for height in [30.0, 40.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": height, "body_name": "Body3"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 10]], "body": "Body3", "plane": {"origin": [0, 0, 20], "normal": [0, -sin, cos]}}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
+        // A point on the edge, 60° round from +X, on the long piece of the split.
+        let (x, y) = (5.0, 10.0 * 60f64.to_radians().det_sin());
+        let r = run(&mut s, "sketch.project", json!({"refs": [{"edge": [x, y, 20.0 + y * sin / cos], "body": "Body3"}]}));
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        let link = r["links"][0]["link"].as_str().unwrap();
+        let points: Vec<cad_values::Vec2> = sk.link_curves(link).into_iter().flat_map(|ci| sk.polyline(ci)).collect();
+        assert!(!points.is_empty(), "height {height}: {r}");
+        for q in points {
+            let e = (q.x / 10.0).det_powi(2) + (q.y * cos / 10.0).det_powi(2);
+            assert!((e - 1.0).abs() < 1e-6, "height {height}: {q:?} is off the split edge's ellipse");
+        }
+    }
+}
+
 #[test]
 fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
     let mut s = Session::default();
@@ -6347,6 +6375,39 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
     let n = lc[0]["points"].as_array().unwrap().len();
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
+}
+
+/// An open spline edge: a D (an open fit spline closed by a line) extruded 10, the spline's top
+/// edge rounded r 2. Its traced rails run past the edge's vertices; the round is built on the run
+/// of the profile they cover, so its rim on the top face is one compact spline (the traced build
+/// gave 193 and 199 control points to the two edges along the spline), the offset of the profile
+/// by the radius, and a sketch on the top face finds the one region inside it.
+#[test]
+fn a_filleted_open_spline_edges_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 14], [30, 20], [50, 12], [60, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new_body", "body_name": "D"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 20, 10]], "radius": 2}));
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "D").unwrap();
+    let record = body.body.record();
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let rim = record.edges.iter().find(|e| on_top(e) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    assert!(rim_points < 193 / 2, "the rim holds {rim_points} control points");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 5, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{}", si["profiles"]);
 }
 
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a

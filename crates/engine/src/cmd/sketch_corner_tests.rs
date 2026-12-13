@@ -1894,3 +1894,27 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
         assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
     }
 }
+
+/// #31467: a fillet by corner point leaves out a projected line. The refusal names it and says to
+/// use Break Link, and nothing changes. After Break Link the corner rounds.
+#[test]
+fn a_fillet_by_point_names_the_projected_line_it_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10 mm"}));
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 10]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let edge = k.curves.iter().enumerate().find(|(i, _)| k.is_linked_curve(*i)).map(|(_, c)| c.id.clone()).expect("the edge is projected");
+    let corner = k.points.iter().find(|p| p.link.is_some() && p.pos.dist(Vec2::new(40.0, 0.0)) < 1e-6).map(|p| p.id.clone()).expect("its end");
+    run(&mut s, "sketch.line", json!({"points": [corner, [40, -20]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.fillet", &json!({"points": [corner], "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("`{edge}` is projected")) && e.contains("Break Link"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}

@@ -2761,6 +2761,39 @@ fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungroup
     assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
 }
 
+/// #29501: a `-` among a group's entries is a line between their rows, in the ribbon button's
+/// menu and in the Plugins menu's nested group.
+#[test]
+fn ribbon_group_separator_draws_a_line_between_its_neighbours_in_both_menus() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups = serde_json::from_value(json!([{"label":"Gears","entries":["bevel","-","spur","-","inspect"]}])).unwrap();
+    app.plugin_menu.listed = vec![plugin];
+    let ids = |items: &[crate::ui_kit::Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&ribbon_group_rows(&app, "plugin_group:gears:0")), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    let menu = rows(&app);
+    // every entry is in the group, so the plugin's submenu holds the one nested group
+    assert_eq!(ids(&menu[3].children[0].children), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    assert_eq!(ribbon_buttons(&app).iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_group:gears:0"], "a separator is not a button");
+}
+
+/// A separator whose neighbour is left out of the menu does not end up first, last or doubled.
+#[test]
+fn ribbon_group_separators_collapse_around_entries_left_out() {
+    let group: solidcraft_engine::plugin::RibbonGroup =
+        serde_json::from_value(json!({"label":"Gears","entries":["a","-","b","-","c","-","d"]})).unwrap();
+    let shown = |keep: &[&str]| {
+        let rows = group_rows(&group, |name| keep.contains(&name.as_str()).then(|| crate::ui_kit::Item::action(name, name, "")));
+        rows.iter().map(|i| i.id.clone()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(shown(&["a", "b", "c", "d"]), "a - b - c - d");
+    assert_eq!(shown(&["b", "c", "d"]), "b - c - d", "none first");
+    assert_eq!(shown(&["a", "b", "c"]), "a - b - c", "none last");
+    assert_eq!(shown(&["a", "d"]), "a - d", "one line, not three");
+    assert_eq!(shown(&["c"]), "c");
+    assert_eq!(shown(&[]), "");
+}
+
 #[test]
 fn plugins_menu_without_ribbon_groups_is_unchanged() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -3309,6 +3342,43 @@ fn plugin_dialog_opens_docked_like_a_built_in_tool() {
     let floating = h.ctx.memory(|m| m.area_rect(second)).expect("the second dialog is drawn");
     assert!((floating.right() - docked.x).abs() > 12.0, "the second dialog floats: {floating:?}");
     assert_eq!(h.ctx.memory(|m| m.area_rect(first)).map(|r| r.min), Some(card.min), "the first one stays docked");
+}
+
+/// #30979: a docked plugin dialog's card widens so a dropdown shows its longest choice in full,
+/// and a dialog with short choices keeps a card's width.
+#[test]
+fn a_docked_plugin_dialog_widens_for_its_longest_choice() {
+    let long = "Carve into the face of the body";
+    let schema =
+        |choices: [&str; 2]| json!({"type":"object","properties":{"mode":{"type":"string","title":"Mode","enum":choices,"default":choices[0]}}});
+    let with = |name: &str, choices: [&str; 2]| -> solidcraft_engine::plugin::Entry {
+        serde_json::from_value(json!({"name":name,"effect":"edit","input_schema":schema(choices),"slots":[]})).unwrap()
+    };
+    let card = solidcraft_theme::Tokens::get().form_card_width;
+    for (index, choices, wide) in [(0, ["In", "Out"], false), (1, [long, "Raise"], true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_menu.listed = vec![listed("curves", vec![with("short", ["In", "Out"]), with("long", [long, "Raise"])])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, index);
+        h.frames(6);
+        let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+        let drawn = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+        let field = crate::scenario::rect_of("plugin_dialog:field:mode").expect("the dropdown is drawn");
+        let needed = h.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(choices[0].to_owned(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        if wide {
+            assert!(
+                drawn.width() > card + 20.0 && drawn.width() <= card * 2.0 + 40.0,
+                "the card widened within its limit: {drawn:?}, a card is {card}"
+            );
+            assert!(field.width() > needed, "the dropdown ({}) has room for its longest choice ({needed})", field.width());
+        } else {
+            assert!(drawn.width() <= card + 40.0, "short choices keep a card's width: {drawn:?}, a card is {card}");
+        }
+    }
 }
 
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
