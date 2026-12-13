@@ -613,6 +613,11 @@ label metadata. The bridged MCP server checks it before requesting a labelled sc
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
 `version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
 older than this field leaves it out.
+`patient_wait_ms` is only on a patient connection (the Assistant's own endpoint), where every
+request waits as long as a batch (3600 s) before the app says it is still running, since a person
+may have to allow it. A client that waits less for a reply asks it when a read times out, and
+waits that long plus a margin, so it gets the reply or the "still running" answer instead of
+giving up first.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
@@ -726,8 +731,8 @@ first, then sends the commands, then moves on:
 | --- | --- | --- |
 | `file.new` | `name?`, `new_tab?`: bool (default false) | `{name}`. With `new_tab: true` the design opens in a tab of its own, after the active one, and becomes active; the design that was open stays open as it was. The reply adds `document_id`, the new design's id. It always opens a tab, even where the active design is blank. Without `new_tab` the active design is replaced, as before |
 | `doc.open` | `path`, `new_tab?`: bool (default false), and its other parameters | The file opens in a tab of its own and becomes active, even where the active design is blank, which an ordinary open replaces. A file that is already open in a tab is shown instead, as for any open. Ask for the new design's id with `document.revision` once the reply has come. When the person at the window is in the middle of something (a dialog, a tool, a save prompt), the tab opens behind the active one and the active design does not change: `document.list` says which it is. A failed open opens no tab. A `.scasm` opens in Assemble mode (`assemble.begin`), a `.scprt` on the MODEL tab and a `.scdwg` on its drawing's sheet; `assemble.finish` leaves the mode as usual |
-| `document.list` | `{}` | `{documents: [{document_id, name, path, active, dirty}], active_document_id, start_page}`: the open designs in tab order, `path` null until the design is saved. `start_page` is true while the File / Start page covers the designs, so the active design is not on screen whatever the view commands do; `document.activate` with its id shows it. Only reads |
-| `document.activate` | `document_id` (from `document.list`, `document.revision` or `file.new`) | `{document_id, name, path}`: shows that design's tab, so every later command acts on it, and closes the File / Start page when it covers the designs (also for the design already active). An id that no open design has is an error and changes nothing |
+| `document.list` | `{}` | `{documents: [{document_id, name, path, active, dirty}], active_document_id, start_page}`: the open designs in tab order, `path` null until the design is saved. `start_page` is true while the File / Start page covers the designs, so the active design is not on screen whatever the view commands do; `document.activate` with its id shows it. For an in-app Assistant turn working in a tab behind the shown one, `active_document_id` (and `active`) name the design its commands act on, and `shown_document_id` names the design on screen; it is left out otherwise. Only reads |
+| `document.activate` | `document_id` (from `document.list`, `document.revision` or `file.new`) | `{document_id, name, path}`: shows that design's tab, so every later command acts on it, and closes the File / Start page when it covers the designs (also for the design already active). An id that no open design has is an error and changes nothing. Sent by the in-app Assistant while Preferences → Assistant → **Follow tabs opened by the Assistant** is off, it does not bring another design to the front: the reply adds `background: true` and a `note`, and the turn goes on with that design in its background tab, where commands that need it on screen (such as `component.insert_design`) are refused |
 
 `document_id` is the id `document.revision` gives: it belongs to an open design, stays through saves
 and renames, and is new for every design started or opened. `file.new` without `new_tab` and
@@ -1461,6 +1466,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `keep_hover_while_navigating` (default true: the face under the pointer keeps its highlight while the view moves under it; off: the highlight goes off while the view moves, as before, #2130)
 - `keep_unsaved_also_asks` (default true; web app, with `keep_unsaved_in_browser` on: the browser's "leave site?" box still appears when the tab closes with unsaved work; off, it appears only while a copy isn't current yet, #10220)
 - `keep_unsaved_in_browser` (default false; web app: each open design's unsaved changes are kept current in the browser's private storage, and the next visit offers them back in a "Restore unsaved design?" window with Restore, Open saved version and Discard; off, nothing is kept, #10220)
+- `kernel` (default empty: solidcore, or the kernel `--kernel` / `SOLIDCRAFT_KERNEL` chose at start; `solidcore` or the name of another kernel this build has, `solidcraft_kernel::held_kernel::offered`: the designs are built on it, the open ones rebuilt when it changes, and what it does not make runs on solidcore. Only a build with more than one kernel shows it, on the General page; the title names the kernel when it is not solidcore)
 - `keep_work_on_tab_switch` (default false: each design tab keeps its open dialog or tool, with what was picked and typed in it, and its toolbar tab while another design is shown, and has them back when it is shown again; off, a switch cancels them and `remember_toolbar_tab` decides the toolbar tab, #9360)
 - `keyboard_profile` (`solidcraft` (default), `fusion`, `inventor`, `nx`, `onshape`, `solidworks`: the keys of another CAD tool under the user's own; a name this version doesn't know keeps SolidCraft's keys; [keyboard profiles](book/src/guide/shortcuts.md#keyboard-profiles), #15302)
 - `language` (`en`, `ar`, `ja`, `de`, `fr`, `he`, `ko`, `ms`, `ru`, `uk`, `zh`; see [localization](localization.md))
@@ -1626,7 +1632,7 @@ Entering Render requires finishing the current modelling operation; returning re
 the Design camera. See [the integrated Render workspace](render-workspace.md).
 Drawing currently exposes the native UI scaffold with a blank canvas. Planned
 operations refuse engine execution; `ui.start` can inspect the agreed Base View,
-Projected View, Dimension and Note option layouts. `ui.prefs` accepts
+Projected View, Dimension, Note and Revision Tag option layouts. `ui.prefs` accepts
 `drawing_sheet_dock` (`top`, `bottom`, `under_browser`), `drawing_panel_side`
 (`left`, `right`) and `drawing_panel_width` (240–560). These preferences do not
 edit the source design.

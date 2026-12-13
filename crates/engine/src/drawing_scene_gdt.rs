@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::gdt::Controls;
-use solidcraft_feature_drawing::gdt_leader::{datum_triangle, foot_on_line};
+use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_line};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
@@ -127,7 +127,7 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
             let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
             let mut items = shifted(layout.items, corner);
             if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
-                let start = nearest_side(corner, corner + layout.size_mm, end);
+                let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
                 items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
             }
             Ok(items)
