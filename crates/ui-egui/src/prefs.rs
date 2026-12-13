@@ -921,11 +921,58 @@ pub enum OriginPlaneNames {
     /// XY, XZ and YZ. Also what a naming this version doesn't know reads as (`lenient`).
     #[default]
     Xyz,
-    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them.
+    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them. Shown as
+    /// the views face the planes ([`Self::facing`]): with Y up, Front is XY and Top is XZ.
     TopFrontRight,
+    /// Top, Front and Right as the standard views face XY, XZ and YZ, in that order, when that
+    /// isn't the Z-up naming (never saved; [`Self::facing`] gives it).
+    #[serde(skip)]
+    Facing([FacingView; 3]),
+}
+
+/// The standard view that looks straight at an origin plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacingView {
+    Top,
+    Front,
+    Right,
+}
+
+impl FacingView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => tr!("ui.top"),
+            Self::Front => tr!("ui.front"),
+            Self::Right => tr!("ui.right"),
+        }
+    }
 }
 
 impl OriginPlaneNames {
+    /// The naming to show with `camera`'s views: Top, Front and Right as its standard views face
+    /// the origin planes (the up axis, or a design's own Front and Top), so with Y up the Front
+    /// view looks at the plane called Front (XY). XY, XZ and YZ stay as they are.
+    pub fn facing(self, camera: &solidcraft_viewport::Camera) -> Self {
+        if self != Self::TopFrontRight {
+            return self;
+        }
+        // The Front view looks along the frame's +Y from its −Y side; Top down its Z. The up axis
+        // and a design's frame both map the frame's axes onto world axes exactly, so each is one
+        // of the six signed world axes and a plane faces the view whose axis is its normal.
+        let front = camera.from_frame(Vec3::new(0.0, -1.0, 0.0));
+        let top = camera.from_frame(Vec3::Z);
+        let view = |normal: Vec3| {
+            if front == normal || front == -normal {
+                FacingView::Front
+            } else if top == normal || top == -normal {
+                FacingView::Top
+            } else {
+                FacingView::Right
+            }
+        };
+        let views = [view(Vec3::Z), view(Vec3::Y), view(Vec3::X)];
+        if views == [FacingView::Top, FacingView::Front, FacingView::Right] { self } else { Self::Facing(views) }
+    }
     pub const ALL: [Self; 2] = [Self::Xyz, Self::TopFrontRight];
     /// The origin planes' ids, in the order the Preferences list them.
     pub const PLANES: [&'static str; 3] = ["XY", "XZ", "YZ"];
@@ -937,6 +984,10 @@ impl OriginPlaneNames {
             (Self::TopFrontRight, "XY") => tr!("ui.top"),
             (Self::TopFrontRight, "XZ") => tr!("ui.front"),
             (Self::TopFrontRight, "YZ") => tr!("ui.right"),
+            (Self::Facing(views), plane) => match Self::PLANES.iter().position(|p| *p == plane).and_then(|i| views.get(i)) {
+                Some(view) => view.label(),
+                None => name,
+            },
             _ => name,
         }
     }
@@ -948,10 +999,10 @@ impl OriginPlaneNames {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedOriginDisplay", into = "SavedOriginDisplay")]
 pub enum OriginDisplay {
-    /// Also what a value this version doesn't know reads as (`lenient`).
-    #[default]
     Shown,
-    /// Shown until the design has a body, as the model is at the history marker.
+    /// Shown until the first sketch starts or the design has a body, as the model is at the history marker.
+    /// The default, also for a value this version doesn't know (`lenient`); a saved `false` stays Shown.
+    #[default]
     Automatic,
     Hidden,
 }
@@ -1787,6 +1838,8 @@ pub struct PrefsWindow {
     /// The Profile operations preference the profiler last followed: applied when it changes,
     /// so `diagnostics.profile` (an agent) and SOLIDCRAFT_PROFILE can switch it in between.
     applied_profile: Option<bool>,
+    /// The Kernel preference the router last switched to ([`apply_kernel`]).
+    applied_kernel: Option<String>,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2467,6 +2520,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.prefs_window.applied_profile = Some(profile);
     }
+    apply_kernel(app);
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
@@ -2514,6 +2568,73 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // After a drag ends, as scaling under a held slider would move it.
     ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
+}
+
+/// The kernel the Kernel preference (`Prefs::kernel`) names among those this build offers
+/// (`solidcraft_kernel::held_kernel::offered`): `None` for solidcore, or a name this build has no
+/// kernel for.
+pub(crate) fn kernel_named<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    offered.iter().copied().find(|k| *k == pref.trim())
+}
+
+/// The kernel the General page shows as the one the designs are built on: the one the Kernel
+/// preference names, else the one the router asks first now (chosen at start by `--kernel` or
+/// `SOLIDCRAFT_KERNEL` while the preference names none), else solidcore (`None`).
+pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    if pref.trim() == solidcraft_engine::kernel::api::route::SOLIDCORE {
+        return None;
+    }
+    kernel_named(pref, offered).or_else(|| {
+        let first = solidcraft_engine::kernel::held_kernel::first()?;
+        offered.iter().copied().find(|k| *k == first)
+    })
+}
+
+/// The router asks the kernel the Kernel preference names first, switched when the preference
+/// changes, and every open design is built again on it: its results reused would stay the other
+/// kernel's. An empty preference (the default) switches nothing, so the kernel `--kernel` or
+/// `SOLIDCRAFT_KERNEL` chose at start stands; `solidcore` switches to solidcore alone. A build
+/// that offers no other kernel (the builds we ship) never switches.
+pub(crate) fn apply_kernel(app: &mut SolveApp) {
+    let pref = app.preferences.kernel.trim().to_owned();
+    if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        return;
+    }
+    app.prefs_window.applied_kernel = Some(pref.clone());
+    let offered = solidcraft_engine::kernel::held_kernel::offered();
+    if offered.is_empty() {
+        return;
+    }
+    // Empty: the kernel the program started with (`--kernel`), back again after a switch.
+    if pref.is_empty() {
+        if solidcraft_engine::kernel::held_kernel::switch_to_start() {
+            log::info!("the designs are built on the kernel the program started with again");
+            rebuild_open_designs(app);
+        }
+        return;
+    }
+    let name = kernel_named(&pref, &offered);
+    if name.is_none() && pref != solidcraft_engine::kernel::api::route::SOLIDCORE {
+        log::warn!("the Kernel preference names {pref}, which this build has no kernel for; the designs are built as before");
+        return;
+    }
+    if solidcraft_engine::kernel::held_kernel::first().as_deref() == name {
+        return;
+    }
+    if let Err(e) = solidcraft_engine::kernel::held_kernel::switch(name) {
+        log::warn!("Kernel preference: {e}");
+        return;
+    }
+    log::info!("the designs are built on {} now", name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE));
+    rebuild_open_designs(app);
+}
+
+/// Every open design built again on the kernel the program switched to.
+fn rebuild_open_designs(app: &mut SolveApp) {
+    app.session.rebuild_on_kernel();
+    for slot in app.docs.background_mut() {
+        slot.session.rebuild_on_kernel();
+    }
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -12974,7 +13095,8 @@ mod tests {
     fn origin_visibility_keeps_the_old_on_off_values() {
         crate::i18n::install();
         use OriginDisplay::{Automatic, Hidden, Shown};
-        assert_eq!(Prefs::default().hide_origin, Shown);
+        assert_eq!(Prefs::default().hide_origin, Automatic, "the default");
+        assert_eq!(lenient(&json!({"zoom_reverse":true})).hide_origin, Automatic, "never saved");
         for (saved, choice, written) in [
             (json!(false), Shown, json!(false)),
             (json!(true), Hidden, json!(true)),
@@ -12988,12 +13110,12 @@ mod tests {
         }
         for unknown in [json!("sometimes"), json!(1), json!(null), json!([true]), json!({"hidden":true})] {
             let read = lenient(&json!({"hide_origin":unknown, "zoom_reverse":true}));
-            assert_eq!((read.hide_origin, read.zoom_reverse), (Shown, true), "{unknown}");
+            assert_eq!((read.hide_origin, read.zoom_reverse), (Automatic, true), "{unknown}");
         }
 
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        for (key, choice) in [("hidden", Hidden), ("shown", Shown), ("automatic", Automatic)] {
+        for (key, choice) in [("hidden", Hidden), ("automatic", Automatic), ("shown", Shown)] {
             h.call("ui.prefs", json!({"open":"Design"}));
             let handle = format!("prefs:hide_origin:{key}");
             super::reveal_preference(&mut h, &handle);
@@ -13003,19 +13125,19 @@ mod tests {
         }
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.hide_origin, Automatic, "the choice is saved");
+        assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
         assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
         assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic, "Cancel takes it back");
+        assert_eq!(h.app.preferences.hide_origin, Shown, "Cancel takes it back");
         h.call("ui.prefs", json!({"open":"Design"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(h.app.preferences.hide_origin, Shown, "Restore Defaults");
+        assert_eq!(h.app.preferences.hide_origin, Automatic, "Restore Defaults");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic);
+        assert_eq!(h.app.preferences.hide_origin, Shown);
     }
 
     /// The snap-suppress choice and Direct interaction read in the user's language: the classic
@@ -17272,5 +17394,24 @@ mod job_picker_label_tests {
         open_at(&mut h.app, PAGE_MOUSE3D);
         h.frames(10);
         assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
+    }
+}
+
+#[cfg(test)]
+mod plane_facing_tests {
+    use super::*;
+
+    #[test]
+    fn top_front_right_follow_the_way_the_views_face_the_planes() {
+        crate::i18n::install();
+        let names = OriginPlaneNames::TopFrontRight;
+        let z_up = solidcraft_viewport::Camera::default();
+        assert_eq!(names.facing(&z_up), names, "Z up: the engine's names");
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| names.facing(&z_up).label(p)), ["Top", "Front", "Right"]);
+        let y_up = solidcraft_viewport::Camera { up: solidcraft_viewport::UpAxis::Y, ..Default::default() };
+        let shown = names.facing(&y_up);
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| shown.label(p)), ["Front", "Top", "Right"], "Y up: Front is XY, Top is XZ");
+        assert_eq!(shown.label("Plane1"), "Plane1", "construction planes keep their own names");
+        assert_eq!(OriginPlaneNames::Xyz.facing(&y_up), OriginPlaneNames::Xyz, "XY, XZ and YZ stay");
     }
 }

@@ -90,6 +90,7 @@ pub use dims::DimSizes;
 pub use dims::DimText;
 pub use dims::LinearAxis;
 pub use dims::chain_centres;
+pub use dims::circles_axis;
 pub use dims::clear_start;
 pub use dims::default_text;
 pub use dims::default_text_offset;
@@ -103,7 +104,10 @@ pub use dims::encode_text;
 pub use dims::extension_start;
 pub use dims::in_sector;
 pub use dims::linear_axis;
+pub use dims::picked_far_edge_from_point;
 pub use dims::picked_far_side;
+pub use dims::picked_far_side_along;
+pub use dims::settle_point_side;
 pub use dims::turned_back;
 pub use ends::END_TOL;
 pub use ends::EndReport;
@@ -278,11 +282,13 @@ pub use symmetry_seed::line_on_support;
 pub use symmetry_seed::mirror_target;
 pub use symmetry_seed::seed_distance;
 pub use text::MAX_TEXT_CHARS;
+pub use text::SketchTextFontNote;
 pub use text::TextAlign;
 pub use text::TextMetrics;
 pub use text::TextStyle;
 pub use text::TextVerticalAlign;
 pub use text::saved_text_geometry;
+pub use text::sketch_text_font_note;
 pub use text::text_geometry;
 pub use text::text_geometry_in;
 pub use text::text_geometry_styled;
@@ -342,6 +348,8 @@ mod degenerate_line_tests;
 mod ends_tests;
 #[cfg(test)]
 mod font_tests;
+#[cfg(test)]
+mod island_cache_drag_tests;
 #[cfg(test)]
 mod least_motion_tests;
 #[cfg(test)]

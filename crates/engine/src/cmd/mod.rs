@@ -88,6 +88,7 @@ mod envelopes;
 mod export_stamp;
 mod extrude_component;
 mod face;
+mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -119,9 +120,9 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
-pub(crate) use construct::picked_axis;
+pub(crate) use construct::picked_axis_in;
 pub use construct::picked_axis_refs;
-pub(crate) use construct::picked_plane;
+pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
@@ -183,6 +184,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
@@ -301,7 +303,11 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -348,6 +354,8 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
 #[cfg(test)]
+mod save_refresh_tests;
+#[cfg(test)]
 mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
@@ -387,6 +395,7 @@ pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::collapse_reason;
+pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::is_snap;
@@ -474,6 +483,16 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             let error = r.error.as_ref()?;
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
+        .collect()
+}
+
+/// [`newly_failing_features`] with the history rolled back: the features after the marker are
+/// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
+/// it is now (#3471).
+pub(crate) fn newly_failing_in_history(s: &Session, before_doc: &solidcraft_doc::Document, before: &solidcraft_doc::Model) -> Vec<FailingFeature> {
+    edit::newly_broken_in_history(before_doc, before, &s.doc, &s.model)
+        .into_iter()
+        .map(|(feature, error)| FailingFeature { feature, error })
         .collect()
 }
 
@@ -969,6 +988,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
