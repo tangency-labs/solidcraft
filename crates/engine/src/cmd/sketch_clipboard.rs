@@ -10,13 +10,14 @@
 //! own dimension (#31484); one copied in part is pasted as plain geometry.
 
 use cad_geom::det::DetMath;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_geom::Aabb2;
-use solidcraft_sketch::{ConstraintKind, CopiedOffsets, CurveKind, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Analysis, ConstraintKind, CopiedOffsets, CurveKind, LinkKind, LinkSource, Sketch};
 
 use super::sketch::edit;
 use super::sketch_store;
@@ -215,10 +216,29 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(cmd, "select the sketch curves or points to copy"));
     }
-    let sk = sketch_store::read(&s.doc, id)?;
-    let (clip, out) = clip_of(&s.doc, sk, id, &ids, false, cmd)?;
+    let sk = shown(s, id)?;
+    let (clip, out) = clip_of(&s.doc, &sk, id, &ids, false, cmd)?;
     s.sketch_clipboard = Some(clip);
     reply(cmd, out)
+}
+
+/// Sketch `id` with the curves it shows. A changed distance can give a rounded outline's offset
+/// corner arcs or take them away, and the stored sketch keeps the curves it had until the next
+/// sketch edit.
+fn shown(s: &Session, id: u64) -> Result<Cow<'_, Sketch>> {
+    let stored = sketch_store::read(&s.doc, id)?;
+    if stored.offsets.iter().all(|o| o.topology.is_none()) {
+        return Ok(Cow::Borrowed(stored));
+    }
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+    let (vals, _) = s.doc.param_values_with(live_driven.as_ref());
+    let mut sk = stored.clone();
+    let solved = s
+        .doc
+        .solve_sketch_with_analysis(&vals, &mut sk, &stored.driving_values(), None, Analysis::StatusOnly)
+        .is_ok_and(|report| report.keeps_orientation());
+    let same_curves = sk.curves.iter().map(|c| &c.id).eq(stored.curves.iter().map(|c| &c.id));
+    Ok(if solved && !same_curves { Cow::Owned(sk) } else { Cow::Borrowed(stored) })
 }
 
 fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, a: usize, b: usize) -> Option<ClipExternalEqual> {
@@ -432,6 +452,11 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
     let mut q = if p.is_null() { json!({}) } else { p.clone() };
     q["entities"] = json!(entities);
     let out = copy(s, &q)?;
+    // The entities are of the sketch as shown, so delete them from that one.
+    let id = sketch_store::target(s, p, "sketch.cut")?;
+    if let Cow::Owned(sk) = shown(s, id)? {
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
     let delete = super::find_command("sketch.delete").ok_or_else(|| bad("sketch.cut", "sketch.delete is missing"))?;
     let mut d = json!({ "entities": entities });
     if let Some(sk) = p.get("sketch") {
