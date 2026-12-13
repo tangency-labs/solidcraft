@@ -23343,14 +23343,13 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
     };
 
     // All four touching pipe pairs from #31668, plus a two-half-cylinder touching pair (distinct
-    // face IDs on the Z pipe) and a non-tangent seam-split pair.
+    // face IDs on the Z pipe).
     let cases = [
         ("touching 19 & 18.5", 19.0, 18.5, 0.5, false),
         ("touching 18.5 & 13", 18.5, 13.0, 5.5, false),
         ("touching 16 & 15", 16.0, 15.0, 1.0, false),
         ("touching 11.5 & 10.5", 11.5, 10.5, 1.0, false),
         ("touching 19 & 18.5 split Z", 19.0, 18.5, 0.5, true),
-        ("non-tangent 19 & 18.5", 19.0, 18.5, 0.0, false),
     ];
 
     for (label, r1, r2, dy, split_z) in cases {
@@ -23399,4 +23398,175 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
             "#31668 touching pipes at d={d} unexpectedly succeeded"
         );
     }
+
+    // Plain pipe tee (cylinders R = 10 along Z and R = 6 along X, axes meeting): its smooth
+    // closed intersection loop must keep station-wise equal-setback solving (ConstDist) so that
+    // a 1 mm chamfer keeps 1 mm setback on both faces at every station round the loop.
+    let tee = build_crossed_pipes(10.0, 6.0, 0.0, false);
+    let (tee_order, tee_edges) = intersection_edges(&tee, 10.0, 6.0, 0.0);
+    {
+        let (mut k, mut brep) = kernel_copy(&tee);
+        let chain: Vec<EdgeId> = tee_edges.iter().map(|&i| brep.edge_list()[i]).collect();
+        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+        session
+            .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([1.0, 1.0])])
+            .unwrap();
+        for idx in 0..chain.len() {
+            let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
+            let kind = solver.solver_type().unwrap();
+            assert_eq!(
+                kind,
+                FilletSolverType::ConstDist,
+                "plain pipe tee: edge {idx} should keep ConstDist station-wise solver"
+            );
+        }
+    }
+    blend_ordered(
+        &tee,
+        &tee_order,
+        Blend::Chamfer,
+        &tee_edges,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Mitre,
+            edge_overflow: EdgeOverflow::RollPast,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        tee.check(CheckLevel::All).unwrap().is_valid(),
+        "plain pipe tee 1 mm chamfer must be valid"
+    );
+    // Measure distance from the original intersection loop to each chamfer rail on both
+    // cylinders across stations spanning the full wedge variation (90 deg at z = +/-6 to
+    // ~53.1 deg at y = +/-6).
+    let after_order = tee.own_order();
+    let sample_ts: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+    let after_samples = tee.edge_samples(&after_order, &sample_ts).unwrap();
+    let dist_to_tee_edge = |p: [f64; 3]| -> f64 {
+        let mut best_t = p[2].atan2(p[1]);
+        let eval = |t: f64| -> [f64; 3] {
+            let y = 6.0 * t.cos();
+            let z = 6.0 * t.sin();
+            let x = (100.0 - y * y).sqrt();
+            [x, y, z]
+        };
+        let dist2 = |t: f64| -> f64 {
+            let q = eval(t);
+            let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        // Coarse scan + golden-section refinement on the exact analytic intersection loop.
+        let mut best_d2 = dist2(best_t);
+        for i in 0..360 {
+            let t = f64::from(i) * std::f64::consts::TAU / 360.0;
+            let d2 = dist2(t);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_t = t;
+            }
+        }
+        let (mut lo, mut hi) = (best_t - 0.05, best_t + 0.05);
+        for _ in 0..60 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if dist2(m1) < dist2(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        dist2(0.5 * (lo + hi)).sqrt()
+    };
+    let mut z_rail_pts = Vec::new();
+    let mut x_rail_pts = Vec::new();
+    for pts in &after_samples {
+        if pts.is_empty() {
+            continue;
+        }
+        // Rail on cylinder Z: x > 0, r_xy = 10, outside cylinder X (r_yz > 6.2), near the tee.
+        let on_z = pts.iter().all(|p| {
+            p[0] > 0.0
+                && (p[0].hypot(p[1]) - 10.0).abs() < 1e-3
+                && p[1].hypot(p[2]) > 6.2
+                && p[1].hypot(p[2]) < 8.5
+        });
+        // Rail on cylinder X: x > 0, r_yz = 6, outside cylinder Z (r_xy > 10.2), near the tee.
+        let on_x = pts.iter().all(|p| {
+            p[0] > 0.0
+                && (p[1].hypot(p[2]) - 6.0).abs() < 1e-3
+                && p[0].hypot(p[1]) > 10.2
+                && p[0].hypot(p[1]) < 12.5
+        });
+        if on_z {
+            z_rail_pts.extend_from_slice(pts);
+        } else if on_x {
+            x_rail_pts.extend_from_slice(pts);
+        }
+    }
+    assert!(
+        z_rail_pts.len() >= 10 && x_rail_pts.len() >= 10,
+        "expected rail samples on both cylinders: z={} x={}",
+        z_rail_pts.len(),
+        x_rail_pts.len()
+    );
+    // Analytic curvature deviation of a 1 mm tangent-plane equal-setback chamfer at z = 0
+    // (the widest wedge w = 126.87 deg, where ConstRadius with r = 1 mm shrinks to ~0.48 mm):
+    // solving (1 + s)(1 - s) = (10s - 6)^2 for s = |y_Z| / 10 gives exact edge-to-rail
+    // chord distances of ~0.959 mm on cylinder Z and ~1.062 mm on cylinder X (while the
+    // tangent-plane setback at the feet is exactly 1.0 mm on both faces).
+    let s_eq = (120.0 + 260.0_f64.sqrt()) / 202.0;
+    let c_eq = (1.0 - s_eq * s_eq).sqrt();
+    let r_eq = (10.0 * s_eq - 6.0) / (1.0 - s_eq);
+    let exact_z_at_equator = (10.0 * c_eq - 8.0).hypot(10.0 * s_eq - 6.0);
+    let exact_x_at_equator = (10.0 + r_eq) * c_eq - 8.0;
+    let mut saw_equator_z = false;
+    let mut saw_equator_x = false;
+    let mut saw_crown_z = false;
+    let mut saw_crown_x = false;
+    for (face_name, pts, saw_eq, saw_cr, exact_eq) in [
+        (
+            "cyl_z",
+            &z_rail_pts,
+            &mut saw_equator_z,
+            &mut saw_crown_z,
+            exact_z_at_equator,
+        ),
+        (
+            "cyl_x",
+            &x_rail_pts,
+            &mut saw_equator_x,
+            &mut saw_crown_x,
+            exact_x_at_equator,
+        ),
+    ] {
+        for &p in pts {
+            let d = dist_to_tee_edge(p);
+            assert!(
+                (d - 1.0).abs() < 0.07,
+                "{face_name} rail at {p:?}: distance to edge = {d:.6} mm (expected ~1.0 mm)"
+            );
+            if p[2].abs() < 0.5 {
+                *saw_eq = true;
+                assert!(
+                    (d - exact_eq).abs() < 0.01,
+                    "{face_name} equator rail at {p:?}: distance = {d:.6} mm, analytic = {exact_eq:.6} mm"
+                );
+            }
+            if p[1].abs() < 1.5 {
+                *saw_cr = true;
+                assert!(
+                    (d - 1.0).abs() < 0.02,
+                    "{face_name} crown rail at {p:?}: distance = {d:.6} mm (expected ~1.0 mm)"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_equator_z && saw_equator_x && saw_crown_z && saw_crown_x,
+        "rail samples must span both equator (|z|<0.5) and crown (|y|<1.5) stations"
+    );
 }

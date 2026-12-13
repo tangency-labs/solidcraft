@@ -1,1 +1,1 @@
-blend: keep unanchored chamfers on single-face-pair seam-split loops and sharp-corner teardrop loops constant-offset instead of station-wise (#31668)
+blend: keep non-tangent-closed teardrop chamfer chains on constant-offset solvers instead of station-wise solving (#31668)

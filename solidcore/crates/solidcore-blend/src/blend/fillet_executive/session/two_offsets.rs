@@ -399,30 +399,6 @@ fn planar_anchor_within_tolerance(
     Ok(anchor.map(|(w, _)| w))
 }
 
-/// Whether an unanchored chamfer chain crosses more than one unordered pair of faces.
-///
-/// Edges that all bound the same two faces are pieces of a single face-pair intersection
-/// split only by seams or vertices; they keep constant offsets so solver selection does
-/// not depend on where a seam splits the curve.
-fn unanchored_chain_spans_distinct_face_pairs(
-    face_pairs: &[Option<[FaceId; 2]>],
-    on_chain: &[usize],
-) -> bool {
-    let mut first: Option<[FaceId; 2]> = None;
-    let mut distinct = false;
-    for &other in on_chain {
-        let Some(pair) = face_pairs.get(other).copied().flatten() else {
-            return false;
-        };
-        match first {
-            None => first = Some(pair),
-            Some(f) if f != pair => distinct = true,
-            Some(_) => {}
-        }
-    }
-    distinct
-}
-
 /// Whether every end vertex of every edge in `on_chain` continues tangentially into another
 /// edge of `on_chain` at that vertex.
 ///
@@ -960,7 +936,6 @@ impl FilletSession<'_> {
         let mut wedges = Vec::new();
         let mut between_planes = Vec::new();
         let mut knife = Vec::new();
-        let mut face_pairs: Vec<Option<[FaceId; 2]>> = Vec::new();
         let mut edge_ends: Vec<[Option<VertexId>; 2]> = Vec::new();
         let knife_tol = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
         for &id in edges {
@@ -968,11 +943,6 @@ impl FilletSession<'_> {
             let target: &mut crate::Brep = &mut *self.objects.target;
             let u1 =
                 eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
-            let pair = match (eu1::face(target, u0)?, eu1::face(target, u1)?) {
-                (Some(a), Some(b)) => Some(if a <= b { [a, b] } else { [b, a] }),
-                _ => None,
-            };
-            face_pairs.push(pair);
             let (start, end) = edge::start_end_vertices(target, id)?;
             edge_ends.push([start, end]);
             // a knife edge has no wedge: none to measure, and none its chain could take
@@ -1130,7 +1100,6 @@ impl FilletSession<'_> {
                 && equal_chamfer
                 && !varying_chain
                 && closed_unanchored.get(index).copied().unwrap_or(false)
-                && unanchored_chain_spans_distinct_face_pairs(&face_pairs, &on_chain)
                 && chain_is_tangent_closed(&edge_ends, &tangent_links, &on_chain)
                 && unanchored_chain_offsets_vary(
                     &wedges,
@@ -1740,22 +1709,9 @@ mod tests {
         let rim = [right, right, 31.79_f64.to_radians()];
         assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
 
-        // A seam-split loop between one pair of faces stays constant-offset (seam-invariant).
-        let f = FaceId::from_index;
-        let v = VertexId::from_index;
-        let same_faces = [Some([f(1), f(2)]), Some([f(1), f(2)]), Some([f(1), f(2)])];
-        assert!(!unanchored_chain_spans_distinct_face_pairs(
-            &same_faces,
-            &[0, 1, 2]
-        ));
-        let distinct_faces = [Some([f(1), f(2)]), Some([f(1), f(3)]), Some([f(1), f(4)])];
-        assert!(unanchored_chain_spans_distinct_face_pairs(
-            &distinct_faces,
-            &[0, 1, 2]
-        ));
-
         // A teardrop loop whose two ends meet at a sharp corner (v0) without a tangent link is
         // not tangent-closed, unlike a smooth 3-edge loop linked at every vertex.
+        let v = VertexId::from_index;
         let ends = [
             [Some(v(0)), Some(v(1))],
             [Some(v(1)), Some(v(2))],
