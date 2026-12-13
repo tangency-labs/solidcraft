@@ -192,6 +192,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -243,7 +249,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
 }
 

@@ -564,7 +564,7 @@ pub fn text_field_tip(ui: &mut Ui, value: &mut String, hint: &str, tip: &str) ->
 /// Tokens: field tokens. Preserves the legacy Edit Dimension focus behavior.
 pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
     let (enter, _, response) = editor(ui, value, "", true);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 
@@ -572,7 +572,7 @@ pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
 /// accepted Enter. Tokens: `same as field`.
 pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
     let (enter, _, response) = editor(ui, value, hint, false);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 
@@ -739,6 +739,15 @@ pub fn searchable_dropdown_fitting(
         options,
         SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection },
     )
+}
+
+/// The family reached by arrow navigation while this searchable dropdown is open.
+pub fn searchable_dropdown_highlight(ui: &Ui, id: &str) -> Option<String> {
+    let widget = ui.make_persistent_id(egui::IdSalt::new(id));
+    if !egui::ComboBox::is_open(ui.ctx(), widget) {
+        return None;
+    }
+    ui.data(|data| data.get_temp(widget.with("search_keyboard").with("cursor")))
 }
 
 struct SearchMenu<'a> {
@@ -1495,6 +1504,27 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
     dropdown_indexed(ui, id, selected, options, true)
 }
 
+/// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
+/// `trigger` must be to show the widest of `options` in full, `lead` being what it draws before
+/// the text. The largest of the card's dropdowns is published under
+/// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
+/// Tokens: the dropdown's.
+fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
+        return;
+    };
+    let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
+    let shortfall = super::ContentWidth::dropdown(ui, &options) + lead - trigger.rect.width();
+    let key = super::Panel::choice_shortfall_key(key);
+    ui.ctx().data_mut(|d| {
+        let noted = d.get_temp::<f32>(key).map_or(shortfall, |other| other.max(shortfall));
+        d.insert_temp(key, noted);
+    });
+}
+
 fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
     let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
@@ -1511,6 +1541,7 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
             }
         }
     });
+    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1537,6 +1568,8 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
             }
         }
     });
+    let t = Tokens::get();
+    note_choice_width(ui, &trigger, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1844,9 +1877,30 @@ pub fn value_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], axes: [&st
     paired_fields(ui, label, values, axes, names.unwrap_or(axes), |ui, value, _| field(ui, value))
 }
 
-/// A pair of plain text fields, with the control column shared evenly.
-pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], names: [&str; 2], hints: [&str; 2]) -> bool {
-    paired_fields(ui, label, values, ["", ""], names, |ui, value, index| text_field(ui, value, hints[index]).0)
+/// Keep a pair on one aligned row when both editors have room. A compact form keeps
+/// the group caption and gives each named endpoint its own labelled row.
+pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], captions: [&str; 2], names: [&str; 2], hints: [&str; 2]) -> bool {
+    let t = Tokens::get();
+    let width = dimension(ui.available_width());
+    let control_width = width - label_column(ui, label, width) - label_gap(ui, width);
+    // The enclosing field owns the pair. Display names may change when a preceding item is removed.
+    let ids = [0, 1].map(|index| ui.make_persistent_id(("text_pair", index)));
+    let editor = |ui: &mut Ui, value: &mut String, index: usize| {
+        editor_with(ui, value, hints[index], false, 0.0, |ui, edit| {
+            ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(ids[index]))
+        })
+        .0
+    };
+    let endpoint_width = t.control_height + t.space_24;
+    if control_width >= 2.0 * endpoint_width + t.space_8 {
+        return paired_fields(ui, label, values, ["", ""], names, editor);
+    }
+    super::section_heading(ui, label);
+    let mut enter = false;
+    for (index, value) in values.into_iter().enumerate() {
+        enter |= super::row(ui, captions[index], |ui| super::layout::named_control(ui, names[index], |ui| editor(ui, value, index)));
+    }
+    enter
 }
 
 fn paired_fields(
@@ -2805,7 +2859,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg"), parse_number);
+    let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix("°"), parse_number);
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
