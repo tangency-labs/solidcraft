@@ -375,7 +375,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let name = program.get("name").and_then(Value::as_str).unwrap_or_default();
         let mut path = program.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
         let message = tr!("plugin_program.consent", name = name, path = &path);
-        let (closed, action) = ui_kit::Confirm::new(egui::Id::new("plugin_program_review"), "status_warning", tr!("plugin_program.review"))
+        let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("plugin_program_review"), "status_warning", tr!("plugin_program.review"))
             .actions(tr!("plugin_program.approve"), tr!("ui.cancel"), None)
             .show(ctx, true, |ui| {
                 ui.label(message);
