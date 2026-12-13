@@ -11399,8 +11399,10 @@ fn a_tapered_spline_extrusion_shells_closed_to_its_offset_family() {
     }
 }
 
-/// A tapered extrusion with tangent corners has planar triangles at the corner joins.
-/// Each triangle's ruled net collapses to a point on the bottom profile.
+/// The tangent rule adds two triangular walls at each of the four profile corners.
+/// The twelve upper and four lower vertices give the extrusion 14 faces and 28 edges.
+/// Opening the top leaves the outside walls and a rim, and adds a four-sided cavity
+/// with a floor. The cavity adds five faces, twelve edges, and eight vertices.
 #[test]
 fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
     use crate::fit_projection::fit_beziers;
@@ -11438,9 +11440,11 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
         true,
     )
     .unwrap();
+    assert_eq!(body.counts().unwrap(), [14, 28, 16]);
     let order = body.own_order();
     let top = face(&body, &order, |bounds| (bounds.min.z - 30.0).abs() < 1e-6);
     shell(&body, &order, &[top], -2.0).unwrap();
+    assert_eq!(body.counts().unwrap(), [19, 40, 24]);
     assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
     assert!(body.is_manifold_solid().unwrap());
 }
