@@ -1872,7 +1872,7 @@ fn desktop_tool_panels_route_to_the_complete_description() {
 #[test]
 fn package_tool_description_drives_export_options_without_desktop_widgets() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct ExportBody;
     impl ToolBody for ExportBody {
@@ -2049,7 +2049,7 @@ impl<'ast> Visit<'ast> for ReferenceEditors {
             {
                 self.at_output |= method.ident == "render";
                 if self.at_output && p.path.segments.iter().rev().nth(1).is_some_and(|s| s.ident == "Field") {
-                    if method.ident == "reference_card" {
+                    if named("reference reference_card", &method.ident) {
                         return;
                     }
                     self.violations += usize::from(named("expr positive step text choice segments binary numeric control toggle", &method.ident));
@@ -2069,7 +2069,7 @@ fn editable_selection_references_require_cards() {
     });
     let naked = syn::parse_quote!(overrides.iter_mut().map(|o| Field::choice("type", "Type", &mut o.kind, kinds)));
     let read_only = syn::parse_quote!(picks.iter().map(|p| Field::value(&p.key, "Body", &p.name)));
-    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference_card(id, title, icon, true, children)));
+    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference(id, title, children)));
     let host = syn::parse_quote!(for pick in &input.items {
         host.show([Field::toggle("flip", "Flip", &mut pick.flip)]);
     });
@@ -2185,7 +2185,11 @@ fn new_tool_panel_bodies_use_the_shared_renderer() {
             violations.push(format!("{name}: {count} direct layout calls (limit {allowed})"));
         }
     }
-    assert!(violations.is_empty(), "define tool fields in panel_layout::form and present them with tool_form::render:\n{}", violations.join("\n"));
+    assert!(
+        violations.is_empty(),
+        "define tool fields in solidcraft_ui_intent::form and present them with tool_form::render:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]

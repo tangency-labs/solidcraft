@@ -207,6 +207,7 @@ pub struct State {
 /// Provisional pixels are never an export source and never replace the retained final image.
 struct PreviewImage {
     info: PreviewInfo,
+    sensor_size: [u32; 2],
     image: Result<egui::TextureHandle, String>,
 }
 
@@ -225,6 +226,13 @@ struct DisplayImage<'a> {
     info: &'a solidcraft_engine::render::job::FrameInfo,
     image: &'a Result<egui::TextureHandle, String>,
     preview: Option<&'a PreviewInfo>,
+    sensor_size: [u32; 2],
+}
+
+impl<'a> DisplayImage<'a> {
+    fn final_image(info: &'a solidcraft_engine::render::job::FrameInfo, image: &'a Result<egui::TextureHandle, String>) -> Self {
+        Self { info, image, preview: None, sensor_size: [info.width, info.height] }
+    }
 }
 
 /// Application-wide setup, retained across document changes. The worker owns a
@@ -2249,14 +2257,19 @@ fn cache_denoise_mask(app: &mut SolveApp, ctx: &egui::Context) {
 fn displayed_image(app: &SolveApp) -> Option<DisplayImage<'_>> {
     let state = &app.render_workspace;
     if quality::mask_active(app) {
-        return Some(DisplayImage { info: state.denoise_mask_info.as_ref()?, image: &state.denoise_mask_image.as_ref()?.1, preview: None });
+        return Some(DisplayImage::final_image(state.denoise_mask_info.as_ref()?, &state.denoise_mask_image.as_ref()?.1));
     }
     if let Some(preview) = &state.preview_image
         && state.view.job == Some(preview.info.frame.job)
     {
-        return Some(DisplayImage { info: &preview.info.frame, image: &preview.image, preview: Some(&preview.info) });
+        return Some(DisplayImage {
+            info: &preview.info.frame,
+            image: &preview.image,
+            preview: Some(&preview.info),
+            sensor_size: preview.sensor_size,
+        });
     }
-    Some(DisplayImage { info: state.image_info.as_ref()?, image: &state.image.as_ref()?.1, preview: None })
+    Some(DisplayImage::final_image(state.image_info.as_ref()?, &state.image.as_ref()?.1))
 }
 
 fn captured_adaptive_preview(
@@ -2281,6 +2294,27 @@ fn captured_adaptive_preview(
     }
 }
 
+fn checkpoint_size_matches(executor: &str, mut sensor: [u32; 2], checkpoint: [u32; 2]) -> bool {
+    if sensor.contains(&0) || checkpoint.contains(&0) {
+        return false;
+    }
+    if checkpoint == sensor {
+        return true;
+    }
+    if executor != solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID {
+        return false;
+    }
+    // Penumbra's tiled checkpoint covers the whole sensor, reduced by a
+    // shared power of two with integer rounding (including 1-pixel axes).
+    while sensor != [1, 1] {
+        sensor = sensor.map(|dimension| (dimension / 2).max(1));
+        if checkpoint == sensor {
+            return true;
+        }
+    }
+    false
+}
+
 fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewInfo, png: &[u8]) {
     if app.render_workspace.view.job != Some(info.frame.job) {
         return;
@@ -2293,18 +2327,22 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
     {
         return;
     }
+    let checkpoint = [info.frame.width, info.frame.height];
+    let mut sensor_size = checkpoint;
     let result = (|| -> Result<egui::TextureHandle, String> {
         if info.frame_sequence == 0 || info.samples_per_pixel == 0 {
             return Err(tr!("render.error_provisional_identity").into());
         }
         let handle = app.session.render_job_handle(info.frame.job).map_err(|e| e.to_string())?;
         let captured = handle.status().map_err(|e| e.to_string())?;
-        if (info.frame.width, info.frame.height) != (captured.request.width, captured.request.height) {
-            return Err(tr!("render.error_checkpoint_dimensions").into());
-        }
         if info.frame.executor != captured.resolved.executor || info.frame.scene_generation != captured.scene_generation {
             return Err(tr!("render.error_provisional_identity").into());
         }
+        let captured_size = [captured.request.width, captured.request.height];
+        if !checkpoint_size_matches(captured.resolved.executor.as_str(), captured_size, checkpoint) {
+            return Err(tr!("render.error_checkpoint_dimensions").into());
+        }
+        sensor_size = captured_size;
         let limits = if is_gpu_image_executor(info.frame.executor.as_str()) {
             let target = captured.options.preview_target().map_err(|e| e.to_string())?;
             let adaptive =
@@ -2336,7 +2374,7 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
         Ok(ctx.load_texture("sc_render_preview", image, egui::TextureOptions::LINEAR))
     })();
     // Cache errors by identity too: a malformed publication cannot decode on every repaint.
-    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), image: result });
+    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), sensor_size, image: result });
 }
 
 fn cache_preview_image(app: &mut SolveApp, ctx: &egui::Context) {
@@ -2518,9 +2556,8 @@ fn decode_render_image_filtered(
 }
 
 fn reduced_display(app: &SolveApp) -> bool {
-    displayed_image(app).is_some_and(|display| {
-        display.image.as_ref().is_ok_and(|texture| texture.size() != [display.info.width as usize, display.info.height as usize])
-    })
+    displayed_image(app)
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.size() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
@@ -2846,7 +2883,7 @@ fn update_host_result_camera(app: &mut SolveApp, ctx: &egui::Context, canvas: eg
     let size = if let Some(comparison) = &view.compare {
         view.retained.iter().find(|result| result.frame.job == comparison.reference).map(|result| [result.frame.width, result.frame.height])
     } else {
-        displayed_image(app).map(|display| [display.info.width, display.info.height])
+        displayed_image(app).map(|display| display.sensor_size)
     };
     let Some(size) = size else { return };
     let scale = view.result_scale;
@@ -2892,7 +2929,7 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(viewport).id_salt("render_result_content"));
     content.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let ui = &mut content;
-    let Some(info) = displayed_image(app).map(|display| display.info.clone()) else {
+    let Some(size) = displayed_image(app).map(|display| display.sensor_size) else {
         let cached = if quality::mask_active(app) { &app.render_workspace.denoise_mask_image } else { &app.render_workspace.image };
         let message = match cached {
             Some((_, Err(error))) => error.clone(),
@@ -2929,7 +2966,6 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.rect = Some(rect);
     crate::viewport::refresh_layout(app, ui.ctx());
     app.render_workspace.result_navigation = Some((rect, response, false));
-    let size = [info.width, info.height];
     let camera = app.render_workspace.view.result_camera;
     let mut image_rect = result_rect(camera, size, rect);
     if app.render_workspace.view.result_scale == ResultScale::Actual {

@@ -10,6 +10,7 @@
 //! difference. The edges keep their ends (edges stay joined, vertices stay where they are).
 //! Display only: picking, measuring, exports and the B-rep use the reference mesh.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 /// The most a simplified edge may move on the screen (physical pixels). The edges are drawn about
@@ -22,7 +23,7 @@ pub(crate) fn step_for(px_per_mm: f64) -> Option<i8> {
     if !(px_per_mm.is_finite() && px_per_mm > 0.0) {
         return None;
     }
-    let step = (TOLERANCE_PX / px_per_mm).log2().floor();
+    let step = (TOLERANCE_PX / px_per_mm).det_log2().floor();
     step.is_finite().then(|| step.clamp(-60.0, 60.0) as i8)
 }
 
@@ -38,7 +39,7 @@ pub(crate) fn hysteresis(current: Option<i8>, wanted: i8) -> i8 {
 
 /// The tolerance of a step, in millimetres.
 pub(crate) fn tolerance(step: i8) -> f64 {
-    2f64.powi(i32::from(step))
+    2f64.det_powi(i32::from(step))
 }
 
 /// The pixels per millimetre a body in `bounds` can come to at most while the view orbits its

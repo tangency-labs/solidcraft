@@ -3,16 +3,17 @@
 //! directly on the body's schema 4 record (the band's walls continue the walls below, which a
 //! boolean union can't join: their faces would coincide).
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcore_record::brep::{Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
 pub use solidcraft_kernel::api::LipRefusal;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Surface};
 use solidcraft_math::prelude::*;
 
-use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
+use solidcraft_kernel::api::record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::Surf;
@@ -49,7 +50,7 @@ impl Piece {
             None => self.a + (self.b - self.a) * f,
             Some(Arc { centre, sweep }) => {
                 let x = self.a - centre;
-                let (s, c) = (f * sweep).sin_cos();
+                let (s, c) = (f * sweep).det_sin_cos();
                 centre + x * c + n.cross(x) * s
             }
         }

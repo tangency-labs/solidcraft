@@ -3611,6 +3611,10 @@ pub fn fix_uv_trim_curves_notified(
         // (status ignored upstream, passed on as the fork, tangency-labs/smlib 6997962)
         None => vu1::compute_uv_point(k, b, vu, true)?,
     };
+    // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
+    // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
+    // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
+    let uv_vertex = uv_domain.clamp_point(uv_vertex);
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -5489,6 +5493,95 @@ mod tests {
         );
     }
 
+    /// A face whose edges carry a larger tolerance than their vertices, as a shell's
+    /// working body leaves a face it offset (solidcore#3505): the internal point's first
+    /// constant-V line runs along the face's `v_min` edge and meets the two edges across it
+    /// at their ends, where `sm_InsertSolutions` raises each end vertex to its edge's
+    /// tolerance (`SmVertex::SetTolerance`). The raise is made on the face's B-rep, through
+    /// the boundary pass of the line's classification, rather than refused there as an
+    /// edit the pass could not make. Here the face's trimmed cache is up to date, so the
+    /// pass takes its cached branch.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(false);
+    }
+
+    /// As [`an_internal_point_raises_a_vertex_below_its_edges_tolerance`], with the face's
+    /// kept trimmed cache marked modified while its B-rep is edited: the cache is reused
+    /// as it is, and the boundary pass takes its branch over every vertex use and edge use.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance_without_the_cache() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(true);
+    }
+
+    fn internal_point_raises_the_vertices_below_their_edges_tolerance(face_modified: bool) {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        // the top face, z = 50
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - 50.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let face_vertices = crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+        let vertex_tol = b.vertex(face_vertices[0]).unwrap().tolerance;
+        assert!(face_vertices
+            .iter()
+            .all(|&v| b.vertex(v).unwrap().tolerance == vertex_tol));
+        // four times the vertices' tolerance on every edge of the face, its vertices
+        // left as they are
+        let edge_tol = 4.0 * vertex_tol;
+        let edges = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        for &e in &edges {
+            b.edge_mut(e).unwrap().tolerance = edge_tol;
+        }
+        if face_modified {
+            // keep the face's trimmed cache, mark it modified, and edit the B-rep, so
+            // the lookup reuses it as it is
+            crate::query::face::p2::face_surface_cache(&k, &mut b, f)
+                .unwrap()
+                .release();
+            b.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .mark_trim_cache_face_modified();
+            b.set_editing_enabled(true);
+        }
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        b.set_editing_enabled(false);
+        assert!(
+            (p.z - 50.0).abs() < 1e-9 && p.x > 0.0 && p.x < 50.0 && p.y > 0.0 && p.y < 50.0,
+            "{p:?}"
+        );
+        // the two vertices on the first line are raised to their edges' tolerance, the
+        // other two are not met at an edge's end
+        let mut tols: Vec<f64> = face_vertices
+            .iter()
+            .map(|&v| b.vertex(v).unwrap().tolerance)
+            .collect();
+        tols.sort_by(f64::total_cmp);
+        assert_eq!(tols, [vertex_tol, vertex_tol, edge_tol, edge_tol]);
+        // the raised two are the ends of one edge, the one the line runs along
+        let raised: Vec<_> = face_vertices
+            .iter()
+            .copied()
+            .filter(|&v| b.vertex(v).unwrap().tolerance == edge_tol)
+            .collect();
+        assert!(edges.iter().any(|&e| {
+            let ends = crate::topology::edge::vertices(&b, e, None).unwrap();
+            ends.len() == 2 && raised.iter().all(|&v| ends.contains(&Some(v)))
+        }));
+    }
+
     /// A whole ball's first constant-V line is its pole row, one point, on which the
     /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
     /// come from the later lines, in place and on the snapshot.
@@ -5508,6 +5601,81 @@ mod tests {
         assert!(
             !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
             "{samples:?}"
+        );
+    }
+
+    #[test]
+    fn fix_uv_trim_curves_clamps_out_of_domain_vertex_drop_to_uv_domain() {
+        use crate::nurbs::math::CPoint;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        let (eu, f, dom, tv) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let (Some(_), Some(h)) = eu1::uv_trim_curve(&b, eu).ok()? else {
+                    return None;
+                };
+                if h != eu {
+                    return None;
+                }
+                let f = eu1::face(&b, eu).ok()??;
+                let dom = uv_domain(&b, f).ok()?;
+                let ivl = held_curve(&b, eu).ok()?.natural_interval();
+                let tv = if eu1::orientation(&b, eu).ok()? == OrientType::Same {
+                    ivl.min()
+                } else {
+                    ivl.max()
+                };
+                let p = held_curve(&b, eu).ok()?.evaluate_point(k, tv).ok()?;
+                ((p.x - dom.max().x).abs() < 1e-6).then_some((eu, f, dom, tv))
+            })
+            .expect("box trim starting or ending on u_max");
+
+        let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+        let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+
+        // Replace `eu`'s trim with a straight span that leaves a small corner gap, so
+        // `fix_uv_trim_curves` moves both ends to the vertex drop point.
+        let ivl = held_curve(&b, eu).unwrap().natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let same = tv == t0;
+        let tf = if same { t1 } else { t0 };
+        let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+        let dir = (far - at_vertex) * (1.0 / far.distance(at_vertex));
+        let pulled_back = at_vertex + dir * 1e-3;
+        let (start, end) = if same {
+            (pulled_back, far)
+        } else {
+            (far, pulled_back)
+        };
+        let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+            .iter()
+            .map(|&s| {
+                let p = start + (end - start) * s;
+                CPoint::new(p.x, p.y, 0.0, 1.0)
+            })
+            .collect();
+        let dt = t1 - t0;
+        let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+        *held_curve_mut(&mut b, eu).unwrap() =
+            Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+
+        // Populate `vertex_face_gap` and perturb `face_uv` past `dom.max().x` (simulating
+        // a seam-wrapped global drop landing slightly outside a periodic surface bound).
+        vu1::vertex_face_gap(k, &mut b, vu, true).unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex_face_gap.face_uv =
+            Point2::new(dom.max().x + 5e-4, at_vertex.y);
+        assert_eq!(eu1::face(&b, prev).unwrap(), Some(f));
+
+        assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, 1e-3, &dom).unwrap());
+        let after_eu = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        assert!(
+            dom.contains_point(Point2::new(after_eu.x, after_eu.y), 1e-12),
+            "edited trim endpoint escaped domain: {after_eu:?} vs {dom:?}"
         );
     }
 }

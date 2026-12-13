@@ -333,8 +333,8 @@ fn sweep_end_on_the_lens(
 }
 
 /// Not upstream (#20390 follow-up): the section of a cone by a plane along its axis that
-/// comes within the contact tolerance of the cone's nearer rim circle without reaching it
-/// (`d`, the plane's distance from the axis, a hair under that rim's radius `r`). The rim
+/// touches the cone's nearer rim circle exactly or comes within its contact tolerance from
+/// the inside (`d`, the plane's distance from the axis, equal to or a hair under the rim radius). The rim
 /// then touches the plane at one point, the foot of the axis on the plane at that rim
 /// (an arc that starts on a line a hair inside its circle touches it there,
 /// `Ellipse::intersect_with_line`, docs/booleans.md §6), and a cylinder that ends on the
@@ -399,7 +399,7 @@ fn section_touching_a_rim(
     // and 1e-5 inside a wall of slope 1 put it 1.4e-5 off). Only a vertex within the
     // contact tolerance of the touch is the touch.
     let off = lens * det::hypot(1.0, slope) / slope.abs();
-    if !(lens > 0.0
+    if !(lens >= 0.0
         && far > d
         && off.is_finite()
         && within_contact_tol(off, contact_tol_3d(k), size))
@@ -472,8 +472,8 @@ fn section_touching_a_rim(
 }
 
 /// Not upstream (#24264): whether the piece over `piece` (within `u_range`) of the
-/// hyperbola `(a cosh u, b sinh u)` passes the radius test of `AssertValid` (13 on its
-/// trims, 14 on the curve): its smallest radius of curvature, `(a^2 sinh^2 u +
+/// hyperbola `(a cosh u, b sinh u)` clears the sharp-end splitting threshold. Its
+/// smallest radius of curvature, `(a^2 sinh^2 u +
 /// b^2 cosh^2 u)^(3/2) / (a b)` at the `u` nearest the vertex, above a ten-thousandth of
 /// its average speed, the diagonal of its box over the length of `piece`
 /// ([`bounded_scale`], read as [`BSplineCurve::split_sharp_ends`] reads it). The radius at
