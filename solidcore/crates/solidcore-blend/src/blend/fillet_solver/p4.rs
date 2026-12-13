@@ -2287,7 +2287,9 @@ fn c3_try_analytic(
     // WR-420 (fork addition): where the centre line collapses to a point, the corner
     // ball's patch
     let tsects = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
-    match FilletSolver::calc_sphere_fillet_geom(ops, cx.k, cx.target, cx.fillets, &tsects, None) {
+    match FilletSolver::calc_sphere_fillet_geom(
+        ops, cx.k, cx.target, cx.fillets, &tsects, None, None,
+    ) {
         Ok(()) => Ok(true),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2511,7 +2513,14 @@ fn c3_trace_start(
         }
     }
     if let Some(&end) = start_from {
-        if st.store.get(cx.fillets, end)?.point_type == IntersectionPointType::TangentPoint {
+        // Not upstream (#31207): the merged point of a degenerate corner, which
+        // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
+        // rails meet at the vertex there, so the offsets touch at the ball's centre and a
+        // trace toward it runs past it.
+        if matches!(
+            st.store.get(cx.fillets, end)?.point_type,
+            IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
+        ) {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;

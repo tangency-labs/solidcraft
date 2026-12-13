@@ -685,7 +685,8 @@ mod tests {
 
     #[test]
     fn picks_are_the_places_in_the_parameters() {
-        let a = app();
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         // Points and lists of points, not directions or colours.
         let p = json!({"edges": [[20, 0, 20], [40, 15, 20]], "position": [5, 5, 20], "translate": [1, 2, 3], "color": [255, 0, 0], "radius": 2});
         let w = picks(&a, "solid.fillet", &p);

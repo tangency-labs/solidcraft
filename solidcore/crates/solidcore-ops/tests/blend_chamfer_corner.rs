@@ -990,7 +990,7 @@ fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
 #[test]
 fn a_flat_wall_s_top_chamfer_ends_on_the_concave_chamfer_beside_a_cone() {
     all_fixes();
-    for d in [0.1, 0.25, 0.5] {
+    for d in [0.1, 0.25, 0.5, 1.0] {
         let b = cone_notch();
         let (before, faces) = (b.volume(1e-10).unwrap(), b.counts().unwrap()[0]);
         let e = edge_at(&b, [6.0, 0.0, 0.0]);
@@ -1650,6 +1650,20 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
     (before - b.volume(1e-12).unwrap(), b.counts().unwrap())
 }
 
+/// `issue_25628_notched_spline_rim.record.json.gz`.
+fn notched_spline_rim() -> solidcore_record::brep::Brep {
+    use std::io::Read as _;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
 /// #25628 (stress corpus S4162): a closed spline 1000 x 200 extruded 1, its top rim rounded 0.2,
 /// the notch cut through the round where the outline runs along x at its top, as SolidCraft
 /// 0.54.0 builds it (`issue_25628_notched_spline_rim.record.json.gz`, the chamfer's operand
@@ -1667,17 +1681,8 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
 /// (about 0.29 mm^2) about its near rail, sweeping at most `0.29 x 3.35e-4 / 2 = 4.9e-5`.
 #[test]
 fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
-    use std::io::Read as _;
     all_fixes();
-    let case = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
-    );
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    let record = notched_spline_rim();
     let rim = 90.000_054_7;
     let want = notch_chamfers_take(rim);
     let [app, chain] = notch_picks(rim).map(|picks| {
@@ -1687,6 +1692,24 @@ fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
     assert_eq!(app.1, chain.1);
     assert!((app.0 - chain.0).abs() <= 1e-6, "{} vs {}", app.0, chain.0);
     assert!((app.0 - want).abs() <= 1e-4, "{} vs {want}", app.0);
+}
+
+/// #25628: the edge at (0, -110, 1) of the notched rim, where the round runs on into the top
+/// face, is one a blend refuses as smooth, and the test says so before the blend is tried; the
+/// notch's back edge, its walls square, is not. An index past the order is refused.
+#[test]
+fn a_rounds_edge_with_the_top_face_is_smooth_to_a_blend() {
+    use solidcore_ops::tangent::blend_finds_smooth_ordered;
+    all_fixes();
+    let record = notched_spline_rim();
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let at = [[0.0, -109.8, 1.0], [0.0, 89.76, 1.0]];
+    let picked = solidcore_ops::pick::edges(&b, &at, 1e-2).unwrap().unwrap();
+    assert_eq!(
+        blend_finds_smooth_ordered(&b, &order, &picked).unwrap(),
+        [true, false]
+    );
+    assert!(blend_finds_smooth_ordered(&b, &order, &[record.edges.len()]).is_err());
 }
 
 /// [`chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order`]'s notch through
