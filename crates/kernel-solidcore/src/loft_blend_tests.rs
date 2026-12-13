@@ -568,3 +568,25 @@ fn a_section_held_by_position_sits_on_the_stations_its_frames_read() {
         }
     }
 }
+
+/// A section held by position whose leave has no length, or is not finite, is refused in the
+/// app's words, as a section with frames is, and names no solidcore routine.
+#[test]
+fn a_section_held_by_position_refuses_a_leave_of_no_length_in_the_apps_words() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let v = Vec2::new;
+    let segs = vec![
+        Seg2::Line { a: v(0.0, 0.0), b: v(40.0, 0.0) },
+        Seg2::Line { a: v(40.0, 0.0), b: v(40.0, 20.0) },
+        Seg2::Line { a: v(40.0, 20.0), b: v(0.0, 20.0) },
+        Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+    ];
+    let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let edge = [Vec3::new(20.0, 0.0, 10.0)];
+    for leave in [Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0), Vec3::new(f64::INFINITY, 0.0, 0.0)] {
+        match section_positions(&plate, &edge, leave, 9) {
+            Err(KernelError::Invalid(m)) => assert_eq!(m, "the leave direction must be a finite vector", "{leave:?}"),
+            other => panic!("{leave:?}: {:?}", other.map(|f| f.len())),
+        }
+    }
+}
