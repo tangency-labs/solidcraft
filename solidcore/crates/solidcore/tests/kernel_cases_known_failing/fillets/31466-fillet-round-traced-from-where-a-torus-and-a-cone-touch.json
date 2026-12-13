@@ -1,5 +1,0 @@
-{
-  "issue": "tangency-labs/solidcraft#31466",
-  "reason": "both rounded edges are traced from the point where the torus and the cone touch; the offsets' normals there are parallel to rounding, so one edge's start tangent points along the other branch of their crossing, its rail runs off its face and the round is refused",
-  "fails": "call 2 (blend_dropping) refused: no room"
-}
