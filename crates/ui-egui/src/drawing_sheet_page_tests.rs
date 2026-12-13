@@ -437,7 +437,10 @@ fn public_drawing_close_takes_its_sheet_views_and_leaves_the_models_undo_alone()
     let reply = h.app.run("drawing.close", json!({})).unwrap();
     assert_eq!(reply["closed"].as_str(), Some(ids::encode(drawing_id).as_str()), "the close names the drawing");
     assert_eq!(h.app.session.open_drawing, None, "the drawing is closed");
-    assert!(!h.app.docs.views.views().iter().any(|view| view.subject.as_deref() == Some(subject.as_str())), "the closed drawing's Sheet view is gone");
+    assert!(
+        !h.app.docs.views.views().iter().any(|view| view.subject.as_deref() == Some(subject.as_str())),
+        "the closed drawing's Sheet view is gone"
+    );
 
     // The model's steps are undoable again, as they are headless and with the tab closed by hand.
     h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
