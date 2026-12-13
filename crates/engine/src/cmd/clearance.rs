@@ -75,11 +75,12 @@ struct PlacedMeshRef<'a> {
     mesh_bounds: Aabb3,
 }
 
-/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` when
-/// the command finishes or exits early, preserving any forms that were already cached beforehand.
-struct KernelFormGuard<'a> {
-    bodies: &'a [&'a solidcraft_doc::ModelBody],
-    initial: &'a [KernelFormMask],
+/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` (and
+/// `inspect.interference`) when the command finishes or exits early, preserving any forms that
+/// were already cached beforehand.
+pub(super) struct KernelFormGuard<'a> {
+    pub(super) bodies: &'a [&'a solidcraft_doc::ModelBody],
+    pub(super) initial: &'a [KernelFormMask],
 }
 
 impl Drop for KernelFormGuard<'_> {
@@ -970,14 +971,16 @@ fn measure_pair(
             return out;
         }
     }
-    if mesh.is_none() {
+    let Some(mesh) = mesh else {
         if incomplete_pair && gap > 0.0 {
             out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
         }
         return out;
-    }
-    match solidcraft_kernel::body_distance(a, b, gap) {
-        Ok(Some(mut d)) => {
+    };
+    // `mesh` is the nearest pair `body_distance(a, b, gap)` would look for first (same limit,
+    // `gap` is finite): measured from it, the meshes are not walked again.
+    match solidcraft_kernel::body_distance_from_mesh(a, b, mesh) {
+        Ok(mut d) => {
             if d.distance < tolerance {
                 d.distance = 0.0;
             }
@@ -985,11 +988,6 @@ fn measure_pair(
                 out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             } else {
                 out.distance = Some(d);
-            }
-        }
-        Ok(None) => {
-            if incomplete_pair && gap > 0.0 {
-                out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             }
         }
         Err(e) => out.unchecked = Some(e.to_string()),
