@@ -277,7 +277,6 @@ fn searched(f: impl FnOnce()) -> usize {
     n.feature_searches + n.body_searches
 }
 
-/// The work `f` does on this thread.
 thread_local! {
     /// Models digested on this thread for the cache keys of the features that start from them
     /// ([`super::ModelState::digest`]). Kept apart from [`Counts`]: digesting a model the first
@@ -297,6 +296,7 @@ fn state_digests_in(f: impl FnOnce()) -> usize {
     STATE_DIGESTS.with(Cell::get) - before
 }
 
+/// The work `f` does on this thread.
 pub(crate) fn counted(f: impl FnOnce()) -> Counts {
     COUNTS.with(|c| c.set(Counts::default()));
     f();
