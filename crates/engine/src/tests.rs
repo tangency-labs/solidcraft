@@ -2265,7 +2265,14 @@ fn hostile_params_never_panic() {
         .filter(|spec| {
             !matches!(
                 spec.id,
-                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+                "doc.open"
+                    | "file.save"
+                    | "file.save_as"
+                    | "file.export"
+                    | "file.save_mesh"
+                    | "file.export_face_dxf"
+                    | "sketch.export_dxf"
+                    | "sketch.export_svg"
             )
         }) // file system side effects are covered by their own tests
         .map(|spec| {

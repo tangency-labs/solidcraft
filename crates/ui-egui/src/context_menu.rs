@@ -1394,6 +1394,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let touched = touched_bodies(app);
         v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
+        if let [Sel::Face { body, point, .. }] = sel
+            && one_flat
+            && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| !b.body.is_mesh())
+        {
+            v.push(act("ui.exportFaceDxf", "Export Face as DXF…", "export").with(json!({ "body": body, "point": point })));
+        }
         v.push(Item::sep());
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         // A right-click on a tube selects a face: Remove Tube for the faces' members.
