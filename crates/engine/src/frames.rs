@@ -28,6 +28,10 @@ enum K {
     ToolPicks,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
+    /// on a part whose move is not captured goes from where the part is shown to where the design
+    /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
+    Object,
     /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
     /// and takes into its sheet's component itself, as the design places the two (a fold's or a
     /// jog's line and fixed point, `relative_transform` in the doc): into the frame of the body
@@ -131,13 +135,13 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("face", Pick),
             ("faces", Picks),
             ("face_body", Body),
-            ("from", Make),
-            ("to", Make),
-            ("to2", Make),
+            ("from", Object),
+            ("to", Object),
+            ("to2", Object),
             ("targets", Body),
             ("participants", Body),
         ],
-        "solid.revolve" => &[("face", Pick), ("axis", Axis), ("to", Make), ("targets", Body), ("participants", Body)],
+        "solid.revolve" => &[("face", Pick), ("axis", Axis), ("to", Object), ("targets", Body), ("participants", Body)],
         // A sweep profile given as a body face: the face point, in the frame of the body under it.
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
@@ -490,6 +494,16 @@ impl Mapper<'_> {
         let inv = mat_inverse(m)?;
         self.changed = true;
         Some(pt(apply_point(&inv, p)))
+    }
+
+    /// [`K::Object`]: a point on a body goes to where the design has it, then as [`Self::make`].
+    fn object_point(&mut self, v: &Value) -> Option<Value> {
+        let xyz = xyz_array(v);
+        let at = vec3(xyz.as_ref().unwrap_or(v));
+        let Some((p, m)) = at.and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) else { return self.make(v) };
+        let q = pt(apply_point(&m, p));
+        self.changed = true;
+        Some(self.make(&q).unwrap_or(q))
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
@@ -1988,6 +2002,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Object => m.object_point(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
                 HereDir => {

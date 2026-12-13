@@ -3017,3 +3017,39 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
     let v = body_volume(&s, "Block");
     assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }
+
+/// An extrude up to a point on another body, and a revolve up to one, in a part moved and turned
+/// in the assembly, with the part, the root or another component active, the moves captured or
+/// left pending: the point is picked where the target is shown, and the extent is as it is in the
+/// part left where it was. With the root or another component active and the moves pending, the
+/// point was read where the design has the part, not where it is shown: the 10 x 10 foot ran 29.6
+/// instead of 25 and the quarter turn came out another size, with no word.
+#[test]
+fn extrude_and_revolve_up_to_a_point_find_the_target_where_it_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 2, "corner": [0, 0, 25], "operation": "new", "body_name": "Ceiling"}));
+        run(s, "solid.box", json!({"length": 4, "width": 20, "height": 20, "corner": [-2, 2, -5], "operation": "new", "body_name": "Target"}));
+        run(s, "solid.box", json!({"length": 1, "width": 1, "height": 20, "corner": [0, 0, -5], "operation": "new", "body_name": "Pole"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": shown(&frame, 10.0, 10.0, 25.0), "operation": "new", "body_name": "Rod"}));
+        let got = body_volume(&s, "Rod");
+        assert!((got - 2500.0).abs() < 1e-3, "{placing:?}: the foot ran to {got}, want 2500");
+        let axis = json!({"edge": shown(&frame, 0.0, 0.0, 2.5)});
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "Ring", "axis": axis, "to": shown(&frame, 0.0, 12.0, 15.0), "operation": "new", "body_name": "Turn"}),
+        );
+        let got = body_volume(&s, "Turn");
+        assert!((got - quarter).abs() < 1e-3 * quarter, "{placing:?}: the ring turned to {got}, want {quarter}");
+    }
+}
