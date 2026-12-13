@@ -53,6 +53,8 @@ mod feature_refs;
 mod flush_join;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
+pub use face_anchor::feature_face_anchor_bodies;
+pub use face_anchor::feature_face_anchor_targets;
 pub mod format;
 mod format_offsets;
 pub mod forms;

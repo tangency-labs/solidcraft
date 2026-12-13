@@ -3469,7 +3469,7 @@ impl ModelState {
     }
 
     /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
-    fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
+    pub fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
         let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
         for body in &self.bodies {
             by_name.entry(body.name.as_str()).or_insert(body);
@@ -3862,6 +3862,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
+        // And those predating modelled thread records on the copies.
+        "body-copy-modelled-threads".hash(&mut h);
     }
     if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
         && bodies.is_empty()
@@ -3883,6 +3885,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
+        // Saved flanges predating a return turned outward keeping the rule's gap off the wall
+        // beside (#31196) rebuild once, so a design that comes out differently says so.
+        "sheet-return-gap-31196".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
@@ -3953,6 +3960,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved thin extrudes predating a chain's side summed about its first point, which a
         // straight chain far from the sketch origin got the other way, rebuild once.
         "thin-chain-side-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
+        // Saved turns about an edge of a moved component, made with another component active,
+        // turned the bodies about the line as found in the Move's frame, not theirs: rebuild once
+        // (#17974).
+        "move-about-bodies-frame-17974".hash(&mut h);
     }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
@@ -7649,6 +7662,7 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
     let same = names(&before) == names(&after)
         && old.state.bodies.len() == state.bodies.len()
         && old.state.threads == state.threads
+        && old.state.modelled_threads == state.modelled_threads
         && old.state.construct.len() == state.construct.len();
     same.then_some(after)
 }
@@ -12117,7 +12131,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -12128,7 +12142,7 @@ pub(crate) fn move_motion(
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
     let (origin, axis) = match rotate_about {
-        Some(about) => move_turn_line(doc, st, f.component, about, origin, axis, warning)?,
+        Some(about) => move_turn_line(doc, st, f.component, bodies, about, origin, axis, warning)?,
         None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
@@ -22689,24 +22703,41 @@ fn prepare_pattern_body(
 
 /// Cosmetic records are outputs of the copying feature, just like its new bodies.
 fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &Mat, mirror: bool) -> Result<Vec<ThreadInfo>> {
-    st.threads
+    st.threads.iter().filter(|t| t.body == source).map(|t| copied_thread(t, name, feature, m, mirror)).collect()
+}
+
+/// One thread record carried to a body copy: moved by `m`, its hand turned by a mirror.
+fn copied_thread(t: &ThreadInfo, name: &str, feature: u64, m: &Mat, mirror: bool) -> Result<ThreadInfo> {
+    let mut copy = t.moved(m).ok_or_else(|| DocError::Invalid("a copied thread's axis cannot be placed".into()))?;
+    copy.body = name.to_string();
+    copy.feature = feature;
+    if mirror {
+        use crate::thread_forms::ThreadHand;
+        copy.hand = match copy.hand {
+            ThreadHand::Right => ThreadHand::Left,
+            ThreadHand::Left => ThreadHand::Right,
+            ThreadHand::Both => ThreadHand::Both,
+        };
+    }
+    Ok(copy)
+}
+
+/// A body copy carries the modelled threads cut into its source as well: the copy has their
+/// grooves, so they are listed on it, as outputs of the copying feature. The feature's own
+/// records (an earlier copy of this feature) are not copied again.
+fn copy_modelled_threads(st: &mut ModelState, source: &str, name: &str, feature: u64, m: &Mat, mirror: bool) -> Result<()> {
+    let copies = st
+        .modelled_threads
         .iter()
+        .filter(|(made_by, _)| **made_by != feature)
+        .flat_map(|(_, made)| made)
         .filter(|t| t.body == source)
-        .map(|t| {
-            let mut copy = t.moved(m).ok_or_else(|| DocError::Invalid("a copied thread's axis cannot be placed".into()))?;
-            copy.body = name.to_string();
-            copy.feature = feature;
-            if mirror {
-                use crate::thread_forms::ThreadHand;
-                copy.hand = match copy.hand {
-                    ThreadHand::Right => ThreadHand::Left,
-                    ThreadHand::Left => ThreadHand::Right,
-                    ThreadHand::Both => ThreadHand::Both,
-                };
-            }
-            Ok(copy)
-        })
-        .collect()
+        .map(|t| copied_thread(t, name, feature, m, mirror))
+        .collect::<Result<Vec<_>>>()?;
+    if !copies.is_empty() {
+        st.modelled_threads.entry(feature).or_default().extend(copies);
+    }
+    Ok(())
 }
 
 /// Repeated combined mirrors can reflect a marking back onto an existing site.
@@ -22736,11 +22767,25 @@ fn dedup_threads(st: &mut ModelState) {
         }
     }
     st.threads = kept;
+    // A modelled thread's copy can land on a record too (of an earlier feature or of this one):
+    // it is dropped.
+    let mut seen: Vec<ThreadInfo> = Vec::new();
+    for made in st.modelled_threads.values_mut() {
+        made.retain(|thread| {
+            let new = !seen.iter().any(|old| same(old, thread));
+            if new {
+                seen.push(thread.clone());
+            }
+            new
+        });
+    }
+    st.modelled_threads.retain(|_, made| !made.is_empty());
 }
 
-/// Assign cosmetic records to the exact output lumps after a union splits its result.
+/// Assign cosmetic and modelled thread records to the exact output lumps after a union splits its
+/// result.
 fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -> Result<()> {
-    for t in &mut st.threads {
+    for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
         if !sources.contains(&t.body) {
             continue;
         }
@@ -22909,6 +22954,7 @@ fn pattern_bodies(
             let Some((_, body, local)) = copies.next_if(|(index, _, _)| *index == k) else { continue };
             let copy = moved_copy(&p.mb, body, k + 1);
             let threads = copied_threads(st, &p.mb.name, &name, f.id, &local, false)?;
+            copy_modelled_threads(st, &p.mb.name, &name, f.id, &local, false)?;
             st.threads.extend(threads);
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
@@ -31426,6 +31472,7 @@ fn eval_feature_kind(
                     match res? {
                         MirrorOut::Combined(parts) => {
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
+                            copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
                             let mut outputs = vec![p.mb.name.clone()];
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
@@ -31445,6 +31492,7 @@ fn eval_feature_kind(
                         MirrorOut::Copy(mirrored) => {
                             let name = copy_body_name(st, f, output, &p.mb.name);
                             let threads = copied_threads(st, &p.mb.name, &name, f.id, &p.copy, true)?;
+                            copy_modelled_threads(st, &p.mb.name, &name, f.id, &p.copy, true)?;
                             st.threads.extend(threads);
                             copy_sheet(st, &p.mb.name, &name, &p.copy);
                             let mut body = ModelBody::traced_new(name, *mirrored, f.id);
@@ -31473,6 +31521,7 @@ fn eval_feature_kind(
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
+                    copy_modelled_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
                     let mut outputs = vec![mb.name.clone()];
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
@@ -32896,17 +32945,33 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
 
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
 /// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
-/// sense (#17974). `origin` and `axis` are the line saved when it was picked.
+/// sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
+/// bodies it moves.
+///
+/// The edge is found in the Move's own component's frame, as a construction's references are
+/// (`construction_state`), while the Move turns its bodies in their own frame. The two differ for
+/// a Move made with the design or another component active on the bodies of a moved component:
+/// the line is taken from the one frame into the other, or the bodies would turn about the edge's
+/// place in the wrong frame.
+#[allow(clippy::too_many_arguments)]
 fn move_turn_line(
     doc: &Document,
     st: &ModelState,
     comp: u64,
+    bodies: &[crate::BodyName],
     about: &crate::construct::GeoRef,
     origin: Vec3,
     axis: Vec3,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3)> {
     let found = construction_state(doc, st, comp).and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
+    let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
+    let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
+    let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
+    let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
+        Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
+        None => (o, d),
+    });
     match found {
         Ok((o, d)) => match solidcraft_kernel::affine::same_sense(d.into(), axis.into()).filter(|_| o.is_finite()) {
             Some(d) => Ok((o, Vec3::from(d))),
