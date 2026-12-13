@@ -561,6 +561,7 @@ impl OffsetExecutive {
                         e,
                         true,
                         point,
+                        None,
                         tol,
                         notifications,
                         closed_edges,
@@ -807,6 +808,10 @@ impl OffsetExecutive {
         b: &mut Brep,
         closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
     ) -> Result<(Vec<FaceId>, BTreeSet<FaceId>)> {
+        if self.inset() && !self.shell_faces().is_empty() {
+            self.check_closed_rim_edges(kernel, original, b, closed_edges)?;
+            return Ok((Vec::new(), BTreeSet::new()));
+        }
         // offset faces closed to nothing, in the order they closed, and the original faces
         // they were offset from
         let mut gone_list: Vec<FaceId> = Vec::new();
@@ -835,10 +840,74 @@ impl OffsetExecutive {
         Ok((gone_list, gone))
     }
 
-    /// (#1126) A closed edge must close on both sides, across the same original edge.
-    /// Both faces must keep at least three edges. An open inset can close more than
-    /// one edge on its rim: each event must have its own original vertices, so it
-    /// cannot consume the edge between it and another event.
+    /// An inward shell can close edges on its rim in distinct pairs. Check every
+    /// source edge once for disjointness and every affected face once for surviving loops.
+    fn check_closed_rim_edges(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
+    ) -> Result<()> {
+        let mut sides = BTreeMap::new();
+        let mut paired = BTreeSet::new();
+        let mut source_vertices = BTreeSet::new();
+        let mut checked_faces = BTreeSet::new();
+        for &(face, across) in closed_edges {
+            kernel.check_cancelled(OP)?;
+            let refusal = || self.edge_vanishes(original, face, None);
+            let Some((edge, across)) = across else {
+                return Err(refusal());
+            };
+            let source_uses = self.faceuse_to_faces.firsts(face);
+            let [source_use] = source_uses.as_slice() else {
+                return Err(refusal());
+            };
+            let Some(source) = eu::faceuse_face(original, *source_use)? else {
+                return Err(refusal());
+            };
+            if let Some(&(first, first_source, first_across)) = sides.get(&edge) {
+                if face == first
+                    || source != first_across
+                    || across != first_source
+                    || !paired.insert(edge)
+                {
+                    return Err(refusal());
+                }
+            } else {
+                let (Some(a), Some(z)) = edge::start_end_vertices(original, edge)? else {
+                    return Err(refusal());
+                };
+                if !source_vertices.insert(a) || !source_vertices.insert(z) {
+                    return Err(refusal());
+                }
+                sides.insert(edge, (face, source, across));
+            }
+            if checked_faces.insert(face) {
+                let loops = face2::loops(b, face, false, None)?;
+                if loops.is_empty() || face3::is_degenerate(kernel, b, face, false, None)? {
+                    return Err(refusal());
+                }
+                for loop_id in loops {
+                    kernel.check_cancelled(OP)?;
+                    let edges = crate::topology::loopuse::loop_edges(b, loop_id)?;
+                    if edges.iter().flatten().count() < 3 {
+                        return Err(refusal());
+                    }
+                }
+            }
+        }
+        for (edge, (face, _, _)) in sides {
+            kernel.check_cancelled(OP)?;
+            if !paired.contains(&edge) {
+                return Err(self.edge_vanishes(original, face, Some(edge)));
+            }
+        }
+        Ok(())
+    }
+
+    /// (#1126) A closed edge must close on both sides across the same original edge.
+    /// Each face closes only that edge and both faces retain at least three edges.
     ///
     /// # Errors
     ///
@@ -863,43 +932,11 @@ impl OffsetExecutive {
         let Some(this_orig) = original_of(face)? else {
             return Ok(false);
         };
-        let open_inset = self.inset() && !self.shell_faces().is_empty();
-        let Some(other) = closed_back_across(
-            closed_edges,
-            face,
-            (edge, across),
-            this_orig,
-            original_of,
-            open_inset,
-        )?
+        let Some(other) =
+            closed_back_across(closed_edges, face, (edge, across), this_orig, original_of)?
         else {
             return Ok(false);
         };
-        if open_inset {
-            let (start, end) = edge::start_end_vertices(original, edge)?;
-            let (Some(start), Some(end)) = (start, end) else {
-                return Ok(false);
-            };
-            for &(f, closed) in closed_edges {
-                if f != face && f != other {
-                    continue;
-                }
-                let Some((e, _)) = closed else {
-                    return Ok(false);
-                };
-                if e == edge {
-                    continue;
-                }
-                let (a, b) = edge::start_end_vertices(original, e)?;
-                if a.is_none()
-                    || b.is_none()
-                    || [a, b].contains(&Some(start))
-                    || [a, b].contains(&Some(end))
-                {
-                    return Ok(false);
-                }
-            }
-        }
         for f in [face, other] {
             if face4::edges(b, f, None, false, None)?.len() < 3 {
                 return Ok(false);
@@ -1043,6 +1080,7 @@ impl OffsetExecutive {
                             e,
                             at_start,
                             vertex_point,
+                            None,
                             tol,
                             notifications,
                             closed_edges,
@@ -1079,6 +1117,7 @@ impl OffsetExecutive {
                 e,
                 at_start,
                 vertex_point,
+                None,
                 tol,
                 notifications,
                 closed_edges,
@@ -1337,26 +1376,6 @@ impl OffsetExecutive {
         if keep.length() <= EFF_ZERO * (1.0 + ivl.max_dimension()) {
             if self.inset() && !self.shell_faces().is_empty() {
                 let at_start = edgeuse_vertex(b, other)? == v;
-                if let Some(far) = edge::other_vertex(b, e, Some(v))? {
-                    let far_point = b.vertex(far)?.point;
-                    // The loop either already meets at its vertex or the trim ends
-                    // at the far vertex and consumes all of this edge.
-                    if far_point.distance(gap_end) <= tol && far_point.distance(vertex_point) > tol
-                    {
-                        let key_of = notifications.result_key_of;
-                        crate::topology::vertex::set_point(
-                            b,
-                            v,
-                            far_point,
-                            &mut *notifications.records,
-                            &mut *notifications.attributes,
-                            None,
-                            key_of(EntityRef::Vertex(v)),
-                            &|vu| key_of(EntityRef::Vertexuse(vu)),
-                        )?;
-                    }
-                }
-                let point = b.vertex(v)?.point;
                 if self.squeeze_closed_edge(
                     kernel,
                     original,
@@ -1365,7 +1384,8 @@ impl OffsetExecutive {
                     other,
                     e,
                     at_start,
-                    point,
+                    vertex_point,
+                    Some(gap_end),
                     tol,
                     notifications,
                     closed_edges,
@@ -1621,8 +1641,8 @@ impl OffsetExecutive {
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at
     /// `vertex_point`, the edge is squeezed into the vertex at the gap and noted with
-    /// `face`, and the original edge and the original face across it (`None` where the
-    /// edge use maps to no single original edge use); `false` (nothing done) otherwise.
+    /// `face`, and the original edge and the original face across it. A trim can
+    /// consume the whole edge when it reaches the far vertex of a mapped rim edge.
     #[allow(clippy::too_many_arguments)] // one fork branch
     fn squeeze_closed_edge(
         &mut self,
@@ -1634,6 +1654,7 @@ impl OffsetExecutive {
         e: EdgeId,
         at_start: bool,
         vertex_point: Point3,
+        trim_end: Option<Point3>,
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
         closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
@@ -1649,8 +1670,21 @@ impl OffsetExecutive {
         let Some(far) = edge::other_vertex(b, e, Some(at))? else {
             return Ok(false);
         };
-        if far == at || b.vertex(far)?.point.distance(vertex_point) > tol {
+        if far == at {
             return Ok(false);
+        }
+        let far_point = b.vertex(far)?.point;
+        let delta = far_point - vertex_point;
+        let meets = delta.x.hypot(delta.y).hypot(delta.z) <= tol;
+        if !meets {
+            let Some(trim_end) = trim_end else {
+                return Ok(false);
+            };
+            let delta = far_point - trim_end;
+            let trim_meets = delta.x.hypot(delta.y).hypot(delta.z) <= tol;
+            if !trim_meets {
+                return Ok(false);
+            }
         }
         let mut across = None;
         let mut orig_eus = self.edgeuse_to_edgeuses.firsts(u);
@@ -1676,6 +1710,19 @@ impl OffsetExecutive {
         }
         if self.operation() != OffsetOperation::LocalOperation && across.is_none() {
             return Ok(false);
+        }
+        if !meets {
+            let key_of = notifications.result_key_of;
+            crate::topology::vertex::set_point(
+                b,
+                at,
+                far_point,
+                &mut *notifications.records,
+                &mut *notifications.attributes,
+                None,
+                key_of(EntityRef::Vertex(at)),
+                &|vu| key_of(EntityRef::Vertexuse(vu)),
+            )?;
         }
         let mut stores = NotificationStores {
             records: &mut *notifications.records,
@@ -1806,9 +1853,11 @@ impl OffsetExecutive {
 }
 
 /// (#1126) The offset face across from `face` that closed `face`'s closed edge with it:
-/// the one offset face whose original face is `across`, with the same original `edge`
-/// closing back onto `this_orig`. By default each offset face closes only that edge.
-/// The caller checks vertex disjointness where it permits several closures.
+/// the one offset face whose original face is `across`, where it closed exactly one edge,
+/// on the same original `edge`, across onto `this_orig` (`face`'s original face), and
+/// `face` closed only this one. Two faces whose originals share two edges, each closing a
+/// different one, closed no edge between them. `original_of` maps an offset face to its
+/// original face.
 ///
 /// # Errors
 ///
@@ -1819,23 +1868,15 @@ fn closed_back_across(
     (edge, across): (EdgeId, FaceId),
     this_orig: FaceId,
     original_of: impl Fn(FaceId) -> Result<Option<FaceId>>,
-    allow_multiple: bool,
 ) -> Result<Option<FaceId>> {
     // the closed edges of the offset face across, and that face
     let mut across_closed = Vec::new();
     for &(other, other_across) in closed_edges {
-        if other != face
-            && (!allow_multiple || other_across == Some((edge, this_orig)))
-            && original_of(other)? == Some(across)
-        {
+        if other != face && original_of(other)? == Some(across) {
             across_closed.push((other, other_across));
         }
     }
-    let once = closed_edges
-        .iter()
-        .filter(|&&(f, record)| f == face && (!allow_multiple || record == Some((edge, across))))
-        .count()
-        == 1;
+    let once = closed_edges.iter().filter(|&&(f, _)| f == face).count() == 1;
     let [(other, Some((back_edge, back)))] = across_closed[..] else {
         return Ok(None);
     };
@@ -4588,14 +4629,14 @@ mod tests {
                 .find_map(|(o, f0)| (o == f).then_some(f0)))
         };
         let same = [(oa, Some((e1, fb))), (ob, Some((e1, fa)))];
-        let got = closed_back_across(&same, oa, (e1, fb), fa, original_of, false).unwrap();
+        let got = closed_back_across(&same, oa, (e1, fb), fa, original_of).unwrap();
         assert_eq!(
             got,
             Some(ob),
             "the same original edge closed from both sides"
         );
         let different = [(oa, Some((e1, fb))), (ob, Some((e2, fa)))];
-        let got = closed_back_across(&different, oa, (e1, fb), fa, original_of, false).unwrap();
+        let got = closed_back_across(&different, oa, (e1, fb), fa, original_of).unwrap();
         assert_eq!(got, None, "two original edges, each closed from one side");
     }
 
