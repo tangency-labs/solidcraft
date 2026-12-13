@@ -2224,8 +2224,9 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 ///
 /// `SM_ERR` when the best hit is closer than `SM_EFF_ZERO * (1 + max |start|)`, and (not
 /// upstream) [`QueryFailure::TangentAlongEdge`] when it is on a curved edge the ray grazes
-/// ([`ray_grazes_edge`]), so the caller fires another ray; errors
-/// of the B-rep box, the solve, the classification load and [`local_curve_sector`];
+/// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
+/// a non-wire edge in the surface of one of the edge's faces, so the caller fires another ray;
+/// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn ray_fire(
@@ -2483,6 +2484,32 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
     let ivl = line.natural_interval();
+
+    // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
+    // edge's faces says nothing about the edge's sectors either. Stepping back from the hit runs
+    // in that surface, on the boundary between two sectors, where `local_curve_sector`'s forced
+    // sectoring takes whichever side rounding gives; the sectoring without the force finds the
+    // face coincident, and the next ray is fired instead. A wire edge classifies by its region
+    // alone (`local_curve_sector`).
+    let sectored_edge = match (intersection.point_class(), intersection.object()) {
+        (PointClassType::Edge, Some(EntityRef::Edge(e))) if !edge::is_wire(&b, e)? => Some(e),
+        _ => None,
+    };
+    if let Some(e) = sectored_edge {
+        let sector = edge::find_radial_sector_of_curve(
+            k,
+            b.edit()?,
+            e,
+            intersection.t_param(),
+            &line,
+            &ivl,
+            OrientType::Opposite,
+            false,
+        )?;
+        if sector.coincident_faceuse.is_some() {
+            return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
+        }
+    }
 
     // Classify from the end of the ray -- the point on the Edge -- back towards
     // the ray point: Orientation is Opposite.
@@ -4570,6 +4597,37 @@ mod tests {
         // (not cancelled, the same cover raises the edge again)
         cover_kept_uv_trim_curves(&k, &mut b, true).unwrap();
         assert_eq!(edge::tolerance(&b, e).unwrap(), after);
+    }
+
+    /// Regression for #30533: removing a raised edge or vertex drops its entry from
+    /// `Brep::trim_cover_raises` so copying and writing the edited B-rep never look up a
+    /// deleted id, while still preserving raises on remaining live entities.
+    #[test]
+    fn removing_a_raised_edge_or_vertex_drops_its_trim_cover_raise() {
+        let mut k = Kernel::default();
+        let mut b = read_brep_file(&mut k, "Solids/fillet_ts.smb");
+        let e = EdgeId::from_index(29);
+        assert!(b.trim_cover_raises().edges.contains_key(&e));
+        let v = b.trim_cover_raises().vertices.keys().next().copied();
+
+        b.remove_edge_record(e).unwrap();
+        assert!(!b.trim_cover_raises().edges.contains_key(&e));
+        if let Some(v) = v {
+            b.remove_vertex_record(v).unwrap();
+            assert!(!b.trim_cover_raises().vertices.contains_key(&v));
+        }
+
+        // `set_trim_cover_raises` also filters out non-live ids.
+        let mut with_dead = b.trim_cover_raises().clone();
+        with_dead.edges.insert(e, (1e-6, 1e-4));
+        if let Some(v) = v {
+            with_dead.vertices.insert(v, (1e-6, 1e-4));
+        }
+        b.set_trim_cover_raises(with_dead);
+        assert!(!b.trim_cover_raises().edges.contains_key(&e));
+        if let Some(v) = v {
+            assert!(!b.trim_cover_raises().vertices.contains_key(&v));
+        }
     }
 
     // ---- an edit's attributes handed back in one pass (#28867) --------------------

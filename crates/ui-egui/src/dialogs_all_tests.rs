@@ -808,10 +808,31 @@ fn check_form(command: &str, labels: &[&str]) {
 /// Draw the dialog's form three times, as the card does, with its header and footer.
 fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     let spec = solidcraft_engine::find_command(command).unwrap();
-    for _ in 0..3 {
+    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open, one
+    // pointer step a frame.
+    let mut clicking = (command == "solid.align").then_some(0);
+    for _ in 0..if clicking.is_some() { 6 } else { 3 } {
+        let at = scenario::rect_of("dialog:section:Options").map(|r| r.center());
         scenario::clear_handles();
+        let events = match (clicking, at) {
+            (Some(step @ 0..=2), Some(pos)) => {
+                clicking = Some(step + 1);
+                let button =
+                    |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![button(true)],
+                    _ => vec![button(false)],
+                }
+            }
+            _ => Vec::new(),
+        };
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
@@ -1804,7 +1825,7 @@ fn cell_grid_edit_sends_a_re_picked_anchor_even_at_the_point_it_showed() {
 
 form_case!(replace_face, "solid.replace_face", []);
 form_case!(boundary_fill, "solid.boundary_fill", ["Cells", "Operation"]);
-form_case!(align, "solid.align", ["Object Type", "From Snap", "To Snap"]);
+form_case!(align, "solid.align", ["Object Type"]);
 
 /// Edit Feature opens Cell Grid with every stored value, and OK without a change makes the same
 /// feature again: the shape, the grid, the clip, the anchor and the targets.
@@ -1897,6 +1918,9 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
 
+    // Object Type is under Options, which start folded.
+    h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
+    h.frames(2);
     // Switching Object Type to Bodies and back restores the preselected occurrence.
     mirror_object_type(&mut h, "Bodies");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Bodies");
@@ -2393,6 +2417,34 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
+/// on the solid under the same point.
+#[test]
+fn surface_editor_keeps_the_surface_where_it_lies_on_a_solid() {
+    for (command, params) in [
+        ("surface.reverse_normal", json!({"faces": [[20, 15, 20]]})),
+        ("surface.offset", json!({"faces": [[20, 15, 20]], "distance": 1})),
+        ("surface.untrim", json!({"holes": [], "outer": true})),
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 0})).unwrap();
+        let copy = h.app.session.model.state().bodies.last().unwrap().name.clone();
+        let mut params = params;
+        if command == "surface.untrim" {
+            params["face"] = json!({"body": copy, "point": [20, 15, 20]});
+        } else {
+            params["body"] = json!(copy);
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1["params"].clone();
+        let body = sent.get("body").or_else(|| sent.pointer("/face/body")).and_then(Value::as_str);
+        assert_eq!(body, Some(copy.as_str()), "{command}: {sent}");
+    }
+}
+
 /// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
 /// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
 #[test]
@@ -2424,6 +2476,59 @@ fn fillet_editor_keeps_a_setback_on_a_moved_part() {
     }
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
     assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
+}
+
+/// Edit Feature of a fillet with a radius per edge keeps each edge's own radius on OK; a changed
+/// Radius field gives every edge that radius.
+#[test]
+fn fillet_editor_keeps_each_edges_radius() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let fillet = json!({"edges": [[20, 0, 20], [20, 30, 20]], "radius": 2, "edge_radii": [2, 5], "tangent_chain": false});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let params = |h: &Harness, radius: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Fillet { radius, .. }) = (radius, &mut d.kind) {
+            *radius = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    h.app.edit_feature(id);
+    assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
+    assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
+    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
+}
+
+/// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
+/// Margin field gives every side that margin.
+#[test]
+fn bounding_solid_editor_keeps_each_sides_margin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let margins = json!(["1", "2", "3", "4", "5", "6"]);
+    let made = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margins": margins})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    let params = |h: &Harness, typed: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Stock { margin }) = (typed, &mut d.kind) {
+            *margin = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    assert_eq!(params(&h, None)["margins"], margins);
+    assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let id = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margin": "1 + 1", "margins": margins})).unwrap();
+    h.app.edit_feature(id["feature"].as_u64().unwrap());
+    // The margins were saved with the design's unit.
+    assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
 }
 
 #[test]
@@ -2980,7 +3085,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
 
 #[test]
 fn picked_geometry_list_resolves_only_visible_labels() {
-    use solidcraft_panel_layout::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
     let h = Harness::new();
     let count = 50_000;
     let calls = std::cell::Cell::new(0);
@@ -3893,7 +3998,10 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
         h.app.dialog.as_mut().unwrap().active = 1;
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
         h.app.set_origin_shown(false);
-        assert!(!h.app.origin_visible(), "{command} respects a hidden origin");
+        // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
+        assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
+        assert_eq!(crate::viewport::origin_axes(&h.app).len(), 3, "{command}: every origin axis");
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "{command} keeps hidden origin planes hidden");
         h.app.set_origin_shown(true);
         assert!(h.app.origin_visible(), "{command} respects a shown origin");
     }
@@ -5290,6 +5398,55 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("components").is_none(), "{p}");
 }
 
+/// Editing a body pattern can switch it to a component: OK redefines the same feature, without
+/// the body copies' options (#22942).
+#[test]
+fn editing_a_body_pattern_into_a_pattern_of_components_keeps_the_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Block"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "join": true, "name": "Row"}))
+        .unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Row").map(|f| f.id).unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    d.inputs[0].accept = crate::selection::OCCURRENCES;
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![first] }];
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["components"], json!(["Peg"]), "{params}");
+    assert!(params.get("join").is_none(), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!(h.app.session.doc.is_component_pattern(id));
+}
+
+/// A body pattern spaced up to a reference, switched to Components, drops the reference pick: a
+/// pattern of components is spaced by distance, so the picker would change nothing (#22942).
+#[test]
+fn switching_an_edited_pattern_to_components_drops_its_reference_pick() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Peg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Row").map(|f| f.id).unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    set_pattern_reference(&mut d, 0, true);
+    let has_reference = |d: &Dialog| d.inputs.iter().any(|i| i.label == PATTERN_REFERENCE_LABELS[0]);
+    assert!(has_reference(&d), "the reference pick is there to start with");
+    d.set_pattern_object_type(&h.app.session, 2);
+    assert!(!has_reference(&d), "a pattern of components has no reference pick");
+    d.set_pattern_object_type(&h.app.session, 0);
+    assert!(!has_reference(&d), "and switching back does not bring it back half made");
+}
+
 #[test]
 fn pattern_labels_show_one_placement_number_for_each_opening_in_a_copy() {
     let mut h = Harness::new();
@@ -5769,7 +5926,7 @@ fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
 #[test]
 fn dome_body_drives_a_command_without_desktop_widgets() {
     use super::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field, Quantity, validate};
+    use solidcraft_ui_intent::form::{Element, Field, Quantity, validate};
 
     struct Host {
         face: Option<Sel>,
@@ -5921,4 +6078,21 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+#[test]
+fn editing_a_surface_offset_keeps_its_tolerance() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let id = app
+        .run("surface.offset", serde_json::json!({"faces": [[0, 0, 10]], "body": "Body1", "distance": "2 mm", "tolerance": "0.5 mm"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = for_feature(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    crate::test_support::run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
