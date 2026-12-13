@@ -25762,15 +25762,21 @@ impl FaceMotion {
 /// New bodies built by replaying `seed`'s creator, grouped by pattern instance. Names and
 /// positions alone cannot distinguish a copy from an unrelated coincident body.
 fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<(usize, usize)> {
-    use crate::lineage::{Made, Operand};
+    use crate::lineage::{Lineage, Made, Operand};
     let mut copies = Vec::new();
+    let mut stack: Vec<&Lineage> = Vec::new();
     for (i, body) in st.bodies.iter().enumerate().filter(|(_, b)| b.feature == pattern) {
         let Made::Traced(lineage) = &body.made else { continue };
-        for operand in &lineage.operands {
-            match operand.as_ref() {
-                Operand::CopiedTool { feature, instance, .. } if *feature == seed.feature => copies.push((*instance, i)),
-                Operand::Copy { body, instance } if body == &seed.name => copies.push((*instance, i)),
-                _ => {}
+        stack.clear();
+        stack.push(lineage);
+        while let Some(current) = stack.pop() {
+            for operand in &current.operands {
+                match operand.as_ref() {
+                    Operand::CopiedTool { feature, instance, .. } if *feature == seed.feature => copies.push((*instance, i)),
+                    Operand::Copy { body, instance } if body == &seed.name => copies.push((*instance, i)),
+                    Operand::Stage(stage) => stack.push(&stage.lineage),
+                    _ => {}
+                }
             }
         }
     }
@@ -25812,6 +25818,129 @@ fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placement
         })
         .collect();
     Some(per_instance)
+}
+
+/// For a face-level feature that names a single `body`, each placement's own copy of that body
+/// when the pattern also copies it (`None` when the pattern did not copy `body`).
+fn instance_body_targets(st: &ModelState, pattern: u64, body: &Option<crate::BodyName>, placements: &[PatternPlacement]) -> Option<Vec<Vec<String>>> {
+    let name = body.as_ref()?;
+    instance_targets(st, pattern, std::slice::from_ref(&name.0), placements)
+}
+
+/// Pick the body in `names` that holds `points`. A single-name list resolves without measuring
+/// bounding boxes.
+fn body_at_in(st: &ModelState, names: &[String], points: &[Vec3]) -> Result<usize> {
+    if let [only] = names {
+        return st.bodies.iter().position(|b| b.name == *only).ok_or_else(|| DocError::Unknown(format!("body `{only}`")));
+    }
+    let candidates: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| names.contains(&b.name)).collect();
+    if let [(i, _)] = candidates.as_slice() {
+        return Ok(*i);
+    }
+    if candidates.is_empty() {
+        return Err(names.first().map(|n| DocError::Unknown(format!("body `{n}`"))).unwrap_or_else(|| DocError::Invalid("there is no body".into())));
+    }
+    let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
+    for &(i, b) in &candidates {
+        if b.body.face_at_point(*p)?.is_some() {
+            return Ok(i);
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|(i, b)| (i, box_dist(b, *p)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+        .ok_or_else(|| DocError::Invalid("there is no body".into()))
+}
+
+/// Resolve a replayed face-level feature's placement transform, moved pick points, and target body
+/// index, preferring `instance_body` when the pattern copied the named body.
+fn resolve_replayed_face_target(
+    st: &ModelState,
+    picks: &PickFrames,
+    m: &Mat,
+    picked: &[Vec3],
+    body: &Option<crate::BodyName>,
+    instance_body: Option<&[String]>,
+) -> Result<(Mat, Vec<Vec3>, usize)> {
+    let multi = instance_body.is_some_and(|names| names.len() > 1);
+    let lands = |b: &ModelBody, q: Vec3| -> Option<f64> {
+        let allowed = match instance_body {
+            Some(names) => names.contains(&b.name),
+            None => body.as_ref().is_none_or(|n| *n == b.name),
+        };
+        if !allowed {
+            return None;
+        }
+        let d = box_dist(b, q);
+        if multi && d == 0.0 && b.body.face_at_point(q).ok().flatten().is_none() {
+            return Some(1e-6);
+        }
+        Some(d)
+    };
+    let (m, on) = match picked.first() {
+        Some(p) => picks.copy(st, m, *p, lands)?,
+        None => (*m, None),
+    };
+    let moved: Vec<Vec3> = picked.iter().map(|p| crate::apply_point(&m, *p)).collect();
+    let i = match on {
+        Some(i) => i,
+        None => match instance_body {
+            Some(names) => body_at_in(st, names, &moved)?,
+            None => body_at(st, body, &moved)?,
+        },
+    };
+    Ok((m, moved, i))
+}
+
+fn body_on_edge_in(st: &ModelState, names: &[String], p: Vec3) -> Option<usize> {
+    st.bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| names.contains(&b.name))
+        .filter_map(|(i, b)| Some((i, edge_through(b, p)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+fn body_on_edge_preferring(st: &ModelState, preferred: Option<&str>, p: Vec3) -> Option<usize> {
+    if let Some(name) = preferred
+        && let Some((i, _)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == name && edge_through(b, p).is_some())
+    {
+        return Some(i);
+    }
+    body_on_edge(st, p)
+}
+
+fn blend_target_in(st: &ModelState, names: &[String], edges: &[Vec3]) -> Result<usize> {
+    if let [only] = names {
+        return st.bodies.iter().position(|b| b.name == *only).ok_or_else(|| DocError::Unknown(format!("body `{only}`")));
+    }
+    let p = edges.first().ok_or_else(|| DocError::Invalid("no edges selected".into()))?;
+    let mut solid_count = 0usize;
+    let mut sole_solid = 0usize;
+    let mut best: Option<(usize, f64)> = None;
+    for (i, b) in st.bodies.iter().enumerate() {
+        if b.body.is_mesh() || !names.contains(&b.name) {
+            continue;
+        }
+        solid_count += 1;
+        sole_solid = i;
+        if let Some(d) = edge_within_reach(b, *p)
+            && best.is_none_or(|(_, bd)| d < bd)
+        {
+            best = Some((i, d));
+        }
+    }
+    if let Some((i, _)) = best {
+        return Ok(i);
+    }
+    match solid_count {
+        0 => Err(no_solid_body_error(st)),
+        1 => Ok(sole_solid),
+        _ => Err(DocError::Invalid("none of the selected edges exist any more".into())),
+    }
 }
 
 /// `targets` and every instance's own targets, each name once, in that order.
@@ -26392,6 +26521,7 @@ fn fillet_copies_together(
     picks: &PickFrames,
     found: &[Vec3],
     mats: &[PatternPlacement],
+    preferred_body: Option<&str>,
     blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
     let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
@@ -26410,9 +26540,15 @@ fn fillet_copies_together(
     for placement in &kept {
         let mut moved = Vec::with_capacity(found.len());
         for p in found {
-            let (m, on) = picks.copy(st, &placement.transform, *p, edge_through)?;
+            let (m, on) = match preferred_body {
+                Some(name) => {
+                    let hit = picks.copy(st, &placement.transform, *p, |b, q| (b.name == name).then(|| edge_through(b, q)).flatten())?;
+                    if hit.1.is_some() { hit } else { picks.copy(st, &placement.transform, *p, edge_through)? }
+                }
+                None => picks.copy(st, &placement.transform, *p, edge_through)?,
+            };
             let q = crate::apply_point(&m, *p);
-            let Some(ti) = on.or_else(|| body_on_edge(st, q)) else { return Ok(false) };
+            let Some(ti) = on.or_else(|| body_on_edge_preferring(st, preferred_body, q)) else { return Ok(false) };
             if *target.get_or_insert(ti) != ti {
                 return Ok(false);
             }
@@ -27178,7 +27314,7 @@ fn replay_planned(
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
         // A fillet or chamfer repeats at the copied edges.
-        if let FeatureKind::Fillet { edges, radius, .. } | FeatureKind::Chamfer { edges, distance: radius, .. } = &src.kind {
+        if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -27194,19 +27330,20 @@ fn replay_planned(
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             let picks = PickFrames::new(doc, st, own, src);
+            let per_instance = instance_body_targets(st, f.id, body, mats);
             // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
             // since (`blend_copies_together`). Its copies' rounds are named after the edges they
             // round on either path, so a switch between them renames nothing. An older pattern
             // blends them one by one and names them as before: by their place in the body, which
             // a joint blend would change, so every saved pick of them finds the same face.
-            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
+            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. }) && per_instance.is_none();
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
             let together = copies_together
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })?
@@ -27214,7 +27351,7 @@ fn replay_planned(
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })?
@@ -27222,26 +27359,54 @@ fn replay_planned(
                     // The same blend at every copy's edges: only where the copy reads nothing from its
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
-                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
-                        let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
-                        Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
-                    })?,
+                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
+                            let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
+                            Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
+                        })?
+                    }
                     _ => false,
                 };
             if together {
                 continue;
             }
-            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
                 let m = &placement.transform;
+                let instance_body = per_instance.as_ref().and_then(|per| per.get(k)).map(Vec::as_slice);
                 // Each edge's copy, in the frame of the body it lands on.
-                let each: Vec<(Mat, Option<usize>)> = found.iter().map(|p| picks.copy(st, m, *p, edge_through)).collect::<Result<_>>()?;
+                let each: Vec<(Mat, Option<usize>)> = match (instance_body, body.as_deref()) {
+                    (Some(names), _) => found
+                        .iter()
+                        .map(|p| picks.copy(st, m, *p, |b, q| names.contains(&b.name).then(|| edge_through(b, q)).flatten()))
+                        .collect::<Result<_>>()?,
+                    (None, Some(name)) => found
+                        .iter()
+                        .map(|p| {
+                            let hit = picks.copy(st, m, *p, |b, q| (b.name == name).then(|| edge_through(b, q)).flatten())?;
+                            if hit.1.is_some() { Ok(hit) } else { picks.copy(st, m, *p, edge_through) }
+                        })
+                        .collect::<Result<_>>()?,
+                    (None, None) => found.iter().map(|p| picks.copy(st, m, *p, edge_through)).collect::<Result<_>>()?,
+                };
                 let moved_all: Vec<Vec3> = found.iter().zip(&each).map(|(p, (m, _))| crate::apply_point(m, *p)).collect();
                 // The copies of a blend over several bodies blend each body's own edges.
                 let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
                 for (i, p) in moved_all.iter().enumerate() {
-                    let ti = match each.get(i).and_then(|(_, on)| *on).or_else(|| body_on_edge(st, *p)) {
+                    let ti = match each.get(i).and_then(|(_, on)| *on) {
                         Some(ti) => ti,
-                        None => blend_target(st, &None, &moved_all)?,
+                        None => match instance_body {
+                            Some(names) => match body_on_edge_in(st, names, *p) {
+                                Some(ti) => ti,
+                                None => blend_target_in(st, names, &moved_all)?,
+                            },
+                            None => match body_on_edge_preferring(st, body.as_deref(), *p) {
+                                Some(ti) => ti,
+                                None => blend_target(st, &None, &moved_all)?,
+                            },
+                        },
                     };
                     match groups.iter_mut().find(|(b, _)| *b == ti) {
                         Some((_, idx)) => idx.push(i),
@@ -27298,18 +27463,13 @@ fn replay_planned(
             let d = val(vals, distance, Kind::Length)?;
             let picked: Vec<Vec3> = crate::plain(faces);
             let picks = PickFrames::new(doc, st, own, src);
-            let named = |b: &ModelBody, q: Vec3| body.as_ref().is_none_or(|n| *n == b.name).then(|| box_dist(b, q));
-            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
-                let m = &placement.transform;
-                let (m, on) = match picked.first() {
-                    Some(p) => picks.copy(st, m, *p, named)?,
-                    None => (*m, None),
-                };
-                let moved: Vec<Vec3> = picked.iter().map(|p| crate::apply_point(&m, *p)).collect();
-                let i = match on {
-                    Some(i) => i,
-                    None => body_at(st, body, &moved)?,
-                };
+            let per_instance = instance_body_targets(st, f.id, body, mats);
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
+                let instance_body = per_instance.as_ref().and_then(|per| per.get(k)).map(Vec::as_slice);
+                let (_m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &picked, body, instance_body)?;
                 // A distance of 0 leaves the faces where they are (#20496).
                 if d.abs() < 1e-9 {
                     continue;
@@ -27411,18 +27571,13 @@ fn replay_planned(
                 let pl = doc.resolve_plane_in(vals, neutral, 0, src.component, Some(st))?;
                 let picked: Vec<Vec3> = crate::plain(faces);
                 let picks = PickFrames::new(doc, st, own, src);
-                let named = |b: &ModelBody, q: Vec3| body.as_ref().is_none_or(|n| *n == b.name).then(|| box_dist(b, q));
-                for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
-                    let m = &placement.transform;
-                    let (m, on) = match picked.first() {
-                        Some(p) => picks.copy(st, m, *p, named)?,
-                        None => (*m, None),
-                    };
-                    let moved: Vec<Vec3> = picked.iter().map(|p| crate::apply_point(&m, *p)).collect();
-                    let i = match on {
-                        Some(i) => i,
-                        None => body_at(st, body, &moved)?,
-                    };
+                let per_instance = instance_body_targets(st, f.id, body, mats);
+                for (k, placement) in mats.iter().enumerate() {
+                    if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                        continue;
+                    }
+                    let instance_body = per_instance.as_ref().and_then(|per| per.get(k)).map(Vec::as_slice);
+                    let (m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &picked, body, instance_body)?;
                     let neutral = placed_plane(&m, &pl)?;
                     let pull = crate::apply_vector(&m, pull.0);
                     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -27450,18 +27605,13 @@ fn replay_planned(
             if let FeatureKind::DeleteFace { faces, body, heal, grow } = &found.kind {
                 let picked: Vec<Vec3> = crate::plain(faces);
                 let picks = PickFrames::new(doc, st, own, src);
-                let named = |b: &ModelBody, q: Vec3| body.as_ref().is_none_or(|n| *n == b.name).then(|| box_dist(b, q));
-                for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
-                    let m = &placement.transform;
-                    let (m, on) = match picked.first() {
-                        Some(p) => picks.copy(st, m, *p, named)?,
-                        None => (*m, None),
-                    };
-                    let moved: Vec<Vec3> = picked.iter().map(|p| crate::apply_point(&m, *p)).collect();
-                    let i = match on {
-                        Some(i) => i,
-                        None => body_at(st, body, &moved)?,
-                    };
+                let per_instance = instance_body_targets(st, f.id, body, mats);
+                for (k, placement) in mats.iter().enumerate() {
+                    if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                        continue;
+                    }
+                    let instance_body = per_instance.as_ref().and_then(|per| per.get(k)).map(Vec::as_slice);
+                    let (_m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &picked, body, instance_body)?;
                     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
                     let (left, _) = deleted_faces(&mb, &moved, *heal, *grow)?;
                     if let Some(slot) = st.bodies.get_mut(i) {
@@ -27619,23 +27769,52 @@ fn replay_planned(
             let picks = PickFrames::new(doc, st, own, src);
             // Each further face is kept in its own target body's frame, where the thread finds it.
             let further: Vec<PickFrames> = target_bodies.iter().skip(1).map(|n| PickFrames::on_body(doc, st, own, n)).collect();
-            let named = |n: Option<&crate::BodyName>, b: &ModelBody, q: Vec3| n.is_none_or(|n| *n == b.name).then(|| box_dist(b, q));
-            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+            let per_body: Vec<Option<Vec<Vec<String>>>> =
+                target_bodies.iter().map(|n| instance_targets(st, f.id, std::slice::from_ref(&n.0), mats)).collect();
+            let named = |names: Option<&[String]>, fallback: Option<&crate::BodyName>, b: &ModelBody, q: Vec3| match names {
+                Some(names) => names.contains(&b.name).then(|| box_dist(b, q)),
+                None => fallback.is_none_or(|n| *n == b.name).then(|| box_dist(b, q)),
+            };
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
                 let each = &placement.transform;
-                let (m, _) = picks.copy(st, each, face.0, |b, q| named(target_bodies.first(), b, q))?;
+                let names_for = |j: usize| per_body.get(j).and_then(|p| p.as_ref()).and_then(|p| p.get(k)).map(Vec::as_slice);
+                let primary_names = names_for(0);
+                let (m, primary_on) = picks.copy(st, each, face.0, |b, q| named(primary_names, target_bodies.first(), b, q))?;
                 let m = &m;
                 let mut copy = (*src).clone();
                 copy.id = f.id;
                 copy.face_names.clear();
-                if let FeatureKind::Thread { face, additional_faces, from, up_to, .. } = &mut copy.kind {
+                if let FeatureKind::Thread { face, additional_faces, from, up_to, target_bodies: copy_targets, .. } = &mut copy.kind {
                     face.0 = crate::apply_point(m, face.0);
+                    if let Some(names) = primary_names {
+                        let idx = match primary_on {
+                            Some(idx) => idx,
+                            None => body_at_in(st, names, &[face.0])?,
+                        };
+                        if let (Some(slot), Some(body)) = (copy_targets.first_mut(), st.bodies.get(idx)) {
+                            *slot = body.name.clone().into();
+                        }
+                    }
                     // Keep each explicit target body while moving its picked point.
                     for (i, q) in additional_faces.iter_mut().enumerate() {
-                        let at = match further.get(i) {
-                            Some(picks) => picks.copy(st, each, q.0, |b, p| named(target_bodies.get(i + 1), b, p))?.0,
-                            None => *m,
+                        let extra_names = names_for(i + 1);
+                        let (at, extra_on) = match further.get(i) {
+                            Some(picks) => picks.copy(st, each, q.0, |b, p| named(extra_names, target_bodies.get(i + 1), b, p))?,
+                            None => (*m, None),
                         };
                         q.0 = crate::apply_point(&at, q.0);
+                        if let Some(names) = extra_names {
+                            let idx = match extra_on {
+                                Some(idx) => idx,
+                                None => body_at_in(st, names, &[q.0])?,
+                            };
+                            if let (Some(slot), Some(body)) = (copy_targets.get_mut(i + 1), st.bodies.get(idx)) {
+                                *slot = body.name.clone().into();
+                            }
+                        }
                     }
                     if let Some(q) = from {
                         q.0 = crate::apply_point(m, q.0);
