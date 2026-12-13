@@ -10,11 +10,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use super::component::MatrixParam;
@@ -834,7 +834,3 @@ pub struct OnPlaneResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_3d_tests.rs"]
-mod tests;

@@ -13,6 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(test)]
+#[path = "grant_store_perf_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod perf_tests;
+
 /// The store's folder name inside the plugins folder. Hidden: plugin discovery skips it.
 pub const FOLDER: &str = ".grants";
 /// The most records read, as many as preferences keep.
@@ -202,6 +207,15 @@ impl Synced {
     /// Write what changed in `working` since the last look: a changed record, or the deletion
     /// of one that is gone. The next [`Self::refresh`] reads the store again.
     pub fn persist(&mut self, plugins: &Path, working: &BTreeMap<String, Grants>) -> Result<(), String> {
+        // The app calls this every frame, and on most frames nothing changed. Equal maps hold the
+        // same ids in the same order with equal grants (`BTreeMap`'s `==`), so the loop below
+        // would find `now == seen` for every id, by the same `Grants` comparison, and write,
+        // delete and change nothing: `Ok(())`, without the copy of every id it starts with.
+        if working == &self.grants {
+            return Ok(());
+        }
+        #[cfg(test)]
+        perf_tests::count(working.len() + self.grants.len());
         let ids: Vec<String> = working.keys().chain(self.grants.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect();
         let mut failed = None;
         for id in ids {

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.sketch_state_marks": "(-) and (+) before sketch names",
+    "prefs.sketch_state_marks_note": "In History and the browser, an under constrained sketch's name follows (-) and a conflicting sketch's name follows (+). A fully constrained sketch shows its name alone."
+  },
+  "ar": {
+    "prefs.sketch_state_marks": "(-) و(+) قبل أسماء الرسومات",
+    "prefs.sketch_state_marks_note": "في السجل والمستعرض، يسبق (-) اسم الرسم ذي القيود الناقصة، ويسبق (+) اسم الرسم المتعارض. يظهر الرسم المقيّد بالكامل باسمه فقط."
+  },
+  "he": {
+    "prefs.sketch_state_marks": "(-) ו־(+) לפני שמות סקיצות",
+    "prefs.sketch_state_marks_note": "בהיסטוריה ובדפדפן, לפני שם של סקיצה עם אילוצים חסרים מופיע (-), ולפני שם של סקיצה סותרת מופיע (+). סקיצה מאולצת במלואה מוצגת בשמה בלבד."
+  },
+  "ja": {
+    "prefs.sketch_state_marks": "スケッチ名の前に (-) と (+) を表示",
+    "prefs.sketch_state_marks_note": "履歴とブラウザーで、拘束不足のスケッチ名の前に (-)、競合しているスケッチ名の前に (+) を表示します。完全拘束のスケッチは名前だけを表示します。"
+  },
+  "vi": {
+    "prefs.sketch_state_marks": "(-) và (+) trước tên bản phác",
+    "prefs.sketch_state_marks_note": "Trong Lịch sử và trình duyệt, tên bản phác thiếu ràng buộc có (-) phía trước, và tên bản phác xung đột có (+) phía trước. Bản phác ràng buộc đủ chỉ hiện tên."
+  },
+  "zh": {
+    "prefs.sketch_state_marks": "在草图名称前显示 (-) 和 (+)",
+    "prefs.sketch_state_marks_note": "在历史和浏览器中，欠约束草图的名称前显示 (-)，冲突草图的名称前显示 (+)。完全约束的草图只显示名称。"
+  }
+}

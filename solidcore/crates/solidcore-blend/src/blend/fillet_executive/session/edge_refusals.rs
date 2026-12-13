@@ -12,7 +12,7 @@
 //! ([`SolidError::sm_status`]) and the error info noted. No recursion.
 
 use super::ball_regular::{ball_section_at, rolls_a_ball};
-use super::fit_size::ball_through;
+use super::fit_size::BallSearch;
 use super::tangent_rollover::{classify, contact_at, is_ball_at, off, side_of};
 use super::{FilletBody, FilletObject, FilletSession, SolverObject};
 use crate::blend::blend_refusal::{continuation_at, law_ends_apart, round_too_small, BlendRefusal};
@@ -24,7 +24,7 @@ use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
 use crate::blend::fillet_standard_solver::p1::FilletLaw;
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{
-    Failure, Fit, FitMeasure, SolidError, TargetEdge, SM_ERR, SM_ERR_INVALID_INPUT,
+    Bound, Failure, Fit, FitMeasure, SolidError, TargetEdge, SM_ERR, SM_ERR_INVALID_INPUT,
 };
 use crate::math::Point3;
 use crate::topology::edgeuse::p1 as eu;
@@ -417,9 +417,10 @@ pub(super) fn untraced_round_leaves_its_face(
         .at(EntityRef::Edge(blended));
     if let Some((size, _, _)) = fit {
         executive.note_fit_radius(size, Some(edge_object), FitKind::Radius);
-        failure = failure.with_fit(Fit::new(
+        failure = failure.with_fit(Fit::closed(
             size,
             FitMeasure::Radius,
+            Bound::AtMost,
             Some(TargetEdge::of_target(blended)),
         ));
     }
@@ -447,6 +448,7 @@ fn largest_round_reaching_its_face(
 ) -> Result<Option<(f64, Point3)>> {
     let p0 = edge::vertex(target, blended)?;
     let ends = [p0, edge::other_vertex(target, blended, p0)?];
+    let search = BallSearch::prepare_with_edge(k, target, solver)?;
     let mut found: Option<(f64, Point3)> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
         if e == blended {
@@ -464,7 +466,8 @@ fn largest_round_reaching_its_face(
         let ivl = edge::interval(target, e)?;
         let mut rho_at = |s: f64| -> Result<(f64, Point3)> {
             let q = side.evaluate_point(k, ivl.evaluate(s.clamp(0.0, 1.0)))?;
-            let rho = ball_through(k, target, solver, rail, q, max, None)?
+            let rho = search
+                .ball_through(k, target, solver, rail, q, max, None)?
                 .map_or(f64::NEG_INFINITY, |(rho, _)| rho);
             Ok((rho, q))
         };
