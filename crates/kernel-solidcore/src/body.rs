@@ -2475,6 +2475,11 @@ impl Body {
         if !p.is_finite() {
             return None;
         }
+        // A body another kernel holds: its kernel's distances, in face order as solidcore's, so no
+        // record of it is made.
+        if let Some(given) = self.held_face_distances(p, tol) {
+            return given.ok()?.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0));
+        }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], tol).ok()?;

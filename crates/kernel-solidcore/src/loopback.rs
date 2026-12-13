@@ -1750,6 +1750,32 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    /// The face nearest a point on a held body, and how far, is found from its kernel's face
+    /// distances ([`HeldBody::face_distances`]), the same as solidcore's on its own body, with no
+    /// record made: points on, near and away from the faces of a drilled box.
+    #[test]
+    fn a_held_bodys_face_at_a_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut found = 0;
+        for p in [
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(5.0, 15.0, 30.01),
+            Vec3::new(50.0, 50.0, 50.0),
+        ] {
+            for tol in [1e-3, 0.05] {
+                let want = drilled.face_and_dist_at(p, tol);
+                found += usize::from(want.is_some());
+                assert_eq!(held.face_and_dist_at(p, tol).map(|(d, f)| (d.to_bits(), f)), want.map(|(d, f)| (d.to_bits(), f)), "{p:?} within {tol}");
+            }
+        }
+        assert!(found > 0, "some faces found");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     /// The model cache stores a held body in its kernel's own form, with no record made, and
     /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
     /// the build does not have, or of another version of it, is not read (the design replays).
