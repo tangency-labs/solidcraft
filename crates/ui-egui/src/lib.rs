@@ -1374,9 +1374,11 @@ pub struct SolveApp {
     /// change computes.
     control_held: std::collections::VecDeque<ControlRequest>,
     /// A request on the active design waits held for the SMLib checks the window's last refresh
-    /// left running ([`SolveApp::control_checks_wait`], #29136): nothing newer is taken off the
-    /// control channel until the held requests have had their turn, so they run in the order
-    /// they came, as when the window waited for the checks.
+    /// left running ([`SolveApp::control_checks_wait`], #29136): newer requests on the active
+    /// design wait held behind it until the held requests have had their turn, so they run in the
+    /// order they came, as when the window waited for the checks. A request for a design in
+    /// another tab, or one that only lists the open designs, does not read the design being
+    /// checked: it is taken and answered meanwhile.
     control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
@@ -6837,9 +6839,9 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            // Requests held for the checks run first, in the order they came: until then, newer
-            // ones stay on the channel, as they did while the window waited for the checks.
-            if self.control_checks_waiting {
+            // Requests held for the checks run first, in the order they came: newer ones on the
+            // active design wait held behind them, and stay on the channel once the queue is full.
+            if self.control_checks_waiting && self.control_held.len() >= MAX_HELD {
                 break;
             }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
@@ -6853,8 +6855,16 @@ impl SolveApp {
                     continue;
                 }
             };
+            // Another tab's design is not the one being checked: its requests go there as usual,
+            // also while requests wait held for the checks.
             if let documents::RequestTab::Background(tab_id) = target_tab {
                 self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
+                continue;
+            }
+            // While requests wait held for the checks, a newer one that reads the active design
+            // waits behind them; `document.list` reads none and is answered now.
+            if self.control_checks_waiting && !control_job::lists_designs(&req) {
+                self.control_held.push_back(req);
                 continue;
             }
             if Self::is_mutating_existing_tab(&req)
@@ -6878,10 +6888,10 @@ impl SolveApp {
             }
             // It would wait for the checks on this thread (`control::handle`): unless they end
             // at once, it waits held, first in line, and runs on the frame that settles them (#29136).
-            if self.control_held.len() < MAX_HELD && self.control_checks_hold() {
+            if self.control_held.len() < MAX_HELD && !control_job::lists_designs(&req) && self.control_checks_hold() {
                 self.control_held.push_front(req);
                 self.control_checks_waiting = true;
-                break;
+                continue;
             }
             documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
@@ -6929,7 +6939,9 @@ impl SolveApp {
                 Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front(),
                 None => None,
             }
-            .is_some_and(|req| matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active)));
+            .is_some_and(|req| {
+                !control_job::lists_designs(req) && matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+            });
             if next_on_the_active_design && self.control_checks_hold() {
                 self.control_checks_waiting = true;
                 break;
