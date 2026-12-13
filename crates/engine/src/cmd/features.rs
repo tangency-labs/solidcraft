@@ -6940,6 +6940,27 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // No points named: every sketch point (standalone points and circle centres, not
             // line or arc ends, not the origin).
             let ids = if p.get("points").is_some() { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
+            // With no points named, an empty list is the sketch's: it is not built yet, or has
+            // nothing to drill at (#31568).
+            if ids.is_empty() && p.get("points").is_none() {
+                // A sketch not built (suppressed, or past the history marker) has no points read:
+                // it says which, and asks where neither is known.
+                if s.model.state().sketch(sketch).is_none() {
+                    let at = s.doc.features.iter().position(|f| f.id == sketch);
+                    let why = if s.doc.feature(sketch).is_some_and(|f| f.suppressed) {
+                        "the sketch is suppressed: unsuppress it to drill at its points"
+                    } else if at.zip(s.doc.marker).is_some_and(|(at, marker)| at >= marker) {
+                        "the sketch is past the history marker: move the marker after it to drill at its points"
+                    } else {
+                        "the sketch's points are not known yet (is it past the history marker?)"
+                    };
+                    return Err(bad(cmd, why));
+                }
+                return Err(bad(
+                    cmd,
+                    "the sketch has no points or circle centres to drill at (line and arc ends are not hole sites): add a point where each hole goes",
+                ));
+            }
             if ids.is_empty() || ids.len() > 10_000 {
                 return Err(bad(cmd, "`points` must list 1…10000 sketch point ids"));
             }
