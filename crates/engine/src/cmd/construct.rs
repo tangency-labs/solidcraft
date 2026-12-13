@@ -368,6 +368,10 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
     // A face picked on a body is named on that body: the cut faces of a split body share a
     // name, and the body says which half was picked (#31340).
     g.name_picks_on(st, v.get("body").and_then(Value::as_str));
+    // Given no body, a face both halves of a split hold at the point is not guessed (#31340).
+    if let [_, _, ..] = g.face_bodies(st).as_slice() {
+        return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
+    }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
     if cmd.starts_with("construct.")
         && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g

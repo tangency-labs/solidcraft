@@ -461,6 +461,15 @@ pub fn mesh_pick_refusal(st: &ModelState, at: Vec3) -> Option<String> {
     Some(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name))
 }
 
+/// The solid bodies with a face named `name` at `at` ([`crate::name_lookup::locate_face_on_body`]).
+fn face_bodies(st: &ModelState, name: &str, at: Vec3) -> Vec<String> {
+    st.bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && crate::name_lookup::locate_face_on_body(st, Some(&b.name), name, at).is_some())
+        .map(|b| b.name.clone())
+        .collect()
+}
+
 /// The persistent name of `b`'s face at `at` (on it, else the nearest within the pick
 /// tolerance), as [`crate::naming::face_names_at`] names it on the first body that has one.
 fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
@@ -2110,6 +2119,17 @@ impl GeoRef {
         self.name_picks_on(st, None);
     }
 
+    /// The bodies a named face pick without a body could mean (#31340): where its name alone
+    /// finds no one face, each body that has a face of that name at its point. The cut faces of a
+    /// split body share a name and a place, and only the body says which half is meant. Empty
+    /// for any other pick.
+    pub fn face_bodies(&self, st: &ModelState) -> Vec<String> {
+        match self {
+            GeoRef::Face { at, name: Some(n), body: None } if crate::name_lookup::locate_face(st, n, *at).is_none() => face_bodies(st, n, *at),
+            _ => Vec::new(),
+        }
+    }
+
     /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
     /// body, and keeps the body where the name alone finds no one face (#31340).
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
@@ -2120,12 +2140,20 @@ impl GeoRef {
                     Some(b) => face_name_on(b, *at),
                     None => crate::naming::face_names_at(st, &[*at]).into_iter().next().filter(|n| !n.is_empty()),
                 };
+                // Where the name alone finds no one face, the body picked on keeps it, or the one
+                // body that has the named face at the point. Several such bodies are not guessed
+                // between ([`Self::face_bodies`]).
                 if let Some(n) = name.as_deref()
                     && crate::name_lookup::locate_face(st, n, *at).is_none()
-                    && let Some(b) = on.or_else(|| st.bodies.iter().find(|b| !b.body.is_mesh() && b.body.face_at_point(*at).ok().flatten().is_some()))
-                    && crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).is_some()
                 {
-                    *body = Some(crate::BodyName(b.name.clone()));
+                    let holding = match on {
+                        Some(b) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
+                        None => match face_bodies(st, n, *at).as_slice() {
+                            [one] => Some(one.clone()),
+                            _ => None,
+                        },
+                    };
+                    *body = holding.map(crate::BodyName);
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
