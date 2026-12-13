@@ -295,3 +295,50 @@ pub enum SketchPlane {
     /// The kernel was stopped or re-entered before it decided: not an answer to keep.
     Undecided,
 }
+
+/// One body's answer to one ray fired at several bodies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyRayHit {
+    /// The body's index in the bodies given.
+    pub body: usize,
+    /// Where the ray first meets it, or the error firing at it failed with.
+    pub hit: crate::error::Result<RayPick>,
+}
+
+/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
+/// line's unit direction in the edge's way from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLine {
+    /// The edge's start.
+    pub start: Vec3,
+    /// The edge's end.
+    pub end: Vec3,
+    /// The unit direction of the line it runs along.
+    pub direction: Vec3,
+}
+
+/// Fewest teeth along one curve of a curvature comb.
+pub const MIN_COMB_TEETH: usize = 2;
+/// Most teeth along one curve of a curvature comb.
+pub const MAX_COMB_TEETH: usize = 2000;
+
+/// One tooth of a curvature comb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombTooth {
+    /// Where the tooth stands, on the curve.
+    pub at: Vec3,
+    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
+    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
+    pub curvature: Vec3,
+}
+
+/// A circular edge with its axis out of the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    /// The circle's centre.
+    pub center: Vec3,
+    /// The circle's axis, pointing out of the body the edge bounds.
+    pub axis: cad_geom::UnitVec3,
+    /// The circle's radius (mm).
+    pub radius: f64,
+}

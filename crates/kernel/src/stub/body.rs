@@ -18,16 +18,23 @@ pub use solidcraft_kernel_api::body_values::{
     BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
     UsePcurve,
 };
+/// One body's ray hit, a straight edge, a comb tooth and its limits, a rim circle: kernel-api's
+/// values, as the solidcore build names them.
+pub use solidcraft_kernel_api::body_values::{BodyRayHit, CombTooth, EdgeLine, MAX_COMB_TEETH, MIN_COMB_TEETH, RimCircle};
 /// Why the kernel refuses a body, and whether a face lies in a plane for a sketch: kernel-api's
 /// values, as the solidcore build names them.
 pub use solidcraft_kernel_api::body_values::{Refusal, SketchPlane};
 pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
+/// The kind of surface a face lies on: kernel-api's value.
+pub use solidcraft_kernel_api::face_surface::FaceSurfaceKind;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 /// How [`Body::export_mesh`] meshes and what it reports: kernel-api's values, as the solidcore
 /// build names them.
 pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+/// The iso grid's and the boundary surface's limits: kernel-api's values.
+pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
@@ -1498,6 +1505,118 @@ impl<'a> DistanceShape<'a> {
     pub fn chord(&self) -> f64 {
         self.chord
     }
+}
+
+/// The surface face `face` of `b` lies on, as its kernel labels it.
+fn held_surface(b: &Body, face: usize) -> Option<solidcraft_kernel_api::HeldSurface> {
+    let id = b.numbered()?.1.face_id(face)?;
+    b.held.face_surface(id)?.ok()
+}
+
+/// What kind of surface face `face` of `b` lies on, as its kernel gives it: an analytic surface
+/// whose numbers are well formed, a spline, or another face (past the faces, or where its kernel
+/// gives none).
+#[must_use]
+pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
+    match held_surface(b, face) {
+        Some(held) => match (FaceSurface::from_held(held), held) {
+            (Some(surface), _) if surface.well_formed() => FaceSurfaceKind::Analytic(surface),
+            (None, solidcraft_kernel_api::HeldSurface::Spline) => FaceSurfaceKind::Spline,
+            _ => FaceSurfaceKind::Other,
+        },
+        None => FaceSurfaceKind::Other,
+    }
+}
+
+/// [`face_surface_kind`], given what [`face_surface`] found for the face.
+#[must_use]
+pub fn face_surface_kind_of_found(b: &Body, face: usize, found: Option<FaceSurface>) -> FaceSurfaceKind {
+    match found {
+        Some(surface) if surface.well_formed() => FaceSurfaceKind::Analytic(surface),
+        Some(_) => FaceSurfaceKind::Other,
+        None => match held_surface(b, face) {
+            Some(solidcraft_kernel_api::HeldSurface::Spline) => FaceSurfaceKind::Spline,
+            _ => FaceSurfaceKind::Other,
+        },
+    }
+}
+
+/// For each ray, each body's first hit: every one refused, as the stub fires no ray.
+#[must_use]
+pub fn fire_rays_at(bodies: &[&Body], rays: &[(Vec3, Vec3)], _nearest: bool) -> Vec<Vec<BodyRayHit>> {
+    rays.iter().map(|_| (0..bodies.len()).map(|body| BodyRayHit { body, hit: refused("a ray's first hit") }).collect()).collect()
+}
+
+/// The closest points between edges `edges` of `a` and the members `to` of `b`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no edge.
+pub fn edges_closest(_a: &Body, _edges: &[usize], _b: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("the closest points between edges")
+}
+
+/// Edge `edge` of `record` when its curve is one straight line: unanswered, as the stub reads no
+/// curve.
+#[must_use]
+pub fn edge_line(_record: &solidcraft_kernel_api::record::brep::Brep, _edge: usize) -> Option<EdgeLine> {
+    unanswered("edge_line", None)
+}
+
+/// The curvature comb of edge `edge`, `density` teeth along it.
+///
+/// # Errors
+/// Always, in the stub build: it reads no curvature.
+pub fn edge_comb(_body: &Body, _edge: usize, _density: usize) -> Result<Vec<CombTooth>> {
+    refused("a curvature comb")
+}
+
+/// The curvature comb of face `face` along the iso line `line`, `density` teeth along it.
+///
+/// # Errors
+/// Always, in the stub build: it reads no curvature.
+pub fn iso_comb(_body: &Body, _face: usize, _line: &solidcraft_kernel_api::op_values::IsoLine, _density: usize) -> Result<Vec<CombTooth>> {
+    refused("a curvature comb")
+}
+
+/// The faces that run on tangentially from `faces` within `angle`.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) -> Result<Vec<usize>> {
+    refused("a face chain")
+}
+
+/// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
+/// can't take.
+///
+/// # Errors
+/// None in the stub build.
+pub fn certified_prism_equivalent(_a: &Body, _b: &Body) -> Result<Option<bool>> {
+    Ok(unanswered("certified_prism_equivalent", None))
+}
+
+/// The four points a symmetric offset is probed at: unanswered, points no caller takes for an
+/// answer (NaN).
+#[must_use]
+pub fn symmetric_offset_probe_points(_base: Vec3, _n: Vec3, _start: f64, _d: f64, _near_limit: f64) -> [Vec3; 4] {
+    let nan = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    unanswered("symmetric_offset_probe_points", [nan; 4])
+}
+
+/// The circular edge of `b` point `p` picks, of the edges in `among`, with its distance.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn circle_edge_at(_b: &Body, _p: Vec3, _reach: f64, _among: &[usize]) -> Result<Option<(usize, f64)>> {
+    refused("a circle edge at a point")
+}
+
+/// Edge `edge`'s circle with its axis out of the body, if it is one.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn rim_circle(_b: &Body, _edge: usize) -> Result<Option<RimCircle>> {
+    refused("a rim's circle")
 }
 
 /// Whether two solid bodies share no interior volume: undecided (`None`), as for a body the

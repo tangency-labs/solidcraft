@@ -71,6 +71,15 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
     refused("like features")
 }
 
+/// A STEP export of `bodies` whose faces carry their ids, written as `system`.
+///
+/// # Errors
+/// Always, in the stub build: it writes no STEP.
+pub fn step_export_with_face_ids(bodies: &[&Body], system: &str) -> Result<StepExport> {
+    let _ = (bodies, system);
+    Err(KernelError::Failed(format!("STEP export: {NO_KERNEL}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,20 +30,19 @@ use crate::{KernelError, PathSeg, PointPath, Result};
 pub const CROSS_TOLERANCE: f64 = 0.01;
 /// How far the surface may stray from its curves (mm).
 pub const FIT_TOLERANCE: f64 = 1e-4;
-/// Most points picking the edges of one curve.
-pub const MAX_EDGE_PICKS: usize = 10_000;
-/// Most sketch curves one curve of a boundary surface chains.
-pub const MAX_CHAIN_CURVES: usize = 1000;
 /// Most curves in one direction of a network: kernel-api's, so every build names it.
 pub use solidcraft_kernel_api::op_values::MAX_NETWORK_CURVES;
+/// Most points picking the edges of one curve, and most sketch curves one curve of a boundary
+/// surface chains: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS};
 // kernel-api repeats solidcore's number; the two must agree.
 const _: () = assert!(MAX_NETWORK_CURVES == ops_net::MAX_BOUNDARY_CURVES);
-/// The smallest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MIN_STRENGTH`).
-pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;
-/// The largest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MAX_STRENGTH`).
-pub const MAX_TANGENT_STRENGTH: f64 = ops_net::MAX_STRENGTH;
+/// The smallest and largest tangent strength of a G1 or G2 curve: kernel-api's, so every build
+/// names them (the kernel's, `solidcore::nurbs::network::{MIN_STRENGTH, MAX_STRENGTH}`).
+pub use solidcraft_kernel_api::op_values::{MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
+// kernel-api repeats solidcore's numbers; they must agree.
+const _: () = assert!(MIN_TANGENT_STRENGTH.to_bits() == ops_net::MIN_STRENGTH.to_bits());
+const _: () = assert!(MAX_TANGENT_STRENGTH.to_bits() == ops_net::MAX_STRENGTH.to_bits());
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).

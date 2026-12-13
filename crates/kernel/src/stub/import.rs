@@ -341,3 +341,11 @@ pub fn wait_for_kept_imports() {}
 
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
 pub fn finish_kept_imports() {}
+
+/// The semantic PMI of `text`, the STEP file `bodies` were imported from.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_pmi(text: &str, bodies: &[crate::ImportedBody]) -> Result<solidcraft_kernel_api::step_export::ReadPmi> {
+    Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
+}

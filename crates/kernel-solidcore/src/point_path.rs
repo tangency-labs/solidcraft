@@ -284,17 +284,8 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
     Ok(out)
 }
 
-/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
-/// line's unit direction in the edge's way from its start to its end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeLine {
-    /// The edge's start.
-    pub start: Vec3,
-    /// The edge's end.
-    pub end: Vec3,
-    /// The unit direction of the line it runs along.
-    pub direction: Vec3,
-}
+/// An edge that runs along one straight line: kernel-api's value, so every build names it.
+pub use solidcraft_kernel_api::body_values::EdgeLine;
 
 /// Edge `edge` of `record` when its curve is one straight line: a line label, or straight pieces
 /// end to end along one line (a polyline). `None` for an edge the record does not have, a curved

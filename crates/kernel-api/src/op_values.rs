@@ -1519,6 +1519,20 @@ pub const MAX_TRIANGLES: usize = 20_000_000;
 /// on solidcore; solidcore's adapter checks the two agree when it builds.
 pub const MAX_NETWORK_CURVES: usize = 64;
 
+/// Most iso curves each way an iso grid draws across one face.
+pub const MAX_ISO_COUNT: usize = 100;
+
+/// Most points picking the edges of one curve of a boundary surface.
+pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most sketch curves one curve of a boundary surface chains.
+pub const MAX_CHAIN_CURVES: usize = 1000;
+/// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,
+/// repeated here; solidcore's adapter checks the two agree when it builds.
+pub const MIN_TANGENT_STRENGTH: f64 = 0.1;
+/// The largest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,
+/// repeated here; solidcore's adapter checks the two agree when it builds.
+pub const MAX_TANGENT_STRENGTH: f64 = 3.0;
+
 /// The direction a set of faces runs straight along, as `straight_direction` finds it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Straight {

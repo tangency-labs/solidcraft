@@ -76,7 +76,7 @@ pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_g
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
     ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export_bodies, step_export_bodies_with_pmi,
-    step_export_products,
+    step_export_products, step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
@@ -87,7 +87,7 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, finish_kept_imports, iges_native_system_bytes, import_trims, records_digest,
     records_from_bodies, records_import, records_import_shared, records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes,
     set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_selection_shared, step_import_shared,
-    step_import_shared_with_workers, step_import_unchecked, wait_for_kept_imports, with_import_store,
+    step_import_shared_with_workers, step_import_unchecked, step_read_pmi, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]

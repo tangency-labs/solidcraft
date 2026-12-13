@@ -252,3 +252,12 @@ impl StepPmi {
         self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty()
     }
 }
+
+/// The semantic PMI read from a STEP file, over the bodies it was imported with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReadPmi {
+    /// Items are indices into the bodies given to the read and their records.
+    pub pmi: StepPmi,
+    /// One line for each record left out, saying which and why.
+    pub not_read: Vec<String>,
+}
