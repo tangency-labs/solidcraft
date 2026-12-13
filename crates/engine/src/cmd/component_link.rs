@@ -6673,9 +6673,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
 /// through the rename `body.rename` does, so the materials, appearances and later features that
-/// name a body follow it. A body that cannot take its new name (another body has it) keeps its
-/// name and is reported. The linked feature takes the source design's name when it still has the
-/// component's (the pair Insert Design makes); the component keeps its name.
+/// name a body follow it. A body whose new name another body has takes the first free
+/// `name (2)`, `name (3)`…, as Insert Design names it, and is reported. The linked feature takes
+/// the source design's name when it still has the component's (the pair Insert Design makes); the
+/// component keeps its name.
 fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, source: &[String], warnings: &mut Vec<String>) {
     // The feature's own build result names every body it made, in build order, which is what the
     // stored name slots follow; a later feature may have removed some of them from the model.

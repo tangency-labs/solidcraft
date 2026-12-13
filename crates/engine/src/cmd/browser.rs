@@ -3242,8 +3242,8 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 }
 
 /// Batch version of [`rename_one`] for `component.relink` (`names: "sync"`, `move_removed = false`)
-/// on an import feature `fid`: validates each `(old, _slot, target)` in order via
-/// [`validate_body_rename`], records per-body refusal warnings cleanly, applies all accepted
+/// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
+/// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
 /// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
@@ -3267,41 +3267,83 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
-    let warnings_before = warnings.len();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (old, _slot, target) in candidates {
-        if let Err(e) = validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
-        {
+    // The bodies whose new name is free are renamed first, in order, and so is a body whose new
+    // name a body renamed before it frees (a source whose names shift along its bodies). Only when
+    // every body left wants a name another body keeps (or a Remove feature) does the first of them
+    // take the first free `name (2)`, `name (3)`… as Insert Design names it, which may free a name
+    // another one waits for. Keeping its old name would give it the name of the part the relink
+    // replaced. A numbered name is none of the names the batch asks for, so it can't take a later
+    // body's name.
+    let wanted: HashSet<&str> = candidates.iter().map(|(_, _, target)| target.as_str()).collect();
+    // `(old, name, target, why)`: the renames to make, with why a body takes a numbered name.
+    let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
+    while !pending.is_empty() {
+        let at = pending
+            .iter()
+            .position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
+            .unwrap_or(0);
+        let (old, _slot, target) = pending.remove(at);
+        let clash = if live_names.contains(target.as_str()) {
+            Some(format!("another body is called `{target}`"))
+        } else {
+            remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+        };
+        let name = match clash.as_deref() {
+            None => target.clone(),
+            Some(why) => {
+                let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+                // Every taken name can rule out one candidate at most.
+                let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+                match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
+                    // Already the numbered name an earlier sync gave it.
+                    Some(name) if name == *old => {
+                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                        continue;
+                    }
+                    Some(name) => name,
+                    None => {
+                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Err(e) = validate_body_rename(s, cmd, old, &name, |n| live_names.contains(n), remove_targets.get(name.as_str()).map(String::as_str)) {
             warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
             continue;
         }
         live_names.remove(old.as_str());
-        live_names.insert(target.clone());
+        live_names.insert(name.clone());
         if let Some(remove) = remove_targets.remove(old.as_str()) {
-            remove_targets.entry(target.clone()).or_insert(remove);
+            remove_targets.entry(name.clone()).or_insert(remove);
         }
-        pairs.push((old.clone(), target.clone()));
+        planned.push((old.clone(), name, target.clone(), clash));
     }
 
-    if pairs.is_empty() {
+    if planned.is_empty() {
         return false;
     }
+    let numbered_note = |old: &str, name: &str, target: &str, why: &str| format!("body {old} is called {name} instead of {target}: {why}");
 
     let before_doc = s.doc.clone();
     let placed = s.doc.body_frames_with_source(&st);
+    let pairs: Vec<(String, String)> = planned.iter().map(|(old, name, ..)| (old.clone(), name.clone())).collect();
     let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect();
 
     if apply_feature_body_renames(s, cmd, fid, &pairs, &renames_btree, &st).is_err() {
         // Fall back to sequential per-body renames to isolate a single body's anchor/JSON error.
         s.doc = before_doc;
-        warnings.truncate(warnings_before);
         let mut any = false;
-        for (old, _, target) in candidates {
+        for (old, name, target, clash) in &planned {
             let before = s.doc.clone();
-            match rename_one(s, cmd, old, target, false) {
+            match rename_one(s, cmd, old, name, false) {
                 Ok(_) => {
                     s.refresh();
                     any = true;
+                    if let Some(why) = clash {
+                        warnings.push(numbered_note(old, name, target, why));
+                    }
                 }
                 Err(e) => {
                     s.doc = before;
@@ -3313,6 +3355,11 @@ pub(super) fn rename_import_bodies_batch(
         return any;
     }
 
+    for (old, name, target, clash) in &planned {
+        if let Some(why) = clash {
+            warnings.push(numbered_note(old, name, target, why));
+        }
+    }
     for (old, target) in &pairs {
         s.remember_body_rename(&before_doc, old, target);
     }
