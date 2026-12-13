@@ -140,6 +140,9 @@ pub struct FilletWeld<'a> {
     /// The document's standard family and the weld's quality level, for the notices.
     pub family: Family,
     pub level: Level,
+    /// The user's own Concavity band for this weld (Q135), in place of the standard's silent
+    /// value; none: the standard's.
+    pub concavity: Option<f64>,
     /// The second half's face, the half from the chord's middle to the second toe (W23); none:
     /// `face` is one arc between the toes. Some: `face` is the first half's.
     pub second: Option<FilletFace>,
@@ -884,10 +887,15 @@ fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint
 /// weld's size by more than the Concavity band allows (#24180 W21): the size is the throat of the
 /// legs without the dip, the throat built counts it, both as the kernel builds the bead at `angle`
 /// ([`bead::legs_and_throat`]). A throat given keeps itself (its legs take the dip), so in practice
-/// only legs are told.
+/// only legs are told. The band is the user's own where they set one ([`FilletWeld::concavity`]).
 fn concavity(weld: &FilletWeld, size: Size, face: BeadFace, angle: f64, joint: usize, notices: &mut Vec<FilletNotice>) {
     use crate::weld_tolerance::{Deviation, Joint, Sizes, tolerance};
-    let Some(band) = tolerance(weld.family, Joint::Fillet, Deviation::Concavity, Sizes::default(), weld.level) else { return };
+    // the user's own band where set (Q135), as `Weld::tolerance` gives it
+    let Some(band) =
+        tolerance(weld.family, Joint::Fillet, Deviation::Concavity, Sizes::default(), weld.level).map(|b| b.with_override(weld.concavity))
+    else {
+        return;
+    };
     let (Some((_, throat)), Some((_, whole))) = (bead::legs_and_throat(size, angle, face), bead::legs_and_throat(size, angle, 0.0)) else {
         return;
     };
@@ -1128,6 +1136,7 @@ mod tests {
             ends: [End::Square; 2],
             family: Family::Iso,
             level: Level::C,
+            concavity: None,
             second: None,
         }
     }
@@ -2154,13 +2163,22 @@ mod tests {
             w.family = family;
             let got = fillet_weld(&w).unwrap().notices;
             let source = concavity_source(family);
-            assert!(!source.is_empty());
+            // the standards only: the reason is in the notice's translated words
+            assert!(!source.is_empty() && !source.contains("imperfection"), "{source}");
             assert!(
                 matches!(concavities_told(&got).as_slice(), [(1, t, s, src)]
                     if (t - want_throat).abs() < 1e-6 && (s - want_size).abs() < 1e-6 && *src == source),
                 "{family:?}: {got:?}"
             );
         }
+        // the user's own band (Q135): 0.6 takes in the 0.5 the dip costs, 0.4 does not
+        let mut own = weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), concave);
+        own.concavity = Some(0.6);
+        let wide = fillet_weld(&own).unwrap().notices;
+        assert!(concavities_told(&wide).is_empty(), "{wide:?}");
+        own.concavity = Some(0.4);
+        let narrow = fillet_weld(&own).unwrap().notices;
+        assert_eq!(concavities_told(&narrow).len(), 1, "{narrow:?}");
         let throat = fillet_weld(&weld(&part, vec![edge], FilletSize::Throat(3.2), concave)).unwrap().notices;
         assert!(concavities_told(&throat).is_empty(), "{throat:?}");
         let shallow = FilletFace::Concave { depth: 0.05 };

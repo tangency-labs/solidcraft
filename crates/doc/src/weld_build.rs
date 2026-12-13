@@ -682,6 +682,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
         second,
     };
     use crate::weld_fillet::FilletRefusal as R;

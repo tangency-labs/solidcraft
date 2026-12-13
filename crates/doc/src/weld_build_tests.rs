@@ -241,7 +241,8 @@ fn a_fillet_over_a_hole_under_its_toe_names_the_part() {
 
 /// #24180 W21: a concave fillet given by its legs that takes the throat below their own is told
 /// for the panel, with the throat built, the size and the band's source: legs 4.5 at 90°, concave
-/// 0.5, build the throat 4.5 / sqrt 2 - 0.5 = 2.68 under 3.18.
+/// 0.5, build the throat 4.5 / sqrt 2 - 0.5 = 2.68 under 3.18; the weld's own Concavity band
+/// (Q135) silences it.
 #[test]
 fn a_concave_fillet_short_of_its_throat_is_told_for_the_panel() {
     let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
@@ -261,6 +262,11 @@ fn a_concave_fillet_short_of_its_throat_is_told_for_the_panel() {
     assert!(value("throat").is_some_and(|t| (t - (4.5 / 2.0_f64.sqrt() - 0.5)).abs() < 1e-6), "{short:?}");
     assert!(value("size").is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{short:?}");
     assert!(short.words.iter().any(|(n, w)| *n == "source" && w.contains("ISO 5817")), "{short:?}");
+    // the weld's own Concavity band (Q135) of 0.6 takes in the 0.5 the dip costs: not told
+    let mut own = s.clone();
+    own.tolerances.insert("concavity".into(), 0.6);
+    let got = build_weld(&own, &[("Web", &web), ("Base", &base)]).unwrap();
+    assert!(!got.notices.iter().filter_map(WeldNotice::told).any(|t| t.code == "concavity_past_standard"), "{:?}", got.notices);
 }
 
 #[test]
