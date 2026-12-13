@@ -724,6 +724,8 @@ impl Reader {
         self.ex.get(item).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or("").trim().to_string()
     }
 
+    /// Indexes what the read needs from the file's entities, in id order, and counts its solid
+    /// items for progress.
     fn index(&mut self) {
         let ex = self.ex.clone();
         let ex = &*ex;
@@ -740,10 +742,12 @@ impl Reader {
         // True as soon as the file can walk a product definition twice: every occurrence of a
         // component makes the reader convert the component's items again.
         let mut repeated = false;
-        let mut ids: Vec<&u64> = ex.entities.keys().collect();
-        ids.sort();
-        for &id in ids {
-            let Some(e) = ex.get(id) else { continue };
+        let mut solid_items = 0;
+        // The entity map is ordered by id: one walk visits each entity once, in id order.
+        for (&id, e) in &ex.entities {
+            if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+                solid_items += 1;
+            }
             if let Some(r) = representation(e) {
                 for item in &r.0 {
                     *item_reps.entry(*item).or_default() += 1;
@@ -826,6 +830,7 @@ impl Reader {
                 _ => {}
             }
         }
+        self.solid_items = solid_items;
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
@@ -2505,7 +2510,6 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        rd.solid_items = ex.entities.values().filter(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)).count();
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body

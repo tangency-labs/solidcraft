@@ -749,6 +749,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `selection.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -799,7 +802,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing = super::newly_failing_features(s, &worked);
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -1869,6 +1875,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("step", "the imported STEP text"),
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
+            ("records", "the imported B-rep records (a linked design's bodies)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1891,14 +1898,26 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    let mut def = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
+    // as JSON for a large linked assembly. They are taken out before serialising, not after.
+    let without_records = match &f.kind {
+        FeatureKind::Import { records: Some(_), .. } => {
+            let mut light = f.clone();
+            if let FeatureKind::Import { records, .. } = &mut light.kind {
+                *records = None;
+            }
+            Some(light)
+        }
+        _ => None,
+    };
+    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     if let Some(o) = def.as_object_mut() {
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() {
+            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }

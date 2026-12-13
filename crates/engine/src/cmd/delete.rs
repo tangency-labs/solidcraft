@@ -419,7 +419,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                     skip("nothing around that profile can be deleted".into());
                 }
             }
-            Sel::Profile { .. } => skip("a profile goes with its sketch".into()),
+            // Says the way out (#31346, the second half of #29415).
+            Sel::Profile { .. } => skip("a profile goes with its sketch: edit the sketch to delete a region, or select the body's faces".into()),
             Sel::ExternalSketchCurve { sketch, id }
                 if before.state().sketch(*sketch).is_some_and(|s| s.sketch.wires.iter().any(|w| w.id == *id && w.ink_diameter.is_some())) =>
             {
@@ -1653,7 +1654,7 @@ mod tests {
         assert_eq!(curves(&s, sk), before);
         run(&mut s, "sketch.finish", json!({}));
         let err = s.execute("selection.delete", &item).unwrap_err().to_string();
-        assert!(err.contains("a profile goes with its sketch"), "{err}");
+        assert!(err.contains("a profile goes with its sketch") && err.contains("edit the sketch"), "{err}");
         assert_eq!(curves(&s, sk), before);
     }
 

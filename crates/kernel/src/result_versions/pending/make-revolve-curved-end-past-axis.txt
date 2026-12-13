@@ -1,0 +1,1 @@
+make: revolve moves a curved end the sketch left a hair past the axis onto it instead of refusing the profile as crossing the axis (#3598)
