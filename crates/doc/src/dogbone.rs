@@ -206,9 +206,18 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         along: along.as_ref().map(|a| [a.0.x, a.0.y, a.0.z]),
     };
     let plan = db::plan(&mb.body, &edge_idx, &face_points, crate::appearance::pick_tolerance(&mb), &options)?;
+    // A skipped face is reported at a point that picks it again: the plan's own point is its first
+    // vertex, which is a point of every face that meets there too.
+    let skipped_at = |s: &db::Skipped| {
+        let at = Vec3::new(s.at[0], s.at[1], s.at[2]);
+        match s.face {
+            Some(face) => crate::name_lookup::FaceHit { body: i, face, point: at, verified: false, on_point: false }.pick_point(st, at),
+            None => at,
+        }
+    };
     let report = DogboneReport {
         relieved: plan.tools.iter().map(|t| Vec3::new(t.at[0], t.at[1], t.at[2])).collect(),
-        skipped: plan.skipped.iter().map(|s| (Vec3::new(s.at[0], s.at[1], s.at[2]), reason_id(&s.why))).collect(),
+        skipped: plan.skipped.iter().map(|s| (skipped_at(s), reason_id(&s.why))).collect(),
     };
     // The feature warns about the edges it was given that it skipped, and a picked face with no
     // corners; the other edges a picked face reaches (a plate's outside corners) are listed in
@@ -217,7 +226,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         .skipped
         .iter()
         .filter(|s| s.face.is_some() || s.edge.is_some_and(|e| edge_idx.contains(&e)))
-        .map(|s| (Vec3::new(s.at[0], s.at[1], s.at[2]), reason_id(&s.why)))
+        .map(|s| (skipped_at(s), reason_id(&s.why)))
         .collect();
     if !warned.is_empty() {
         notes.push(skipped_note(&warned));

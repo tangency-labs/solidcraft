@@ -40,6 +40,8 @@ pub struct ShortcutBox {
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
     design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
+    /// The last ranking of the commands, reused while its query and inputs are unchanged.
+    pub(crate) ranking: std::cell::RefCell<Option<crate::modules::command_search::Ranking>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
