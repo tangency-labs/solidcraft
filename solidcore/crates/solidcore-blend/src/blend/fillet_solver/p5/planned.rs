@@ -147,7 +147,12 @@ impl Recovery<'_> {
             if at_rail_end {
                 self.solver.solver_mut().fillet_geoms.push(new);
             } else {
-                self.solver.solver_mut().fillet_geoms.insert(at + 1, new);
+                // `new` goes after the first `at + 1` geometries
+                let geoms = &mut self.solver.solver_mut().fillet_geoms;
+                let after: Vec<FilletGeomId> = geoms.iter().skip(at + 1).copied().collect();
+                geoms.truncate(at + 1);
+                geoms.push(new);
+                geoms.extend(after);
             }
             seams.push([
                 self.rail_vertex(self.rail_of(new, 0)?, false)?,

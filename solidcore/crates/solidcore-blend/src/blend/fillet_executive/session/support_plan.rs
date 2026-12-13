@@ -1451,12 +1451,10 @@ fn finish_plan(
     Ok(Ok(EndPlan {
         at,
         transfers: walk.transfers.clone(),
-        end_events: {
-            let mut events = [*fixed_end, *side_end];
-            if walk.side == 0 {
-                events.swap(0, 1);
-            }
-            events
+        end_events: if walk.side == 0 {
+            [*side_end, *fixed_end]
+        } else {
+            [*fixed_end, *side_end]
         },
         cutting_face: *fixed_cut,
         run_out,
