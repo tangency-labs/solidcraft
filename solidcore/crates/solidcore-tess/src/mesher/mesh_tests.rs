@@ -711,6 +711,28 @@ fn a_spec_out_of_range_is_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#31117: a ball of radius 2.5 cut from a box 52.5 x 55 x 32.5 where
+/// it touches the box's +X face at one point, as SolidCraft's kernel builds it. The ball's face
+/// is the whole sphere bounded by its seam, which points along +X: the touch splits the seam in
+/// two, and the face's loop starts at the pole. A pole carries the parameter of the edge that
+/// leaves it, so the jump across the seam was on the closing step, which the winding test takes
+/// to the nearest copy: the face was taken to wind round the sphere and left out of the plan.
+/// Every face is planned, at the coarse chord the body's validity is checked at (a hundredth
+/// of its size) and at display tolerance.
+#[test]
+fn a_ball_cut_where_its_seam_touches_a_face_is_planned_whole() {
+    let name = "box_with_sphere_void_on_its_seam";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    assert_eq!(b.faces.len(), 7);
+    for t in [crate::MeshTolerance::chord(size * 0.01), crate::MeshTolerance::display_of(size)] {
+        let (plan, stats) = crate::plan(&b, &t, size).expect("a plan");
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
+        assert_eq!(meshed.len(), 7, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
 /// A rational spline sphere of radius 10, as a kernel writes one: u round the axis in four
 /// quarter arcs, v from the south pole to the north in two, each arc's middle weight 1/2^(1/2).
 /// Its parameters run unevenly round each arc.
@@ -739,7 +761,7 @@ fn spline_sphere() -> EvalSurface {
 fn a_pole_ring_is_even_round_the_pole_in_3d() {
     let s = spline_sphere();
     let v = 0.985;
-    let point = |q: [f64; 2]| s.derivs(q[0], q[1]).expect("evaluates").0;
+    let point = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
     // The seam's node at the ring, from both sides, and the pole.
     let (before, after, pole) = ([1.0, v], [0.0, v], [0.0, 1.0]);
     let uvs = vec![before, after, pole];
@@ -766,7 +788,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let s = spline_sphere();
     let face = poles::Face::new(s.clone(), 0.0);
     let nodes: Vec<[f64; 2]> = (0..45).map(|k| [f64::from(k) / 45.0, 1.0]).collect();
-    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
@@ -786,7 +808,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let s = spline_sphere();
     let face = poles::Face::new(s.clone(), 0.0);
     let nodes: Vec<[f64; 2]> = (0..45).map(|k| [1.0 - f64::from(k) / 45.0, 1.0]).collect();
-    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
@@ -869,7 +891,7 @@ fn cusp_loop(s: &EvalSurface, pole_v: f64, before: bool, after: bool) -> seam::L
         uv.push([0.0245, CUSP_V]);
     }
     uv.push([0.0, pole_v]);
-    let pts = uv.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts = uv.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     seam::Loop { uv, pts }
 }
 
@@ -995,7 +1017,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
         let t = f64::from(k) / 4.0;
         nodes.push([1.0 - t, 1.0 - t]);
     }
-    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     let sliver = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
@@ -1022,7 +1044,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let s = EvalSurface::nurbs([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], [2, 2], ctrl);
     let face = poles::Face::new(s.clone(), 0.0);
     let nodes: Vec<[f64; 2]> = vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 0.5], [1.0, 1.0], [0.5, 1.0], [0.0, 1.0], [0.0, 0.5]];
-    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     let tiny = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
@@ -1044,7 +1066,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let face = poles::Face::new(s.clone(), 0.0);
     let top = 1e-10;
     let nodes: Vec<[f64; 2]> = vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, top], [0.5, top], [0.0, top]];
-    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0).collect();
     let thin = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
@@ -1392,7 +1414,7 @@ fn compact_planar_faces_beside_a_curved_one_keep_the_mesh_closed() {
 fn on_a_patch(face: &mut brep::Face, domain: [[f64; 2]; 2]) {
     let (plane, _) = super::surface::eval_surface(&face.surface, domain).expect("a plane");
     let corner = |u: f64, v: f64| {
-        let p = plane.derivs(u, v).expect("evaluates").0;
+        let p = plane.derivs(u, v).map(crate::vec::k3).expect("evaluates").0;
         [p.x, p.y, p.z, 1.0]
     };
     let [[u0, u1], [v0, v1]] = domain;
@@ -1519,7 +1541,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
     let out = [0, 1].map(|d| corner[d] + fraction[d] * (2.0 * corner[d] - before[d] - after[d]));
     let at = |q: [f64; 2]| {
-        let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
+        let p = plane.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
         [p.x, p.y, p.z]
     };
     let run = |forward| brep::OrientedEdge {

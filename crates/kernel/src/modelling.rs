@@ -279,6 +279,8 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 /// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
 /// does not take the boolean: solidcore runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    // Marked whoever makes it: a held kernel's result is of the family too.
+    crate::result_versions::mark(OpKind::Boolean);
     let what = OpKind::Boolean.name();
     // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
     let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
@@ -306,6 +308,7 @@ fn held_one<T>(
         &dyn HeldBody,
     ) -> Option<std::result::Result<(std::sync::Arc<dyn HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -322,6 +325,7 @@ fn held_body_as(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(std::sync::Arc<dyn HeldBody>) -> Result<Body>,
 ) -> Option<Result<Body>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -610,6 +614,7 @@ fn held_as<M, T>(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(M) -> Result<T>,
 ) -> Option<Result<T>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -1072,6 +1077,12 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+        // The cylinder and the sphere are named from what the loopback gives of their faces and
+        // topology: no record of either is made.
+        for (what, held) in [("cylinder", &got[2]), ("sphere", &got[3])] {
+            assert!(held.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the {what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the
