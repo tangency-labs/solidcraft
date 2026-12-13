@@ -4,3 +4,4 @@
 # KNOWN_FAILING_TESTS; the issue is `#N` and is required; the date is YYYY-MM-DD. Sorted. An entry
 # older than 14 days fails `cargo xtask lists`: fix the test and delete the line, or decide what
 # else to do with it. See "Quarantining a flaky test" in CONTRIBUTING.md.
+solidcraft-ui-egui::scenarios::forms_make_symmetric #31646 2026-12-13 step 12 (forms_mirror_plane: want shown) fails on PRs that do not touch Forms: #31251, #31465, #27669
