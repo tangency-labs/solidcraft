@@ -369,7 +369,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
     const PREFIX: &str = "Model cache not saved: ";
     const MIDDLE: &str = "; opening this design will rebuild its model.";
     if let Some(rest) = text.strip_prefix(PREFIX)
-        && let Some((english_reason, after)) = rest.strip_suffix(MIDDLE).map(|reason| (reason, ""))
+        && let Some(english_reason) = rest.strip_suffix(MIDDLE)
     {
         let reason = match english_reason {
             "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
