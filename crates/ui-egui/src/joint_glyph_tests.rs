@@ -215,7 +215,22 @@ fn right_clicking_a_glyph_opens_the_joints_menu() {
 /// reach, picked ones among them, and far off the screen.
 #[test]
 fn the_fade_grid_agrees_with_testing_every_pair() {
-    use super::{faded_marks, faded_marks_pairwise};
+    use super::faded_marks;
+    let fades = |c: egui::Pos2, rc: f32, centre: egui::Pos2, r: f32| c.distance(centre) < rc.max(r);
+    // The rule as it is written: each glyph against every one placed before it.
+    let faded_marks_pairwise = |marks: &[(egui::Pos2, f32, bool)]| {
+        let mut placed: Vec<(egui::Pos2, f32)> = Vec::new();
+        let mut faded = Vec::with_capacity(marks.len());
+        for &(centre, r, picked) in marks {
+            let fade = !picked && placed.iter().any(|(c, rc)| fades(*c, *rc, centre, r));
+            if !fade {
+                placed.push((centre, r));
+            }
+            faded.push(fade);
+        }
+        faded
+    };
+    let faded_marks = |marks: &[(egui::Pos2, f32, bool)]| faded_marks(marks, fades);
     // A fixed sequence, the same on every run.
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = move || {
