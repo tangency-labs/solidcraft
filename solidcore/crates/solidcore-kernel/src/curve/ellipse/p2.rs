@@ -2784,6 +2784,7 @@ pub(crate) fn set_up_polar_conversion(
             if highest_deg <= lowest_deg + EFF_ZERO {
                 highest_deg += 360.0; // closed curve.
             }
+            let whole_turn = highest_deg - lowest_deg >= 360.0 - EFF_ZERO;
 
             // Move to period of greatest overlap with input sAnalIvl.
             let input_mid = anal_ivl.mid();
@@ -2823,14 +2824,19 @@ pub(crate) fn set_up_polar_conversion(
             // keeps the STEP end, by its angle (upstream, guarded so a tiny angle change on
             // a huge near-line ellipse does not keep an end point farther off the NURB end
             // than scaled point zero, solidcraft#27978) or, not upstream (#18461), where the
-            // two are one point to the scaled zero of the measured point's coordinates
+            // two are one point to the scaled zero of the measured point's coordinates. A NURB
+            // of a whole turn keeps its own ends there: the STEP interval is short of a turn
+            // here, by the rounding of the coordinates over a small radius, and taking an end
+            // of it opened the circle, so its seam was no longer closed (solidcraft#29879)
             let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
                 let change_deg = measured_deg - step_deg;
                 let within_angle = change_deg < EFF_ZERO * 1000.0
                     && change_deg > -EFF_ZERO * 1000.0
                     && (e.step_point(step_deg) - pnt).length()
                         <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
-                within_angle || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                within_angle
+                    || !whole_turn
+                        && same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
