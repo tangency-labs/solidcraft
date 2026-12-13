@@ -4814,6 +4814,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // An Edge Flange's window sends back the points its edges were picked at. A change before
+    // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
+    // names, and so does an edit that sends the same points (#31498). A point the edit moved is
+    // the edit's own pick, and so is every point of an edit that names another body.
+    if let FeatureKind::SheetFlange { edges: stored, body, .. } = &old.kind
+        && cid == "sheet.flange"
+        && let named = params.get("body").and_then(Value::as_str).map(str::to_owned)
+        && named.as_deref().is_none_or(|named| body.as_ref().is_none_or(|b| b.0 == named))
+        && let Some(sent) = params.get_mut("edges").and_then(Value::as_array_mut)
+    {
+        let within = named.as_deref().or(body.as_ref().map(|b| b.0.as_str()));
+        let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| within.is_none_or(|n| n == b.name)).collect();
+        for ((item, e), name) in sent.iter_mut().zip(stored).zip(&old.edge_names) {
+            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}: an object with any
+            // of an edge's keys is an edge, as `sheet::flange_edge` reads it, and one without its
+            // `point` is left for the constructor to refuse.
+            let edge = item.as_object().is_some_and(|o| ["point", "angle", "height", "segments"].iter().any(|k| o.contains_key(*k)));
+            let point = if edge { item.get_mut("point") } else { Some(&mut *item) };
+            let Some(point) = point.filter(|p| crate::params::vec3(p).is_some_and(|p| p.dist(e.point.0) < 1e-9)) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(now) = bodies.iter().find_map(|b| solidcraft_doc::naming::find_edge(b, name, e.point.0).ok()) {
+                *point = json!([now.x, now.y, now.z]);
+            }
+        }
+    }
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
