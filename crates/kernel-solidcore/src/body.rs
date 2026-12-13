@@ -2479,6 +2479,16 @@ impl Body {
         if !p.is_finite() {
             return None;
         }
+        // A body another kernel holds: its kernel's distances, in face order as solidcore's, so no
+        // record of it is made. Its error or panic is logged and the record answers, as for its
+        // rays ([`Body::fire_rays`]).
+        match self.held_face_distances(p, tol) {
+            Some(Ok(given)) => return given.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no face distances ({e}); its record answers", self.held_body().map_or("?", |h| h.backend().0))
+            }
+            None => {}
+        }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], tol).ok()?;
@@ -5158,6 +5168,9 @@ impl Body {
                 })
                 .collect();
         }
+        if let Some(given) = self.held_fire_rays(&unit) {
+            return given;
+        }
         let form = match self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into())) {
             Ok(form) => form,
             Err(e) => return unit.into_iter().map(|ray| ray.and_then(|_| Err(e.clone()))).collect(),
@@ -5198,6 +5211,51 @@ impl Body {
                 Ok(Some(RayPick { face, edge, vertex, point, normal, depth: hit.distance }))
             })
             .collect()
+    }
+
+    /// [`Body::fire_rays`] of the valid rays of `unit` as the kernel holding the body fires them
+    /// ([`solidcraft_kernel_api::HeldBody::fire_rays`]), its face, edge and vertex ids numbered
+    /// into the body's order; an invalid ray keeps its own error. `None` when no other kernel holds
+    /// it, it gives no topology or no answer (an answer of another length, or a panic, is
+    /// logged): the record answers then.
+    fn held_fire_rays(&self, unit: &[Result<(Vec3, Vec3)>]) -> Option<Vec<Result<Option<RayPick>>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let valid: Vec<([f64; 3], [f64; 3])> =
+            unit.iter().filter_map(|ray| ray.as_ref().ok().map(|(o, d)| ([o.x, o.y, o.z], [d.x, d.y, d.z]))).collect();
+        let given = match crate::guard("ray", || Ok(cell.body.fire_rays(&valid))) {
+            Ok(given) => given?,
+            Err(e) => {
+                log::warn!("the body {} holds fires no rays ({e}); its record answers", cell.body.backend());
+                return None;
+            }
+        };
+        if given.len() != valid.len() {
+            log::warn!("the body {} holds answers {} of {} rays; its record answers", cell.body.backend(), given.len(), valid.len());
+            return None;
+        }
+        let index = |map: &std::collections::HashMap<u64, u32>, id: u64, what: &str| {
+            map.get(&id)
+                .map(|&i| i as usize)
+                .ok_or_else(|| KernelError::Invalid(format!("ray: the kernel names a {what} {id} its topology does not have")))
+        };
+        let mut given = given.into_iter();
+        Some(
+            unit.iter()
+                .map(|ray| {
+                    ray.as_ref().map_err(Clone::clone)?;
+                    let Some(hit) = given.next().unwrap_or(Ok(None)).map_err(KernelError::from)? else { return Ok(None) };
+                    Ok(Some(RayPick {
+                        face: index(&numbering.faces, hit.face, "face")?,
+                        edge: hit.edge.map(|e| index(&numbering.edges, e, "edge")).transpose()?,
+                        vertex: hit.vertex.map(|v| index(&numbering.vertices, v, "vertex")).transpose()?,
+                        point: Vec3::from(hit.point),
+                        normal: Vec3::from(hit.normal),
+                        depth: hit.depth,
+                    }))
+                })
+                .collect(),
+        )
     }
 
     /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
