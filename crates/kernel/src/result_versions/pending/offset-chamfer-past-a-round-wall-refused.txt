@@ -1,0 +1,1 @@
+offset: Move Face and Offset Face put a chamfer back through the fillet session, so one wider than a face that bends away beside its edge is refused as too large there too, instead of built at another size (#31445)
