@@ -470,6 +470,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where `point` is, without naming a face: in the material, outside it, or within the
+    /// body's tolerance of its boundary. What a test of which side a point lies on asks
+    /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
+    /// asks the record.
+    fn point_class(&self, _point: [f64; 3]) -> Option<Result<crate::body_values::PointClass, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {

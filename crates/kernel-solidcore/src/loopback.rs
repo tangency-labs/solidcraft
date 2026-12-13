@@ -1118,6 +1118,11 @@ impl HeldBody for Loopback {
         // answer must: the record answers instead (counted).
         None
     }
+
+    fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
+        // solidcore's classification of its own body: the same as the record's answer.
+        Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
+    }
 }
 
 /// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
@@ -1558,6 +1563,32 @@ mod tests {
         }
         let far = [EdgePick::Point(Vec3::new(500.0, 500.0, 500.0))];
         assert_eq!(pick_edges(&held, &far).unwrap_err().to_string(), pick_edges(&rounded, &far).unwrap_err().to_string());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Which side of a held body a point lies on is its kernel's answer
+    /// ([`HeldBody::point_class`]), the same as solidcore's on its own body, with no record
+    /// made: points inside, outside, in the hole and on the faces of a drilled box.
+    #[test]
+    fn a_held_bodys_point_classes_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let points = [
+            Vec3::new(1.0, 15.0, 15.0),
+            Vec3::new(5.0, 5.0, 15.0),
+            Vec3::new(-1.0, 5.0, 5.0),
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+        ];
+        let mut kinds = std::collections::BTreeSet::new();
+        for p in points {
+            let want = drilled.classify_point(p).unwrap();
+            kinds.insert(format!("{want:?}"));
+            assert_eq!(held.classify_point(p).unwrap(), want, "{p:?}");
+        }
+        assert_eq!(kinds.len(), 3, "inside, outside and on the boundary: {kinds:?}");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
