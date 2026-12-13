@@ -1229,6 +1229,30 @@ All other fields and errors are unchanged;
 inspection commands still return their complete results. Compaction uses the
 engine's reply directly, without an additional design-inspection request.
 
+For drawings and configurations, ask for a short reply in the command's `params`, independently
+of `verbose`:
+
+```json
+{"name": "execute", "arguments": {"command": "config.activate", "params": {"row": "Large", "reply": "short"}}}
+```
+
+- `drawing.create` and `drawing.open`: `{id, name, sheets: [{id, name, views}]}`, where `views`
+  is the number of views on that sheet. Title blocks and view records are left out.
+- `config.table`: `{columns, rows: [{id, name}], row_count, active}`. `columns` lists column keys;
+  cells, rules, rebuild problems and style records are left out.
+- `config.activate`: `{active, row_count, errors, created_bodies, changed_bodies, removed_bodies}`.
+  The body lists give names before and after the switch; `changed_bodies` lists existing bodies
+  whose exact geometry or topology differs, and mesh bodies whose held shape was replaced.
+  Feature failures stay in `errors`, as in the full
+  reply. The active row's `failures` (including joint and face-colour problems), `warnings` and
+  `sketches` are also kept when nonempty, and `style_error` when present. The configuration table,
+  rule trace and style records are left out.
+
+`active` is the row's name, or `null` when no row is active. Leaving out `reply`, or setting it
+to `"full"`, keeps each command's full reply. The same parameter works in `batch` steps and
+direct engine calls; `verbose: false` alone does not shorten these replies. Use `drawing.inspect`
+or `config.table` without `reply: "short"` when the full records are needed.
+
 ## Troubleshooting
 
 - **`solidcraft-cli` is running although SolidCraft is closed.** Usually an AI app started it: each one
