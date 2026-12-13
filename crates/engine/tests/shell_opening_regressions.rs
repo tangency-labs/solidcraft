@@ -91,8 +91,7 @@ fn hemisphere_shell_opening_dome_leaves_a_spherical_sided_plate() {
     }
 }
 
-#[test]
-fn revolved_semicircle_is_a_full_sphere_whose_only_face_cannot_be_opened() {
+fn revolved_sphere() -> Session {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [0, -50], "end": [0, 50], "through": [50, 0]}));
@@ -100,14 +99,28 @@ fn revolved_semicircle_is_a_full_sphere_whose_only_face_cannot_be_opened() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Section", "axis": "Z"}));
     assert_eq!(s.model.state().bodies[0].body.face_count(), 1);
+    s
+}
+
+#[test]
+fn revolved_semicircle_is_a_full_sphere_whose_only_face_cannot_be_opened() {
+    let mut s = revolved_sphere();
     let before = s.doc.to_json();
     let error = s.execute("solid.shell", &json!({"faces": [[50, 0, 0]], "thickness": 10})).unwrap_err().to_string();
     assert!(error.contains("Removing every face leaves no walls"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
 
+#[test]
+fn revolved_sphere_shell_without_openings_leaves_a_closed_hollow_sphere() {
+    let mut s = revolved_sphere();
     // What the message suggests, and what #5848 wanted: the body with no faces
     // removed gives a closed hollow sphere, radii 50 and 40, as two shells.
     run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [], "thickness": "10 mm"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "one hollow body");
+    let hollow = &state.bodies[0].body;
+    assert!(hollow.validity().is_empty(), "{:?}", hollow.validity());
     let measured = s.execute("inspect.measure", &json!({})).expect("measure the hollow sphere");
     let body = &measured["bodies"][0];
     assert_eq!(body["closed"], true, "{body}");
