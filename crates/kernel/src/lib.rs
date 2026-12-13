@@ -72,12 +72,12 @@ pub use stub::path::{path_nearest, path_plane_normal};
 pub use stub::query;
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extend_surface, extrude_sheet_tapered, extrude_to_next,
-    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, intersect_prism, loft_along_centerline, loft_blend,
-    loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
-    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
+    face_split_if_on_face, faceted_boolean, fair_faces, half_space, intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped,
+    loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends,
+    loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region, planar_regions_boolean_with_history,
+    reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced, split_sheet_where_it_cuts, stitch_split, stop_at_bodies,
+    sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -259,7 +259,7 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+    blend_between, copy_faces, extend, extend_surface, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

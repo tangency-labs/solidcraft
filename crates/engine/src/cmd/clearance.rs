@@ -75,11 +75,12 @@ struct PlacedMeshRef<'a> {
     mesh_bounds: Aabb3,
 }
 
-/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` when
-/// the command finishes or exits early, preserving any forms that were already cached beforehand.
-struct KernelFormGuard<'a> {
-    bodies: &'a [&'a solidcraft_doc::ModelBody],
-    initial: &'a [KernelFormMask],
+/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` (and
+/// `inspect.interference`) when the command finishes or exits early, preserving any forms that
+/// were already cached beforehand.
+pub(super) struct KernelFormGuard<'a> {
+    pub(super) bodies: &'a [&'a solidcraft_doc::ModelBody],
+    pub(super) initial: &'a [KernelFormMask],
 }
 
 impl Drop for KernelFormGuard<'_> {

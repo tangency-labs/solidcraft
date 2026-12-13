@@ -356,6 +356,10 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
 #[path = "browser_model_tests.rs"]
 mod model_tests;
 
+#[cfg(test)]
+#[path = "browser_change_perf_tests.rs"]
+mod change_perf_tests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
