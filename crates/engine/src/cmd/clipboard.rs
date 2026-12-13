@@ -118,7 +118,14 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect()
+    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
+    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
+    for f in later {
+        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
+            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
+        }
+    }
+    names
 }
 
 /// Origin planes become explicit planes so a translation can move them.
@@ -550,6 +557,23 @@ mod tests {
         assert_eq!(run(&mut s, "component.paste_from_design", json!({}))["bodies"], json!(["Cube (2)(2)"]));
         run(&mut s, "timeline.rollback", json!({"position": "end"}));
         assert_eq!(s.model.state().body("Cube (2)").map(|b| b.feature), Some(later));
+        // A Frame Member made later that names its line's body `Frame (2)` keeps that name.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Frame"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [700, 500]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let member =
+            run(&mut s, "frame.member", json!({"sketch": "Rails", "profile": tube, "names": {"l1": "Frame (2)"}}))["feature"].as_u64().unwrap();
+        assert_eq!(s.model.state().body("Frame (2)").map(|b| b.feature), Some(member));
+        run(&mut s, "timeline.copy", json!({"features": ["Box1"]}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        run(&mut s, "timeline.paste", json!({}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let state = s.model.state();
+        assert_eq!(state.body("Frame (2)").map(|b| b.feature), Some(member), "{:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert!(state.body("Frame (3)").is_some_and(|b| b.mesh().bounds().max.x < 11.0));
     }
 
     #[test]
