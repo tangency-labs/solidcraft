@@ -850,7 +850,7 @@ fn build_to(
         // A transfer is checked as it is added: it names the copy's components (another design
         // has none of the original ones).
         let mut kind = f.kind.clone();
-        transfer_into_copy(&mut kind, &components)?;
+        transfer_into_copy(&mut kind, &components, &occurrences)?;
         let into = *components.get(&f.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
         if let Some(new) = scratch.doc.feature(id) {
@@ -975,7 +975,7 @@ fn build_to(
         for (name, original) in f.face_names.iter_mut().chain(&mut f.edge_names).zip(old.face_names.iter().chain(&old.edge_names)) {
             *name = solidcraft_doc::remap_topology_faces(original, &features, &bodies, &frozen_faces)?;
         }
-        transfer_into_copy(&mut f.kind, &components)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -1584,7 +1584,7 @@ fn seed_cloned_capture_bases(
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -> Result<()> {
+fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {
@@ -1594,12 +1594,16 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -
             *transform = solidcraft_doc::IDENTITY;
         }
     }
-    if let FeatureKind::Pattern { components: patterned, occurrences, .. } = kind {
+    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, .. } = kind {
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
-        // Occurrence ids are of the source design; the copy's reconcile makes its own.
-        occurrences.clear();
+        // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
+        // the copies of the placements it copied from.
+        copies.clear();
+        for seed in seeds.iter_mut() {
+            *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
+        }
     }
     Ok(())
 }

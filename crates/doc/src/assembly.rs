@@ -977,9 +977,18 @@ impl Document {
             .collect()
     }
 
+    /// The placement a pattern of components copies `component` from: the one of its `seeds`
+    /// that places it, else the component's first placement.
+    pub fn pattern_seed(&self, component: u64, seeds: &[u64]) -> Option<&Occurrence> {
+        let named = |o: &&Occurrence| o.component == component && seeds.contains(&o.id);
+        let seeded = if seeds.is_empty() { None } else { self.occurrences.iter().find(named) };
+        seeded.or_else(|| self.occurrence_of(component))
+    }
+
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
-    /// the first placement of its component (`reconcile_component_patterns`).
+    /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
+    /// component, else the first placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -996,7 +1005,7 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, seeds, .. } = &feature.kind else {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
@@ -1004,7 +1013,8 @@ impl Document {
             }
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
-                let Some(&seed_id) = first_of.get(&comp) else { continue };
+                let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
                 if seed_id != copy_id {
                     out.entry(copy_id).or_insert(seed_id);
                 }

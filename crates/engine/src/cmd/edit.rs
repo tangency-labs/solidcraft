@@ -2571,8 +2571,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
-        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
+            seeds.clear();
         }
     }
     if capture_edited {
@@ -4791,6 +4792,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A pattern of components redefined with the same components (the Pattern dialog sends them
+    // by name) keeps copying them from the placements it copied them from.
+    if let (FeatureKind::Pattern { components, seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
+        (&old.kind, &mut new.kind)
+        && copied_from.is_empty()
+        && after == components
+        && trial.doc.is_component_pattern(made)
+    {
+        copied_from.clone_from(seeds);
+    }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {

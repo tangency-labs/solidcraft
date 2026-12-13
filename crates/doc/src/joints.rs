@@ -5862,6 +5862,7 @@ mod tests {
                     placements: Vec::new(),
                     components: vec![parent],
                     occurrences: vec![inactive],
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },

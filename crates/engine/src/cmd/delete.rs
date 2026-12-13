@@ -498,8 +498,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if s.doc.occurrences.iter().filter(|x| x.component == o.component).count() > 1 {
             // The joints on it and the other assembly records naming it go with it: left behind,
-            // a joint stays in the Browser joined to nothing (#7749).
-            let gone = s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([o.id]));
+            // a joint stays in the Browser joined to nothing (#7749). A pattern copying its
+            // component from it loses that component, as when the component is deleted.
+            let placement = std::collections::BTreeSet::from([o.id]);
+            s.doc_mut().remove_pattern_seeds(&placement)?;
+            let gone = s.doc_mut().remove_occurrences(&placement);
             s.visibility.hidden_joints.retain(|h| !gone.contains(h));
             joints.extend(gone);
             s.clear_pending_move(o.id);
