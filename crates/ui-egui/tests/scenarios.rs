@@ -262,6 +262,26 @@ fn sketch_toolbar_imports_use_file_picker() {
     .unwrap();
 }
 
+/// A drawing's built-in words with the catalogs as the app embeds them (#19884). This binary links
+/// the crate without `cfg(test)`, as the app does: every catalog but English and the right-to-left
+/// ones is a table with no JSON. Each word the pending catalog file gives a language prints as that
+/// text in a drawing in that language: from the table (French, German, Japanese), or from the JSON
+/// the right-to-left catalogs keep (Arabic, Hebrew).
+#[test]
+fn a_drawings_words_print_in_its_language_from_the_catalogs_the_app_embeds() {
+    use solidcraft_engine::geom::cell::PaperText;
+    use solidcraft_engine::paper_words;
+    solidcraft_ui_egui::i18n::install();
+    let pending: serde_json::Value = serde_json::from_str(include_str!("../../../assets/locales/pending/drawing-paper-text.json")).unwrap();
+    for language in ["fr", "de", "ja", "ar", "he"] {
+        let words = pending[language].as_object().unwrap();
+        assert!(!words.is_empty(), "{language} has no words, so this test proves nothing");
+        for (id, text) in words {
+            assert_eq!(paper_words::resolve(language, &PaperText::built_in(id)), text.as_str().unwrap(), "{language}: {id}");
+        }
+    }
+}
+
 #[test]
 fn narrow_toolbar_reaches_collapsed_commands() {
     use serde_json::json;
