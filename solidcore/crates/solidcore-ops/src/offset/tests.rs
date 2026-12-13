@@ -2823,18 +2823,18 @@ fn a_planar_cut_across_an_exact_round_has_certified_reach() {
     } else {
         mate.unwrap()
     };
-    let mut k = Kernel::default();
-    k.fixes = solidcore::kernel::UpstreamFixes::all();
     let plane = Surface::from(Plane::from_normal(Point3::new(-inset, 0.0, 0.0), Vec3::X));
-    let reach = local_extension_reach(
-        &k,
-        &b,
-        outside,
-        &[(cut, &plane)],
-        &[],
-        1e-3,
-        &mut EdgeBounds::default(),
-    )
+    let reach = run("ExactRoundReach", |k| {
+        local_extension_reach(
+            k,
+            &b,
+            outside,
+            &[(cut, &plane)],
+            &[],
+            1e-3,
+            &mut EdgeBounds::default(),
+        )
+    })
     .unwrap()
     .unwrap();
     assert!(reach.apart.is_empty(), "{reach:?}");
