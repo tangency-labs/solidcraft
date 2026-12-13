@@ -2133,12 +2133,14 @@ fn bodies_hidden(app: &SolveApp) -> bool {
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
-/// Show All Sketches would bring a sketch back: one still here but hidden itself, or a Sketches
-/// folder or group of sketches hidden. The id of a sketch that is gone does not count.
+/// Show All Sketches would bring a sketch back: one still here whose eye is off — hidden itself,
+/// or used by a feature, which hides it until it is shown again (#9954), as the Sketches folder's
+/// own eye already reads it (#29117) — or a Sketches folder or group of sketches hidden. The id of
+/// a sketch that is gone does not count.
 fn sketches_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
-    s.visibility.hidden_sketches.iter().any(|id| s.doc.feature(*id).is_some())
+    s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && !crate::browser::sketch_visible(app, f.id))
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 

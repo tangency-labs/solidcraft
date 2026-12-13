@@ -1248,6 +1248,24 @@ fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
     assert_eq!(app.session.undo.len(), undo + 1);
 }
 
+/// #31115 review: an Extrude hides the sketch it consumes (#9954) without touching the hidden
+/// lists, yet Show All Sketches brings it back — the design menu offers the way back whenever a
+/// sketch's eye is off, as the Sketches folder's own eye already reads it (#29117).
+#[test]
+fn show_all_sketches_returns_the_sketch_an_extrude_consumed() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.features.last().unwrap().id;
+    app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    assert!(!solidcraft_engine::view::sketch_shown(&app.session, sketch), "the consumed sketch is hidden");
+    let root = Target::Component { id: 0 };
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &root, "Show All Sketches");
+    assert!(solidcraft_engine::view::sketch_shown(&app.session, sketch), "Show All Sketches brings it back");
+}
+
 #[test]
 fn delete_key_handles_every_kind_and_asks_about_dependents() {
     use solidcraft_engine::Sel;
