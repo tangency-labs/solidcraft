@@ -678,6 +678,178 @@ fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise(
     assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: false, .. }), "{got:?}");
 }
 
+/// A nut seated in its hole: the checked boolean in one order hands back a shared part of
+/// 2 155 723.881 mm³ for a 244.652 mm³ nut (a misread), the other order reads the 0.005 mm³ fit.
+/// The misread no longer ends the pair as not checked: the other order is tried, and its sound
+/// answer is the pair's. A pair no order reads soundly stays not checked, with the misread named.
+#[test]
+fn a_misread_order_falls_through_to_the_other_order() {
+    use std::cell::Cell;
+
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::{KernelError, MassMeasure};
+
+    const NUT: f64 = 244.652;
+    const MISREAD: f64 = 2_155_723.881;
+    const FIT: f64 = 0.005;
+    let measure = |&v: &f64| -> solidcraft_kernel::Result<MassMeasure> {
+        Ok(MassMeasure {
+            volume: v,
+            area: 1.0,
+            centroid: Vec3::new(5.0, 5.0, 5.0),
+            bbox: Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 10.0, 10.0) },
+            measured_by: "smlib",
+            notes: Vec::new(),
+        })
+    };
+    let bounds = |m: &MassMeasure| -> Option<String> {
+        (m.volume > NUT).then(|| format!("not checked: the shared part measured {:.3} mm³, more than the smaller body's {NUT:.3} mm³", m.volume))
+    };
+    let result_only_err = || KernelError::Failed("SMLib boolean: SMLib's check refuses the result: 9 failed tests:\nSmFace::Test #33".into());
+    let op_err = || KernelError::Failed("SMLib boolean: operation: relate conflict".into());
+
+    // 1. (a, b) misreads, (b, a) reads the fit: the fit is measured.
+    let calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| {
+            calls.set(calls.get() + 1);
+            Ok::<_, KernelError>(Some(if swapped { FIT } else { MISREAD }))
+        },
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert_eq!(calls.get(), 2, "the other order must be tried after a misread: {got:?}");
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 2. Both orders misread: not checked, with the misread named, never an overlap.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Ok::<_, KernelError>(Some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("244.652 mm³")), "{got:?}");
+
+    // 3. A misread, then an empty answer: one opinion against another, still not checked...
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Unchecked { reason, .. } if reason.contains("more than the smaller body")), "{got:?}");
+    // ...unless the interiors are certified disjoint.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || true,
+        is_cancelled: || false,
+    });
+    assert!(matches!(got, super::OverlapOutcome::Empty), "{got:?}");
+
+    // 4. A misread, then SMLib's check alone refuses the other order's part: that order's
+    //    sanity-checked measurement is taken; the misread order is never re-run unchecked.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| if swapped { Err(result_only_err()) } else { Ok(Some(MISREAD)) },
+        run_unchecked: |swapped: bool| {
+            assert!(swapped, "only the refused order is re-run unchecked");
+            Ok(Some(FIT))
+        },
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 5. A failed order, then a misread: not checked, the misread named.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| if swapped { Ok(Some(MISREAD)) } else { Err(op_err()) },
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+
+    // 6. As `inspect.interference` runs it, the bounds check skips parts under the pair's noise
+    //    floor. A misread, then a part under that floor (never checked): not checked, the misread
+    //    named, never clear. With no misread, such a part is measured as before.
+    const FLOOR: f64 = 0.01;
+    let floored_bounds = |m: &MassMeasure| (m.volume > FLOOR).then(|| bounds(m)).flatten();
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>(Some(if swapped { FIT } else { MISREAD })),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Ok::<_, KernelError>(Some(FIT)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 7. The same from the re-framed retries: after a misread and an empty answer, a re-framed
+    //    part under the floor is no answer either.
+    let got = super::resolve_overlap_with_reframed(
+        super::OverlapOps {
+            run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+            run_unchecked: |_| Ok(None),
+            measure,
+            check_checked_bounds: floored_bounds,
+            check_unchecked_bounds: |_: &MassMeasure| None,
+            accept_unchecked_volume: |v| v > FLOOR,
+            is_disjoint: || false,
+            is_cancelled: || false,
+        },
+        || super::super::clearance::ReframedIntersect::Overlap(measure(&FIT).unwrap()),
+    );
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+}
+
 /// An expired deadline stops `measure_overlap` and `check_pair` from starting new overlap
 /// attempts or measurements.
 #[test]
@@ -1022,6 +1194,127 @@ fn a_box_moved_into_another_is_hinted_named_and_told_unintended() {
     assert!(intents.contains(&("Box2+Box3".into(), "unintended".into())), "{i}");
 }
 
+// `inspect.interference` lets go of the kernel forms it makes, as `inspect.clearance` does: the
+// exact box of a body placed with a turn is measured on its SMLib form, which the body kept until
+// the scene changed.
+//
+// Bench: `cargo test -p solidcraft-engine --lib cmd::interference::tests::turned_bodies_kernel_forms_bench -- --ignored --nocapture`.
+
+/// A 20 x 20 x 6 mm plate with four holes as the part `Plate`, placed `cols` x `rows` times turned
+/// 30 degrees about Z: 21 mm apart along X, where neighbours overlap, and 24 mm apart along Y,
+/// where only their boxes meet.
+fn turned_plates(cols: usize, rows: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for at in [[5, 5], [15, 5], [5, 15], [15, 15]] {
+        run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 8, "base": [at[0], at[1], -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for _ in 1..cols * rows {
+        run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [0, 0, 0]}));
+    }
+    // The cosine and sine of 30 degrees.
+    let (c, n) = (0.866_025_403_784_438_6, 0.5);
+    let mut doc = (*s.doc).clone();
+    assert_eq!(doc.occurrences.len(), cols * rows);
+    for (k, o) in doc.occurrences.iter_mut().enumerate() {
+        let (x, y) = ((k % cols) as f64 * 21.0, (k / cols) as f64 * 24.0);
+        o.transform = [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    }
+    Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
+}
+
+/// The bodies of the scene that keep a kernel form.
+fn holding_forms(s: &Session) -> Vec<String> {
+    s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
+}
+
+/// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
+/// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
+/// the forms again.
+#[test]
+fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
+    let p = json!({});
+    let mut s = turned_plates(3, 2);
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 6);
+    let warm = world.bodies[0].name.clone();
+    assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
+    world.bodies[0].body.exact_bounds().unwrap();
+    assert_eq!(holding_forms(&s), vec![warm.clone()]);
+
+    let first = now(&mut s, &p);
+    let reference = old(&mut turned_plates(3, 2), &p);
+    assert_eq!(answer(&first), answer(&reference));
+    assert_eq!(first["count"].as_u64(), Some(4), "{first}");
+    assert_eq!(holding_forms(&s), vec![warm], "only the form held before the call is kept");
+
+    // Without the pairs it kept, the call checks them again on forms made afresh.
+    if let Ok(mut cache) = s.interference_cache.lock() {
+        cache.clear();
+    }
+    assert_eq!(answer(&now(&mut s, &p)), answer(&reference));
+}
+
+/// The resident memory of this process (KiB), 0 where it cannot be read.
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// FNV-1a of `text`, to compare replies to the bit across runs.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
+/// is over every form is let go, then made again on this thread, and the resident memory that
+/// takes is read (indicative: the allocator does not hand freed memory back, so the release
+/// itself shows nothing). The times: `cold_ms` a first call on a scene of its own, kept to the
+/// end; `ms` the measured call, on a second scene; `release_ms` letting go after it of the forms
+/// the call kept; `remake_ms` making them all again. Run with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn turned_bodies_kernel_forms_bench() {
+    let elapsed_ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut first = turned_plates(8, 6);
+    let t = std::time::Instant::now();
+    now(&mut first, &json!({}));
+    let cold_ms = elapsed_ms(t);
+    let mut s = turned_plates(8, 6);
+    let bodies = s.world_state().unwrap().bodies.len();
+    let held_before = holding_forms(&s).len();
+    let rss_before = rss_kib();
+    let t = std::time::Instant::now();
+    let r = now(&mut s, &json!({}));
+    let ms = elapsed_ms(t);
+    let held_after = holding_forms(&s).len();
+    let rss_after = rss_kib();
+    let world = s.world_state().unwrap();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        b.body.release_kernel_form();
+    }
+    let release_ms = elapsed_ms(t);
+    let rss_released = rss_kib();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        assert!(b.body.smlib_refusal().is_none(), "{}", b.name);
+    }
+    let remake_ms = elapsed_ms(t);
+    let forms_kib = rss_kib().saturating_sub(rss_released);
+    println!(
+        "INTERFERENCE_KERNEL_FORMS bodies={bodies} held_before={held_before} held_after={held_after} overlaps={} intersected={} answer_fnv={:016x} forms_kib={forms_kib} kept_kib={} rss_growth_kib={} cold_ms={cold_ms:.1} ms={ms:.1} release_ms={release_ms:.2} remake_ms={remake_ms:.1}",
+        r["count"],
+        r["pairs_intersected"],
+        fnv(&answer(&r)),
+        forms_kib * held_after as u64 / bodies.max(1) as u64,
+        rss_after.saturating_sub(rss_before),
+    );
+    drop(first);
+}
+
 // `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
 // one that answered a pair answers it as checking it again would, without the pair's contact
 // test or boolean. The handler as it was before the cache is kept here as the reference, and
@@ -1227,12 +1520,9 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
     let mut thread_engagements = Vec::new();
-    let hits = crate::cmd::thread_engagement::ThreadIndex::new(&st).sift(
-        hits,
-        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
-        ignore_engaged,
-        &mut thread_engagements,
-    );
+    let thread_index = crate::cmd::thread_engagement::ThreadIndex::new(&st);
+    let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
     let mut hits = hits;
     {
@@ -1245,6 +1535,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
+        thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
         checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },
@@ -1617,4 +1908,53 @@ fn pair_cache_bench() {
     println!("| contact tests, repeated call | {} | {} | {} |", cold.0, warm.0, speedup(cold.0 as f64, warm.0 as f64));
     println!("| exact checks (booleans), repeated call | {} | {} | {} |", cold.1, warm.1, speedup(cold.1 as f64, warm.1 as f64));
     println!("| time in ms, repeated call (indicative) | {old_ms:.1} | {again_ms:.1} | {} |", speedup(old_ms, again_ms));
+}
+
+/// Two 8 mm plates 2 mm apart with `n` Ø6.6 holes on a 20 mm grid six wide, and a Ø6 pin through
+/// each hole pair: `2 n` pairs whose boxes meet, every one clear by its contact test.
+fn pinned_plates(n: u32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 10], "operation": "new", "body_name": "P2"}));
+    for k in 0..n {
+        let (x, y) = (10.0 + 20.0 * f64::from(k % 6), 10.0 + 20.0 * f64::from(k / 6));
+        run(&mut s, "solid.cylinder", json!({"radius": 3.3, "height": 22, "base": [x, y, -2], "operation": "cut", "targets": ["P1", "P2"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, y, -6], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    s
+}
+
+/// Pins through two plates, each plate in a pair with every pin: answered as the old handler
+/// answers, every pair cleared by its contact test.
+#[test]
+fn pins_through_plates_answer_as_the_old_handler_does() {
+    let mut s = pinned_plates(6);
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (12, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+}
+
+/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
+/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
+/// with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn contact_meshes_bench() {
+    let mut s = pinned_plates(30);
+    s.world_state().unwrap();
+    solidcraft_profile::set_enabled(true);
+    let mark = solidcraft_profile::mark();
+    let t = std::time::Instant::now();
+    let (v, (contacts, checks)) = cost(&mut s, &json!({}));
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let rep = mark.report();
+    let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    println!(
+        "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
+        v["pairs_candidate"],
+        count("mesh"),
+        count("mesh_plan")
+    );
 }

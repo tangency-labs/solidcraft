@@ -26,7 +26,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState, P
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
-    session_bodies, stored,
+    same_link_target, session_bodies, stored,
 };
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
@@ -88,10 +88,11 @@ fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Resul
     Ok(Shape::of(a)?.matches(&Shape::of(b)?))
 }
 
-/// Whether two B-rep bodies hold equal records: a body built again from the same inputs, which
-/// costs a comparison rather than two integrations of its faces.
+/// Whether two B-rep bodies have the same content ([`solidcraft_kernel::Body::same_content`]): a
+/// body built again from the same inputs, which costs a comparison rather than two integrations
+/// of its faces.
 fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    !a.is_mesh() && !b.is_mesh() && a.record() == b.record()
+    !a.is_mesh() && !b.is_mesh() && a.same_content(b)
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
@@ -547,6 +548,27 @@ fn construction_under(plane: &PlaneRef) -> Option<u64> {
     }
 }
 
+/// Adds to `subtree` the components made outside it that are placed only inside it, with what
+/// was made in them. Moving placements in one at a time moves a component's definition only once
+/// all of them are in, so deleting the last one left outside keeps it where it was made, though
+/// it is no longer placed anywhere else. A linked part that can be shared goes along as a link.
+fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
+    let doc = &s.doc;
+    loop {
+        let mut only_inside: BTreeMap<u64, bool> = BTreeMap::new();
+        for o in doc.occurrences.iter().filter(|o| !subtree.contains(&o.component)) {
+            *only_inside.entry(o.component).or_insert(true) &= subtree.contains(&o.parent);
+        }
+        let adopted: Vec<u64> =
+            only_inside.into_iter().filter(|(c, only)| *only && !doc.component_within(comp, *c) && !shareable(s, *c)).map(|(c, _)| c).collect();
+        if adopted.is_empty() {
+            return;
+        }
+        subtree.extend(doc.components.iter().filter(|c| adopted.iter().any(|a| doc.component_within(c.id, *a))).map(|c| c.id));
+        subtree.extend(adopted);
+    }
+}
+
 /// What goes with component `comp`, or why it can't go on its own.
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
@@ -554,7 +576,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if source.links.contains_key(&comp) {
         return Err(bad(cmd, format!("{name} is linked to a design file already")));
     }
-    if let Some(why) = super::kept_component_refusal(s, comp).or_else(|| super::flexible_inside_refusal(s, comp)) {
+    if let Some(why) = super::kept_component_refusal(s, comp) {
         return Err(bad(cmd, why));
     }
     if source.parts.contains_key(&comp) {
@@ -567,6 +589,10 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         return Err(bad(cmd, "capture or revert the moved components first"));
     }
     let mut subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect();
+    placed_only_inside(s, comp, &mut subtree);
+    if let Some(why) = super::flexible_inside_refusal(s, &subtree) {
+        return Err(bad(cmd, why));
+    }
     let own: BTreeSet<u64> = source.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
     let inner: BTreeSet<u64> = source.occurrences.iter().filter(|o| subtree.contains(&o.parent)).map(|o| o.id).collect();
     let part_name = |c: u64, or: &str| source.components.iter().find(|x| x.id == c).map_or(or.to_string(), |x| x.name.clone());
@@ -1389,7 +1415,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .links
             .iter()
-            .filter(|(_, l)| l.configuration.is_none() && link_target(&resolve(s.path.as_deref(), &l.path)) == target)
+            .filter(|(_, l)| l.configuration.is_none() && same_link_target(&link_target(&resolve(s.path.as_deref(), &l.path)), &target))
             .map(|(c, _)| *c)
             .collect();
         let existing = to_file.iter().copied().min_by_key(|c| kept_refusal(s, *c).is_some());
@@ -1428,18 +1454,28 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         let before = Before::take(s)?;
         clear_history(s, &sc);
         let d = s.doc_mut();
-        // Named as the linked component's next placements, as add_occurrence names them
+        // Named as the linked component's next placements, as add_occurrence names them: the
+        // next number, else the first one no other placement's name has.
         let mut k = d.occurrences.iter().filter(|o| o.component == linked).count();
+        let mut taken: BTreeSet<String> = d.occurrences.iter().filter(|o| o.component != t).map(|o| o.name.clone()).collect();
         for o in d.occurrences.iter_mut().filter(|o| o.component == t) {
             k += 1;
+            let name = std::iter::once(k).chain(1..).map(|n| format!("{lname}:{n}")).find(|name| !taken.contains(name)).unwrap_or_default();
+            taken.insert(name.clone());
             o.component = linked;
-            o.name = format!("{lname}:{k}");
+            o.name = name;
         }
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
         d.materials.retain(|b, _| !sc.bodies.contains(b));
         d.collision_shapes.retain(|b, _| !sc.bodies.contains(b));
+        // What else was set on its bodies by name: a later body given one of those names must
+        // not take it up.
+        d.edgeless_bodies.retain(|b| !sc.bodies.contains(b));
+        d.triangle_edge_bodies.retain(|b| !sc.bodies.contains(b));
+        d.print_faces.retain(|b, _| !sc.bodies.contains(b));
+        d.plastic.assigned.retain(|b, _| !sc.bodies.contains(b));
         d.appearances.bodies.retain(|b, _| !sc.bodies.contains(b));
         d.appearances.faces.retain(|f| !sc.bodies.contains(&f.body));
         d.browser_groups.retain(|g| g.component != t);
@@ -1600,7 +1636,8 @@ fn open_linked(
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
     if let Some(row) = link.configuration {
         if part.doc.configs.row_identity(row) != link.configuration_identity {
-            return Err(format!("{shown}: configuration `{row}` was replaced; select a configuration again"));
+            let why = super::configuration_mismatch(&part.doc, row);
+            return Err(format!("{shown}: configuration `{row}` {why}; select a configuration again"));
         }
         part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
     }
@@ -3413,6 +3450,52 @@ mod tests {
         assert_eq!(s.doc.components.len(), components - 1);
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.id).collect::<Vec<_>>(), [plate_occ]);
         assert_eq!(shapes(&s), shapes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replace with Link takes the replaced bodies' edge-line and print-face settings with them:
+    /// a body made later under one of their names is drawn and printed as any new body is.
+    #[test]
+    fn replace_with_link_leaves_no_setting_of_the_replaced_bodies_behind() {
+        let dir = folder("replace-settings");
+        let file = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
+        run(&mut s, "body.edge_lines", json!({"body": "Nub", "show": false}));
+        run(&mut s, "body.print_face", json!({"body": "Nub", "point": [5, 10, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [50, 0, 0], "body_name": "Nub"}));
+        assert!(!s.doc.edgeless_bodies.contains("Nub"), "{:?}", s.doc.edgeless_bodies);
+        assert!(!s.doc.print_faces.contains_key("Nub"), "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A placement Replace with Link moves onto the linked component takes a name no other
+    /// placement has, as a new placement does: after the link's first placement was deleted,
+    /// `plate:2` is still taken.
+    #[test]
+    fn replace_with_link_names_each_placement_apart_from_the_others() {
+        let dir = folder("replace-names");
+        let file = dir.join("plate.solidcraft");
+        save_part(&file, "20 mm");
+        let mut s = Session::default();
+        let first = run(&mut s, "component.insert_design", json!({"path": file}));
+        let linked = first["component"].as_u64().unwrap();
+        run(&mut s, "component.insert_design", json!({"path": file, "reuse": true, "translate": [50, 0, 0]}));
+        run(&mut s, "selection.delete", json!({"occurrences": [first["occurrence"]]}));
+        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
+        let mut names: Vec<&str> = s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["plate:1", "plate:2"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
