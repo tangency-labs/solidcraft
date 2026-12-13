@@ -13608,3 +13608,81 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         failures.join("\n")
     );
 }
+
+/// #32157: intersecting a block holding a spherical void of radius `r` with a concentric ball
+/// of radius `r + 0.00002` produces a valid spherical shell 0.00002 thick. Its inner-shell
+/// containment check (`SmBrep::Test #12`, `is_inner_shell_of`) must keep the ray's crossings
+/// of the inner and outer spheres distinct instead of merging them under the sum of the two
+/// face tolerances (`2e-5`).
+#[test]
+fn issue_32157_thin_spherical_shell_passes_inner_shell_check() {
+    // Exact volume 4/3 * pi * ((r + dr)^3 - r^3) without catastrophic cancellation.
+    let shell_volume = |r: f64, dr: f64| -> f64 {
+        let ro = r + dr;
+        (4.0 / 3.0) * PI * dr * (ro * ro + ro * r + r * r)
+    };
+
+    let cases: &[(&str, f64, f64, f64, [f64; 3])] = &[
+        // Exact #32157 repro: 40000 cube, void R=10000, ball R=10000.00002 at [20000; 3].
+        ("scale 1000 origin", 40_000.0, 10_000.0, 0.00002, [0.0; 3]),
+        (
+            "scale 1000 far",
+            40_000.0,
+            10_000.0,
+            0.00002,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        ("scale 1 origin", 40.0, 10.0, 0.00002, [0.0; 3]),
+        ("scale 0.01 origin", 0.4, 0.1, 0.00002, [0.0; 3]),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for &(label, side, r, dr, shift) in cases {
+            let center = [
+                shift[0] + 0.5 * side,
+                shift[1] + 0.5 * side,
+                shift[2] + 0.5 * side,
+            ];
+            let block = make_box(shift, [side, side, side]).unwrap();
+            let void = make_sphere(center, r).unwrap();
+            let hollow = boolean(block, void, BooleanOp::Subtract).unwrap().unwrap();
+            let ball = make_sphere(center, r + dr).unwrap();
+            match boolean(hollow, ball, BooleanOp::Intersect) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
+                        continue;
+                    }
+                    if !res.is_manifold_solid().unwrap() {
+                        failures.push(format!("{label} all_on={all_on}: not manifold solid"));
+                        continue;
+                    }
+                    let want = shell_volume(r, dr);
+                    let got = res.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-3 * want.max(1e-6) {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: vol={got:.6} vs want={want:.6}"
+                        ));
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: empty result")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32157 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
