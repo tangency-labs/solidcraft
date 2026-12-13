@@ -607,7 +607,7 @@ fn settle_planar_trims(
 /// in their plane. Give these walls planar charts and remove redundant planar joins
 /// from the cavity's source. The outer operand keeps its original faces.
 fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
-    use crate::surface::surface::{Surface, SurfaceKind};
+    use crate::surface::surface::SurfaceKind;
 
     let mut candidates = Vec::new();
     for face in bp1::faces(source, None)? {
@@ -627,16 +627,7 @@ fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId
         let Some(net) = spline.gw_nurb() else {
             continue;
         };
-        if net.degrees() != (1, 1) || net.n() != 1 || net.m() != 1 || net.is_rational() {
-            continue;
-        }
-        let [a, b, c, d] = [
-            net.cpt(0, 0)?,
-            net.cpt(0, 1)?,
-            net.cpt(1, 0)?,
-            net.cpt(1, 1)?,
-        ];
-        if a == b || a == c || b == d || c == d {
+        if crate::offset::construction::sheets::is_exact_bilinear_triangle(net)? {
             candidates.push(face);
         }
     }
