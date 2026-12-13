@@ -1397,7 +1397,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
         if let [Sel::Face { body, point, .. }] = sel
             && one_flat
-            && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| !b.body.is_mesh())
+            && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| !b.body.is_mesh() && !b.is_surface())
         {
             v.push(act("ui.exportFaceDxf", "Export Face as DXF…", "export").with(json!({ "body": body, "point": point })));
         }

@@ -143,6 +143,33 @@ fn a_path_writes_the_file_and_no_path_returns_the_same_drawing() {
     assert_eq!(header, ["$INSUNITS", "70", "4"], "millimetres");
 }
 
+/// A point on an edge or a corner lies on several faces: none of them is picked silently. A point
+/// given in rounded numbers still finds its face.
+#[test]
+fn a_point_on_an_edge_is_refused_and_a_rounded_point_is_not() {
+    let mut s = Session::default();
+    plate(&mut s);
+    for point in [[40.0, 15.0, 10.0], [40.0, 30.0, 10.0], [13.0, 8.0, 10.0]] {
+        let e = s.execute(CMD, &json!({"body": "Plate", "point": point})).unwrap_err().to_string();
+        assert!(e.contains("several faces"), "{point:?}: {e}");
+    }
+    assert_plate(&drawing(&mut s, "Plate", [30.0, 20.0, 10.001]), [0.0, 0.0, 40.0, 30.0], [10.0, 8.0]);
+}
+
+/// A box with a face taken off is a surface body: its flat faces are not a solid's. Closed again,
+/// it is a solid and exports.
+#[test]
+fn a_surface_body_is_refused_until_it_is_a_solid_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut s, "face.delete", json!({"faces": [[5, 5, 10]], "heal": false}));
+    let e = s.execute(CMD, &json!({"body": "Box", "point": [5, 5, 0]})).unwrap_err().to_string();
+    assert!(e.contains("surface body"), "{e}");
+    run(&mut s, "surface.patch", json!({"edges": [[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]], "body": "Box", "body_name": "Lid"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Box", "Lid"]}));
+    assert_eq!(drawing(&mut s, "Box", [5.0, 5.0, 0.0]).len(), 4);
+}
+
 /// A curved face, a point off the body and a mesh body are refused, and no file is left behind.
 #[test]
 fn what_has_no_flat_face_there_is_refused_without_a_file() {

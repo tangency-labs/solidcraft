@@ -461,6 +461,12 @@ fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
     assert_eq!(*offered.borrow(), ["Plate.dxf"]);
     let text = std::fs::read_to_string(h.dir.join("Plate.dxf")).unwrap();
     assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4);
+    // With its top taken off the box is a surface body, which has no such export.
+    h.app.run("face.delete", json!({"faces": [[20, 15, 20]], "heal": false})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 0, 10]}]})).unwrap();
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
+    assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
 }
 
 #[test]

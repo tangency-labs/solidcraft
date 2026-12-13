@@ -38,7 +38,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if body.body.is_mesh() {
         return Err(bad(CMD, "a mesh body has no exact faces to export: convert it to a solid first"));
     }
-    let index = solidcraft_doc::appearance::face_index_at(body, point).ok_or_else(|| bad(CMD, "no face of the body at `point`"))?;
+    if body.is_surface() {
+        return Err(bad(CMD, "only a solid body's face can be exported: this is a surface body"));
+    }
+    let index = face_at(body, point)?;
     let face = body.body.planar_face(index).ok_or_else(|| bad(CMD, "only a flat face can be exported as a DXF"))?;
     let plane = drawing_plane(&face).ok_or_else(|| bad(CMD, "the face has no usable plane"))?;
 
@@ -65,6 +68,19 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => DxfExported::Text { dxf: text, entities: entities.len() },
     };
     serde_json::to_value(ExportDxfResult { exported, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// The one face of `body` that holds `point`, decided on the exact faces. The second reach takes a
+/// point given in rounded numbers. A point on an edge or a corner lies on several faces, and which
+/// of them is meant is not guessed.
+fn face_at(body: &solidcraft_doc::ModelBody, point: Vec3) -> Result<usize> {
+    let size = body.body.size();
+    let faces = [1e-6, 1e-4].iter().map(|k| solidcraft_doc::appearance::faces_within(body, point, size * k + 1e-9)).find(|f| !f.is_empty());
+    match faces.as_deref() {
+        Some([face]) => Ok(*face),
+        Some(_) => Err(bad(CMD, "`point` is on an edge shared by several faces: give a point inside the face")),
+        None => Err(bad(CMD, "no face of the body at `point`")),
+    }
 }
 
 /// The plane the drawing is made on: `face`'s, seen from outside the body so the drawing is not
