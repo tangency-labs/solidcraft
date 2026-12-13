@@ -1325,6 +1325,8 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     if curves.is_empty() || ends.values().any(|&k| k != 2) || roots.len() != 1 {
         return Ok(None);
     }
+    // A step the stop cut short gives the stop, not a heal that did not fit.
+    let none = || if stopped() { Err(crate::watch::cancelled_error("Delete Face")) } else { Ok(None) };
     // Points of each deleted face (its corners and a point inside it), and the body's box.
     let arr = |p: Vec3| [p.x, p.y, p.z];
     let points_of = |f: usize| -> Option<Vec<[f64; 3]>> {
@@ -1340,7 +1342,7 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let (Some(points), Some(beside_points)) =
         (del.iter().map(|&f| points_of(f)).collect::<Option<Vec<_>>>(), beside.iter().map(|&f| points_of(f)).collect::<Option<Vec<_>>>())
     else {
-        return Ok(None);
+        return none();
     };
     let bounds = body.exact_bounds()?;
     let (lo, hi) = (bounds.min, bounds.max);
@@ -1375,18 +1377,18 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             (Some(face), None) if f.change == Change::Kept || (beside.contains(&face) && same_area(i, face)) => {
                 through.insert(face);
             }
-            (Some(_), _) => return Ok(None),
+            (Some(_), _) => return none(),
             (None, _)
                 if !f.origins.is_empty()
                     && f.origins.iter().all(|o| matches!(*o, FaceOrigin::Face { operand: 1, face } if side_of.get(face) == Some(&0))) =>
             {
                 caps += 1;
             }
-            (None, _) => return Ok(None),
+            (None, _) => return none(),
         }
     }
     if caps != 1 || through.len() + del.len() != rec.faces.len() || through.iter().any(|f| del.contains(f)) {
-        return Ok(None);
+        return none();
     }
     match checked_locally(body, &result) {
         Ok(None) => {}
