@@ -2245,6 +2245,33 @@ fn new_component_moves_a_body_from_the_picked_nested_placement() {
     assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
 }
 
+/// The design's own row picked in the Browser picks no body for New Component: the new
+/// component is made empty, and a body in another component stays there (#31308). A picked
+/// component's own row still starts the window with its bodies.
+#[test]
+fn new_component_with_the_design_row_selected_takes_no_body() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name": "PlaceHolder", "activate": true})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Body1"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let holder = occ(&app, "PlaceHolder");
+    // A click on the design's row picks component 0, as the Browser does.
+    app.tree.picked_components = vec![0];
+    app.start("component.create");
+    let mut d = app.dialog.take().unwrap();
+    assert!(d.inputs[0].items.is_empty(), "the window starts with no body: {:?}", d.inputs[0].items);
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut d.kind else { panic!("expected New Component") };
+    *name = "Frame".into();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(occurrence_of_body(&app.session, "Body1"), Some(holder), "Body1 stays in PlaceHolder");
+    assert!(app.session.doc.find_component("Frame").is_some());
+
+    app.tree.picked_components = vec![app.session.doc.find_component("PlaceHolder").unwrap()];
+    app.start("component.create");
+    let d = app.dialog.take().unwrap();
+    assert_eq!(d.inputs[0].items, [Sel::Body { name: "Body1".into() }], "PlaceHolder's row offers its body");
+}
+
 /// A move the engine refuses leaves no empty component and no undo step behind, and the window
 /// gets the reason.
 #[test]
