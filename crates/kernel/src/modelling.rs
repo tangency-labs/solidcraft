@@ -274,6 +274,32 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// The union of `bodies` in one operation, its history over `bodies` in order; at least one
+/// body. Made by the registered kernel the route asks first for booleans when it holds (or
+/// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's
+/// ([`solidcraft_kernel_solidcore::union_all`]).
+///
+/// # Errors
+/// The run was cancelled, no bodies, or the kernel's refusal (too many bodies, a result its
+/// check refuses).
+pub fn union_all(bodies: &[&Body]) -> Result<Body> {
+    if bodies.len() >= 2 && !solidcraft_kernel_solidcore::watch::cancelled() && !bodies.iter().any(|b| b.is_mesh()) {
+        let what = OpKind::Boolean.name();
+        let operands = match crate::held_kernel::holds_all(bodies, what) {
+            Some(Ok(operands)) => Some(operands),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        if let Some(operands) = operands {
+            let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = operands.iter().map(crate::held_kernel::Operand::held).collect();
+            if let Some(made) = crate::held_kernel::ask(what, |k| k.union_all(&held)) {
+                return made.and_then(|made| adopt::union_all(made, bodies));
+            }
+        }
+    }
+    crate::held_kernel::reran(OpKind::Boolean.name(), || solidcraft_kernel_solidcore::union_all(bodies))
+}
+
 /// The boolean of two bodies the registered kernel the route asks first holds, made by that
 /// kernel and adopted (`adopt::boolean`). A tool apart from the body is no kernel's work
 /// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
@@ -1329,6 +1355,36 @@ mod tests {
         }
         assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
         assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
+    }
+
+    /// With the loopback registered, a union of several bodies it holds in one operation is
+    /// made by it, held by it, with solidcore's shape, history over every operand and the
+    /// operands' construction roles; no operand's record is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_unites_the_bodies_it_holds_at_once() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let v = Vec3::new;
+        let make = || {
+            let bodies = [
+                box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap(),
+                box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap(),
+                cylinder(v(25.0, 10.0, 0.0), v(0.0, 0.0, 1.0), 4.0, 20.0).unwrap(),
+            ];
+            let refs: Vec<&Body> = bodies.iter().collect();
+            (union_all(&refs).unwrap(), bodies)
+        };
+        let (want, _) = make();
+        let (got, operands) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the union");
+        assert_eq!(got.record(), want.record(), "solidcore's shape, to the bit");
+        assert!(want.history().is_some_and(|h| h.operands == 3), "solidcore's union has its history over all three");
+        assert_eq!(got.history(), want.history(), "solidcore's history");
+        assert!(want.face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the union keeps the boxes' roles");
+        assert_eq!(got.face_sources(), want.face_sources(), "solidcore's construction sources");
+        for operand in &operands {
+            assert!(!operand.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed fillet and chamfer is solidcore's own: the same
