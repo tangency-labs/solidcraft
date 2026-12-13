@@ -663,6 +663,23 @@ pub(super) fn sector_pieces(
     zn: &[Vec<f64>],
     free: usize,
 ) -> Result<SectorPieces> {
+    sector_pieces_at(indices, q0p, qjp, kp, yp, zn, free, GRAPH_LEVELS)
+}
+
+/// [`sector_pieces`] with the pieces halved `levels` times (not the fork's): the adaptive
+/// cuts of a fill G2 to circular rounds and G1 to its faces (`graph::cut_fill`) refine them
+/// where the coarser pieces leave a coefficient matrix that is not certified.
+#[allow(clippy::too_many_arguments)] // sector_pieces' inputs and the halvings
+pub(super) fn sector_pieces_at(
+    indices: &[usize],
+    q0p: &[Tensor],
+    qjp: &[Vec<Tensor>],
+    kp: f64,
+    yp: &[f64],
+    zn: &[Vec<f64>],
+    free: usize,
+    levels: usize,
+) -> Result<SectorPieces> {
     let mut theta: Vec<f64> = (0..GRAPH_DIRECTIONS)
         .map(|k| PI * k as f64 / GRAPH_DIRECTIONS as f64)
         .collect();
@@ -703,13 +720,13 @@ pub(super) fn sector_pieces(
             }
         }
         scale = smax(scale, t_scale(q0k));
-        *el_mut(&mut pc0, k)? = t_pieces(&s0, GRAPH_LEVELS)?;
+        *el_mut(&mut pc0, k)? = t_pieces(&s0, levels)?;
         for (f, sff) in sf.iter().enumerate() {
             let component = k
                 .checked_mul(free)
                 .and_then(|v| v.checked_add(f))
                 .ok_or_else(past_table)?;
-            *el_mut(&mut pcf, component)? = t_pieces(sff, GRAPH_LEVELS)?;
+            *el_mut(&mut pcf, component)? = t_pieces(sff, levels)?;
         }
     }
     Ok(SectorPieces {

@@ -31,7 +31,7 @@ use super::record::{
 };
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
-use crate::blend::blend_setback::{Face, FaceKind, Round};
+use crate::blend::blend_setback::{Face, FaceKind, FillOrders, Round};
 use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
@@ -1513,7 +1513,12 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                         })
                     })
                     .collect::<Result<_>>()?,
-                order: to_u32(fill.order)?,
+                order: to_u32(fill.orders.rounds)?,
+                face_order: if fill.orders.faces < fill.orders.rounds {
+                    Some(to_u32(fill.orders.faces)?)
+                } else {
+                    None
+                },
                 tol: fill.tol,
                 convex: fill.convex,
                 containment: fill.containment,
@@ -1649,11 +1654,15 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                 })
                 .collect();
             let faces: Vec<Face> = r.faces.iter().map(setback_face_of).collect();
+            let orders = FillOrders {
+                rounds: r.order as usize,
+                faces: r.face_order.unwrap_or(r.order) as usize,
+            };
             let fill = SetbackFill::create(
                 k,
                 &faces,
                 &rounds,
-                r.order as usize,
+                orders,
                 r.tol,
                 r.convex,
                 r.containment,

@@ -3165,8 +3165,7 @@ impl<'target> FilletSession<'target> {
                                 == crate::blend::blend_corner::BlendCornerEvent::Setback =>
                         {
                             corner = crate::blend::blend_corner::setback::setback_corner_of(
-                                &corner,
-                                class.order,
+                                &corner, class,
                             );
                         }
                         Ok(_) => {}
@@ -3834,6 +3833,7 @@ impl<'target> FilletSession<'target> {
                 setback,
                 ease,
                 open,
+                g2_circles: false,
             });
     }
 
@@ -3909,6 +3909,7 @@ impl<'target> FilletSession<'target> {
                     0.0
                 },
                 open: false,
+                g2_circles: corner.g2_circles,
             };
             let mut asked = set_back_fills.clone();
             asked.push(fill);
@@ -3930,9 +3931,9 @@ impl<'target> FilletSession<'target> {
             }
             if is_setback {
                 // its fill's order with the ease asked (2 with one, as created without it)
-                corner.setback = Some(SetbackCorner::with_order(class.order));
+                corner.setback = Some(SetbackCorner::with_orders(class.order, class.face_order));
             } else {
-                *corner = setback_corner_of(corner, class.order);
+                *corner = setback_corner_of(corner, class);
             }
             set_back_fills.push(fill);
         }
@@ -4117,6 +4118,23 @@ impl<'target> FilletSession<'target> {
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live in this session"))?
             .ease_dist = distance;
+        Ok(())
+    }
+
+    /// Not the fork's (#13830): one live corner, once set back
+    /// ([`Self::set_corner_setback`]), filled curvature-continuous (G2) to its circular rounds
+    /// and G1 to its faces, its rounds kept circular up to their setbacks
+    /// ([`FilletCorner::g2_circles`]). Its setbacks grow to the least at which that fill is
+    /// certified convex, within each edge's room. `false` (the default) is none.
+    ///
+    /// # Errors
+    /// An unresolved corner identity.
+    pub fn set_corner_g2_circles(&mut self, id: FilletCornerId, on: bool) -> Result<()> {
+        self.objects
+            .corners
+            .get_mut(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live in this session"))?
+            .g2_circles = on;
         Ok(())
     }
 

@@ -255,6 +255,11 @@ pub struct FilletCorner {
     /// thirds), and the corner's rail-rail curves meet the rails curvature-continuously.
     /// `0.0` (the default) is none: the pinned behaviour.
     pub ease_dist: f64,
+    /// Not the fork's (#13830): a set-back corner of circular rounds filled
+    /// curvature-continuous (G2) to its rounds and G1 to its faces (the convex graph fill),
+    /// its rounds kept circular up to their setbacks. `false` (the default): the corner is
+    /// filled to its rounds' order, G1 beside circular rounds unless eased.
+    pub g2_circles: bool,
     /// `m_dThisApproxTol3d`.
     pub approx_tol_3d: f64,
     /// `m_dTangencyTolRadians`.
@@ -696,6 +701,7 @@ impl FilletCorner {
             extended_surface_patch: true,
             set_back_dist: 0.0,
             ease_dist: 0.0,
+            g2_circles: false,
             approx_tol_3d,
             tangency_tol_radians,
             status: FilStatus::Unprocessed,
