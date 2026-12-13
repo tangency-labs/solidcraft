@@ -1895,6 +1895,9 @@ mod tests {
         );
         h.app.viewport.hover = None;
         assert_eq!(Lit::of(&mut h.app).paths, std::slice::from_ref(&pin));
+        // The rows the find opened moved under the pointer, which may now rest on a row that
+        // lights its own body: the selection's marks go even then, the hover's not being one.
+        h.app.viewport.hover_bodies.clear();
         h.app.run("select.clear", json!({})).unwrap();
         assert!(Lit::of(&mut h.app).paths.is_empty(), "the marks go with the selection");
         assert!(!h.app.tree.found_rows.is_empty());
