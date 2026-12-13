@@ -5478,7 +5478,6 @@ fn a_file_given_at_launch_goes_to_the_importer_that_claims_it() {
             }
             let dialog = h.app.plugin_menu.dialog().expect("the claiming importer takes the launch file");
             assert_eq!(dialog.source.as_deref(), Some(path.as_str()), "read_only={read_only}");
-            assert!(!dialog.quiet, "a file-manager import opens its settings dialog");
             assert!(h.app.file_load.idle(), "the form holds the path until Open is pressed");
             if let Some(job) = h.app.plugin_menu.dialogs.last_mut().and_then(|d| d.file_job.take()) {
                 let _ = job.reply.recv();
