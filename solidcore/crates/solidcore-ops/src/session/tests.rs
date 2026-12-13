@@ -148,7 +148,7 @@ fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
     let words = kernel.to_string();
     let r: Result<Result<()>> = run("keeps", move |_| {
         keep_words(&kernel);
-        Ok(Err(crate::error::status(kernel)))
+        Ok(Err(status(kernel)))
     });
     assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
     assert_eq!(take_failure_detail(), Some(words));
@@ -157,7 +157,7 @@ fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
     let r: Result<Result<()>> = run("refuses otherwise", |_| {
         let kernel = SolidError::sm_err("the routine");
         keep_words(&kernel);
-        drop(crate::error::status(kernel));
+        drop(status(kernel));
         Ok(Err(Error::NoRoom))
     });
     assert_eq!(r.unwrap(), Err(Error::NoRoom));
@@ -166,16 +166,14 @@ fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
     // kept for one kernel error, the status typed from another
     let r: Result<Result<()>> = run("another", |_| {
         keep_words(&SolidError::sm_err("the routine"));
-        Ok(Err(crate::error::status(SolidError::sm_err(
-            "another routine",
-        ))))
+        Ok(Err(status(SolidError::sm_err("another routine"))))
     });
     assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
     assert_eq!(take_failure_detail(), None);
 
     // not kept: the bare status alone, as before
     let r: Result<Result<()>> = run("bare", |_| {
-        Ok(Err(crate::error::status(SolidError::sm_err("the routine"))))
+        Ok(Err(status(SolidError::sm_err("the routine"))))
     });
     assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
     assert_eq!(take_failure_detail(), None);
