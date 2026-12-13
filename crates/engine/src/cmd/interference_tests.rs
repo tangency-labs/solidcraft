@@ -797,6 +797,57 @@ fn a_misread_order_falls_through_to_the_other_order() {
         matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
         "{got:?}"
     );
+
+    // 6. As `inspect.interference` runs it, the bounds check skips parts under the pair's noise
+    //    floor. A misread, then a part under that floor (never checked): not checked, the misread
+    //    named, never clear. With no misread, such a part is measured as before.
+    const FLOOR: f64 = 0.01;
+    let floored_bounds = |m: &MassMeasure| (m.volume > FLOOR).then(|| bounds(m)).flatten();
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>(Some(if swapped { FIT } else { MISREAD })),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Ok::<_, KernelError>(Some(FIT)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 7. The same from the re-framed retries: after a misread and an empty answer, a re-framed
+    //    part under the floor is no answer either.
+    let got = super::resolve_overlap_with_reframed(
+        super::OverlapOps {
+            run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+            run_unchecked: |_| Ok(None),
+            measure,
+            check_checked_bounds: floored_bounds,
+            check_unchecked_bounds: |_: &MassMeasure| None,
+            accept_unchecked_volume: |v| v > FLOOR,
+            is_disjoint: || false,
+            is_cancelled: || false,
+        },
+        || super::super::clearance::ReframedIntersect::Overlap(measure(&FIT).unwrap()),
+    );
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
 }
 
 /// An expired deadline stops `measure_overlap` and `check_pair` from starting new overlap

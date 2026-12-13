@@ -702,7 +702,10 @@ where
         },
         Err(e) => CheckedOrder::Failed(e),
     };
-    let unsettled = match run_both_orders(checked, &ops.is_cancelled) {
+    // The caller's bounds check may skip parts under its noise floor (`accept_unchecked_volume`):
+    // after a misread, such a part was never checked and is no answer.
+    let counts_after_misread = |m: &solidcraft_kernel::MassMeasure| (ops.accept_unchecked_volume)(m.volume);
+    let unsettled = match run_both_orders(checked, counts_after_misread, &ops.is_cancelled) {
         BothOrders::Empty => return OverlapOutcome::Empty,
         BothOrders::Overlap(m) => return OverlapOutcome::Measured(m),
         BothOrders::Unmeasured(reason) => return OverlapOutcome::Unchecked { reason, measure_distance: true },
@@ -720,6 +723,7 @@ where
         // disjoint pair (checked above) clears it.
         super::clearance::ReframedIntersect::Empty if unsettled.misread.is_none() => return OverlapOutcome::Empty,
         super::clearance::ReframedIntersect::Empty => {}
+        super::clearance::ReframedIntersect::Overlap(m) if unsettled.misread.is_some() && !counts_after_misread(&m) => {}
         super::clearance::ReframedIntersect::Overlap(m) => {
             return if let Some(why) = (ops.check_checked_bounds)(&m) {
                 OverlapOutcome::Unchecked { reason: why, measure_distance: false }
@@ -796,8 +800,13 @@ impl UnsettledOrders {
 /// Runs the checked intersection in the order `(a, b)` (`checked(false)`), then `(b, a)` when the
 /// first fails or misreads. A misread does not end the pair: the other order may read it right.
 /// After a misread, an empty answer from the other order is not taken as clear (one opinion
-/// against another); the caller goes on with its other checks.
-pub(crate) fn run_both_orders(checked: impl Fn(bool) -> CheckedOrder, is_cancelled: impl Fn() -> bool) -> BothOrders {
+/// against another), nor is a part `counts_after_misread` refuses (one the caller's bounds check
+/// did not look at); the caller goes on with its other checks.
+pub(crate) fn run_both_orders(
+    checked: impl Fn(bool) -> CheckedOrder,
+    counts_after_misread: impl Fn(&solidcraft_kernel::MassMeasure) -> bool,
+    is_cancelled: impl Fn() -> bool,
+) -> BothOrders {
     let mut misread = None;
     let first = match checked(false) {
         CheckedOrder::Empty => return BothOrders::Empty,
@@ -814,9 +823,9 @@ pub(crate) fn run_both_orders(checked: impl Fn(bool) -> CheckedOrder, is_cancell
     }
     let second = match checked(true) {
         CheckedOrder::Empty if misread.is_none() => return BothOrders::Empty,
-        CheckedOrder::Overlap(m) => return BothOrders::Overlap(m),
+        CheckedOrder::Overlap(m) if misread.is_none() || counts_after_misread(&m) => return BothOrders::Overlap(m),
         CheckedOrder::Unmeasured(why) if misread.is_none() => return BothOrders::Unmeasured(why),
-        CheckedOrder::Empty | CheckedOrder::Unmeasured(_) => None,
+        CheckedOrder::Empty | CheckedOrder::Overlap(_) | CheckedOrder::Unmeasured(_) => None,
         CheckedOrder::Misread(why) => {
             if misread.is_none() {
                 misread = Some(why);

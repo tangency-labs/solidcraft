@@ -1008,6 +1008,22 @@ fn measure_pair(
 /// overlap is never silently reported as clear; and attaches a non-boolean fallback distance
 /// when a pair still lands in `unchecked`.
 fn intersect_pair(
+    a: (usize, &solidcraft_kernel::Body, &DistanceShape),
+    b: (usize, &solidcraft_kernel::Body, &DistanceShape),
+    min_volume: f64,
+    tolerance: f64,
+    incomplete_pair: bool,
+    masses: &[super::interference::MassSlot],
+    out: &mut PairResult,
+) {
+    intersect_pair_with(run_intersect, a, b, min_volume, tolerance, incomplete_pair, masses, out);
+}
+
+/// [`intersect_pair`], with the two direct operand orders run by `run_direct` (tests inject a
+/// boolean that misreads one order).
+#[allow(clippy::too_many_arguments)]
+fn intersect_pair_with(
+    run_direct: impl Fn(&solidcraft_kernel::Body, &solidcraft_kernel::Body) -> solidcraft_kernel::Result<Option<solidcraft_kernel::Body>>,
     (ia, ka, a): (usize, &solidcraft_kernel::Body, &DistanceShape),
     (ib, kb, b): (usize, &solidcraft_kernel::Body, &DistanceShape),
     min_volume: f64,
@@ -1094,7 +1110,7 @@ fn intersect_pair(
     // the other order and the re-framed retries may read the pair right.
     let checked = |swapped: bool| {
         let (x, y) = if swapped { (kb, ka) } else { (ka, kb) };
-        match run_intersect(x, y) {
+        match run_direct(x, y) {
             Ok(None) => CheckedOrder::Empty,
             Ok(Some(o)) => match measure_near_origin(&o, at) {
                 Ok(m) => match misread(&m) {
@@ -1106,7 +1122,9 @@ fn intersect_pair(
             Err(e) => CheckedOrder::Failed(e),
         }
     };
-    let unsettled = match super::interference::run_both_orders(checked, is_cancelled) {
+    // `misread` checks every part with a volume (a re-framed part always has one): after a
+    // misread, only a part without one is no answer.
+    let unsettled = match super::interference::run_both_orders(checked, |m| m.volume > 0.0, is_cancelled) {
         BothOrders::Empty => return verify_empty(out),
         BothOrders::Overlap(m) => {
             out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
