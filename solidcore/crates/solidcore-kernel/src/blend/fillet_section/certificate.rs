@@ -2968,6 +2968,17 @@ pub fn centred_tm_n<const N: usize, const D: usize>(
             r.set(i, TmN::constant(top));
             continue;
         }
+        // a term past the scratch (an order above `MAX_S + 1`) goes into the remainder,
+        // bounded over `[-1, 1]` (`|t^j| <= 1`), never dropped
+        let mut rem = IZ;
+        let mut put = |j: usize, x: Ivl| {
+            if let Some(c) = coeffs.get_mut(j) {
+                *c = x;
+            } else {
+                let m = x.mag();
+                rem = rem + Ivl::checked(-m, m);
+            }
+        };
         let mut pow = Ivl::from(1.0);
         let mut j = 0;
         while i + j < kk {
@@ -2975,16 +2986,13 @@ pub fn centred_tm_n<const N: usize, const D: usize>(
                 pow = pow * dl;
             }
             let m = mid.get(i + j).copied().unwrap_or(IZ);
-            if let Some(c) = coeffs.get_mut(j) {
-                *c = Ivl::from(binom(i + j, i)) * m * pow;
-            }
+            put(j, Ivl::from(binom(i + j, i)) * m * pow);
             j += 1;
         }
         pow = pow * dl;
-        if let Some(c) = coeffs.get_mut(j) {
-            *c = Ivl::from(binom(kk, i)) * top * pow;
-        }
-        r.set(i, TmN::from_poly(coeffs.get(..=j).unwrap_or(&[]), IZ));
+        put(j, Ivl::from(binom(kk, i)) * top * pow);
+        let n = (j + 1).min(coeffs.len());
+        r.set(i, TmN::from_poly(coeffs.get(..n).unwrap_or(&[]), rem));
     }
     r
 }
