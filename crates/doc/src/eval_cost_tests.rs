@@ -251,6 +251,22 @@ pub(super) fn planned_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, PLANNED_MESHES.with(Cell::get) - before)
 }
 
+thread_local! {
+    static EVAL_KEYS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A feature's cache key worked out on this thread ([`super::EvalKey`]).
+pub(super) fn count_eval_key() {
+    EVAL_KEYS.with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and return its result alongside the cache keys worked out on this thread while it ran.
+fn eval_keys<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = EVAL_KEYS.with(Cell::get);
+    let result = f();
+    (result, EVAL_KEYS.with(Cell::get) - before)
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -17249,4 +17265,93 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
+}
+
+/// `n` boxes, each its own body, evaluated and saved, and the model saved again with the state of
+/// feature `unkept` left out, as a thinned file leaves it out.
+fn boxes_saved_without_one_state(n: usize, unkept: usize) -> (Document, SavedModel, SavedModel) {
+    let mut doc = Document::new("thinned boxes");
+    for i in 0..n {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(4.0 * i as f64, 0.0, 0.0)),
+            length: "2".into(),
+            width: "2".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let whole = model.saved(&doc).expect("saved model");
+    let mut thinned = SavedModel { records: whole.records.clone(), bodies: whole.bodies.clone() };
+    thinned.records["features"][unkept].as_object_mut().unwrap().remove("state");
+    (doc, whole, thinned)
+}
+
+/// What an opened model caches: its results, the keys its features reached and the keys of its
+/// cached states.
+fn opened_cache(model: &Model) -> (Vec<(u64, u64, bool)>, Vec<(u64, u64)>, Vec<u64>) {
+    let results = model.results.iter().map(|r| (r.fingerprint, r.state.digest(), r.error.is_some())).collect();
+    let mut reached: Vec<(u64, u64)> = model.component_keys.iter().map(|(f, k)| (*f, *k)).collect();
+    reached.sort_unstable();
+    let mut states: Vec<u64> = model.cache.lock().unwrap().states.map.keys().copied().collect();
+    states.sort_unstable();
+    (results, reached, states)
+}
+
+/// A saved model missing a state is evaluated again where it is missing, and every result is
+/// cached after that: the features before it are not keyed beforehand only to be dropped, and
+/// taking just the final state keys none of them. Its results and cached states are the whole
+/// model's.
+#[test]
+fn a_thinned_model_keys_its_features_only_where_it_caches_them() {
+    let (doc, whole, thinned) = boxes_saved_without_one_state(6, 4);
+    let (fast, keys) = eval_keys(|| Model::adopt_final_only(&doc, &thinned).unwrap());
+    assert_eq!(fast.last_recomputed, 0);
+    assert!(fast.has_unkept());
+    assert_eq!(keys, 0, "the features before the missing state were keyed for nothing");
+
+    let reference = Model::adopt(&doc, &whole).unwrap();
+    assert_eq!(reference.last_recomputed, 0);
+    let (reopened, keys) = eval_keys(|| Model::adopt(&doc, &thinned).unwrap());
+    assert_eq!(reopened.last_recomputed, 1);
+    assert!(!reopened.has_unkept());
+    assert_eq!(opened_cache(&reopened), opened_cache(&reference));
+    // The missing feature keyed by its evaluation, then each feature once as it is cached.
+    let (_, evaluation) = eval_keys(|| {
+        let mut again = Model::adopt_final_only(&doc, &thinned).unwrap();
+        again.evaluate(&doc);
+    });
+    assert_eq!(keys, evaluation + doc.features.len());
+}
+
+/// Opening a saved model of many bodies missing one state: the cache keys worked out and the
+/// time taken, for a state missing halfway and one missing just before the final state.
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn thinned_model_opening_cost() {
+    let n = 240;
+    for unkept in [n / 2, n - 2] {
+        let (doc, _, thinned) = boxes_saved_without_one_state(n, unkept);
+        let (reopened, adopt_keys) = eval_keys(|| Model::adopt(&doc, &thinned).unwrap());
+        assert!(!reopened.has_unkept());
+        let (_, final_only_keys) = eval_keys(|| Model::adopt_final_only(&doc, &thinned).unwrap());
+        let (mut adopt_ms, mut final_only_ms) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let model = Model::adopt(&doc, &thinned).unwrap();
+            adopt_ms = adopt_ms.min(started.elapsed().as_secs_f64() * 1e3);
+            drop(model);
+            let started = std::time::Instant::now();
+            let model = Model::adopt_final_only(&doc, &thinned).unwrap();
+            final_only_ms = final_only_ms.min(started.elapsed().as_secs_f64() * 1e3);
+            drop(model);
+        }
+        println!(
+            "THINPASS n={n} unkept_at={unkept} adopt_keys={adopt_keys} final_only_keys={final_only_keys} adopt_ms={adopt_ms:.2} final_only_ms={final_only_ms:.2}"
+        );
+    }
 }
