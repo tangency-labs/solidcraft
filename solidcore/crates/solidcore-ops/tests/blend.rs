@@ -22998,13 +22998,13 @@ fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
 
     let build_slotted_drum = |phase: f64| {
         let (radius, pitch, pieces) = (7.0, 0.8, 8);
-        let step = std::f64::consts::TAU / pieces as f64;
+        let step = std::f64::consts::TAU / f64::from(pieces);
         let k = 4.0 / 3.0 * (step / 4.0).tan() * radius;
         let dz = pitch * step / std::f64::consts::TAU / 3.0;
         let path: Vec<Curve> = (0..pieces)
             .map(|i| {
-                let (a0, a1) = (phase + i as f64 * step, phase + (i + 1) as f64 * step);
-                let (z0, z1) = (pitch * i as f64 / 8.0, pitch * (i + 1) as f64 / 8.0);
+                let (a0, a1) = (phase + f64::from(i) * step, phase + f64::from(i + 1) * step);
+                let (z0, z1) = (pitch * f64::from(i) / 8.0, pitch * f64::from(i + 1) / 8.0);
                 let p0 = [radius * a0.cos(), radius * a0.sin(), z0];
                 let p3 = [radius * a1.cos(), radius * a1.sin(), z1];
                 let p1 = [p0[0] - a0.sin() * k, p0[1] + a0.cos() * k, z0 + dz];
@@ -23129,6 +23129,32 @@ fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
             }
             prev_seam_vol = Some(seam_vol);
         }
+
+        // Single-face wrapping cylinder case: phase = 0.002 puts the end cap just past
+        // the cylinder seam without splitting the cylinder into two faces, leaving a short
+        // ~0.008 lip piece smaller than r = 0.05 on a full-turn chain.
+        let (near_drum, near_lips) = build_slotted_drum(0.002);
+        let near_order = near_drum.own_order();
+        let near_res = blend_ordered(
+            &near_drum,
+            &near_order,
+            Blend::Round,
+            &near_lips,
+            &[0.05],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            near_res.is_ok(),
+            "phase=0.002 r=0.05 all_on={all_on} must succeed: {near_res:?}"
+        );
+        let near_check = near_drum.check(CheckLevel::All).unwrap();
+        assert!(
+            near_check.is_valid(),
+            "phase=0.002 r=0.05 all_on={all_on} must produce a valid solid: {}",
+            near_check.text
+        );
     }
     all_fixes();
 }
