@@ -2994,6 +2994,16 @@ pub fn built_middle_angle(
     }
 }
 
+/// The middle, as a share of the joint, of the longest of `stretches` (shares of its length, as
+/// a [`BeadStretch`]'s span is): where a throat's legs are read round a tube on a tube.
+#[must_use]
+pub fn longest_middle(stretches: &[[f64; 2]]) -> Option<f64> {
+    stretches
+        .iter()
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+        .map(|&[from, to]| 0.5 * (from + to))
+}
+
 /// The angle (radians) between the faces of `blend`'s joint at `share` of its length along its
 /// leader over its interval (as a span's fractions are), as
 /// [`crate::blend::foot_blend::FootBlend::angle_at`] reads it.

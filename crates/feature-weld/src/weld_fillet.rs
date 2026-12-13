@@ -2210,6 +2210,8 @@ mod tests {
         let before = part.record().clone();
         let got = fillet_weld(&weld(&part, vec![FilletPick::Faces(picks)], size, FilletFace::Flat)).unwrap();
         assert!(got.body.volume_at(1e-6).is_some_and(|v| v > 0.0));
+        let unsound = got.body.validity();
+        assert!(unsound.is_empty(), "{unsound:?}");
         assert!(part.record() == &before, "the tubes changed");
     }
 
@@ -2219,9 +2221,9 @@ mod tests {
         branch_builds(18.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
     }
 
-    /// A 38 mm branch square on a 40 mm main (largest angle 162°, so stopped at 135°), throat 1.5.
+    /// A 38 mm branch square on a 40 mm main (largest angle 162°, so stopped at 135°), throat 1.5:
+    /// built since its throat's legs are read where the bead is (#28999 review).
     #[test]
-    #[ignore = "#24180 W80: the bead round a 38 mm branch on a 40 mm main is not certified"]
     fn a_fillet_weld_round_a_38_mm_branch_on_40_builds() {
         branch_builds(19.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
     }
