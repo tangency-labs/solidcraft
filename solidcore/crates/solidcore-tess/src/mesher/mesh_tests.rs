@@ -711,6 +711,28 @@ fn a_spec_out_of_range_is_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#31117: a ball of radius 2.5 cut from a box 52.5 x 55 x 32.5 where
+/// it touches the box's +X face at one point, as SolidCraft's kernel builds it. The ball's face
+/// is the whole sphere bounded by its seam, which points along +X: the touch splits the seam in
+/// two, and the face's loop starts at the pole. A pole carries the parameter of the edge that
+/// leaves it, so the jump across the seam was on the closing step, which the winding test takes
+/// to the nearest copy: the face was taken to wind round the sphere and left out of the plan.
+/// Every face is planned, at the coarse chord the body's validity is checked at (a hundredth
+/// of its size) and at display tolerance.
+#[test]
+fn a_ball_cut_where_its_seam_touches_a_face_is_planned_whole() {
+    let name = "box_with_sphere_void_on_its_seam";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    assert_eq!(b.faces.len(), 7);
+    for t in [crate::MeshTolerance::chord(size * 0.01), crate::MeshTolerance::display_of(size)] {
+        let (plan, stats) = crate::plan(&b, &t, size).expect("a plan");
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
+        assert_eq!(meshed.len(), 7, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
 /// A rational spline sphere of radius 10, as a kernel writes one: u round the axis in four
 /// quarter arcs, v from the south pole to the north in two, each arc's middle weight 1/2^(1/2).
 /// Its parameters run unevenly round each arc.
