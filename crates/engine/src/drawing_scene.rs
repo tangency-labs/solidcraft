@@ -224,7 +224,7 @@ pub struct HatchState {
     pub spacing_mm: f64,
     /// Painted solid: too thin to hatch.
     pub filled: bool,
-    /// How many hatch lines it drew.
+    /// How many hatch lines it drew: in a detail of a section view, those its region kept.
     pub strokes: usize,
 }
 
@@ -1423,12 +1423,13 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// how it writes a length, its language, its font, and its text direction. A dimension drawn in other
-/// ones is read again.
+/// how it writes a length or decimal, its language, its font, and its text direction. A dimension drawn
+/// in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    number: solidcraft_doc::display_units::NumberFormat,
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
@@ -1438,9 +1439,11 @@ struct Lettering {
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
+        let units = s.doc.drawing_units(d);
         Lettering {
-            units: s.doc.drawing_units(d).to_string(),
+            units: units.to_string(),
             length_format: d.length_format,
+            number: d.dimension_number_format(units),
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
@@ -1645,7 +1648,13 @@ fn draw(
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
             let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
-            under.extend(hatch_items(&hatched.bodies, view.line_group.value));
+            let drawn_hatch = match hatch_items(&hatched.bodies, view.line_group.value, window.as_ref()) {
+                Ok((items, counts)) => {
+                    under.extend(items);
+                    counts
+                }
+                Err(why) => return none(Status::Failed(why)),
+            };
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
@@ -1663,12 +1672,13 @@ fn draw(
             let hatches = hatched
                 .bodies
                 .iter()
-                .map(|h| HatchState {
+                .zip(drawn_hatch)
+                .map(|(h, strokes)| HatchState {
                     body: set.bodies.get(h.shown).map(|b| b.body.clone()).unwrap_or_default(),
                     angle: h.angle,
                     spacing_mm: h.spacing_mm,
                     filled: h.filled,
-                    strokes: h.strokes.len(),
+                    strokes,
                 })
                 .collect();
             if group.records() > MAX_RECORDS {
@@ -1866,8 +1876,9 @@ fn cut_to_breaks(
     use solidcraft_feature_drawing::view_break;
     let mut items = Vec::new();
     let mut owners = Vec::new();
-    let mut retained = Vec::new();
-    // Bounds the work, and what is kept, before anything is kept past a paper scene's records.
+    let (mut retained, mut cut_points) = (Vec::new(), Vec::new());
+    // Bounds the work, and what is kept to a paper scene's records, so the simplification after
+    // the cut never starts on more than a view can hold.
     let mut left = view_break::MAX_CUT_WORK;
     let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
@@ -1879,6 +1890,7 @@ fn cut_to_breaks(
         // where the break lines cross it.
         if pattern.is_none() {
             retained.extend(cut.outline);
+            cut_points.extend(cut.cut_points);
         }
         let closed = *closed && cut.ends_at_start;
         for run in cut.runs {
@@ -1893,7 +1905,7 @@ fn cut_to_breaks(
     if retained.is_empty() {
         return Err("the breaks remove the whole view".into());
     }
-    for marker in view_break::end_markers(frame, map, &retained).map_err(|e| e.to_string())? {
+    for marker in view_break::cut_end_markers(frame, map, &retained, &cut_points).map_err(|e| e.to_string())? {
         items.push(Item::Stroke { path: view_break::zigzag(marker), closed: false, width_mm: LineKind::Visible.width_mm(line_group), pattern: None });
         owners.push(None);
     }
@@ -1947,14 +1959,51 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
         status => Err(bad(COMMAND, status.reason().unwrap_or_else(|| "the broken view has no drawable source".into()))),
     }
 }
+
 /// A section view's hatching as paper items: each filled body's cut faces painted solid, then each
-/// other body's hatch lines, thin, each its own stroke.
-fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup) -> Vec<Item> {
+/// other body's hatch lines, thin, each its own stroke; with how many hatch lines each body of
+/// `hatched` drew, in its order. A detail of a section view (#30348) keeps only what lies in its
+/// `window`: each hatch line cut to it, and each filled cut face to its part inside, by the
+/// kernel's region boolean, since a fill can't be clipped where it crosses the window's edge.
+fn hatch_items(
+    hatched: &[crate::drawing_view::BodyHatch],
+    group: LineGroup,
+    window: Option<&Shape>,
+) -> std::result::Result<(Vec<Item>, Vec<usize>), String> {
     let width_mm = LineKind::Thin.width_mm(group);
-    let fills = hatched.iter().filter(|h| h.filled).flat_map(|h| h.regions.iter().cloned().map(|region| Item::Fill { region }));
-    let strokes = hatched.iter().flat_map(|h| &h.strokes).map(|seg| Item::Stroke { path: vec![*seg], closed: false, width_mm, pattern: None });
-    fills.chain(strokes).collect()
+    let regions: Vec<Region2> = hatched.iter().filter(|h| h.filled).flat_map(|h| h.regions.iter().cloned()).collect();
+    let strokes = |h: &crate::drawing_view::BodyHatch| -> Vec<Item> {
+        h.strokes.iter().map(|seg| Item::Stroke { path: vec![*seg], closed: false, width_mm, pattern: None }).collect()
+    };
+    let Some(window) = window else {
+        let counts = hatched.iter().map(|h| h.strokes.len()).collect();
+        let items = regions.into_iter().map(|region| Item::Fill { region }).chain(hatched.iter().flat_map(strokes)).collect();
+        return Ok((items, counts));
+    };
+    let fills = if regions.is_empty() {
+        Vec::new()
+    } else {
+        // The window's path runs anticlockwise, as an outer loop does.
+        let inside = Region2 { outer: Loop2 { segs: window.path() }, holes: Vec::new() };
+        solidcraft_kernel::planar_regions_boolean(&regions, &[inside], solidcraft_kernel::BoolOp::Intersect, HATCH_CUT_TOLERANCE_MM)
+            .map_err(|e| format!("its hatching can't be cut to its region: {e}"))?
+    };
+    let clip = detail_window::to_clip(*window);
+    let mut items: Vec<Item> = fills.into_iter().map(|region| Item::Fill { region }).collect();
+    let mut counts = Vec::with_capacity(hatched.len());
+    // Each body's lines are cut on their own, so its count is what the region kept of it.
+    for h in hatched {
+        let lines = Group { object: 0, kind: ObjectKind::View, items: strokes(h) };
+        let kept = solidcraft_geom::paper::clip::clipped(&lines, &clip).map_err(|e| format!("its region can't be cut: {e}"))?.items;
+        counts.push(kept.len());
+        items.extend(kept);
+    }
+    Ok((items, counts))
 }
+
+/// How near, in paper millimetres, a filled cut face's edge and a detail window's edge count as one
+/// where the face is cut to the window.
+const HATCH_CUT_TOLERANCE_MM: f64 = 1e-6;
 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
@@ -2582,14 +2631,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering {
-        units: String::new(),
-        length_format: d.length_format,
-        language: d.language.clone(),
-        font: d.font.clone(),
-        text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
-        text_height: d.text_height,
-    };
+    let lettering = Lettering::of(s, d);
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
@@ -3152,7 +3194,10 @@ fn assemble<D: Borrow<Drawn>>(
     let total_records =
         views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
     let compact_sheet = total_records > MAX_RECORDS;
+    let (first_group, first_object) = (assembly.groups.len(), assembly.objects.len());
+    let mut joined: Vec<ViewRun> = Vec::with_capacity(views.len());
     for (view, centre, drawn) in views {
+        let (groups_before, objects_before) = (assembly.groups.len(), assembly.objects.len());
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
@@ -3199,8 +3244,43 @@ fn assemble<D: Borrow<Drawn>>(
             hatches: drawn.hatches.clone(),
             records,
         });
+        // What tells two views at one centre apart without their ids: what they drew.
+        let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
+        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, |n| n as f64)];
+        joined.push(ViewRun { key, groups: assembly.groups.len() - groups_before, objects: assembly.objects.len() - objects_before });
     }
+    paint_by_position(&mut assembly.groups, &mut assembly.objects, (first_group, first_object), &joined);
     Ok(assembly)
+}
+
+/// One view's place in the paint order: its centre and what it drew (see [`paint_by_position`]),
+/// and how many groups and objects it added to the sheet.
+struct ViewRun {
+    key: [f64; 7],
+    groups: usize,
+    objects: usize,
+}
+
+/// Reorders the views' groups and objects, which start at `first` in the runs `joined` gives, to
+/// paint from the top of the sheet down, then left to right, and by what they drew where two share
+/// a centre. The views arrive in id order, and ids are random: the same drawing made twice would
+/// otherwise export two different files (#30857). Objects follow the groups, as a pick takes the
+/// last of equal ones, which is the one painted last.
+fn paint_by_position(groups: &mut Vec<(u8, Group)>, objects: &mut Vec<(u8, SheetObject)>, first: (usize, usize), joined: &[ViewRun]) {
+    let mut order: Vec<usize> = (0..joined.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&joined[a].key, &joined[b].key);
+        // Top of the sheet first: the larger y.
+        b[0].total_cmp(&a[0])
+            .then_with(|| a[1..].iter().zip(&b[1..]).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    fn reorder<T>(items: &mut Vec<T>, first: usize, counts: impl Iterator<Item = usize>, order: &[usize]) {
+        let mut own = items.split_off(first).into_iter();
+        let mut runs: Vec<Option<Vec<T>>> = counts.map(|count| Some(own.by_ref().take(count).collect())).collect();
+        items.extend(order.iter().flat_map(|&at| runs[at].take().unwrap_or_default()));
+    }
+    reorder(groups, first.0, joined.iter().map(|run| run.groups), &order);
+    reorder(objects, first.1, joined.iter().map(|run| run.objects), &order);
 }
 
 // Existing private sketch admission cases use this adapter over the canonical Assembly.
