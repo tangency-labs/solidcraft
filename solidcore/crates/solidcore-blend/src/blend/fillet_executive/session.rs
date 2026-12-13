@@ -5579,6 +5579,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         solver: FilletObject,
         radius: Option<f64>,
+        at_contacts: bool,
     ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -5595,13 +5596,22 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(None);
         }
-        crate::blend::fillet_exact::ball_zone_open_at_an_end(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            radius,
-            &joined,
-        )
+        let zone = if at_contacts {
+            ball_regular::ball_zone(k, self.target, current, radius, &joined)?
+        } else {
+            crate::blend::fillet_exact::ball_zone_state(
+                ball_regular::ops_of(current),
+                k,
+                self.target,
+                radius,
+                &joined,
+                &[],
+            )?
+        };
+        Ok(match zone {
+            crate::blend::fillet_exact::CollapsedBallZone::Open(open) => Some(open),
+            _ => None,
+        })
     }
 
     fn creation_ball_zone_closed_point(
@@ -5622,13 +5632,10 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(false);
         }
-        Ok(crate::blend::fillet_exact::ball_zone_state(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            None,
-            &joined,
-        )? == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall)
+        Ok(
+            ball_regular::ball_zone(k, self.target, current, None, &joined)?
+                == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall,
+        )
     }
 
     fn creation_is_tight_corner_bridge(&self, solver: FilletObject) -> Result<bool> {
