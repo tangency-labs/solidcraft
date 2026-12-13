@@ -816,6 +816,10 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+        if !st.split_off.is_empty() {
+            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
+        }
         // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
         // `model.threads` lists it after the design is opened again (#26387).
         if !st.modelled_threads.is_empty() {
@@ -1485,6 +1489,17 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Older saved models have none: their joins named no piece they split off.
+                split_off: match s.get("split_off") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<String>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|names| names.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: split pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
@@ -2019,8 +2034,13 @@ impl Model {
         let mut stepper = super::CaptureStepper::new(doc, &vals);
         let mut resolved_joints = std::collections::BTreeMap::new();
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
-        // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
-        let mut pass1_cache = Some(EvalCache::default());
+        // a second full timeline/capture-step walk when `unkept == 0 && !posed`. A record without
+        // its state (left out by a thinned file, or a failure saved without it) is a feature left
+        // unkept below, which drops this cache: then none is filled, the results being cached
+        // after the evaluation (or not at all when the final state alone is taken).
+        let any_unkept =
+            features.iter().any(|r| r.get("state").is_none() || (r.get("errored").and_then(Json::as_bool) == Some(true) && r.get("error").is_none()));
+        let mut pass1_cache = (!any_unkept).then(EvalCache::default);
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();

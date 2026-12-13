@@ -2312,7 +2312,14 @@ fn hostile_params_never_panic() {
         .filter(|spec| {
             !matches!(
                 spec.id,
-                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+                "doc.open"
+                    | "file.save"
+                    | "file.save_as"
+                    | "file.export"
+                    | "file.save_mesh"
+                    | "file.export_face_dxf"
+                    | "sketch.export_dxf"
+                    | "sketch.export_svg"
             )
         }) // file system side effects are covered by their own tests
         .map(|spec| {
@@ -2501,6 +2508,41 @@ fn unknown_commands_suggest_the_closest_ids() {
     assert_eq!(msg("FusionFilletEdgesCommand"), "unknown command `FusionFilletEdgesCommand`");
     let long = "x".repeat(10_000);
     assert_eq!(msg(&long), format!("unknown command `{long}`"));
+    // #31963: an id that is the start of real ids names them, the shortest first.
+    assert_eq!(
+        msg("sketch.rectangle"),
+        "unknown command `sketch.rectangle` (did you mean `sketch.rectangle.center`, `sketch.rectangle.rounded` or `sketch.rectangle.two_point`?)"
+    );
+    assert!(
+        msg("sketch.rectangle.rouded").starts_with("unknown command `sketch.rectangle.rouded` (did you mean `sketch.rectangle.rounded`"),
+        "a typo keeps its nearest id first"
+    );
+    // #31963: an MCP tool that is no command says so, with the commands a script uses in its place.
+    assert_eq!(
+        msg("body_topology"),
+        "unknown command `body_topology` (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})"
+    );
+    assert_eq!(msg("screenshot"), "unknown command `screenshot` (`screenshot` is an MCP tool, not a command)");
+    assert!(msg("set_parameter").contains("`parameters.change`"), "a tool that is one command still names it");
+}
+
+/// #31963: a command that takes an occurrence, given a body's name, says it is a body and how it
+/// becomes an occurrence; a name that is nothing keeps the plain refusal.
+#[test]
+fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
+    let mut s = Session::default();
+    s.execute("solid.box", &solidcraft_derive::json!({"length": 36, "width": 18, "height": 2, "body_name": "Board"})).unwrap();
+    let mut refused = |occurrence: &str| {
+        let p = solidcraft_derive::json!({"occurrence": occurrence, "direction": [0, 0, -1], "from": 0, "to": 25, "step": 1});
+        s.execute("inspect.sweep_clearance", &p).unwrap_err().to_string()
+    };
+    let error = refused("Board");
+    assert!(
+        error.contains("no occurrence `Board`: `Board` is a body; put it in a component (component.create, then component.move_bodies)"),
+        "{error}"
+    );
+    let error = refused("Nothing");
+    assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
 /// Common verbs recover the command in the same namespace, without executing an alias.
@@ -13532,7 +13574,7 @@ fn second_choice_metric_threads_are_known_by_name() {
 #[test]
 fn clearance_sizes_are_the_iso_273_table() {
     let sizes = cmd::clearance_sizes();
-    assert_eq!(sizes.len(), 21);
+    assert_eq!(sizes.len(), 30);
     assert_eq!((sizes.first().map(String::as_str), sizes.last().map(String::as_str)), (Some("M1.6"), Some("M64")));
     assert!(sizes.iter().any(|s| s == "M4") && sizes.iter().any(|s| s == "M2"), "{sizes:?}");
     for size in &sizes {
@@ -13545,6 +13587,39 @@ fn clearance_sizes_are_the_iso_273_table() {
     assert_eq!(cmd::clearance_diameter("m4", "loose"), Some(4.8));
     assert_eq!(cmd::clearance_diameter("M7", "normal"), None, "no M7 in ISO 273");
     assert_eq!(cmd::clearance_diameter("M4", "snug"), None, "no such fit");
+}
+
+/// ISO 273 lists the second-choice sizes between its first-choice ones, and a Hole's `clearance`
+/// takes them: M18, M22, M27, M33, M39, M45 and M52 (the sizes the thread series also have), and
+/// M3.5 and M4.5. Each row is the standard's close, normal and loose clearance hole. A hole in a
+/// plate takes the table's diameter: the volume it removes is pi/4 d^2 times the plate's thickness.
+#[test]
+fn clearance_takes_the_iso_273_sizes_between_the_first_choice_ones() {
+    for (size, close, normal, loose) in [
+        ("M3.5", 3.7, 3.9, 4.2),
+        ("M4.5", 4.8, 5.0, 5.3),
+        ("M18", 19.0, 20.0, 21.0),
+        ("M22", 23.0, 24.0, 26.0),
+        ("M27", 28.0, 30.0, 32.0),
+        ("M33", 34.0, 36.0, 38.0),
+        ("M39", 40.0, 42.0, 45.0),
+        ("M45", 46.0, 48.0, 52.0),
+        ("M52", 54.0, 56.0, 62.0),
+    ] {
+        assert_eq!(cmd::clearance_diameter(size, "close"), Some(close), "{size} close");
+        assert_eq!(cmd::clearance_diameter(size, "normal"), Some(normal), "{size} normal");
+        assert_eq!(cmd::clearance_diameter(&size.to_lowercase(), "loose"), Some(loose), "{size} loose");
+    }
+    let sizes = cmd::clearance_sizes();
+    let widths: Vec<f64> = sizes.iter().map(|s| s.trim_start_matches('M').parse().unwrap()).collect();
+    assert!(widths.windows(2).all(|w| w[0] < w[1]), "the sizes run upward: {sizes:?}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    let whole = 80.0 * 80.0 * 10.0;
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "clearance": "M18"}));
+    let removed = whole - run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let want = std::f64::consts::PI / 4.0 * 20.0 * 20.0 * 10.0;
+    assert!((removed - want).abs() < 1e-3 * want, "an M18 clearance hole removed {removed} mm3, a 20 mm hole through 10 mm is {want}");
 }
 
 /// The counterbore `head` makes, as the Hole dialog shows it before running the command: the
