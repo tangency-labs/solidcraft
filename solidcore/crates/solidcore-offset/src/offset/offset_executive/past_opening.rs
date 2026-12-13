@@ -49,11 +49,12 @@
 //!
 //! **Where it declines** (`None`: the ordinary offset of the whole body runs, and says
 //! why a shell is refused). No event is proved; the cut leaves a side that is no solid or
-//! has no face on P; a side's seams cannot be turned, or its inset is refused or leaves no
-//! cavity; or the united cavity keeps a face on P that faces the body's side. Such a face is
-//! the far side's cavity ending on P under material whose own inset left no cavity there: a
-//! wall thinner than the one asked for, which a face of the body's side close to P makes
-//! (the far side's inset does not know that face).
+//! has no face on P; a side cannot be read or copied for its seams' turn (a turn that fails
+//! leaves that face's seam where it was), or its inset is refused or leaves no cavity; or the
+//! united cavity keeps a face on P that faces the body's side. Such a face is the far side's
+//! cavity ending on P under material whose own inset left no cavity there: a wall thinner
+//! than the one asked for, which a face of the body's side close to P makes (the far side's
+//! inset does not know that face).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by
 //! the body's faces and edges.
@@ -370,18 +371,22 @@ fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
 }
 
 /// The private cavity of one side (module docs, "What is built"); `None` where it is
-/// refused. The side's cones' and cylinders' seams are first turned clear of the features
-/// that break their rims, and its seam splits joined ([`Clearance::Features`], the turn the
-/// shell's own retry makes on the whole body, `shell_with_rim_clearance` in `p2.rs`): the cut
-/// gives the side rims on P that the whole body does not have, and the seams were placed
-/// for the whole body. With the whole body's seams, the inset of the body's side of
-/// solidcore#3454's part (a cylinder joined across a notch's end wall) was refused at walls
-/// 0.375 to 0.62 mm ("the offset of face 4 leaves a gap"); with its own it builds. The
-/// turned faces are the side's, from which only the cavity is made, so nothing is turned
-/// back.
+/// refused. The seams of the side's cones, cylinders, spheres and surfaces of revolution are
+/// first turned clear of the features that break their rims, and its seam splits joined
+/// ([`Clearance::Features`], the turn the shell's own retry makes on the whole body,
+/// `shell_with_rim_clearance` in `p2.rs`): the cut gives the side rims on P that the whole
+/// body does not have, and the seams were placed for the whole body. The turn is made every
+/// time, not tried after a refusal: the cut is the event that calls for it. With the whole
+/// body's seams, the inset of the body's side of solidcore#3454's part (a cylinder joined
+/// across a notch's end wall) was refused at walls 0.375 to 0.62 mm ("the offset of face 4
+/// leaves a gap"); with its own it builds. Where a side's inset is refused even so, the
+/// construction declines and the ordinary offset runs. The turned faces are the side's, from
+/// which only the cavity is made, so nothing is turned back.
 fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Option<Brep>> {
     let Side { mut part, open } = side;
     match seams_clear_of_loops(k, &mut part, &open, Clearance::Features) {
+        // a turn that failed leaves its face's seam where it was; the faces are the side's,
+        // not the input's, so the shell's seam report has nowhere to name them
         Ok(_) => {}
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
