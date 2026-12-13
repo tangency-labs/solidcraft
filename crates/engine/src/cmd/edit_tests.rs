@@ -3137,6 +3137,20 @@ fn select_all_takes_the_shown_bodies_or_the_open_sketchs_own_geometry() {
     assert!(!s.selection_all_bodies, "below the cap Select All lists the bodies");
     assert_eq!(s.undo.len(), undo, "no undo step");
 
+    // A placed part an Isolate hid (its placement hidden, not its body) is not shown either: it
+    // stays out of the list, as it stays out of the whole-body scope.
+    run(&mut s, "component.create", json!({"name": "Stored"}));
+    run(&mut s, "solid.box", json!({"corner": [90, 0, 0], "length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(run(&mut s, "select.all", json!({}))["selected"], 3);
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Block"}]}));
+    run(&mut s, "browser.isolate", json!({}));
+    assert_eq!(run(&mut s, "select.all", json!({}))["selected"], 1);
+    assert_eq!(s.selection, [Sel::Body { name: "Block".into() }]);
+    select_every_shown_body(&mut s);
+    assert_eq!(s.selected_count().unwrap(), 1, "the scope agrees");
+    run(&mut s, "browser.unisolate", json!({}));
+
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.project", json!({"refs": [{"edge": [5, 0, 0], "body": "Block"}]}));
     run(&mut s, "sketch.line", json!({"points": [[20, 20], [40, 20]], "ids": ["rail"], "connect": false}));
@@ -5456,4 +5470,37 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
+/// them out, as it leaves out a STEP import's text: in a large assembly they made a reply of
+/// hundreds of MB, and the caller got a closed connection instead of the feature.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
+    use solidcraft_doc::FeatureKind;
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-records-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Bracket"}));
+    let f = s.doc.find_feature("Bracket").unwrap();
+    assert!(matches!(&f.kind, FeatureKind::Import { records: Some(_), .. }), "the linked design is kept as records");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    assert!(def.get("records").is_none(), "the records are left out: {}", def.to_string().len());
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    assert!(omitted.contains(&"records"), "the reply says what it left out: {omitted:?}");
+    assert!(inspected.to_string().len() < 16 * 1024, "{inspected}");
+    // The design keeps them.
+    assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
+    let _ = std::fs::remove_dir_all(&dir);
 }
