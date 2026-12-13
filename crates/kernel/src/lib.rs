@@ -103,8 +103,8 @@ pub use stub::path::{path_nearest, path_plane_normal};
 /// The stub build's process-level kernel calls, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::process::{
-    available_memory_bytes, crash_test, crash_test_worker_panic, crash_test_worker_panic_raw, fuzz, guarded, is_result_only_check_refusal,
-    map_with_local_pools, native_call_in_flight, on_pool_thread, profile, record_reads, start, within_polls,
+    RecordReadSite, RecordReads, available_memory_bytes, crash_test, crash_test_worker_panic, crash_test_worker_panic_raw, fuzz, guarded,
+    is_result_only_check_refusal, map_with_local_pools, native_call_in_flight, on_pool_thread, profile, record_reads, start, within_polls,
 };
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]

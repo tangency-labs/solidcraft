@@ -49,6 +49,9 @@ pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
 /// Start the kernel: the stub has none to start.
 pub fn start() {}
 
+/// Where the record of held bodies was read, and one line that read it: kernel-api's values.
+pub use solidcraft_kernel_api::held::{RecordReadSite, RecordReads};
+
 /// Where the record of held bodies was read: the stub makes no body's record, so none.
 #[must_use]
 pub fn record_reads() -> solidcraft_kernel_api::held::RecordReads {
