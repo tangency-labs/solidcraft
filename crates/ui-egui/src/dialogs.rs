@@ -9818,6 +9818,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
                 FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::CellGrid { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::Sweep { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::SheetBase { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
                 | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
                 _ => None,
