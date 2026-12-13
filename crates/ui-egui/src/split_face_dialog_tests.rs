@@ -313,6 +313,63 @@ fn a_saved_direction_survives_an_edit_in_a_turned_component() {
     assert_eq!(sixes(&mut h), 4);
 }
 
+/// A split made in a component with the component's Z as its direction, the component then
+/// turned 90° about X, so that direction points along world −Y. Edit Feature shows it where it
+/// points, (0, −1, 0) in world axes with Keep ticked, not as the world Z axis picked, and OK on
+/// the unchanged dialog stores the component's Z again. The world Y axis picked then is mapped
+/// into the component, where it is −Z: the same cut. On the 40 × 30 × 20 box a 3D line along the
+/// top at y = 15 cuts it into two halves of 40 · 15 = 600 mm² (the 30 × 20 ends are 600 mm² too).
+#[test]
+fn a_saved_axis_direction_in_a_turned_component_is_shown_where_it_points() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"})).unwrap();
+    marks(&mut h, &[("sketch.line3d", json!({"points": [[5, 15, 20], [35, 15, 20]]}))]);
+    h.app.run("solid.split_face", json!({"faces": [[20, 5, 20]], "body": "B", "sketch": "Marks", "direction": [0, 0, 1], "name": "Down"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+    let sixes = |h: &mut Harness| areas(h, "B").into_iter().filter(|a| close(*a, 600.0)).count();
+    assert_eq!(sixes(&mut h), 4, "the ends and the two halves of the top");
+
+    edit(&mut h, "Down");
+    let (picks, shown, keep) = values(&h);
+    assert!(picks[2].is_empty(), "not shown as a world axis picked: {:?}", picks[2]);
+    let shown = shown.expect("the saved direction is shown");
+    assert!(keep && near3(shown, Vec3::new(0.0, -1.0, 0.0)), "shown in world axes: {shown:?}");
+    ok(&mut h);
+    let FeatureKind::SplitFace { direction: Some(kept), .. } = kind(&h, "Down") else { panic!("{:?}", kind(&h, "Down")) };
+    assert!(near3(kept.0, Vec3::Z), "OK on the unchanged edit keeps the component's Z: {kept:?}");
+    assert_eq!(sixes(&mut h), 4);
+
+    // A world axis picked is stored in the component's frame: world Y is the component's −Z.
+    edit(&mut h, "Down");
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    ok(&mut h);
+    let FeatureKind::SplitFace { direction: Some(picked), .. } = kind(&h, "Down") else { panic!("{:?}", kind(&h, "Down")) };
+    assert!(near3(picked.0, Vec3::new(0.0, 0.0, -1.0)), "world Y is stored as the component's −Z: {picked:?}");
+    assert_eq!(sixes(&mut h), 4);
+}
+
+/// A part's origin axis picked by its Browser row while the part's Origin folder is off (as it is
+/// by default) is a Direction the dialog sends, as it is for Ruled Surface and Sweep (#29270): the
+/// part is turned 90° about Z, so its X axis is sent as world Y.
+#[test]
+fn a_parts_hidden_origin_axis_is_a_direction() {
+    let mut h = Harness::new();
+    let created = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(30.0)]);
+    h.frames(2);
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let axis = Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], "X"), feature: None };
+    let d = split_dialog(&h, ON_SHEET, wires.iter().map(|id| wire(sketch, id)).collect(), Some(axis));
+    let (_, p) = apply_commands(&h.app, &d).unwrap().remove(0);
+    let sent: Vec<f64> = p["direction"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(sent[0].abs() < 1e-9 && (sent[1] - 1.0).abs() < 1e-9 && sent[2].abs() < 1e-9, "{p}");
+}
+
 /// A split saved with every 3D curve of a sketch that has no planar curves (none named, as the
 /// command makes it) comes back with those curves picked, and OK keeps it naming none.
 #[test]
