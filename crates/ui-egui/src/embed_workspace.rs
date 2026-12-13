@@ -427,13 +427,17 @@ mod desktop {
     fn view_of(app: &SolveApp) -> ViewState {
         let cam = &app.cam;
         let plane = app.viewport.grid_plane.lock().map_or(solidcraft_engine::view::GridPlane::Ground, |plane| *plane);
+        let fov = if app.perspective_view() { app.view_fov() } else { 0.0 };
+        // The box the picture keeps in view: its far plane, where the grid fades out, follows.
+        let b = crate::viewport::picture_bounds(app);
+        let bounds = (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then_some([[b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]]);
         ViewState {
             target: [cam.target.x, cam.target.y, cam.target.z],
             yaw: cam.yaw,
             pitch: cam.pitch,
             roll: cam.roll,
             distance: cam.distance,
-            fov: if app.perspective_view() { app.view_fov() } else { 0.0 },
+            fov,
             up: match cam.up {
                 solidcraft_viewport::UpAxis::Z => UpAxis::Z,
                 solidcraft_viewport::UpAxis::Y => UpAxis::Y,
@@ -452,6 +456,7 @@ mod desktop {
                     solidcraft_engine::view::GridPlane::Yz => GridPlane::Yz,
                 },
                 follows_view: app.preferences.grid_follows_view,
+                bounds,
             },
             unit: MILLIMETRE,
         }

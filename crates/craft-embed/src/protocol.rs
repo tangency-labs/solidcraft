@@ -123,8 +123,8 @@ pub enum GridPlane {
 }
 
 /// The workspace grid: whether it shows and where. Its spacing, levels and fading are not sent:
-/// both apps compute them from the view with the same rules (`solidcraft_engine::view`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// both apps compute them from the view with the same rules (`solidcraft_viewport::grid`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
     pub shown: bool,
     pub plane: GridPlane,
@@ -132,6 +132,12 @@ pub struct Grid {
     /// off, the grid stays on the ground.
     #[serde(default)]
     pub follows_view: bool,
+    /// The box the host's picture keeps in view, `[min, max]` in the view's unit: its far plane, by
+    /// which the grid fades out, comes from it and the camera (`solidcraft_viewport::Camera::
+    /// clip_bounds`), so the guest fades the grid where the host would at any view. `None`: the
+    /// guest's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[[f64; 3]; 2]>,
 }
 
 /// One view of the design: an orbit camera, how the design is drawn, and the grid. Lengths are in
