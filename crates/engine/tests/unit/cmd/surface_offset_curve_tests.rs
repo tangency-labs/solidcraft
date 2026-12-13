@@ -466,3 +466,44 @@ fn offset_curve_link_edit_drops_the_constraints_of_a_piece_it_no_longer_makes() 
     assert_eq!(sk.prune_wire_constraints(), 0, "every 3D constraint left names a curve the sketch has");
     run(&mut s, "sketch.finish", json!({}));
 }
+
+/// The same with a 3D control point spline as the source: a 3D sketch `Spline` in Skeleton with
+/// the controls (20, 0, 0), (20, 15, 0), (20, 30, 0) (the line x = 20 across the plate), read by
+/// its controls, not its samples. Skeleton lifted 5 off the plate, the distance changed from 5 to
+/// 6: the controls are read where they were captured too, and the curve is at x = 26.
+#[test]
+fn offset_curve_link_edit_reads_a_captured_control_spline_where_it_was_captured() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Skeleton", "parent": "root", "grounded": true}));
+    let skeleton = s.doc.occurrence_of(s.doc.find_component("Skeleton").unwrap()).unwrap().id;
+    run(&mut s, "sketch.create3d", json!({"name": "Spline"}));
+    let spline = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[20, 0, 0], [20, 15, 0], [20, 30, 0]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Work", "parent": "root", "grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Offsets"}));
+    let call = |d: f64| json!({"face": [30, 15, 0], "body": "Plate", "from": {"sketch": "Spline", "curve": spline}, "distance": d});
+    let made = run(&mut s, "surface.offset_curve", call(5.0));
+    let at = |x: f64, pts: &[Vec3]| pts.len() >= 2 && pts.iter().all(|q| (q.x - x).abs() < 1e-6 && q.z.abs() < 1e-6);
+    assert!(at(25.0, &wire_points(&s, &made, 4)[0]), "{made}");
+    let (link, wire) = (made["link"].as_str().unwrap().to_string(), made["wires"][0].as_str().unwrap().to_string());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": skeleton, "translate": [0, 0, 5], "move_grounded": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Offsets"}));
+    let mut edit = call(6.0);
+    edit["link"] = json!(link);
+    let r = run(&mut s, "surface.offset_curve", edit);
+    assert_eq!(r["wires"], json!([wire]));
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let stored = &sk.wires[sk.wire_index(&wire).unwrap()].pts;
+    assert!(at(26.0, stored), "{stored:?}");
+    let p = &wire_points(&s, &r, 4)[0];
+    assert!(at(26.0, p), "{p:?}");
+    assert!((length(p) - 30.0).abs() < 1e-6);
+}
