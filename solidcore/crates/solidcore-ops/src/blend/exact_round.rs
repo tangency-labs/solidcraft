@@ -166,7 +166,7 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
     }
     let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
-    let (endings, ending_at) = endings(&input, &mut rounds, &round_of)?;
+    let (endings, ending_at) = endings(&input, &mut rounds, &round_of, false)?;
     if !clear(&input, &rounds, &endings, &ending_at) {
         return None;
     }
@@ -244,7 +244,9 @@ pub(crate) fn full_round_shorts(
     }
     let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
-    let (endings, ending_at) = endings(&input, &mut rounds, &round_of)?;
+    // only the corners at the shorts' ends are read: the turns are the fillet sessions', so
+    // a vertex [`round`] does not build (two rounds and a sharp edge, #30470) is theirs too
+    let (endings, ending_at) = endings(&input, &mut rounds, &round_of, true)?;
     // a ridge's round is not a picked edge's: not the plate's full round
     if rounds.len() != picked.len() {
         return None;
@@ -394,10 +396,12 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
 
 /// How the rounds end at each of their vertices, and each vertex's ending (the first of a
 /// ridge's). A ridge ([`apex`]) adds its own round to `rounds`.
+/// With `skip`, a vertex whose ending is not read here has none, instead of `None` for all.
 fn endings(
     input: &Input<'_>,
     rounds: &mut Vec<Picked>,
     round_of: &[Option<usize>],
+    skip: bool,
 ) -> Option<(Vec<Ending>, Vec<Option<usize>>)> {
     let mut endings: Vec<Ending> = Vec::new();
     let mut ending_at: Vec<Option<usize>> = vec![None; input.rec.vertices.len()];
@@ -418,10 +422,17 @@ fn endings(
                 .filter_map(|e| round_of.get(*e as usize).copied().flatten())
                 .collect();
             let made = match (here.len(), rounded.as_slice()) {
-                (3, [only]) if *only == ri - 1 => vec![open_end(input, &rd, here, v, ri - 1)?],
-                (3, [a, b, c]) => vec![corner(input, rounds, [*a, *b, *c], v)?],
-                (n, all) if n > 3 && all.len() == n => apex(input, rounds, all, v)?,
-                _ => return None,
+                (3, [only]) if *only == ri - 1 => {
+                    open_end(input, &rd, here, v, ri - 1).map(|e| vec![e])
+                }
+                (3, [a, b, c]) => corner(input, rounds, [*a, *b, *c], v).map(|e| vec![e]),
+                (n, all) if n > 3 && all.len() == n => apex(input, rounds, all, v),
+                _ => None,
+            };
+            let made = match made {
+                Some(made) => made,
+                None if skip => continue,
+                None => return None,
             };
             *ending_at.get_mut(v as usize)? = Some(endings.len());
             endings.extend(made.into_iter().map(|end| Ending { vertex: v, end }));

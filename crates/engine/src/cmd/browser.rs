@@ -194,7 +194,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not). \
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, folder or group already as asked is not counted; not given by an isolate)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -475,6 +476,11 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     let inside = d.browser_group(id).map(|g| g.items.clone()).unwrap_or_default();
     for child in d.browser_groups.iter_mut().filter(|c| c.parent == Some(id)) {
         child.parent = g.parent;
+    }
+    // The holder's list may name an item of the group already (a folder order set while it was
+    // grouped): it comes out once, where the group was.
+    if let Some(list) = holder_list(d, g.component, &g.folder, g.parent) {
+        list.retain(|e| !inside.contains(e));
     }
     if let Some(list) = holder_list(d, g.component, &g.folder, g.parent)
         && let Some(at) = list.iter().position(|e| *e == BrowserEntry::Group(id))
@@ -1015,6 +1021,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
     }
+    // `changed` counts the settings the call really changes, not the targets it names.
+    let before = OwnStates::of(&s.visibility);
     if p.get("path").is_some_and(|v| !v.is_null()) && p.get("features").is_none_or(Value::is_null) {
         return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
     }
@@ -1065,9 +1073,9 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         set_items_visible(s, &items, visible);
+        let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        let changed = Some(keys.len() + items.len());
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
@@ -1125,9 +1133,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(cmd, BrowserVisibilityResult { visible, changed: Some(paths.len()), isolated: None, visibility, param_warnings: Vec::new() });
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if bool_(p, "isolate").unwrap_or(false) {
         return isolate_bodies(s, p, visible);
@@ -1203,9 +1212,63 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     set_items_visible(s, &items, visible);
+    let changed = Some(before.changed(&s.visibility));
     s.refresh_display();
     let visibility = VisibilityState::from(&s.visibility);
-    reply(cmd, BrowserVisibilityResult { visible, changed: Some(items.len()), isolated: None, visibility, param_warnings: Vec::new() })
+    reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() })
+}
+
+/// The settings of [`Visibility`](crate::Visibility) that `browser.visibility` sets one by one, as
+/// they were before a call, so that its `changed` counts what really changed: a target already
+/// hidden (or shown) as asked is no change.
+struct OwnStates {
+    bodies: Vec<String>,
+    occurrences: Vec<Vec<u64>>,
+    origin: Vec<String>,
+    hidden_sketches: Vec<u64>,
+    shown_sketches: Vec<u64>,
+    joints: Vec<u64>,
+    folders: Vec<String>,
+    component_origins: Vec<Vec<u64>>,
+    origin_hidden: Option<bool>,
+}
+
+impl OwnStates {
+    fn of(v: &crate::Visibility) -> Self {
+        Self {
+            bodies: v.hidden_bodies.clone(),
+            occurrences: v.hidden_occurrences.clone(),
+            origin: v.hidden_origin.clone(),
+            hidden_sketches: v.hidden_sketches.clone(),
+            shown_sketches: v.shown_sketches.clone(),
+            joints: v.hidden_joints.clone(),
+            folders: v.hidden_folders.clone(),
+            component_origins: v.shown_component_origins.clone(),
+            origin_hidden: v.origin_hidden,
+        }
+    }
+
+    /// How many bodies, placements, construction and origin items, joints, sketches, browser
+    /// folders and groups are hidden or shown in `v` and were not before, each counted once.
+    fn changed(&self, v: &crate::Visibility) -> usize {
+        fn moved<'a, T: Eq + std::hash::Hash>(before: &'a [T], after: &'a [T]) -> HashSet<&'a T> {
+            if before == after {
+                return HashSet::new();
+            }
+            let (before, after): (HashSet<&T>, HashSet<&T>) = (before.iter().collect(), after.iter().collect());
+            before.symmetric_difference(&after).copied().collect()
+        }
+        // A sketch has two settings (hidden, shown although a feature uses it) but one state.
+        let sketches = moved(&self.hidden_sketches, &v.hidden_sketches).union(&moved(&self.shown_sketches, &v.shown_sketches)).count();
+        moved(&self.bodies, &v.hidden_bodies).len()
+            + moved(&self.occurrences, &v.hidden_occurrences).len()
+            + moved(&self.origin, &v.hidden_origin).len()
+            + sketches
+            + moved(&self.joints, &v.hidden_joints).len()
+            + moved(&self.folders, &v.hidden_folders).len()
+            + moved(&self.component_origins, &v.shown_component_origins).len()
+            + usize::from(self.origin_hidden != v.origin_hidden)
+    }
 }
 
 /// Set each item to `visible`, as `browser.visibility` does for `items`.
@@ -2056,14 +2119,15 @@ fn usable_camera(cam: &solidcraft_viewport::Camera) -> bool {
 fn standard_view_name_warning(name: &str) -> Option<String> {
     solidcraft_viewport::StandardView::parse(name)?;
     // `home` goes to the design's own Home view when it keeps one, and to the iso view otherwise.
-    let reads = if name.eq_ignore_ascii_case("home") {
-        "the design's Home view, or the iso view when the design has none of its own"
+    Some(if name.eq_ignore_ascii_case("home") {
+        format!(
+            "`{name}` is the design's Home view first, or the iso view when the design keeps no Home view of its own, so this saved view cannot be restored by its name: give it a name of its own"
+        )
     } else {
-        "the standard view"
-    };
-    Some(format!(
-        "view.apply reads `{name}` as {reads} first, so a view called `{name}` cannot be restored by its name: give the view a name of its own"
-    ))
+        format!(
+            "`{name}` is also a standard view's name, and view.apply turns to that standard view first, so this saved view cannot be restored by its name: give it a name of its own"
+        )
+    })
 }
 
 fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3178,8 +3242,8 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 }
 
 /// Batch version of [`rename_one`] for `component.relink` (`names: "sync"`, `move_removed = false`)
-/// on an import feature `fid`: validates each `(old, _slot, target)` in order via
-/// [`validate_body_rename`], records per-body refusal warnings cleanly, applies all accepted
+/// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
+/// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
 /// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
@@ -3203,41 +3267,83 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
-    let warnings_before = warnings.len();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (old, _slot, target) in candidates {
-        if let Err(e) = validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
-        {
+    // The bodies whose new name is free are renamed first, in order, and so is a body whose new
+    // name a body renamed before it frees (a source whose names shift along its bodies). Only when
+    // every body left wants a name another body keeps (or a Remove feature) does the first of them
+    // take the first free `name (2)`, `name (3)`… as Insert Design names it, which may free a name
+    // another one waits for. Keeping its old name would give it the name of the part the relink
+    // replaced. A numbered name is none of the names the batch asks for, so it can't take a later
+    // body's name.
+    let wanted: HashSet<&str> = candidates.iter().map(|(_, _, target)| target.as_str()).collect();
+    // `(old, name, target, why)`: the renames to make, with why a body takes a numbered name.
+    let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
+    while !pending.is_empty() {
+        let at = pending
+            .iter()
+            .position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
+            .unwrap_or(0);
+        let (old, _slot, target) = pending.remove(at);
+        let clash = if live_names.contains(target.as_str()) {
+            Some(format!("another body is called `{target}`"))
+        } else {
+            remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+        };
+        let name = match clash.as_deref() {
+            None => target.clone(),
+            Some(why) => {
+                let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+                // Every taken name can rule out one candidate at most.
+                let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+                match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
+                    // Already the numbered name an earlier sync gave it.
+                    Some(name) if name == *old => {
+                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                        continue;
+                    }
+                    Some(name) => name,
+                    None => {
+                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Err(e) = validate_body_rename(s, cmd, old, &name, |n| live_names.contains(n), remove_targets.get(name.as_str()).map(String::as_str)) {
             warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
             continue;
         }
         live_names.remove(old.as_str());
-        live_names.insert(target.clone());
+        live_names.insert(name.clone());
         if let Some(remove) = remove_targets.remove(old.as_str()) {
-            remove_targets.entry(target.clone()).or_insert(remove);
+            remove_targets.entry(name.clone()).or_insert(remove);
         }
-        pairs.push((old.clone(), target.clone()));
+        planned.push((old.clone(), name, target.clone(), clash));
     }
 
-    if pairs.is_empty() {
+    if planned.is_empty() {
         return false;
     }
+    let numbered_note = |old: &str, name: &str, target: &str, why: &str| format!("body {old} is called {name} instead of {target}: {why}");
 
     let before_doc = s.doc.clone();
     let placed = s.doc.body_frames_with_source(&st);
+    let pairs: Vec<(String, String)> = planned.iter().map(|(old, name, ..)| (old.clone(), name.clone())).collect();
     let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect();
 
     if apply_feature_body_renames(s, cmd, fid, &pairs, &renames_btree, &st).is_err() {
         // Fall back to sequential per-body renames to isolate a single body's anchor/JSON error.
         s.doc = before_doc;
-        warnings.truncate(warnings_before);
         let mut any = false;
-        for (old, _, target) in candidates {
+        for (old, name, target, clash) in &planned {
             let before = s.doc.clone();
-            match rename_one(s, cmd, old, target, false) {
+            match rename_one(s, cmd, old, name, false) {
                 Ok(_) => {
                     s.refresh();
                     any = true;
+                    if let Some(why) = clash {
+                        warnings.push(numbered_note(old, name, target, why));
+                    }
                 }
                 Err(e) => {
                     s.doc = before;
@@ -3249,6 +3355,11 @@ pub(super) fn rename_import_bodies_batch(
         return any;
     }
 
+    for (old, name, target, clash) in &planned {
+        if let Some(why) = clash {
+            warnings.push(numbered_note(old, name, target, why));
+        }
+    }
     for (old, target) in &pairs {
         s.remember_body_rename(&before_doc, old, target);
     }
@@ -6211,6 +6322,24 @@ mod tests {
         assert_eq!(group(&mut s, &bodies[2])["name"], "Group3");
     }
 
+    /// A body that a folder order names while it sits in a group comes out of the group once on
+    /// ungroup, where the group was: it was listed twice until the design was opened again.
+    #[test]
+    fn ungrouping_an_item_the_folder_order_also_names_lists_it_once() {
+        let mut s = Session::default();
+        for x in [0, 20] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        let [a, b] = [names(&s)[0].clone(), names(&s)[1].clone()];
+        let g = run(&mut s, "browser.group", json!({"folder": "bodies", "items": [a.clone()]}))["group"].as_u64().unwrap();
+        run(&mut s, "browser.order", json!({"folder": "bodies", "order": [b.clone(), a.clone()]}));
+        run(&mut s, "browser.ungroup", json!({"group": g}));
+        let live = s.doc.ordered_entries(0, "bodies", None);
+        assert_eq!(live.iter().filter(|e| e.as_item() == Some(a.as_str())).count(), 1, "{live:?}");
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(reopened.ordered_entries(0, "bodies", None), live, "the same order once opened again");
+    }
+
     #[test]
     fn groups_hold_items_and_follow_renames() {
         let mut s = Session::default();
@@ -6335,7 +6464,7 @@ mod tests {
         // Showing the contents shows A, B and the inner group; C stays hidden. One undo step.
         let undo = s.undo.len();
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": [outer_key.clone()], "contents": true, "visible": true}));
-        assert_eq!(r["changed"], 4, "two groups and two bodies: {r}");
+        assert_eq!(r["changed"], 2, "the inner group and A; the outer group and B were shown already: {r}");
         assert_eq!(shown(&s), [true, true, false]);
         assert!(s.visibility.hidden_folders.is_empty(), "{:?}", s.visibility.hidden_folders);
         assert_eq!(s.undo.len(), undo + 1, "one undo step");
@@ -6372,7 +6501,7 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "visible": false}));
         let (bodies, undo) = (s.visibility.hidden_bodies.clone(), s.undo.len());
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "contents": true, "visible": false}));
-        assert_eq!(r["changed"], 4, "the folder, its group and two sketches: {r}");
+        assert_eq!(r["changed"], 3, "the folder and two sketches; its group was hidden already: {r}");
         assert!(s.visibility.hidden_sketches.contains(&sketch) && s.visibility.hidden_sketches.contains(&loose));
         assert!(s.folder_hidden("c0/sketches") && s.folder_hidden(&sketches_key));
         assert_eq!((s.visibility.hidden_bodies.clone(), s.undo.len()), (bodies, undo + 1), "bodies stay; one undo step");
@@ -6385,7 +6514,7 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": [loose], "visible": false}));
         let (sketches_before, undo) = (s.visibility.hidden_sketches.clone(), s.undo.len());
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": false}));
-        assert_eq!(r["changed"], 6, "the folder, two groups and three bodies: {r}");
+        assert_eq!(r["changed"], 4, "the folder, the inner group, B and C; the outer group and A were hidden already: {r}");
         assert_eq!(shown(&s), [false, false, false]);
         assert!(s.folder_hidden("c0/bodies") && s.folder_hidden(&outer_key) && s.folder_hidden(&inner_key));
         assert_eq!((s.visibility.hidden_sketches.clone(), s.undo.len()), (sketches_before, undo + 1), "sketches stay; one undo step");
@@ -6393,7 +6522,7 @@ mod tests {
         assert!(!s.folder_hidden("c0/bodies") && s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
         assert_eq!(s.visibility.hidden_bodies, ["A"]);
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": true}));
-        assert_eq!(r["changed"], 6, "the folder, two groups and three bodies: {r}");
+        assert_eq!(r["changed"], 2, "the outer group and A, the only ones hidden: {r}");
         assert_eq!(shown(&s), [true, true, true]);
         assert!(!s.folder_hidden("c0/bodies") && !s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
         assert_eq!(s.visibility.hidden_sketches, [loose], "sketches keep their state");
@@ -7476,8 +7605,13 @@ mod tests {
             ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
             ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
             ("sketch.finish", json!({})),
-            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
-            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+            // (a 0.3 degree taper: the wall is not pushed straight out of the top, so its round is
+            // traced and follows the setting; a straight wall's round is built in closed form and
+            // proved in every rigor, which leaves nothing to mark)
+            ("solid.extrude", json!({"distance": 20, "body_name": "S", "taper": 0.3})),
+            // (the picked edge alone, at the middle of the spline's second piece: the taper's top
+            // edge is split at the fit points, and the chain round the outline is a different case)
+            ("solid.fillet", json!({"edges": [[40.26, 28.78, 20]], "radius": 2, "tangent_chain": false})),
         ];
         let build = |s: &mut Session| {
             for (c, p) in &script {
@@ -7509,6 +7643,45 @@ mod tests {
             let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
+        });
+    }
+
+    /// The round of a straight spline-sided extrusion's open top edge is built in closed form on
+    /// the profile, with its proof (the offset fit's certificate), in every rigor: built with
+    /// Certify geometry off, nothing is marked unchecked, and a check on request has nothing left
+    /// to prove. The round is the same as the one built with the setting on.
+    #[test]
+    fn a_closed_form_round_built_with_certify_off_is_not_marked() {
+        let script = [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
+            ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+            ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
+            ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
+            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+        ];
+        let build = |s: &mut Session| {
+            for (c, p) in &script {
+                run(s, c, p.clone());
+            }
+        };
+        let marked = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut off = Session::default();
+            build(&mut off);
+            assert_eq!(marked(&off), 0, "built off, the closed form's round carries its proof");
+            let checked = run(&mut off, "diagnostics.validation", json!({"prove": true}));
+            let p = &checked["proved"];
+            let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap_or(0)).sum::<u64>();
+            assert_eq!(looked, 0, "nothing left to prove: {checked}");
+            let mut on = Session::default();
+            run(&mut on, "document.certify_geometry", json!({"on": true}));
+            build(&mut on);
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let (a, b) = (volume(&mut off), volume(&mut on));
+            assert!((a - b).abs() < 1e-9 * a, "the same round either way: {a} vs {b}");
         });
     }
 }
