@@ -23608,6 +23608,15 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
 
     const SEAM_ANGLE: f64 = 0.6131;
 
+    struct DiscCase<'a> {
+        label: &'a str,
+        r_disc: f64,
+        r_boss: f64,
+        offset: f64,
+        seam: Option<f64>,
+        sizes: &'a [f64],
+    }
+
     let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
         if d >= r1 + r2 {
             return 0.0;
@@ -23738,35 +23747,50 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         // Primary disc R = 20 (solid.cylinder seam 0.6131) + chamfer & fillet across 0.5, 0.6, 1.0, 2.0.
         // Also disc R = 50 and R = 200 with the same 0.5 mm rim strip, and primitive seam (0.0)
         // passing right through the run-out at (20, 0, 14).
-        let disc_cases: &[(&str, f64, f64, f64, Option<f64>, &[f64])] = &[
-            (
-                "disc R=20 seam=0.6131",
-                20.0,
-                9.5,
-                10.0,
-                Some(SEAM_ANGLE),
-                &[0.5, 0.6, 1.0, 2.0],
-            ),
-            (
-                "disc R=50 seam=0.6131",
-                50.0,
-                9.5,
-                40.0,
-                Some(SEAM_ANGLE),
-                &[1.0],
-            ),
-            (
-                "disc R=200 seam=0.6131",
-                200.0,
-                9.5,
-                190.0,
-                Some(SEAM_ANGLE),
-                &[1.0],
-            ),
-            ("disc R=20 seam=0.0", 20.0, 9.5, 10.0, None, &[1.0, 2.0]),
+        let disc_cases = [
+            DiscCase {
+                label: "disc R=20 seam=0.6131",
+                r_disc: 20.0,
+                r_boss: 9.5,
+                offset: 10.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[0.5, 0.6, 1.0, 2.0],
+            },
+            DiscCase {
+                label: "disc R=50 seam=0.6131",
+                r_disc: 50.0,
+                r_boss: 9.5,
+                offset: 40.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[1.0],
+            },
+            DiscCase {
+                label: "disc R=200 seam=0.6131",
+                r_disc: 200.0,
+                r_boss: 9.5,
+                offset: 190.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[1.0],
+            },
+            DiscCase {
+                label: "disc R=20 seam=0.0",
+                r_disc: 20.0,
+                r_boss: 9.5,
+                offset: 10.0,
+                seam: None,
+                sizes: &[1.0, 2.0],
+            },
         ];
 
-        for &(label, r_disc, r_boss, offset, seam, sizes) in disc_cases {
+        for DiscCase {
+            label,
+            r_disc,
+            r_boss,
+            offset,
+            seam,
+            sizes,
+        } in disc_cases
+        {
             let base = build_boss_on_disc(r_disc, r_boss, offset, seam);
             let base_vol = base.volume(1e-9).unwrap();
             for kind in [Blend::Chamfer, Blend::Round] {
@@ -23829,7 +23853,28 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
             for &sz in sizes {
                 let body = rounded_plate.copy().unwrap();
                 let order = body.own_order();
-                let foot = vec![nearest_edge(&body, [9.0, 3.0, 14.0])];
+                let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+                let foot: Vec<usize> = (0..order.edges.len())
+                    .filter(|&e| {
+                        let s = &samples[e];
+                        let mid = s.get(1);
+                        !s.is_empty()
+                            && s.iter().all(|p| {
+                                (p[2] - 14.0).abs() < 1e-4
+                                    && ((p[0] - 9.0).hypot(p[1] - 12.5) - 9.5).abs() < 1e-3
+                            })
+                            && mid.is_some_and(|m| {
+                                m[1] < 19.99
+                                    && !(m[0] > 12.0
+                                        && m[1] > 12.0
+                                        && (m[0] - 12.0).hypot(m[1] - 12.0) > 8.01)
+                            })
+                    })
+                    .collect();
+                assert!(
+                    !foot.is_empty(),
+                    "expected concave boss foot edges on rounded plate"
+                );
                 let res = blend_ordered(
                     &body,
                     &order,
