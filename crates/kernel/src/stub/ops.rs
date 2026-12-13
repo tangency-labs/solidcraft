@@ -303,6 +303,15 @@ pub fn split_body(_body: &Body, _tool: &SplitTool) -> Result<Vec<Body>> {
     refused("split body")
 }
 
+/// Split a body with a plane: the parts on the positive and the negative side of the plane
+/// (only the non-empty ones).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_by_plane(_body: &Body, _plane: &Plane) -> Result<Vec<Body>> {
+    refused("split by plane")
+}
+
 /// Split a body with faces of another body exactly as they are, never extended: `faces` (in
 /// `sheet`'s face order) and `face` are the tool, `face` gives the sides. Refused unless they cut
 /// it into closed solids.
