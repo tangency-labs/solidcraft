@@ -5461,7 +5461,7 @@ mod tests {
         let k = Kernel::default();
         let origin = Point3::new(99_985.0, -200_000.0, 50_000.0);
         let a = 0.6131_f64;
-        let (ca, sa) = (a.cos(), a.sin());
+        let (ca, sa) = (crate::math::det::cos(a), crate::math::det::sin(a));
         let cases = [
             (
                 "axis-aligned",

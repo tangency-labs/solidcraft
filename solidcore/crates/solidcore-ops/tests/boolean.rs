@@ -12953,6 +12953,7 @@ fn cylinder_and_quarter_turn_revolve_with_tangent_rim_arch_agree_in_both_orders(
 /// so `CheckLevel::All` (specifically face test 36, seam near-miss) accepts the valid solid and
 /// its volume matches the exact cross-section integral.
 #[test]
+#[allow(clippy::disallowed_methods)] // independent exact volume oracle, not ops computing geometry
 fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
     const SEAM_ANGLE: f64 = 0.6131;
     let cyl_extruded = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, len: f64| {
@@ -12982,10 +12983,10 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         let mut sum = 0.0;
         for i in 0..=n {
             let theta = -0.5 * PI + (i as f64) * h;
-            let z = mid + half * theta.sin();
+            let z = mid + half * det::sin(theta);
             let a = (r1 * r1 - z * z).max(0.0).sqrt();
             let b = (r2 * r2 - (z - dz) * (z - dz)).max(0.0).sqrt();
-            let integrand = 4.0 * a * b * half * theta.cos();
+            let integrand = 4.0 * a * b * half * det::cos(theta);
             let w = if i == 0 || i == n {
                 1.0
             } else if i % 2 == 1 {
