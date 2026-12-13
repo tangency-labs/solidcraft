@@ -65,6 +65,7 @@ pub mod forms;
 pub mod hatch;
 pub mod held;
 pub mod history;
+pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
@@ -108,6 +109,7 @@ pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
     HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
 };
+pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
