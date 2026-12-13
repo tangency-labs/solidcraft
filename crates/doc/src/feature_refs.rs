@@ -57,6 +57,28 @@ impl FeatureKind {
         v
     }
 
+    /// Sketches and features referenced by ID (`SketchId` / `FeatureId`).
+    pub fn referenced_features(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        self.walk_refs(&mut |r| match r {
+            Ref::Sketch(id) => v.push(id.0),
+            Ref::Feature(id) => v.push(id.0),
+            _ => {}
+        });
+        v
+    }
+
+    /// Feature names referenced by name (`FeatureName`).
+    pub fn referenced_feature_names(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        self.walk_refs(&mut |r| {
+            if let Ref::FeatureName(name) = r {
+                v.push(name.as_ref().to_string());
+            }
+        });
+        v
+    }
+
     /// Point references to sketches and features (both by id) at their copies, and references
     /// that are still keyed by name at a feature's new name (`timeline.rename`).
     pub fn remap_refs(&mut self, ids: &BTreeMap<u64, u64>, names: &BTreeMap<String, String>) {
