@@ -115,14 +115,12 @@ pub fn renumber_history(
     Ok(History { operands: h.operands, faces, edges })
 }
 
-/// The faces edge `e` of `topology` lies between, lower index first: the same face twice for a
-/// seam (an edge on one face only); `None` for an edge on more than two.
+/// The faces of edge `e` of `topology`'s two uses, lower index first: the same face twice for a
+/// seam (two uses on one face). `None` for an edge without exactly two uses: a sheet's open
+/// boundary (one use) is not a seam, and neither is a wire or a non-manifold edge.
 fn sides(topology: BodyTopology<'_>, e: usize) -> Option<[usize; 2]> {
-    match topology.edge_faces(e)[..] {
-        [f] => Some([f, f]),
-        [f, g] => Some([f.min(g), f.max(g)]),
-        _ => None,
-    }
+    let [f, g] = topology.edge_face_pair(e)?.map(|f| f as usize);
+    Some([f.min(g), f.max(g)])
 }
 
 /// Each pair of faces of `topology` that meet ([`sides`]), and the edges they meet along.
@@ -144,7 +142,7 @@ fn face_pairs(topology: BodyTopology<'_>) -> HashMap<[usize; 2], Vec<usize>> {
 /// result's [`face_pairs`]; two faces that meet again elsewhere after the operation would both
 /// carry the one edge), that edge carried on; else, where the two sides have different origins, the
 /// meeting of those sides ([`EdgeOrigin::meet`]); else none (a split line between two pieces of
-/// one face, an edge on more than two faces). A kernel whose history names faces and not edges
+/// one face, a sheet's open boundary, an edge on more than two faces). A kernel whose history names faces and not edges
 /// gets its edges named this way.
 fn edge_origins_from_faces(
     faces: &[FaceProv],
@@ -317,6 +315,42 @@ mod tests {
         for e in twice {
             assert!(matches!(derived.edges[e].origins[..], [EdgeOrigin::Meet { .. }]), "edge {e}: {:?}", derived.edges[e].origins);
         }
+    }
+
+    /// A sheet's open boundary is not a seam: in a cylindrical sheet's face-only history its seam
+    /// (two uses on the one face) carries the seam it came from, and its two rims (one use each)
+    /// carry nothing, rather than three edges read as seams of one face.
+    #[test]
+    fn a_sheets_open_rims_are_not_seams_and_its_seam_keeps_its_origin() {
+        use solidcore_record::brep::history::Change;
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let sheet = crate::surfaces::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let st = sheet.topology();
+        let given = HeldHistory {
+            operands: 1,
+            faces: (0..st.face_count())
+                .map(|f| (f as u64, FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: f }], change: Change::Modified }))
+                .collect(),
+            edges: Vec::new(),
+        };
+        let (_, result) = canonical(&of_record(sheet.record())).unwrap();
+        let derived = renumber_history(&given, &result, st, &[None], &[Some(st)]).unwrap();
+        let (mut seams, mut rims) = (0, 0);
+        for e in 0..st.edge_count() {
+            match st.edge_face_pair(e) {
+                Some([f, g]) if f == g => {
+                    seams += 1;
+                    assert_eq!(derived.edges[e].origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
+                }
+                None => {
+                    rims += 1;
+                    assert!(derived.edges[e].origins.is_empty(), "rim {e}: {:?}", derived.edges[e].origins);
+                }
+                Some(_) => {}
+            }
+        }
+        assert!(seams >= 1 && rims >= 2, "{seams} seams, {rims} rims");
     }
 
     /// A kernel that gives a record's topology in its own ids and order, and the record only
