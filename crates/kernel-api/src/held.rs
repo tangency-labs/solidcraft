@@ -562,6 +562,17 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     fn prove(&self, _faces: Option<&[u64]>) -> Option<Result<Vec<(u64, Certainty)>, BackendError>> {
         None
     }
+
+    /// For each of `edges` (its [`HeldTopology`] ids, in order), whether its two faces meet
+    /// within `angle` radians (in `(0, π/2)`) all along it, exactly: `Some(true)` a smooth join
+    /// (a fillet's boundary, a plane tangent to a cylinder), `Some(false)` a crease somewhere along
+    /// it (or a cusp, or an edge with other than two uses), `None` one the kernel leaves
+    /// undecided, which is then not taken as smooth. A fillet or chamfer asks it of the edges
+    /// picked, to refuse rounding a join with nothing to round. `None`: the router reads the
+    /// record's.
+    fn edges_within(&self, _edges: &[u64], _angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        None
+    }
 }
 
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the

@@ -6248,6 +6248,8 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
 ]
 
@@ -6989,6 +6991,7 @@ name = "solidcraft-kernel-solidcore"
 version = "0.63.0"
 dependencies = [
  "cad-geom",
+ "dhat",
  "log",
  "occt-capi",
  "proptest",
