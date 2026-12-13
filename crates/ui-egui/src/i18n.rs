@@ -375,8 +375,18 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         let reason = match english_reason {
             "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
             "a sketch is being edited" => tr!(locale, "diagnostic.save_cache_reason.sketch_being_edited").to_string(),
-            "temporary component placements are active (for example an exploded view)" => {
-                tr!(locale, "diagnostic.save_cache_reason.temporary_placements").to_string()
+            "a component was moved and its position not captured yet" => tr!(locale, "diagnostic.save_cache_reason.component_moved").to_string(),
+            "the model has not been evaluated yet" => tr!(locale, "diagnostic.save_cache_reason.not_evaluated").to_string(),
+            "the model was not up to date with the design" => tr!(locale, "diagnostic.save_cache_reason.not_up_to_date").to_string(),
+            "the design still uses legacy face or edge names" => tr!(locale, "diagnostic.save_cache_reason.legacy_names").to_string(),
+            "an imported file's parts were still being checked (a save once the check ends keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.imports_checking").to_string()
+            }
+            "a feature's geometry check was still running (a save once it ends keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.feature_checking").to_string()
+            }
+            "an imported file's parts were healed after evaluation (a save once it updates keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.imports_healed").to_string()
             }
             "the cache could not fit or be encoded within the design file budget" => tr!(locale, "diagnostic.save_cache_reason.budget").to_string(),
             _ => english_reason.strip_prefix("feature ").and_then(|name| name.strip_suffix(" has an error")).map_or_else(
@@ -1253,6 +1263,38 @@ mod tests {
         }
         let zh = Locale::for_language("zh").diagnostic(refusals[0]);
         assert!(zh.contains("模型缓存已部分保存") && zh.contains("重新求值"), "{zh}");
+    }
+
+    #[test]
+    fn every_engine_save_cache_reason_stays_translated() {
+        install();
+        // Pin the mapping to the engine's literals: reword a reason there and the
+        // `contains` check fails until the catalogs and `save_warning` are updated,
+        // instead of quietly showing English inside a translated sentence.
+        const FILE_RS: &str = include_str!("../../engine/src/cmd/file.rs");
+        const MODEL_CACHE_RS: &str = include_str!("../../doc/src/model_cache.rs");
+        let reasons = [
+            ("there are no evaluated bodies to cache", FILE_RS),
+            ("a sketch is being edited", FILE_RS),
+            ("a component was moved and its position not captured yet", FILE_RS),
+            ("the cache could not fit or be encoded within the design file budget", FILE_RS),
+            ("the model has not been evaluated yet", MODEL_CACHE_RS),
+            ("the model was not up to date with the design", MODEL_CACHE_RS),
+            ("the design still uses legacy face or edge names", MODEL_CACHE_RS),
+            ("an imported file's parts were still being checked (a save once the check ends keeps it)", MODEL_CACHE_RS),
+            ("a feature's geometry check was still running (a save once it ends keeps it)", MODEL_CACHE_RS),
+            ("an imported file's parts were healed after evaluation (a save once it updates keeps it)", MODEL_CACHE_RS),
+        ];
+        for (reason, source) in reasons {
+            assert!(source.contains(reason), "the engine no longer emits {reason:?}; update the mapping and this list");
+            let message = format!("Model cache not saved: {reason}; opening this design will rebuild its model.");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                assert_ne!(translated, message, "{language}: {reason:?} must be translated");
+                assert!(!translated.contains(reason), "{language}: English reason left in {translated}");
+            }
+        }
     }
 
     #[test]
