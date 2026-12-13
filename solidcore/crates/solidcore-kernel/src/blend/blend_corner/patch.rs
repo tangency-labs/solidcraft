@@ -144,10 +144,18 @@ pub fn foot_on_surface(
         };
         let free = Point2::new(uv.x + du, uv.y + dv);
         let next = domain.as_ref().map_or(free, |d| d.clamp_point(free));
+        // a step the domain cut back to the iterate itself leaves it where it was: the held
+        // step was taken from there, and every later iterate is this one (#27669: a point on
+        // a round's side, its Newton step there 2.4e-16 along the side and -2.9e-33 across it,
+        // the rounding of a full step past the side the hold does not catch, cut to nothing
+        // 40 times over and the foot refused)
+        let stalled = next == uv;
         uv = next;
         // a step the domain cut short ends on a side the held step has not been taken from:
         // the next iterate takes it (the cut is no measure of how near the foot is)
-        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
+        if (next == free || stalled)
+            && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs())
+        {
             return Ok(Some(uv));
         }
     }
@@ -256,6 +264,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((foot.x - 0.9).abs() < 1e-12 && foot.y == 1.0, "{foot:?}");
+    }
+
+    /// `S(u, v) = (u + v - 5, v, 0)` over `[0, 8] x [0, 1]`: affine, its partials not
+    /// orthogonal (`Su . Sv = 1`), and `u` large beside the point's coordinates, as a
+    /// round's length parameter is beside a corner's point.
+    fn slanted() -> Surface {
+        let rows = vec![
+            vec![
+                CPoint::new(-5.0, 0.0, 0.0, 1.0),
+                CPoint::new(-4.0, 1.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new(3.0, 0.0, 0.0, 1.0),
+                CPoint::new(4.0, 1.0, 0.0, 1.0),
+            ],
+        ];
+        let net = NlSurface::new(
+            rows,
+            1,
+            1,
+            vec![0.0, 0.0, 8.0, 8.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// A point on a side of the domain, off the surface by a rounding, has its foot there,
+    /// although every full step leaves the domain by a rounding. `(1/4 + e, -e, 0)` with
+    /// `e = 2^-54` (an ulp of 1/4, `EPSILON / 4`) is `S(21/4, 0) + e (1, -1, 0)`: `Sv . r = 0` and
+    /// `Su . r = e`, so the full step is `(2e, -e)`. `2e` is under half an ulp of 21/4, so
+    /// `u` stays, and the clamp cuts the `-e` back to the side at every iterate: the step
+    /// never changes, and a search that ended only on an uncut step never ended (#27669: two
+    /// rounds' rails crossing on their sides at a corner had no foot there).
+    #[test]
+    fn a_point_on_a_side_has_its_foot_though_each_step_leaves_by_a_rounding() {
+        let k = Kernel::default();
+        let e = f64::EPSILON / 4.0;
+        let point = Point3::new(0.25 + e, -e, 0.0);
+        let foot = foot_on_surface(&k, &slanted(), point, Point2::new(5.25, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(foot, Point2::new(5.25, 0.0));
     }
 
     /// A point a rounding past the domain's corner (a section's end on a round, #29960) has
