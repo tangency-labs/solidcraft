@@ -296,7 +296,11 @@ pub use solidcraft_kernel_api::body_values::EdgeLine;
 /// answers with [`cad_geom::affine::directions_parallel`]; it keeps the selection, not the maths.
 #[must_use]
 pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
-    let e = record.edges.get(edge)?;
+    record_edge_line(record.edges.get(edge)?)
+}
+
+/// Record edge `e` when its curve is one straight line ([`edge_line`]).
+pub(crate) fn record_edge_line(e: &brep::Edge) -> Option<EdgeLine> {
     let path = curve_path(e.parameters(), e.interval).ok()?;
     let ends = |seg: &PathSeg| match seg {
         PathSeg::Line { a, b } => Some((*a, *b)),

@@ -755,8 +755,20 @@ pub(crate) fn occurrence_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result
     let named = s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id);
     match named {
         Some(id) => Ok(id),
-        None => occurrence_on_path(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no occurrence `{key}`"))),
+        None => occurrence_on_path(s, &key, cmd)?.ok_or_else(|| bad(cmd, no_occurrence(s, &key))),
     }
+}
+
+/// "no occurrence `key`", and when `key` is a body's name, that it is one and how it becomes an
+/// occurrence: the commands that take an occurrence move a component, and a body of the top
+/// level is in none (#31963).
+fn no_occurrence(s: &Session, key: &str) -> String {
+    if s.model.state().body(key).is_some() {
+        return format!(
+            "no occurrence `{key}`: `{key}` is a body; put it in a component (component.create, then component.move_bodies) and give that component's occurrence"
+        );
+    }
+    format!("no occurrence `{key}`")
 }
 
 /// The occurrence a path from the top of the assembly names: occurrence names or ids with `/`

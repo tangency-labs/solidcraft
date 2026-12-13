@@ -494,6 +494,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldBody::point_class`] of each of `points` (two or more), in order, in one call, so the
+    /// kernel can make what it searches the body with once for all of them. The first point it
+    /// cannot classify fails them all. `None`: the router asks the record.
+    fn point_classes(&self, _points: &[[f64; 3]]) -> Option<Result<Vec<crate::body_values::PointClass>, BackendError>> {
+        None
+    }
+
     /// The point of face `face` (its [`HeldTopology`] id) nearest `point`, when `point` lies on
     /// that face itself within `tolerance` (mm), on its exact surface and trim; `Ok(None)` when it
     /// does not. What snapping a hole's start onto the face it lies on asks. `None`: the router
@@ -514,6 +521,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// doubt. What a hole's run-on check asks before cutting the body with the column (#2974).
     /// `None`: the router proves it on the record.
     fn faces_clear_of_run_on(&self, _column: &RunOnColumn) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
+    /// The unit normal of face `face` (its [`HeldTopology`] id) at `point`, a point of that face,
+    /// pointing out of the material (for a face of a sheet, to the side its surface faces), on the
+    /// exact face; `Ok(None)` for a point off the face. `Err(Invalid)` where the face has no normal
+    /// there (a pole, an apex) or no side that faces out. What a hole's direction from the face it
+    /// starts on asks. `None`: the router reads the record's.
+    fn face_normal_at(&self, _face: u64, _point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
         None
     }
 
