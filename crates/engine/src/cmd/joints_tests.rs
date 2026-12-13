@@ -5501,8 +5501,10 @@ fn a_type_change_drops_the_dynamics_of_a_value_that_changes_unit() {
     // A slider's is a distance: they go, and the list shows none.
     assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "slider"})).is_ok());
     assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none), "{:?}", s.doc.assembly.joints[0].dynamics);
-    let list = s.execute("joint.list", &json!({})).unwrap_or_default();
-    assert!(list["joints"][0]["values"][0]["dynamics"].is_null(), "{list}");
+    let list = run(&mut s, "joint.list", json!({}));
+    let value = &list["joints"][0]["values"][0];
+    assert_eq!(value["name"], "distance", "{list}");
+    assert!(value["dynamics"].is_null(), "{list}");
 }
 
 #[test]
