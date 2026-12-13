@@ -91,6 +91,7 @@ Wayland: `wl_registry`, one version per interface.
 | `look` | 1 | no | `Look`, `LookTaken` |
 | `preferences` | 1 | no | `Preferences`, `PreferencesTaken` |
 | `notices` | 1 | no | `Notice` |
+| `settings` | 1 | no | `SettingsOffered`, `SettingChanged`, `SetSetting`, `SettingSet` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
 feature is the lower of the two. A feature only one side lists is off. When `core` is missing on
@@ -450,8 +451,9 @@ through the host, without a second connection, a second port or a second token.
 
 Rule 4: inside the host the guest takes the host's look and the preferences both apps have, so the
 user sees one app. While embedded the host's values win; when the guest runs on its own again, its
-own come back. Three features: `look` (what things look like), `preferences` (how things behave and
-read), `notices` (where messages show).
+own come back. Four features: `look` (what things look like), `preferences` (how things behave and
+read, for what both apps have), `settings` (the guest's own settings, shown in the host's settings
+window), `notices` (where messages show). There is one settings window: the host's.
 
 General rules for all three:
 
@@ -464,8 +466,9 @@ General rules for all three:
   the host's.
 - The guest answers each with what it applied, so the host can tell the user what did not carry
   over (an older guest, a language the guest does not have).
-- Settings only one app has (FieldCraft's solver threads, SolidCraft's sketch snapping) stay each
-  app's own and are not sent.
+- Settings only the guest has (FieldCraft's solver threads) are the guest's own: it keeps and saves
+  them, and offers them to the host's settings window ([Settings](#settings)). Settings only the
+  host has (SolidCraft's sketch snapping) stay the host's and are not sent.
 
 ### Look
 
@@ -530,6 +533,43 @@ Version 1's keys:
 
 - The host sends only what the user can see change in the guest. Keys a guest refuses stay the
   guest's own; the host may say so once in its settings window (FieldCraft: "Set in FieldCraft").
+
+### Settings
+
+Feature `settings`. Wayland: none; the nearest is a desktop's settings portal, which shows an app's
+settings in the system's window.
+
+```
+guest  SettingsOffered { groups: Vec<SettingGroup> }
+guest  SettingChanged { key: String, value: Json }
+host   SetSetting { serial: u32, key: String, value: Json }
+guest  SettingSet { serial: u32, result: Result<Json, String> }
+```
+
+The guest's own settings, the ones the host has no counterpart for, shown in the host's settings
+window, so the user finds every setting of what looks like one app in one place. The guest describes
+them as data and the host draws them with its own controls: no guest interface runs in the host's
+settings window, and the controls look like the host's.
+
+- `SettingGroup` is `{ id, name, description, settings: Vec<Setting> }`; a group becomes a section
+  of the host's settings window under the guest's name (SolidCraft: Settings › FieldCraft, one
+  section per group, the less common ones under an Advanced heading the group marks with
+  `advanced: true`).
+- `Setting` is `{ key, label, help, kind, value, default, advanced }`. `kind` is one of:
+  `Bool`; `Choice { options: Vec<(String, String)> }` (value and label); `Number { min, max, step,
+  unit: Option<String> }`; `Integer { min, max }`; `Text { max_len }`; `Path { directory: bool }`.
+  Labels and help come in the language the host set (`preferences`' `language`), so the guest sends
+  `SettingsOffered` again after a language change.
+- The guest sends `SettingsOffered` after `Welcome`, and again when its set of settings changes
+  (another workspace or study kind offers more). Settings the host's `preferences` already set are
+  not offered: those are the host's.
+- The user changes one in the host: the host sends `SetSetting`; the guest checks the value as its own
+  settings window would, applies it, saves it in its own settings (they are the guest's, and stay
+  when it runs on its own), and answers `SettingSet` with the value it took or why it refused. The
+  host shows a refusal beside the control.
+- A setting changed inside the guest (by one of its commands, or a host's `Run`) is reported with
+  `SettingChanged`, so the host's window shows the current value.
+- `Reset to defaults` in the host's section sends `SetSetting` with each `default`.
 
 ### Notices
 
@@ -644,7 +684,8 @@ with these parts of version 2 already in:
   - `design`: all five messages, `bodies` included;
   - `commands`: `Run` and `Ran`.
 
-  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences` and `notices`.
+  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`
+  and `notices`.
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the
