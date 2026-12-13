@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
-use solidcraft_kernel::api::record::Vec3;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge};

@@ -1,0 +1,32 @@
+{
+  "en": {
+    "report.take_screenshot": "Take screenshot"
+  },
+  "de": {
+    "report.take_screenshot": "Bildschirmfoto aufnehmen"
+  },
+  "es": {
+    "report.take_screenshot": "Capturar pantalla"
+  },
+  "eu": {
+    "report.take_screenshot": "Egin pantaila-argazkia"
+  },
+  "ar": {
+    "report.take_screenshot": "التقاط لقطة الشاشة"
+  },
+  "he": {
+    "report.take_screenshot": "צילום המסך"
+  },
+  "ja": {
+    "report.take_screenshot": "スクリーンショットを撮る"
+  },
+  "ko": {
+    "report.take_screenshot": "스크린샷 찍기"
+  },
+  "vi": {
+    "report.take_screenshot": "Chụp ảnh màn hình"
+  },
+  "zh": {
+    "report.take_screenshot": "截取屏幕截图"
+  }
+}

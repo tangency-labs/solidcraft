@@ -3520,6 +3520,15 @@ fn layout_menu_shows_sections_for_current_window_and_views() {
 }
 
 #[test]
+fn the_clean_window_key_hint_is_hidden_in_a_browser_and_kept_on_the_desktop() {
+    // F11 toggles the browser's own fullscreen and the page leaves it to the browser (#26128),
+    // so the layout menu must not offer it as Clean Window's shortcut there.
+    assert!(!crate::key_reaches_the_app("F11", true), "the browser never delivers F11 to the app");
+    assert!(crate::key_reaches_the_app("F11", false), "the desktop keeps F11 for Clean Window");
+    assert!(crate::key_reaches_the_app("Ctrl+Alt+O", true), "only F11 is the browser's own");
+}
+
+#[test]
 fn adding_a_window_expands_the_layout_menu_to_its_extra_rows() {
     let mut rig = TabsRig::with(Some(true));
     rig.clear = true;

@@ -20,8 +20,16 @@
 //! the UV domain's centre and the middles of the UV trim curves of the face's edge uses that
 //! the surface puts inside the ball; where the uv came from does not matter, only that its
 //! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
-//! plane needs no ball and any point of it decides the sense. A cylindrical face whose ball
-//! reaches its axis can still be bounded by its exact surface net over the proved UV box.
+//! plane needs no ball and any point of it decides the sense. For a cone seen along its axis,
+//! the semi-angle and the acute axial tilt bound the normals in either sense. If the face's box
+//! stays on one nappe, one circle about the axis bounds the outward normals more tightly.
+//! These bounds also cover full rings whose boxes reach the axis. On a cylinder the ball may
+//! give a loose bound or reach the axis. The exact surface net over the proved UV box can
+//! tighten the bound or supply one where the ball could not. Where neither the ball nor a
+//! one-nappe box gives a bound in the face's own sense on a cylinder or cone (a whole turn, a
+//! side that runs to its apex), every outward normal of a face on one nappe makes one angle
+//! with the axis, which bounds the angle from any direction (`axial_interval`); the net or
+//! either-sense bound still narrows it.
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -41,12 +49,12 @@
 //! definition (a swept wall, a Setback or Mixed corner: the net's normals are not the
 //! definition's), an extrusion of another generator, a net whose normal vanishes on the box
 //! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
-//! quarter turn by the last split, a face whose box is not proved (no loop, a trim without a
-//! certified box, a periodic trim past the seam), a closed-form cone a quarter turn or wider
-//! with no tighter net bound (for example, a large spherical cap), a ball patch whose net
-//! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
-//! or of unknown orientation, a direction of no length, or a construction the kernel refuses
-//! on the way (a refusal is not an error here).
+//! quarter turn by the last split, a face whose box is needed but not proved (no loop, a trim
+//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn
+//! or wider with no tighter net bound or axial bound (for example, a large spherical cap), a
+//! ball patch whose net is not certified on its sphere, no candidate point with a normal, a
+//! faceuse of another face or of unknown orientation, a direction of no length, or a
+//! construction the kernel refuses on the way (a refusal is not an error here).
 //!
 //! What it gives: where the interval's upper end is below a quarter turn, the projection of
 //! the face along the direction is a local diffeomorphism (near each point, the lines along
@@ -61,8 +69,9 @@
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
-use crate::geom::certified::above;
+use crate::geom::certified::{above, cross_length, dot, next_down, next_up};
 use crate::geom::extent3d::Extent3d;
+use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW};
@@ -70,6 +79,8 @@ use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::query::api_queries::face_normal_at_uv;
 use crate::query::brep as qbrep;
 use crate::query::face::p1::proved_uv_box;
+use crate::query::normal::UnitVector;
+use crate::surface::cone::Cone;
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surface::fold_certificate::NetNormals;
 use crate::surface::surface::p2::SurfaceKind;
@@ -79,6 +90,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4 as fp4;
 use crate::topology::FaceuseId;
 use crate::{Brep, FaceId, Kernel, Point2, Result, SolidError, Vec3};
+use core::f64::consts::{FRAC_PI_2, PI};
 
 /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
 /// and the outward normal of face `f` (the sense of its use `fu`) at every point of it
@@ -126,12 +138,52 @@ fn interval(
         // back inside a ball, so the surface there can be two sheets facing apart, and one
         // point's outward normal does not decide the sense of the rest
         SurfaceKind::SurfOfRevolution(_) => Ok(None),
-        _ => closed_form_interval(k, b, f, fu, surface, d),
+        SurfaceKind::Cone(c) => {
+            let circle = if surface.net_is_fitted() {
+                None
+            } else {
+                ConeNormalCircle::of(c)
+            };
+            // where neither the ball nor a one-nappe box proves an oriented bound (a whole turn
+            // of a cylinder, a side that runs to its apex), the axial bound of the face's nappe
+            let oriented =
+                match native_failure(closed_form_interval(k, b, f, fu, surface, d, circle))? {
+                    Some(Some(bound)) => Some(bound),
+                    _ => native_failure(axial_interval(k, b, f, fu, surface, d))?.flatten(),
+                };
+            let other = if c.semi_angle_deg() == 0.0 {
+                native_failure(net_interval(k, b, f, fu, surface, d))?
+                    .flatten()
+                    .filter(|&[lo, hi]| lo > 0.0 || hi < PI)
+            } else {
+                circle.and_then(|normals| normals.axis_interval(d))
+            };
+            Ok(intersect_intervals(oriented, other))
+        }
+        _ => closed_form_interval(k, b, f, fu, surface, d, None),
     }
 }
 
-/// [`interval`] of a face whose surface has a cone in closed form over a ball (module docs).
-fn closed_form_interval(
+fn intersect_intervals(first: Option<[f64; 2]>, second: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    match (first, second) {
+        (Some([a, b]), Some([c, d])) => {
+            let lo = a.max(c);
+            let hi = b.min(d);
+            (lo <= hi).then_some([lo, hi])
+        }
+        (first, second) => first.or(second),
+    }
+}
+
+/// [`interval`] of a face on one nappe of a cone or on a cylinder, whatever part of a turn
+/// it covers: every normal line of a right circular cone `r = r0 + h tan(a)` makes the same
+/// angle with its axis, `atan2(1, -tan(a) sign(r))` (`pi / 2` on a cylinder), so the
+/// outward normals of a face whose proved box keeps one sign of `r` all lie on one circle
+/// of directions at that angle `beta`, or at `pi - beta`, from the axis, the outward normal
+/// at one point deciding which. From a `d` at `theta` to the axis the circle's angles run
+/// from `|theta - beta|` to `min(theta + beta, 2 pi - theta - beta)`. `None` where the box
+/// is not proved or reaches past the apex, or where the circle gives the whole `0..=pi`.
+fn axial_interval(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -139,10 +191,99 @@ fn closed_form_interval(
     surface: &Surface,
     d: Vec3,
 ) -> Result<Option<[f64; 2]>> {
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    let position = &c.rev().position;
+    let (o, a) = (position.origin(), position.z_axis());
+    let a_len = a.length();
+    if !(a_len.is_finite() && above(a_len, 0.0)) {
+        return Ok(None);
+    }
+    let a = a / a_len;
+    let (r0, slope) = (c.base_radius(), c.tan_semi_angle());
+    // the generator runs straight, so the radius is affine along it and the corners of the
+    // face's proved UV box bound it over the face
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let mut corners = Vec::with_capacity(4);
+    for (nx, ny) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        corners.push(
+            match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+                Ok(p) => p,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        );
+    }
+    let e = gamma(64)
+        * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
+    // the face may reach the apex, a point with no normal, but not past it into the other
+    // nappe
+    let radii: Vec<f64> = corners
+        .iter()
+        .map(|&p| r0 + slope * (p - o).dot(a))
+        .collect();
+    let m = slope.abs() * 2.0 * e + e;
+    let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
+        1.0
+    } else if radii.iter().all(|&r| r < m) && radii.iter().any(|&r| r < -m) {
+        -1.0
+    } else {
+        return Ok(None);
+    };
+    let s = slope * sign;
+    let line = det::atan2(1.0, -s);
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    for uv in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let q = v - a * v.dot(a);
+        let q_len = q.length();
+        if !(q_len.is_finite() && above(q_len, 0.0)) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, uv, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot(q / q_len - a * s);
+        if !(sense.is_finite() && above(sense.abs(), 0.0)) {
+            continue;
+        }
+        let beta = if sense > 0.0 { line } else { PI - line };
+        let theta = det::atan2(a.cross(d).length(), a.dot(d));
+        if !(beta.is_finite() && theta.is_finite()) {
+            return Ok(None);
+        }
+        let g = gamma(8);
+        let lo = (theta - beta).abs() * (1.0 - g) - g;
+        let hi = (theta + beta).min(2.0 * PI - theta - beta) * (1.0 + g) + g;
+        let (lo, hi) = (lo.max(0.0), hi.min(PI));
+        // the whole range proves nothing
+        return Ok((lo > 0.0 || hi < PI).then_some([lo, hi]));
+    }
+    Ok(None)
+}
+
+/// A bound whose orientation is proved from a point in the ball or the one-nappe box.
+fn closed_form_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+    circle: Option<ConeNormalCircle>,
+) -> Result<Option<[f64; 2]>> {
     // a plane's cone does not depend on the ball, and its sense not on the point
     let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
-    let (centre, radius) = if plane {
-        (Vec3::new(0.0, 0.0, 0.0), 0.0)
+    let (centre, radius, bounds) = if plane {
+        (Vec3::new(0.0, 0.0, 0.0), 0.0, None)
     } else {
         // a ball patch has no proved box there (its net is not among the certified nets):
         // its net's piece over the face's proved UV box holds the face
@@ -156,18 +297,21 @@ fn closed_form_interval(
             return Ok(None);
         };
         let centre = bx.mid();
-        (centre, bx.max_distance_to_point(centre) * (1.0 + gamma(4)))
+        (
+            centre,
+            bx.max_distance_to_point(centre) * (1.0 + gamma(4)),
+            Some(bx),
+        )
     };
-    let Some(cone) = surface.normal_cone_in_ball(centre, radius) else {
-        if matches!(surface.kind(), SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0) {
-            let range = net_interval(k, b, f, fu, surface, d)?;
-            return Ok(range.filter(|&[lo, hi]| lo > 0.0 || hi < core::f64::consts::PI));
-        }
+    let ball = surface.normal_cone_in_ball(centre, radius);
+    let circle = circle.filter(|c| bounds.is_some_and(|bx| c.has_one_nappe(&bx)));
+    if ball.is_none() && circle.is_none() {
         return Ok(None);
-    };
-    // the sense: the outward normal at a point of the surface inside the ball (anywhere on
-    // a plane)
+    }
+    // Read each bound's sense at an outward normal on the surface inside its region.
     let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    let mut ball_interval = None;
+    let mut circle_interval = None;
     for uv in candidate_uvs(k, b, f, first)? {
         let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
             Ok(p) => p,
@@ -175,14 +319,122 @@ fn closed_form_interval(
             Err(e) => return Err(e),
         };
         let off = (p - centre).length();
-        if !(off.is_finite() && (plane || above(radius, off * (1.0 + gamma(4))))) {
+        let in_ball = ball.is_some()
+            && ball_interval.is_none()
+            && off.is_finite()
+            && (plane || above(radius, off * (1.0 + gamma(4))));
+        let in_box = circle_interval.is_none()
+            && circle.is_some()
+            && off.is_finite()
+            && bounds.is_some_and(|bx| bx.contains_point(p, 0.0));
+        if !in_ball && !in_box {
             continue;
         }
         if let Some(n) = outward_at(k, b, f, uv, fu)? {
-            return Ok(cone.angle_interval(n.value, d));
+            if in_ball {
+                ball_interval = ball.and_then(|cone| cone.angle_interval(n.value, d));
+            }
+            if in_box {
+                circle_interval = circle.and_then(|normals| normals.interval(n, d));
+            }
+            if (ball.is_none() || ball_interval.is_some())
+                && (circle.is_none() || circle_interval.is_some())
+            {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(intersect_intervals(ball_interval, circle_interval))
+}
+
+/// The full circle of unit normals on one nappe of a circular cone, up to orientation.
+#[derive(Clone, Copy)]
+struct ConeNormalCircle {
+    origin: Vec3,
+    axis: Vec3,
+    radius_at_origin: f64,
+    semi_angle: f64,
+}
+
+impl ConeNormalCircle {
+    fn of(cone: &Cone) -> Option<Self> {
+        let placement = cone.rev().position();
+        let (origin, x, y) = placement.canonical();
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= gamma(8);
+        if !(cone.rev().planar_generator() && unit(x) && unit(y) && x.dot(y).abs() <= gamma(8)) {
+            return None;
+        }
+        let semi_angle = cone.semi_angle_deg().to_radians();
+        let radius_at_origin = cone.base_radius();
+        if !(semi_angle.abs() > 0.0
+            && semi_angle.abs() < FRAC_PI_2
+            && radius_at_origin.is_finite()
+            && origin.length().is_finite())
+        {
+            return None;
+        }
+        Some(Self {
+            origin,
+            axis: placement.z_axis(),
+            radius_at_origin,
+            semi_angle,
+        })
+    }
+
+    fn has_one_nappe(self, bounds: &Extent3d) -> bool {
+        let (sin, cos) = (det::sin(self.semi_angle), det::cos(self.semi_angle));
+        let radius = self.radius_at_origin;
+        // The signed radius times cos(angle) is affine in height. If every box corner
+        // has the same proved sign, the apex plane cannot cut the box.
+        let side = |p: Vec3| {
+            let value = radius * cos + (p - self.origin).dot(self.axis) * sin;
+            let error = gamma(24) * (radius.abs() + p.length() + self.origin.length());
+            above(value.abs(), error).then_some(value.is_sign_positive())
+        };
+        let Some(nappe) = side(bounds.min()) else {
+            return false;
+        };
+        bounds.corners().into_iter().all(|p| side(p) == Some(nappe))
+    }
+
+    /// An enclosure in either sense, tight when the build direction follows the cone axis.
+    fn axis_interval(self, d: Vec3) -> Option<[f64; 2]> {
+        // Allow for the cross product that forms the axis, and the scaling of both vectors.
+        let component_error = gamma(4);
+        let along = dot(self.axis, d, component_error, component_error);
+        let lower = next_down(along.value.abs() - along.bound);
+        if !above(lower, 0.0) {
+            return None;
+        }
+        let across = cross_length(self.axis, d, component_error, component_error);
+        // The acute tilt is at most its tangent. This keeps the rounding on the small
+        // tilt when the axes nearly coincide.
+        let tilt = next_up(next_up(across.value + across.bound) / lower);
+        let semi_angle = next_up(next_up(self.semi_angle.abs()));
+        let spread = next_up(semi_angle + tilt);
+        if !above(FRAC_PI_2, spread) {
+            return None;
+        }
+        Some([
+            next_down(next_down(FRAC_PI_2) - spread).max(0.0),
+            next_up(next_up(FRAC_PI_2) + spread).min(PI),
+        ])
+    }
+
+    fn interval(self, normal: UnitVector, d: Vec3) -> Option<[f64; 2]> {
+        let axial = dot(self.axis, normal.value, gamma(4), normal.bound);
+        if !above(axial.value.abs(), axial.bound) {
+            return None;
+        }
+        let axis = self.axis * axial.value.signum();
+        let theta = det::atan2(axis.cross(d).length(), axis.dot(d));
+        let beta = FRAC_PI_2 - self.semi_angle.abs();
+        // The nearest and farthest normals on the circle lie in the axial plane of d.
+        let roundoff = gamma(16) * PI;
+        let lo = ((theta - beta).abs() - roundoff).max(0.0);
+        let hi = (PI - (PI - (theta + beta)).abs() + roundoff).min(PI);
+        theta.is_finite().then_some([lo, hi])
+    }
 }
 
 /// [`interval`] of a face whose normals are given by its exact control net (module docs).
@@ -323,7 +575,7 @@ fn outward_at(
     f: FaceId,
     uv: Point2,
     fu: FaceuseId,
-) -> Result<Option<crate::query::normal::UnitVector>> {
+) -> Result<Option<UnitVector>> {
     match face_normal_at_uv(k, b, f, uv, fu) {
         Ok(n) => Ok(Some(n)),
         Err(SolidError::InvalidInput { .. } | SolidError::Degenerate { .. }) => Ok(None),
@@ -451,6 +703,33 @@ mod tests {
                 (0.5 * PI + side..=0.5 * PI + side + 0.05).contains(&hi),
                 "{hi}"
             );
+        }
+    }
+
+    #[test]
+    fn a_full_frustum_bounds_its_normal_angles_in_both_senses() {
+        let mut k = Kernel::default();
+        let d = Vec3::new(0.6, 0.0, 0.8);
+        let tilt = angle(Vec3::Z, d);
+        for swap in [false, true] {
+            let cone = Cone::new_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                2.0,
+                3.0,
+                0.0,
+                360.0,
+                1.0,
+                swap,
+                false,
+                false,
+            );
+            let [up, down] = sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+            for ([lo, hi], centre) in [(up, PI * 0.25), (down, PI * 0.75)] {
+                assert!((lo - (centre - tilt)).abs() < 1e-12, "{swap}: {lo}");
+                assert!((hi - (centre + tilt)).abs() < 1e-12, "{swap}: {hi}");
+            }
         }
     }
 
