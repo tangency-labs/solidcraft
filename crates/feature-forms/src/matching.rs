@@ -311,13 +311,7 @@ fn jets_in_patches(patches: &[solidcraft_geom::bspline::NurbsSurface], stations:
     let surfaces: Vec<_> = patches.iter().map(solidcraft_geom::tess::nurbs_surface).collect();
     stations
         .iter()
-        .map(|s| {
-            surfaces
-                .get(s.root)
-                .and_then(|surface| surface.jet(s.uv[0], s.uv[1]))
-                .map(SurfaceJet::from_kernel)
-                .ok_or_else(|| bad("Match has no analytic boundary jet"))
-        })
+        .map(|s| surfaces.get(s.root).and_then(|surface| surface.jet(s.uv[0], s.uv[1])).ok_or_else(|| bad("Match has no analytic boundary jet")))
         .collect()
 }
 fn nearby(domain: Domain<'_>, ring: &[usize], order: usize) -> Result<Vec<usize>> {
