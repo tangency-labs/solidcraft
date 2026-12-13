@@ -1231,8 +1231,7 @@ impl SurfOfRevolution {
     /// SM_EFF_ZERO * (1 + |corner points|)`, constant-v circles first); the iso curve at
     /// the start of the other direction becomes the generator, which must be planar,
     /// non-degenerate and coplanar with the circles' axis. The new surface has the
-    /// NURB domain of `test_surface` and keeps every collapsed clamped side.
-    /// `None` when no such revolution is recognised.
+    /// NURB domain of `test_surface`. `None` when it is not a surface of revolution.
     ///
     /// # Errors
     ///
@@ -1416,24 +1415,6 @@ impl SurfOfRevolution {
         // reparameterize the NURB so that AnalyticSurface->NurbDomain ==
         // InputSurface->NurbDomain (status ignored)
         ignore_status(surf.reparameterize(k, &tgt.natural_uv_domain()))?;
-
-        // A generator accepted within the circle-fitting tolerance can end off the axis
-        // at a source pole. The revolved end then has a radius and opens the trim loop
-        // that meets at the pole. Compare the clamped boundary nets at rounding accuracy.
-        if let Some(source) = tgt.gw_nurb() {
-            let source_poles = source.clamped_collapsed_sides(0.0);
-            let revolved_poles = surf
-                .base()
-                .gw_nurb()
-                .map_or([None; 4], |net| net.clamped_collapsed_sides(0.0));
-            if source_poles
-                .into_iter()
-                .zip(revolved_poles)
-                .any(|(source, revolved)| source.is_some() && revolved.is_none())
-            {
-                return Ok(None);
-            }
-        }
         Ok(Some(surf))
     }
 }

@@ -43,7 +43,8 @@
 //!   of its own. `GetBrepMate(pCurve)` (`MergeEdge`) and `GetBrepMate(pOldSurface)`
 //!   (`MakeFaceuse`) are reached only for an edge or face without a mate, so they
 //!   are always null: the curve is always copied (`SmCurve::Copy`) and the surface
-//!   always copied with `CopyAndAddAnalytics`. Their `Relate` calls record nothing
+//!   copied with `CopyAndAddAnalytics` except when a B-spline face surrounds a
+//!   vertex with only its own seams (#3706). Their `Relate` calls record nothing
 //!   observable and are not kept.
 //! - Out-params become return values; on an error the outputs are not returned
 //!   (upstream leaves `pOldRegion` null and `pNewRegion` as `MakeFace` left it).
@@ -787,6 +788,15 @@ pub fn make_faceuse_attempt_with(
     let mut face_edgeuses = Vec::new();
     let mut loop_vertices = Vec::new();
     let mut edge_loops = Vec::new();
+    let spline = matches!(
+        other
+            .face(face_to_make)?
+            .surface
+            .as_ref()
+            .map(crate::surface::surface::p2::Surface::kind),
+        Some(SurfaceKind::BSpline(_))
+    );
+    let mut keep_chart = false;
 
     // for every Faceuse->Loopuse
     for lu in eu::faceuse_loopuses(other, faceuse, false, None)? {
@@ -828,6 +838,19 @@ pub fn make_faceuse_attempt_with(
         for eu_other in edgeuses {
             let other_edge =
                 eu::edge(other, eu_other)?.ok_or(dangling(OP_FACEUSE, "edge use without edge"))?;
+            if spline && !keep_chart {
+                ctx.kernel().check_cancelled(OP_FACEUSE)?;
+                if edge::face_on_both_sides(other, other_edge, face_to_make)? {
+                    let (start, end) =
+                        crate::topology::vertex::edge_vertex_pair(other, other_edge)?;
+                    for vertex in [start, end].into_iter().flatten() {
+                        if crate::topology::vertex::inside_face(other, vertex, face_to_make)? {
+                            keep_chart = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             // merge the edge
             let brep_edge = merge_edge_with(
@@ -891,7 +914,14 @@ pub fn make_faceuse_attempt_with(
         .surface
         .as_ref()
         .ok_or(dangling(OP_FACEUSE, "face without surface"))?;
-    let new_surface = other_surface.copy_and_add_analytics(ctx.kernel())?;
+    // At a vertex surrounded by this face alone, seam trims can meet at a pole with
+    // different UV coordinates. An analytic fit can agree within distance tolerance
+    // and still open that point into a ring, so keep the surface the trims were made on.
+    let new_surface = if keep_chart {
+        other_surface.copy(ctx.kernel())?
+    } else {
+        other_surface.copy_and_add_analytics(ctx.kernel())?
+    };
     // The copy is in the other surface's parameterisation where it is of the same kind:
     // `CopyAndAddAnalytics` returns every kind but the B-spline, and a B-spline it does
     // not replace by a recognised analytic (which has its own parameterisation), as a
