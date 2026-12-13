@@ -663,10 +663,10 @@ impl crate::Feature {
                 }
             }
             K::Split { plane, plane_trim, .. } => {
-                remap_plane(plane, ids, bodies, 0, placements)?;
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 if let Some(trim) = plane_trim {
                     for plane in &mut trim.planes {
-                        remap_plane(plane, ids, bodies, 0, placements)?;
+                        remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                     }
                 }
             }
