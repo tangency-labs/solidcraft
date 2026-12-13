@@ -65,7 +65,7 @@ pub(crate) fn ops_as<T>(
     r.map_err(|ops| {
         // the session's code for the call that failed; for an error solidcore-ops gave before
         // any kernel call, ops' own code of it on this crate's call
-        let code = solidcore_ops::session::take_failure_code().unwrap_or_else(|| solidcore_ops::FailureCode::of_ops(call, &ops));
+        let code = solidcore_ops::session::take_failure_code().unwrap_or_else(|| ops.failure_code(call));
         let e = kind(call, ops, solidcore_ops::session::take_failure_detail());
         // Stopped, it is no failure to look into.
         if !matches!(e, Error::Cancelled(_)) {

@@ -521,6 +521,35 @@ fn move_copy_takes_a_3d_point_selected_before_it_opens() {
     assert!(has(&mut h, "ball"), "the triad shows for the selected start");
 }
 
+/// A drawn 3D point selected in one sketch is not another sketch's point of the same wire id:
+/// editing that other sketch, Move/Copy opens with nothing picked and nothing wears the ring.
+#[test]
+fn a_3d_point_selected_in_one_sketch_is_not_picked_in_another() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.visibility.origin_hidden = Some(true);
+    let mut wires = Vec::new();
+    for name in ["A", "B"] {
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap();
+        wires.push(h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].id.clone());
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    assert_eq!(wires[0], wires[1], "both sketches have a wire of the same id");
+    h.app.run("sketch.edit", json!({"sketch":"A"})).unwrap();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[20,10,15]}})).unwrap();
+    assert!(crate::sketch3d::selected(&h.app).is_some(), "the click selects A's end");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.edit", json!({"sketch":"B"})).unwrap();
+    h.settle();
+    assert!(crate::sketch3d::selected(&h.app).is_none(), "A's end is not B's");
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Move/Copy in B picks nothing");
+}
+
 /// Shared setup: a box whose top-face vertices sit off the active 3D sketch's XY plane.
 fn box_and_3d_sketch(name: &str) -> (crate::scenario::Harness, u64) {
     let mut h = crate::scenario::Harness::new();

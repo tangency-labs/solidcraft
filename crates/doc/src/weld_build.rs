@@ -65,6 +65,9 @@ const FUSION_DEPTH: f64 = 0.5;
 /// A convex or concave face's height when the weld gives no `h`: 1 mm (decided for fillet and
 /// plug welds).
 const FACE_HEIGHT: f64 = 1.0;
+/// A half's face height when none is saved, on a fillet whose face is two halves (design owner,
+/// #29353).
+const HALF_FACE_HEIGHT: f64 = 0.5;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
@@ -134,10 +137,15 @@ impl std::fmt::Display for WeldNotice {
                 FilletNotice::OtherSideIsAnotherEdge { joint } => {
                     write!(f, "joint {joint} was picked as a solid's edge: its other side is another edge, so the bead lies on the side picked")
                 }
-                FilletNotice::ConvexityPastStandard { joint, height, limit, source } => write!(
-                    f,
-                    "joint {joint}: the convex face's height {height:.2} mm passes {source}'s limit of {limit:.2} mm for this weld's face width"
-                ),
+                FilletNotice::ConvexityPastStandard { joint, height, limit, source, half } => {
+                    let whose = match half {
+                        None => "the convex face's",
+                        Some(1) => "the first half's convex face's",
+                        Some(2) => "the second half's convex face's",
+                        Some(_) => "a half's convex face's",
+                    };
+                    write!(f, "joint {joint}: {whose} height {height:.2} mm passes {source}'s limit of {limit:.2} mm for this weld's face width")
+                }
                 FilletNotice::AngleOutsideStandard { joint, degrees, band, source } => write!(
                     f,
                     "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
@@ -211,7 +219,7 @@ impl std::fmt::Display for WeldNotice {
                     None => write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step"),
                 },
                 EdgeNotice::Gap { by } => write!(f, "the plates stand {by:.2} mm apart: the cap bridges the gap"),
-                EdgeNotice::Overlap { by } => write!(f, "the plates reach {by:.2} mm into each other"),
+                EdgeNotice::Overlap { by } => write!(f, "the plates reach {by:.2} mm into each other: the cap stands on the outer faces"),
                 EdgeNotice::Tilt { degrees } => {
                     write!(f, "an end leans {degrees:.1}° off the first plate's: the cap meets each end where it is")
                 }
@@ -227,7 +235,7 @@ impl std::fmt::Display for WeldNotice {
                     write!(f, "the stud's axis leans {degrees:.1}° off the face's normal: the collar is built round the stud's axis")
                 }
                 StudNotice::Gap { by } => write!(f, "the stud's foot stands {by:.2} mm above the face: the collar bridges the gap"),
-                StudNotice::Sunk { by } => write!(f, "the stud's foot lies {by:.2} mm into the face"),
+                StudNotice::Sunk { by } => write!(f, "the stud's foot lies {by:.2} mm into the face: the collar is built round the stud's axis"),
             },
             Self::Surfacing(n) => match n {
                 SurfacingNotice::EdgesSquare { why } => {
@@ -250,10 +258,10 @@ impl std::fmt::Display for WeldNotice {
                 }
             },
             Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
-            Self::PassesNotShown => write!(f, "the weld asks for its passes, which are shown on straight grooves only for now"),
+            Self::PassesNotShown => write!(f, "the weld's passes are drawn on straight grooves only for now"),
             Self::FitUp { part, projection, notice } => {
                 let (sheet, what) = match notice {
-                    SpotNotice::Gap { sheet, gap } => (*sheet, format!("lies {gap:.2} mm past the end of the sheet before it")),
+                    SpotNotice::Gap { sheet, gap } => (*sheet, format!("stands {gap:.2} mm off the sheet before it")),
                     SpotNotice::Overlap { sheet, overlap } => (*sheet, format!("is pressed {overlap:.2} mm into the sheet before it")),
                     SpotNotice::Tilted { sheet, angle, .. } => {
                         (*sheet, format!("has a face tilted {:.1}° off square to the line", angle.to_degrees()))
@@ -757,11 +765,21 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
             given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
         }
     };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
+    let face_of = |face: &str, h: f64| match face {
         "convex" => FilletFace::Convex { height: h },
         "concave" => FilletFace::Concave { depth: h },
         _ => FilletFace::Flat,
+    };
+    // each half its own face (W23), only when a second half is saved: the first at `h`, the
+    // second `face2` (else the first's shape) at `h2` (else the first's height), each
+    // HALF_FACE_HEIGHT when none is saved; `different_halves` alone builds the one arc
+    let h = s.size.get("h").copied();
+    let halves = s.different_halves && (s.face2.is_some() || s.size.contains_key("h2"));
+    let (face, second) = if halves {
+        let h = h.unwrap_or(HALF_FACE_HEIGHT);
+        (face_of(&s.face, h), Some(face_of(s.face2.as_deref().unwrap_or(&s.face), s.size.get("h2").copied().unwrap_or(h))))
+    } else {
+        (face_of(&s.face, h.unwrap_or(FACE_HEIGHT)), None)
     };
     let end = match s.ends.as_str() {
         "tapered" => End::Taper,
@@ -781,6 +799,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        second,
     };
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
@@ -806,6 +825,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             if row.is_some() {
                 return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
+            }
+            if second.is_some() {
+                return Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"));
             }
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {
