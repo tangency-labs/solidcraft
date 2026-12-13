@@ -103,7 +103,9 @@ impl<'a> HeldQuery<'a> {
         self.ask("edge interval", None, |q| q.edge_interval(id))
     }
 
-    /// The faces edge `e` bounds, once for each time a loop uses it.
+    /// The faces edge `e` bounds, once for each time a loop uses it. A face the topology does not
+    /// have is left out (logged): a topology that lacks it cannot name it in a loop either, and
+    /// every caller walks these faces as the topology's own.
     #[must_use]
     pub fn edge_faces(&self, e: usize) -> Vec<usize> {
         let Some(id) = self.edge_id(e) else { return Vec::new() };
@@ -168,7 +170,9 @@ impl<'a> HeldQuery<'a> {
         self.face_id(f).is_some_and(|id| self.ask("face containment", false, |q| q.face_contains(id, arr(p), accept)))
     }
 
-    /// The faces `p` lies on, nearest first, each with how far `p` is from it.
+    /// The faces `p` lies on, nearest first, each with how far `p` is from it. A face the topology
+    /// does not have is left out (logged): no index names it, so a caller could not ask anything
+    /// more of it; the faces listed are each certain.
     #[must_use]
     pub fn faces_at(&self, p: Vec3, accept: f64) -> Vec<(f64, usize)> {
         self.ask("faces at a point", Vec::new(), |q| q.faces_at(arr(p), accept))
@@ -177,7 +181,8 @@ impl<'a> HeldQuery<'a> {
             .collect()
     }
 
-    /// The faces that face against the curves `samples` lie on, ascending.
+    /// The faces that face against the curves `samples` lie on, ascending. A face the topology
+    /// does not have is left out (logged), as in [`HeldQuery::faces_at`].
     #[must_use]
     pub fn faces_against(&self, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize> {
         let samples: Vec<([f64; 3], [f64; 3])> = samples.iter().map(|&(p, d)| (arr(p), arr(d))).collect();
@@ -193,23 +198,107 @@ impl<'a> HeldQuery<'a> {
     /// Where the ray from `o` along `d` meets the faces ahead, nearest first.
     ///
     /// # Errors
-    /// The first face it cannot meet exactly and may reach; a face its topology does not have
-    /// reads as one past the body's faces.
+    /// The first face it cannot meet exactly and may reach. A meeting with a face its topology
+    /// does not have is refused the same way, as a face past the body's faces: an `Ok` lists
+    /// every meeting ahead, so one cannot be left out.
     pub fn ray(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
         match self.ask("ray", Err(u64::MAX), |q| q.ray(arr(o), arr(d), accept, reach)) {
-            Ok(hits) => Ok(self.hits(hits)),
+            Ok(hits) => match self.hits(hits) {
+                (hits, None) => Ok(hits),
+                (_, Some(_)) => Err(self.faces),
+            },
             Err(id) => Err(self.face_index(id).unwrap_or(self.faces)),
         }
     }
 
-    /// As [`HeldQuery::ray`], answering what it can.
+    /// As [`HeldQuery::ray`], answering what it can: the meetings up to the first with a face its
+    /// topology does not have, which is then the face it could not test (past the body's faces).
     #[must_use]
     pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let (hits, untested) = self.ask("ray", (Vec::new(), Some(u64::MAX)), |q| q.ray_known(arr(o), arr(d), accept, reach));
-        (self.hits(hits), untested.map(|id| self.face_index(id).unwrap_or(self.faces)))
+        let (hits, unknown) = self.hits(hits);
+        (hits, unknown.or_else(|| untested.map(|id| self.face_index(id).unwrap_or(self.faces))))
     }
 
-    fn hits(&self, hits: Vec<(f64, u64, [f64; 3])>) -> Vec<(f64, usize, Vec3)> {
-        hits.into_iter().filter_map(|(t, id, p)| self.face_index(id).map(|f| (t, f, vec3(p)))).collect()
+    /// The meetings in the body's faces, nearest first, up to the first with a face its topology
+    /// does not have; that one as past the body's faces.
+    fn hits(&self, hits: Vec<(f64, u64, [f64; 3])>) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let mut out = Vec::with_capacity(hits.len());
+        for (t, id, p) in hits {
+            match self.face_index(id) {
+                Some(f) => out.push((t, f, vec3(p))),
+                None => return (out, Some(self.faces)),
+            }
+        }
+        (out, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kernel whose rays meet a face its topology does not have (id 9999) after a real one.
+    struct Unknown;
+
+    impl HeldQueries for Unknown {
+        fn edge_at(&self, _: u64, _: f64) -> Option<([f64; 3], [f64; 3])> {
+            None
+        }
+        fn edge_interval(&self, _: u64) -> Option<[f64; 2]> {
+            None
+        }
+        fn edge_faces(&self, _: u64) -> Vec<u64> {
+            Vec::new()
+        }
+        fn edge_is_line(&self, _: u64) -> bool {
+            false
+        }
+        fn edge_points(&self, _: u64, _: f64) -> Option<Vec<(f64, [f64; 3])>> {
+            None
+        }
+        fn outline_stretches(&self, _: [f64; 3], _: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+            Ok(Vec::new())
+        }
+        fn edge_distance(&self, _: u64, _: [f64; 3], _: f64) -> Option<f64> {
+            None
+        }
+        fn face_uv(&self, _: u64, _: [f64; 3], _: f64) -> Option<[f64; 2]> {
+            None
+        }
+        fn face_normal(&self, _: u64, _: [f64; 2]) -> Option<[f64; 3]> {
+            None
+        }
+        fn face_contains(&self, _: u64, _: [f64; 3], _: f64) -> bool {
+            false
+        }
+        fn faces_at(&self, _: [f64; 3], _: f64) -> Vec<(f64, u64)> {
+            Vec::new()
+        }
+        fn faces_against(&self, _: [f64; 3], _: &[([f64; 3], [f64; 3])], _: f64) -> Vec<u64> {
+            Vec::new()
+        }
+        fn ray(&self, _: [f64; 3], _: [f64; 3], _: f64, _: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+            Ok(vec![(1.0, 0, [0.0; 3]), (2.0, 9999, [0.0; 3]), (3.0, 1, [0.0; 3])])
+        }
+        fn ray_known(&self, _: [f64; 3], _: [f64; 3], _: f64, _: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+            (vec![(1.0, 0, [0.0; 3]), (2.0, 9999, [0.0; 3]), (3.0, 1, [0.0; 3])], None)
+        }
+    }
+
+    /// A meeting with a face the body's topology does not have is never left out of a ray: the
+    /// ray is refused (a face past the body's faces), and `ray_known` keeps the meetings before
+    /// it and reports it as the face it could not test.
+    #[test]
+    fn a_ray_meeting_an_unknown_face_is_refused_not_shortened() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let (_, numbering) = crate::topology::canonical(&crate::topology::of_record(solid.record())).unwrap();
+        let faces = solid.face_count();
+        let q = HeldQuery::new(Box::new(Unknown), Some(&numbering), "unknown", faces);
+        let (o, d) = (Vec3::new(0.5, 0.5, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(q.ray(o, d, 1e-6, f64::INFINITY), Err(faces));
+        let (hits, untested) = q.ray_known(o, d, 1e-6, f64::INFINITY);
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1.0], "only the meeting before it");
+        assert_eq!(untested, Some(faces));
     }
 }
