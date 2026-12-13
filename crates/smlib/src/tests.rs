@@ -10,13 +10,14 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false, below: None }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
     let round =
-        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false, below: None }
+            .to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -30,6 +31,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
         builds: false,
+        below: None,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -134,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 17] = [
+const NO_KERNEL: [&str; 19] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -152,6 +154,9 @@ const NO_KERNEL: [&str; 17] = [
     "hold_a_kernel",
     "start",
     "write_kernel_profiles",
+    // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
+    "overflow_scope",
+    "overflow",
 ];
 
 const ANSWERING: &[&str] = &[

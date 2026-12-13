@@ -584,7 +584,7 @@ pub struct Cut {
 pub struct ResolvedView {
     pub source: u64,
     pub basis: Plane,
-    /// A section view's cut: none for any other view.
+    /// A section view's cut, which a detail of it keeps too: none for any other view.
     pub cut: Option<Cut>,
     pub scale: Setting<Scale>,
     pub visual_style: Setting<VisualStyle>,
@@ -1074,11 +1074,9 @@ impl Drawing {
     }
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
-    /// ([`Self::can_project_from`]), but not a section view yet, whose cut a detail doesn't keep.
+    /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
     pub fn can_detail(&self, parent: u64) -> Result<()> {
-        self.can_project_from(parent)?;
-        let section = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Section { .. }));
-        require(!section, || "not supported yet: a detail of a section view".into())
+        self.can_project_from(parent)
     }
 
     /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
@@ -1102,7 +1100,7 @@ impl Drawing {
     /// View `id` as it draws: its base view's source, its basis turned down its chain of parents
     /// ([`Beside::basis`] and [`auxiliary_basis`], in the drawing's projection; [`CuttingLine::basis`]
     /// at a section view), and each setting from the nearest view of the chain that sets it, then the
-    /// default. A section view also gives its cut. One rule for every reader of a view.
+    /// default. A section view, and a detail of one, also gives its cut. One rule for every reader of a view.
     pub fn resolve_view(&self, id: u64) -> Result<ResolvedView> {
         let chain = self.chain_of(id)?;
         let (source, mut basis, flat) = match chain.last().map(|end| &end.kind) {
@@ -1113,6 +1111,12 @@ impl Drawing {
         };
         let mut cut = None;
         let mut detail = None;
+        // A detail draws a region of its parent as the parent draws it, so a detail of a section view
+        // keeps the section's cut (#30348).
+        let detailed = match chain.first().map(|view| &view.kind) {
+            Some(ViewKind::Detail { parent, .. }) => Some(*parent),
+            _ => None,
+        };
         for view in chain.iter().rev() {
             match &view.kind {
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
@@ -1125,8 +1129,8 @@ impl Drawing {
                 ViewKind::Section { line, .. } => {
                     let parent = basis;
                     basis = line.basis(&parent)?;
-                    // Only the view itself is cut: a view projected from a section view isn't.
-                    cut = (view.id == id).then(|| Cut { line: line.clone(), parent });
+                    // Only the view itself and a detail of it are cut: a view projected from a section view isn't.
+                    cut = (view.id == id || detailed == Some(view.id)).then(|| Cut { line: line.clone(), parent });
                 }
                 ViewKind::Auxiliary { toward: [x, y], .. } => basis = auxiliary_basis(&basis, Vec2::new(*x, *y), self.projection)?,
                 ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
