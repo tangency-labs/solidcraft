@@ -310,7 +310,7 @@ fn a_face_crossing_itself() -> (EvalSurface, seam::Loop, size::Rules) {
             uv.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
         }
     }
-    let pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(|(p, _, _)| p)).collect();
+    let pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p)).collect();
     assert_eq!(pts.len(), uv.len());
     (s, seam::Loop { uv, pts }, size::Rules::new(0.05, 40.0, None))
 }
@@ -331,7 +331,7 @@ fn a_curved_face_crossing_itself_is_filled_on_its_surface() {
     // Each point inside the face on the surface where its parameters put it.
     let mesh = TessPlan { surfaces: vec![s.clone()], faces: vec![FacePlan { surface: Some(0), ..fp.clone() }], ..TessPlan::default() }.evaluate().0;
     for (q, p) in fp.uv.iter().zip(&mesh.positions).skip(fp.fixed.len()) {
-        let Some((on, _, _)) = s.derivs(q[0], q[1]) else { panic!("evaluates at {q:?}") };
+        let Some((on, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) else { panic!("evaluates at {q:?}") };
         assert!(on.dist(solidcore_convert::vec3(*p)) < 1e-9, "{q:?}");
     }
 }
@@ -433,7 +433,7 @@ fn sag_refinement_keeps_a_displaced_flat_boundary_without_splitting() {
     let fixed = corners.map(|[u, v]| Vec3::new(u, v, offset));
     let mut uv = corners.to_vec();
     let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
-    let face = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }, offset);
+    let face = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() }, offset);
     let poles = sag::Poles::new(&face, 1e-9);
     let refinement = sag::refine(&face, tol, &poles, &fixed, &mut uv, &mut triangles, sag::RefineLimits { points: 64, seam_periods: [None; 2] });
     assert!(!refinement.capped && refinement.boundary_has_residual(&face, tol, &poles, &fixed, &uv, &triangles));
@@ -865,7 +865,7 @@ mod refusals {
 fn a_sliver_whose_vertices_come_twice_is_still_drawn() {
     let (s, _, rules) = a_face_crossing_itself();
     let uv = vec![[0.40, 0.40], [0.40, 0.46], [0.42, 0.50], [0.42, 0.40], [0.45, 0.46], [0.45, 0.50]];
-    let mut pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(|(p, _, _)| p)).collect();
+    let mut pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p)).collect();
     assert_eq!(pts.len(), uv.len());
     // At this tolerance the sliver is three points in space, each sampled twice along the loop
     // with (u, v) apart: nodes 0 and 1 are one point, 2 and 3 another, 4 and 5 the third.
@@ -890,9 +890,9 @@ fn a_sliver_whose_vertices_come_twice_is_still_drawn() {
 fn crossing_refinement_keeps_the_crossing_parameter_near_an_end() {
     let s = poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     );
@@ -977,9 +977,9 @@ fn near_end_crossings_part_in_one_round_on_forward_and_reversed_uses() {
     let b = crate::fixtures::fixture("box_10x6x4");
     let evals = [poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     )];
@@ -1009,9 +1009,9 @@ fn two_faces_report_one_crossing_event_despite_metric_rounding() {
         .map(|_| {
             poles::Face::new(
                 EvalSurface::Plane {
-                    origin: Vec3::ZERO,
-                    du: Vec3::X,
-                    dv: Vec3::Y,
+                    origin: (Vec3::ZERO).into(),
+                    du: (Vec3::X).into(),
+                    dv: (Vec3::Y).into(),
                 },
                 0.0,
             )
@@ -1051,9 +1051,9 @@ fn terminal_touch_keeps_a_strictly_interior_near_end_node() {
         );
         let s = poles::Face::new(
             EvalSurface::Plane {
-                origin: Vec3::ZERO,
-                du: Vec3::X,
-                dv: Vec3::Y,
+                origin: (Vec3::ZERO).into(),
+                du: (Vec3::X).into(),
+                dv: (Vec3::Y).into(),
             },
             0.0,
         );
@@ -1073,9 +1073,9 @@ fn terminal_touch_keeps_a_strictly_interior_near_end_node() {
 fn chords_ending_on_one_vertex_never_cross() {
     let s = poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     );
@@ -1193,7 +1193,7 @@ fn a_threads_crest_cut_off_obliquely_is_not_cut_into_patches() {
     uvs.extend(side(320, [1.0, a + cut], [1.0, b]));
     uvs.extend(side(24, [1.0, b], [0.0, b - cut]));
     uvs.extend(side(320, [0.0, b - cut], [0.0, a]));
-    let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+    let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
     let loops = vec![seam::Loop { uv: uvs, pts }];
     let size = 2.0 * radius * 2f64.sqrt();
     for t in [crate::MeshTolerance::chord(0.05), crate::MeshTolerance::display_of(size)] {
@@ -1251,7 +1251,7 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
     let rules = size::Rules::new(chord, size, turn);
     let face_size = size::face_size(&face, &uv::domain(&face), &rules);
     let sample_uv = |uvs: Vec<[f64; 2]>| {
-        let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+        let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
         seam::Loop { uv: uvs, pts }
     };
     // Outer loop along the parameter box [0, 1] x [0, 1].
@@ -1326,12 +1326,12 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
 fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
     let cylinder = || EvalSurface::Revolved {
         profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
-        origin: Vec3::ZERO,
-        axis: Vec3::Z,
+        origin: (Vec3::ZERO).into(),
+        axis: (Vec3::Z).into(),
         transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
         swap: false,
     };
-    let plane = || EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y };
+    let plane = || EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() };
     let q = std::f64::consts::FRAC_PI_2;
     let case = |s: EvalSurface, corners: [[f64; 2]; 4], segments: [u32; 2]| {
         let face = poles::Face::new(s, 1e-6);
@@ -1343,7 +1343,7 @@ fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
                 uv.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
             }
         }
-        let pts = uv.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+        let pts = uv.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
         let rules = size::Rules::new(0.01, 40.0, None);
         let size = size::face_size(&face, &uv::domain(&face), &rules);
         let before = face.evaluated();
@@ -1444,7 +1444,7 @@ fn closed_boundary_allows_exterior_slits_and_rejects_broken_interior_slits() {
 /// figure-8 pinches, zero-area exterior slit whiskers, and slit-connected CW holes (`winding != 0`).
 #[test]
 fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
-    let plane = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }, 0.0);
+    let plane = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() }, 0.0);
     let make_boundary = |uv: &[[f64; 2]]| Boundary {
         loops: vec![seam::Loop {
             uv: uv.to_vec(),

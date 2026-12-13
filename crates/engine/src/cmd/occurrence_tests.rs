@@ -1471,6 +1471,48 @@ fn combine_across_a_turned_occurrence_meets_the_tool_where_it_is_shown() {
     assert!((volume(&s, "Base") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Base"));
 }
 
+/// A second placement added before an existing Combine must survive editing the Combine (#31404).
+#[test]
+fn editing_combine_consumes_only_the_original_tool_placement() {
+    for later in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Base"}));
+        let tool = run(
+            &mut s,
+            "solid.box",
+            json!({"length":20,"width":20,"height":5,"corner":[5,5,5],"operation":"new_component","component_name":"Part","body_name":"Tool"}),
+        );
+        let params = json!({"target":"Base","tools":["Tool"],"operation":"cut","keep_tools":false});
+        let combine = run(&mut s, "solid.combine", params.clone())["feature"].as_u64().unwrap();
+        if later {
+            // The later feature already owns the name the copy would normally take.
+            run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[100,100,0],"operation":"new","body_name":"Tool (2)"}));
+        }
+        run(&mut s, "timeline.roll_to", json!({"feature":tool["feature"]}));
+        // Only a copy made for the edit can use the part at this point in history.
+        let error = s.execute("component.paste_new", &json!({"component":"Part"})).unwrap_err();
+        assert!(error.to_string().contains("move the timeline marker to the end"), "{error}");
+        let copy = run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "timeline.roll_to", json!({"position":"end"}));
+        run(&mut s, "timeline.redefine", json!({"feature":combine,"command":"solid.combine","params":params}));
+
+        let state = s.model.state();
+        let copied = if later { "Tool (3)" } else { "Tool (2)" };
+        assert!(s.model.state_before(combine).body(copied).is_some());
+        assert!(state.body(copied).is_none());
+        assert_eq!(state.body("Tool (2)").is_some(), later);
+        assert_eq!(state.bodies.len(), if later { 3 } else { 2 });
+        assert!(s.model.result(combine).unwrap().error.is_none());
+        let base = solidcraft_kernel::measure(&state.body("Base").unwrap().body).unwrap();
+        near(&json!(base.volume), 60.0 * 40.0 * 10.0 - 20.0 * 20.0 * 5.0);
+        let frames = s.doc.body_frames_with_source(&state);
+        let tools: Vec<_> = frames.iter().filter(|f| f.1 == "Tool").collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].3, [copy]);
+        near(&json!(tools[0].4[3][0]), 40.0);
+    }
+}
+
 /// #20040: a combine with tools from several placements of one component cuts at each of them,
 /// not at the component's first placement. Drill holds a 10 x 10 x 5 bit; its copies at x, y 20
 /// and 60 each take 500 from the top of a 100 x 100 x 10 board, the first placement (at the
@@ -2129,6 +2171,37 @@ fn listing_a_subtree_makes_the_name_index_once() {
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), 131, "each placement's body has its own world name");
+}
+
+/// Asking for the placements one at a time (each Browser row asks for its own after a design
+/// change) makes the design's name index once, not once for each placement: on a 1000-body
+/// assembly that was over 120 ms of the frame after each change. The names are the same.
+#[test]
+fn placements_asked_one_by_one_make_the_name_index_once() {
+    let mut s = Session::default();
+    let (assembly_component, _assembly) = created(&mut s, "Assembly");
+    run(&mut s, "component.activate", json!({"component": assembly_component}));
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Part"}));
+    for i in 0..130 {
+        run(&mut s, "occurrence.copy", json!({"component": part, "translate": [i as f64 * 10.0, 0.0, 0.0]}));
+    }
+    // Every placement, the design itself (its empty path) left out.
+    let placements: Vec<_> = s.doc.placements().into_iter().filter(|(_, path, _)| !path.is_empty()).collect();
+    assert_eq!(placements.len(), 132, "the assembly, the part and its 130 copies");
+    crate::occurrences::NAME_INDEXES.with(|n| n.set(0));
+    let asked: Vec<_> = placements.iter().map(|(_, path, _)| s.occurrence_placement(path).unwrap()).collect();
+    let made = crate::occurrences::NAME_INDEXES.with(std::cell::Cell::get);
+    assert!(made <= 1, "one name index for the 132 placements, not {made}");
+    let state = s.model.state();
+    let mut named = 0;
+    for placement in &asked {
+        for body in &placement.bodies {
+            assert_eq!(body.world, s.doc.world_body_name(&state, &body.source, placement.component, &placement.path));
+            named += 1;
+        }
+    }
+    assert_eq!(named, 131, "each placed body is named");
 }
 
 /// Finding the bodies a hidden placement hides looks at each placed body once, not at every
@@ -4467,4 +4540,34 @@ fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
         let reply = run(&mut s, "occurrence.move", quiet);
         assert!(reply.get("angle_note").is_none(), "{reply}");
     }
+}
+
+/// `changed` counts the hide and show settings a call really changes, not the targets it
+/// names: showing bodies that already show changes nothing, and a body, placement or folder
+/// already hidden adds nothing when it is hidden again.
+#[test]
+fn visibility_changed_counts_only_the_states_that_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    let (_, first) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    let changed = |s: &mut Session, p: Value| run(s, "browser.visibility", p)["changed"].clone();
+
+    // Bodies: none is hidden, so showing them changes nothing.
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": true})), json!(0));
+    assert_eq!(changed(&mut s, json!({"items": ["A"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": false})), json!(1), "A was hidden already");
+    assert_eq!(s.visibility.hidden_bodies, ["A", "B"]);
+    // Placements.
+    assert_eq!(changed(&mut s, json!({"paths": [[first]], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"paths": [[first], [second]], "visible": false})), json!(1), "the first was hidden already");
+    // Browser folders.
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(0));
+    // Showing every body shows the two hidden bodies and the two hidden placements, once.
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(4));
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(0));
+    assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
 }
