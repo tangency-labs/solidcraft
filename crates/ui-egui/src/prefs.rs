@@ -9680,7 +9680,7 @@ mod tests {
         assert!((reach(&h.app) / empty - 3.0).abs() < 1e-9, "which a zoom keeps");
 
         // A part to one side of the origin: as far as its farthest coordinate, and 5 % more.
-        h.app.run("solid.box", json!({"origin":[100,20,0],"length":50,"width":30,"height":10})).unwrap();
+        h.app.run("solid.box", json!({"corner":[100,20,0],"length":50,"width":30,"height":10})).unwrap();
         assert!((reach(&h.app) - 150.0 * 1.05).abs() < 1e-6, "{}", reach(&h.app));
         h.app.cam.distance *= 0.1;
         assert!((reach(&h.app) - 150.0 * 1.05).abs() < 1e-6, "a zoom leaves them beside the part");

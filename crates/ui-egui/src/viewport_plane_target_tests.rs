@@ -104,7 +104,7 @@ fn crossing_origin_planes_leave_the_part_to_be_picked() {
     use crate::viewport::Hit;
     let mut h = Harness::new();
     h.call("ui.prefs", json!({"hide_origin":false,"origin_plane_layout":"crossing"}));
-    h.app.run("solid.box", json!({"origin":[-25,-25,-5],"length":50,"width":50,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"corner":[-25,-25,-5],"length":50,"width":50,"height":10})).unwrap();
     h.call("ui.view", json!({"view":"iso"}));
     h.call("ui.view", json!({"view":"fit"}));
     h.settle();
@@ -131,10 +131,15 @@ fn crossing_origin_planes_leave_the_part_to_be_picked() {
         }
     }
     h.step(&json!({"key":"Escape"})).unwrap();
-    // The Z axis: in the part, then above it; its negative side below.
+    // The Z axis: in the part, then above it; its negative side below. At twice the size the planes
+    // reach 52.5, past the part's lowest corner on the screen, so the negative side shows under it.
+    h.call("ui.prefs", json!({"origin_plane_scale":2.0}));
     let axis = |hits: &[Hit]| matches!(hits.first(), Some(Hit::Axis { name, .. }) if name == "Z");
     assert!(!axis(&first(&mut h, [0.0, 0.0, 0.0])), "the part hides it");
-    assert!(axis(&first(&mut h, [0.0, 0.0, 22.0])) && axis(&first(&mut h, [0.0, 0.0, -24.0])), "both sides are picked where they show");
+    for z in [40.0, -45.0] {
+        let hits = first(&mut h, [0.0, 0.0, z]);
+        assert!(axis(&hits), "the axis is picked where it shows, at {z}: {hits:?}");
+    }
 }
 
 /// The crossing origin planes are drawn in the theme's fill at a tenth, with the parts of their
