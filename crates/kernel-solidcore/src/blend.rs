@@ -1039,13 +1039,14 @@ pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
 /// or a vertex, directly or through other points' edges: indices into `pts`. `None` when a point
 /// has no edge near it.
 fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
-    let rec = Faces::of(body).ok()?;
+    // Read from the body's topology: no record made of a body another kernel holds.
+    let topology = body.topology();
     let (picked, _) = crate::blend_smlib::picked_edges(body, pts).ok()?;
     // What each point's edge touches: its faces and its ends.
     let mut groups: Vec<(BTreeSet<u32>, BTreeSet<u32>, Vec<usize>)> = Vec::new();
     for (i, idx) in picked.into_iter().enumerate() {
-        let mut faces = rec.faces_of(idx);
-        let mut ends: BTreeSet<u32> = rec.rec.edges.get(idx)?.vertices.into_iter().collect();
+        let mut ends: BTreeSet<u32> = topology.edge_vertices(idx)?.into_iter().collect();
+        let mut faces: BTreeSet<u32> = topology.edge_faces(idx).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
         let mut members = vec![i];
         // Join every group touching one of these faces or ends.
         let (meet, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(fs, vs, _)| !fs.is_disjoint(&faces) || !vs.is_disjoint(&ends));
