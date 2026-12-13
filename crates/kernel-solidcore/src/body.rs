@@ -679,9 +679,6 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
-/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
-
 /// A physical material as a STEP file states it: kernel-api's value, so a build with no kernel
 /// names it too.
 pub use solidcraft_kernel_api::body_values::PhysicalMaterial;
@@ -689,6 +686,8 @@ pub use solidcraft_kernel_api::body_values::PhysicalMaterial;
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
+/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
+pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -3608,12 +3607,20 @@ impl Body {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
-            let (plan, stats) =
-                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, faces, self.size(), None).map_err(crate::tess_error))?;
+            let (plan, stats) = guard("export mesh", || {
+                solidcore_tess::mesh_with_planar(
+                    &self.record,
+                    &crate::mesh_export::tess_spec(spec),
+                    crate::mesh_export::tess_faces(faces),
+                    self.size(),
+                    None,
+                )
+                .map_err(crate::tess_error)
+            })?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
-                None => Ok((mesh, stats)),
+                None => Ok((mesh, crate::mesh_export::plan_stats(stats))),
             }
         })
     }

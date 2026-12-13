@@ -167,6 +167,7 @@ mod matchsurf;
 mod measure;
 mod memory;
 mod mesh_cache;
+mod mesh_export;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
