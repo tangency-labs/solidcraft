@@ -1031,6 +1031,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
             "solid.pattern.rectangular" => &[],
+            // A half-typed value that is in range starts a rebuild of every cell; the next one
+            // typed leaves it behind, so a refusal of the final value shows at once (#31181).
+            "solid.cell_grid" => &[],
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
@@ -1703,6 +1706,9 @@ pub(crate) fn extrusion_target_error(s: &Session, cmds: &[(String, Value)], befo
             for target in targets.iter().filter_map(Value::as_str) {
                 if target == "*" {
                     found |= !before.bodies.is_empty();
+                } else if let Some(component) = target.strip_prefix(solidcraft_engine::doc::PART_SCOPE) {
+                    // Every body of one part (T-6296): there is one to change while the part has a body.
+                    found |= component.parse::<u64>().is_ok_and(|c| before.bodies.iter().any(|b| !b.envelope && b.component == c));
                 } else if before.body(target).is_some() {
                     found = true;
                 } else {

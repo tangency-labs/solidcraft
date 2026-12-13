@@ -789,6 +789,14 @@ impl<'a> Panel<'a> {
         grow_key.with("actions_width")
     }
 
+    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
+    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
+    /// frame they are drawn. The host that wants the card to widen for them takes the value
+    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
+    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_shortfall")
+    }
+
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
     /// leaves the primary action out (a card that only closes, e.g. Measure).
     pub fn actions(mut self, ok: &'a str, cancel: &'a str) -> Self {
