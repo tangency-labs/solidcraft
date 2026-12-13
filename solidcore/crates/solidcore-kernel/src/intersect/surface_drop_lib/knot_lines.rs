@@ -185,11 +185,11 @@ impl KnotLines {
     ///
     /// # Errors
     ///
-    /// Those of the surface's knots (a B-spline surface without its NURB).
-    pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+    /// Cancellation or those of the surface's knots (a B-spline surface without its NURB).
+    pub fn of(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::BSpline(b) => Self::of_net(b, uv_domain),
-            SurfaceKind::ProceduralBlend(p) => Self::of_net(p.net(), uv_domain),
+            SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
+            SurfaceKind::ProceduralBlend(p) => Self::of_net(k, p.net(), uv_domain),
             _ => Ok(Self::none()),
         }
     }
@@ -204,9 +204,9 @@ impl KnotLines {
     /// As [`KnotLines::of`], and those of making a revolution's base NURB.
     pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(k, e.base(), uv_domain),
             SurfaceKind::SurfOfRevolution(r) => {
-                let mut lines = Self::of_net(surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                let mut lines = Self::of_net(k, surface.analytic_base_with_nurb(k)?, uv_domain)?;
                 // the sweep circle's arc ends are no lines of the surface: a line there,
                 // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
                 // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
@@ -217,35 +217,39 @@ impl KnotLines {
                 }
                 Ok(lines)
             }
-            _ => Self::of(surface, uv_domain),
+            _ => Self::of(k, surface, uv_domain),
         }
     }
 
     /// The lines of the B-spline surface `b` inside `uv_domain`.
-    fn of_net(b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+    fn of_net(k: &Kernel, b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+        const OP: &str = "intersect::surface_drop_lib::knot_lines::KnotLines::of_net";
         let mut lines = Self::none();
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
             (SurfParamType::V, uv_domain.v_interval()),
         ] {
+            k.check_cancelled(OP)?;
             let (knots, multiplicities) = b.knots(direction, None)?;
             let degree = b.degree(direction);
             let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
                 continue;
             };
             let zero = EFF_ZERO_PARAM * (last - first);
-            let found = knots
-                .iter()
-                .zip(&multiplicities)
-                .filter(|&(&knot, &multiplicity)| {
-                    multiplicity >= degree
-                        && knot > first
-                        && knot < last
-                        && knot > inside.min() + zero
-                        && knot < inside.max() - zero
-                })
-                .map(|(&knot, _)| knot)
-                .collect();
+            let mut found = Vec::new();
+            for (i, (&knot, &multiplicity)) in knots.iter().zip(&multiplicities).enumerate() {
+                if i % 256 == 0 {
+                    k.check_cancelled(OP)?;
+                }
+                if multiplicity >= degree
+                    && knot > first
+                    && knot < last
+                    && knot > inside.min() + zero
+                    && knot < inside.max() - zero
+                {
+                    found.push(knot);
+                }
+            }
             if direction == SurfParamType::U {
                 lines.u = found;
                 lines.zero[0] = zero;
@@ -484,8 +488,11 @@ mod tests {
         let blend = Surface::from(
             ProceduralBlend::create(&k, &patch_net(0.499, true), &input, |_, w| w < 1.0).unwrap(),
         );
-        let lines = KnotLines::of(&blend, &whole).unwrap();
-        assert_eq!(lines, KnotLines::of(&patch(0.499, true), &whole).unwrap());
+        let lines = KnotLines::of(&k, &blend, &whole).unwrap();
+        assert_eq!(
+            lines,
+            KnotLines::of(&k, &patch(0.499, true), &whole).unwrap()
+        );
         assert_eq!(
             (lines.u.as_slice(), lines.v.as_slice()),
             (&[1.0][..], &[1.0][..])
@@ -510,6 +517,17 @@ mod tests {
         knot: 1.0,
     };
 
+    #[test]
+    fn knot_line_collection_polls_cancellation() {
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        assert!(matches!(
+            KnotLines::of(&k, &patch(0.0, true), &domain),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
+
     /// The lines are the interior knots of multiplicity at least the degree, inside the
     /// drop domain; a parameter within the parameter zero of one (1.2e-8 of the knot
     /// range) is put on it, and one past that is not.
@@ -518,7 +536,7 @@ mod tests {
         let k = Kernel::default();
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         let flat = patch(0.0, true);
-        let lines = KnotLines::of(&flat, &whole).unwrap();
+        let lines = KnotLines::of(&k, &flat, &whole).unwrap();
         assert_eq!(lines.u, vec![1.0]);
         assert_eq!(lines.v, vec![1.0]);
 
@@ -537,7 +555,7 @@ mod tests {
 
         // a domain that ends on the u line has only the v line; no other kind has lines
         let part = Extent2d::from_bounds(1.0, 0.0, 4.0, 2.0);
-        let lines = KnotLines::of(&flat, &part).unwrap();
+        let lines = KnotLines::of(&k, &flat, &part).unwrap();
         assert_eq!((lines.u.len(), lines.v.len()), (0, 1));
         let plane = Surface::from(Plane::new(
             Vec3::new(0.0, 0.0, 0.0),
@@ -546,7 +564,10 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &whole,
         ));
-        assert_eq!(KnotLines::of(&plane, &whole).unwrap(), KnotLines::none());
+        assert_eq!(
+            KnotLines::of(&k, &plane, &whole).unwrap(),
+            KnotLines::none()
+        );
     }
 
     /// A point is put on a line only where the surface is smooth across it and a first
@@ -565,7 +586,7 @@ mod tests {
         let exact = Point2::new(1.0, 0.25);
         for (fold_degrees, smooth) in [(0.0, true), (0.499, true), (2.0, false)] {
             let surface = patch(fold_degrees, true);
-            let lines = KnotLines::of(&surface, &whole).unwrap();
+            let lines = KnotLines::of(&k, &surface, &whole).unwrap();
             let (settled, on) = lines.settle(&k, &surface, near).unwrap();
             let want_u = if smooth { 1.0 } else { near.x };
             assert_eq!(
@@ -580,7 +601,7 @@ mod tests {
             );
         }
         let c1 = patch(0.0, false);
-        let lines = KnotLines::of(&c1, &whole).unwrap();
+        let lines = KnotLines::of(&k, &c1, &whole).unwrap();
         assert_eq!((lines.u.len(), lines.v.len()), (1, 1));
         assert_eq!(lines.settle(&k, &c1, near).unwrap(), (near, [false; 2]));
         assert_eq!(lines.settle(&k, &c1, exact).unwrap(), (exact, [false; 2]));
@@ -590,8 +611,9 @@ mod tests {
     /// one it reaches; an end on a line is on neither side of it.
     #[test]
     fn a_step_crosses_the_first_line_between_its_ends() {
+        let k = Kernel::default();
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
-        let lines = KnotLines::of(&patch(0.0, true), &whole).unwrap();
+        let lines = KnotLines::of(&k, &patch(0.0, true), &whole).unwrap();
         let step = |a: [f64; 2], b: [f64; 2]| {
             lines.crossed(Point2::new(a[0], a[1]), Point2::new(b[0], b[1]))
         };
@@ -631,7 +653,7 @@ mod tests {
 
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         let flat = patch(0.0, true);
-        let lines = KnotLines::of(&flat, &whole).unwrap();
+        let lines = KnotLines::of(&k, &flat, &whole).unwrap();
         assert_eq!(KnotLines::of_trace(&k, &flat, &whole).unwrap(), lines);
         let p = |x: f64, y: f64| Point2::new(x, y);
         let ahead = |from: Point2, x: f64, y: f64| lines.ahead_within_zero(from, Vec2::new(x, y));

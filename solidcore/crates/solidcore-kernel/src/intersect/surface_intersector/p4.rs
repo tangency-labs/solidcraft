@@ -1345,7 +1345,10 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         v.intersector().check_in_domains(mid, uv_tol)?;
         v.intersector_mut().point_mut(mid)?.deviation = st.deviation;
         v.intersector_mut().add_point_to_curve(mid)?;
-        from = v.intersector_mut().append_knot_departure(mid)?.unwrap_or(mid);
+        from = v
+            .intersector_mut()
+            .append_knot_departure(mid)?
+            .unwrap_or(mid);
     }
     if certified(v, from)? {
         return Ok(());

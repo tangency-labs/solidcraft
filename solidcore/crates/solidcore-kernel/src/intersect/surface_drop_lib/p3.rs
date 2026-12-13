@@ -2198,7 +2198,7 @@ impl Surface {
         // to reduce tolerances - define an offset surface
         let mut offset = DropOffset::new(1.0, singularities);
         // not upstream: the surface's C0 knot lines, which the spans below end on
-        offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
+        offset.set_knot_lines(KnotLines::of(k, this, &s_uv_domain)?);
 
         // Characterize Surface seams and singularities
         let mut singular_direction = SurfParamType::Neither;
