@@ -209,7 +209,7 @@ pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> 
 }
 
 /// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
-/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
+/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed, and a stray `{` does not hide the placeholders after it.
 fn fill(template: &str, names: &Names) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -220,6 +220,13 @@ fn fill(template: &str, names: &Names) -> String {
             rest = after;
             continue;
         };
+        // A `{` inside the name is a stray one: it stays as typed and the text after it is read again.
+        if let Some((stray, _)) = name.split_once('{') {
+            out.push('{');
+            out.push_str(stray);
+            rest = &after[stray.len()..];
+            continue;
+        }
         match names.value(name) {
             Some(value) => out.push_str(value),
             None => {
@@ -382,6 +389,16 @@ mod tests {
         let m = metadata(json!({"revision": "C"}));
         let names = Names { design: "{body}", body: Some("{revision}"), component: None, source: None, metadata: &m };
         assert_eq!(stem("{design}-{body}-{revision}", &names, "x"), "{body}-{revision}-C");
+    }
+
+    #[test]
+    fn a_stray_brace_does_not_swallow_the_placeholders_after_it() {
+        // #32035: `{design]` (mistyped) once took everything up to the next `}` as one unknown name.
+        let m = metadata(json!({"revision": "C"}));
+        let names = Names { design: "Stand", body: Some("Base"), component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design] {revision}", &names, "x"), "{design] C");
+        assert_eq!(stem("{{design}", &names, "x"), "{Stand");
+        assert_eq!(stem("{body} {nosuch} {", &names, "x"), "Base {nosuch} {");
     }
 
     #[test]
