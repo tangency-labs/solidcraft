@@ -630,6 +630,10 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let mover = super::find_command("solid.move").ok_or_else(|| EngineError::UnknownCommand("solid.move".into()))?;
+    // Each move below is already in the frame of the body it moves (the world for the design's
+    // own bodies, the placement's frame for one in a component): the Move it makes must not be
+    // taken into the active component's frame a second time.
+    let _in_body_frames = crate::frames::local_geometry();
     let mut placed = Vec::new();
     for (i, list) in spots.iter().enumerate() {
         let Some(pc) = pieces.get(i) else { continue };

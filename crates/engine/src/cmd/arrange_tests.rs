@@ -1217,3 +1217,28 @@ fn a_body_in_a_component_placed_twice_is_copied_never_moved() {
     assert_laid_out(&mut s, &[&copy], [200.0, 0.0, 300.0, 100.0], 0.0);
     same(bounds(&s, &bodies[0]).0, stood.0);
 }
+
+/// A body in the active component, which is placed turned and moved, lands on the sheet in the
+/// world like any other: the move Arrange makes is in the body's frame once, not mapped into the
+/// active component's frame a second time.
+#[test]
+fn a_body_in_a_turned_active_component_lands_on_the_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+    block(&mut s, "B", [10.0, 10.0, 5.0], [0.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": "P:1", "translate": [200, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0], "capture": true}),
+    );
+    run(&mut s, "component.activate", json!({"component": "P"}));
+    let (lo, hi) = bounds(&s, "B");
+    assert!((lo[0] - 190.0).abs() < 1e-6 && (lo[1] - 50.0).abs() < 1e-6, "before: {lo:?} {hi:?}");
+    let r = run(&mut s, "solid.arrange", json!({"bodies": ["B"], "width": 40, "length": 20, "spacing": 0}));
+    assert!(names(&r["unplaced"]).is_empty(), "{r}");
+    let (lo, hi) = bounds(&s, "B");
+    // On the 40 x 20 sheet on the world's XY plane, standing on it, still 10 x 10 x 5.
+    assert!(lo[0] > -1e-2 && lo[1] > -1e-2 && hi[0] < 40.0 + 1e-2 && hi[1] < 20.0 + 1e-2 && lo[2].abs() < 1e-6, "after: {lo:?} {hi:?} {r}");
+    assert!((hi[2] - 5.0).abs() < 1e-6 && (hi[0] - lo[0] - 10.0).abs() < 1e-6, "after: {lo:?} {hi:?}");
+}
