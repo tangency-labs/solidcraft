@@ -673,8 +673,11 @@ fn grid_shared_step(b: &GridBlend) -> f64 {
 /// finer lattice between them.
 ///
 /// The crossings are the lines the viewport draws, so their step is the step of the lines that
-/// are drawn ([`grid_drawn_step`]). The finer lattice is a tenth of the level the grid is drawn
-/// at, so a value that is not on a crossing (an exact inch, say) can still be placed.
+/// are drawn ([`grid_drawn_step`]). The finer lattice is one radix below [`GridDrawContext::grid_step`]'s
+/// minor, the level the tools keep, and not one radix below a finer level that is still fading in.
+/// While that finer level is the one on screen, the lattice sits on its lines, so a snap follows
+/// the crossings the user can see. A value that is not on a crossing (an exact inch, say) can
+/// still land on the lattice.
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
     sketch_grid_step_with(half_height, GridDrawContext::default())
 }
@@ -682,7 +685,8 @@ pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
 pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
     let fine_divisor = f64::from(ctx.ladder.uniform_factor().max(2));
     let drawn = grid_drawn_step(half_height, ctx);
-    (drawn, drawn / fine_divisor)
+    let (minor, _) = ctx.grid_step(half_height);
+    (drawn, minor / fine_divisor)
 }
 
 /// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
@@ -2628,9 +2632,12 @@ mod tests {
         let offsets: Vec<f64> = grid_lines_with(hh, 0.0, 40.0, 40, ctx).iter().map(|l| l.offset).collect();
         assert!(offsets.iter().any(|o| (*o - 6.0).abs() < 1e-9), "the nested grid draws 1 mm crossings at 100: {offsets:?}");
         let n = f64::from(ctx.ladder.uniform_factor());
-        assert!((fine * n - drawn).abs() < 1e-12, "fine is one radix below drawn, not grid_step's coarser minor");
+        let (step_minor, _) = ctx.grid_step(hh);
+        assert!((fine * n - step_minor).abs() < 1e-12, "fine is one radix below grid_step's minor, not below the fading level");
         assert_eq!(drawn, 1.0, "cross-fade still draws the finer 1 mm level");
-        assert!((fine - 0.1).abs() < 1e-12);
+        // grid_step's minor is 10 mm here, so the lattice is the 1 mm lines on screen.
+        assert!((fine - 1.0).abs() < 1e-12);
+        // 5.7 is 0.3 mm off the 1 mm lattice and inside one fine step of the crossing at 6.
         let p = sketch_grid_point(Vec2::new(5.7, 10.0), drawn, fine);
         assert!(p.dist(Vec2::new(6.0, 10.0)) < 1e-9, "the point snaps to the visible 1 mm crossing: {p:?}");
     }
@@ -2685,6 +2692,9 @@ mod tests {
     fn a_nested_cross_fade_snaps_to_the_visible_crossing() {
         let (drawn, fine) = sketch_grid_step(100.0);
         assert_eq!(drawn, 1.0, "the finer level's lines are still drawn");
+        // The lattice is grid_step's minor (10 mm) divided by the radix, so it sits on the 1 mm lines.
+        assert!((fine - 1.0).abs() < 1e-12, "the fine lattice sits on the visible 1 mm lines");
+        // 5.7 is off that lattice (nearest point 6.0, 0.3 mm away) and inside one fine step of it.
         assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), drawn, fine), Vec2::new(6.0, 10.0));
     }
 
@@ -2700,8 +2710,9 @@ mod tests {
                 let hh = base_mm * f64::from(factor).max(10.0);
                 let (drawn, fine) = sketch_grid_step_with(hh, ctx);
                 let n = f64::from(factor);
+                let (step_minor, _) = ctx.grid_step(hh);
                 assert!(drawn.is_finite() && drawn > 0.0 && fine.is_finite() && fine > 0.0);
-                assert!((fine * n - drawn).abs() < 1e-9 * drawn.max(1e-12));
+                assert!((fine * n - step_minor).abs() < 1e-9 * step_minor.max(1e-12), "fine is one radix below grid_step's minor");
                 assert_eq!(drawn, grid_drawn_step(hh, ctx));
                 let fade = ladder.minor_screen_fade(drawn, hh, 1000.0);
                 assert!((0.0..=1.0).contains(&fade));
@@ -2709,8 +2720,12 @@ mod tests {
                     let shared = grid_shared_step(&b);
                     assert!((shared - b.hi).abs() < 1e-9 || (shared / b.lo - n).abs() < 1e-9);
                 }
-                let snapped = sketch_grid_point(Vec2::new(drawn * 5.7, 0.0), drawn, fine);
-                assert!(snapped.dist(Vec2::new(drawn * 6.0, 0.0)) < 1e-6 * drawn.max(1.0));
+                // 0.4 of a fine step short of a drawn crossing: off the lattice, and inside one
+                // fine step of it, for every radix in this test.
+                let crossing = drawn * 6.0;
+                let pointer = crossing - fine * 0.4;
+                let snapped = sketch_grid_point(Vec2::new(pointer, 0.0), drawn, fine);
+                assert!(snapped.dist(Vec2::new(crossing, 0.0)) < 1e-6 * drawn.max(1.0));
                 assert!((manipulator_snap_step(hh, ctx) - fine).abs() < 1e-12);
             }
         }

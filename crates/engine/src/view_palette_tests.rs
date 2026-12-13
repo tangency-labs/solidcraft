@@ -171,15 +171,17 @@ fn minor_grid_lines_fade_by_screen_spacing() {
     assert!(weight(minor) > 0.2 && weight(minor) < 1.0, "{}", weight(minor));
     let (_, major) = ladder.grid_step(hh);
     assert!(grid_lines_with(hh, 0.0, major * 2.0, 20, ctx).iter().any(|l| l.major > 0.9 && l.weight > 0.9));
-    let fine_hh = hh / f64::from(ladder.uniform_factor()).powi(2);
-    let fine_ctx = GridDrawContext { ladder, viewport_height_px: h_px };
-    let fine_minor = ladder.grid_step(fine_hh).0;
-    let faint = grid_lines_with(fine_hh, fine_minor, fine_minor * 3.0, 5, fine_ctx)
-        .iter()
-        .filter(|l| l.major == 0.0)
-        .map(|l| l.weight)
-        .fold(0.0f32, f32::max);
-    assert!(faint < 0.05, "fine minors fade away: {faint}");
+    // Same zoom, shorter viewport. Dividing the half height by N² only steps the ladder down,
+    // so the drawn minor spacing stays at 3 px. Shrinking the viewport puts that spacing at 2 px,
+    // where minor lines are gone.
+    let gone_h_px = 2.0 * hh / minor * 2.0;
+    let gone_ctx = GridDrawContext { ladder, viewport_height_px: gone_h_px };
+    let gone_px = minor / (2.0 * hh / gone_h_px);
+    let gone_fade = ladder.minor_screen_fade(minor, hh, gone_h_px);
+    assert!(gone_px <= 2.0, "drawn minor spacing is at most 2 px: {gone_px}");
+    assert_eq!(gone_fade, 0.0, "minors at {gone_px} px are gone");
+    let faint = grid_lines_with(hh, minor, minor * 3.0, 5, gone_ctx).iter().filter(|l| l.major == 0.0).map(|l| l.weight).fold(0.0f32, f32::max);
+    assert!(faint < 0.05, "minors at {gone_px} px fade away: {faint}");
 }
 
 /// #9570: nested constant-radix levels cross-fade together; major multiples never shift off minor
