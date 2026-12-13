@@ -686,6 +686,16 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => {
                         q["copy"] = json!(true);
                         q["bodies"] = json!([source.as_ref().unwrap_or(&name)]);
+                        // The copy is made in the active component, from a body of the design's
+                        // own (the source, or the body itself when it is in no placed
+                        // component): moved in the world, then taken into that component's
+                        // frame so it stands where the world move put it.
+                        let active = s.active_component_frame();
+                        if !solidcraft_doc::is_identity(&active)
+                            && let Some(back) = solidcraft_doc::mat_inverse(&active)
+                        {
+                            q["_copy_frames"] = json!([back]);
+                        }
                         let reply = mover.run_nested(s, &q)?;
                         body = reply["created_bodies"]
                             .get(0)

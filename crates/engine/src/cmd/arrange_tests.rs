@@ -1242,3 +1242,32 @@ fn a_body_in_a_turned_active_component_lands_on_the_sheet() {
     assert!(lo[0] > -1e-2 && lo[1] > -1e-2 && hi[0] < 40.0 + 1e-2 && hi[1] < 20.0 + 1e-2 && lo[2].abs() < 1e-6, "after: {lo:?} {hi:?} {r}");
     assert!((hi[2] - 5.0).abs() < 1e-6 && (hi[0] - lo[0] - 10.0).abs() < 1e-6, "after: {lo:?} {hi:?}");
 }
+
+/// Copies laid out with a turned component active stand where the layout puts them, like the
+/// body itself: each copy is made in the active component and taken into its frame.
+#[test]
+fn copies_with_a_turned_component_active_land_on_the_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+    block(&mut s, "B", [10.0, 10.0, 5.0], [0.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": "P:1", "translate": [200, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0], "capture": true}),
+    );
+    run(&mut s, "component.activate", json!({"component": "P"}));
+    let before = bounds(&s, "B");
+    let r = run(&mut s, "solid.arrange", json!({"bodies": ["B"], "width": 40, "length": 20, "spacing": 0, "quantity": 2, "copy": true}));
+    assert!(names(&r["unplaced"]).is_empty(), "{r}");
+    let copies = names(&r["placed"]);
+    assert_eq!(copies.len(), 2, "{r}");
+    // The body stays; both copies are on the 40 x 20 sheet on the world's XY plane, apart.
+    assert_eq!(bounds(&s, "B"), before);
+    for c in &copies {
+        let (lo, hi) = bounds(&s, c);
+        assert!(lo[0] > -1e-2 && lo[1] > -1e-2 && hi[0] < 40.0 + 1e-2 && hi[1] < 20.0 + 1e-2 && lo[2].abs() < 1e-6, "{c}: {lo:?} {hi:?} {r}");
+    }
+    let refs: Vec<&str> = copies.iter().map(String::as_str).collect();
+    assert_laid_out(&mut s, &refs, [0.0, 0.0, 40.0, 20.0], 0.0);
+}
