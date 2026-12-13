@@ -92,6 +92,7 @@ Wayland: `wl_registry`, one version per interface.
 | `preferences` | 1 | no | `Preferences`, `PreferencesTaken` |
 | `notices` | 1 | no | `Notice` |
 | `roles` | 1 | no | `Hello.roles`, `HostOwns` |
+| `view` | 1 | no | `View`, `ViewChanged` |
 | `settings` | 1 | no | `SettingsOffered`, `SettingChanged`, `SetSetting`, `SettingSet` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
@@ -367,7 +368,53 @@ simulation's mesh and results on the design they belong to.
 - The layer takes no pointer input: the host's navigation moves the camera. Probing a value under
   the pointer is not part of this version.
 
-## Document
+## Shared view
+
+Feature `view`. Wayland: none.
+
+```
+host   View { serial: u32, view: ViewState }
+guest  ViewChanged { serial: u32, view: ViewState }
+```
+
+One view of the design, whichever app shows it: going from the host's design to the guest's
+workspace and back keeps the orientation, zoom, projection, visual style and grid, as switching
+between two of the host's own workspaces does. The [3D layer](#3d-layer)'s `Camera` already makes
+the layer match the host's view while the host draws; `view` covers the guest's own viewport, shown
+when it takes over the view (SolidCraft's Simulation workspace), and the style the layer is drawn
+in.
+
+`ViewState`, in the host's length unit (`unit`, metres per unit: 0.001 for millimetres):
+
+| Field | What | SolidCraft | FieldCraft |
+|---|---|---|---|
+| `target` | the point the view orbits about, `[x, y, z]` | camera `target` | `Camera::target` (scaled to metres) |
+| `yaw`, `pitch`, `roll` | the orientation, radians: yaw about the up axis from the front, pitch above the ground plane, roll about the line of sight | camera `yaw`, `pitch`, `roll` | the same fields |
+| `distance` | target to eye | camera `distance` | `Camera::distance` (scaled) |
+| `projection` | `Perspective { fov_y }` (radians) or `Orthographic` (the view's height is `2 × distance × tan(fov_y / 2)` of the last perspective, so switching keeps the size) | camera `fov`, perspective on or off | `Camera::fov` (0: orthographic), `UiState::perspective` |
+| `up` | `Z` or `Y`: which axis is up | the design's up axis | Z (FieldCraft's models are Z up; a `Y` view is turned) |
+| `style` | `ShadedWithEdges`, `Shaded`, `Wireframe`, `ShadedWithHiddenEdges` | `ui.visual_style` | `Style::ShadedEdges`, `Shaded`, `Wireframe`; hidden edges drawn as `ShadedEdges` until FieldCraft has it |
+| `grid` | `{ shown, plane }`: whether the workspace grid shows, and on which plane (`XY`, `YZ`, `ZX`) | `show_grid`, the grid plane | drawn by the same rules (below) |
+| `unit` | metres per length unit | 0.001 | converts to metres |
+
+- Spacing, levels, fading and line weights of the grid are not sent: both apps compute them from
+  the view with one set of rules, SolidCraft's (`solidcraft_engine::view::grid_levels`,
+  `grid_lines`, `grid_plane`), so the grid at a given view and zoom is the same grid in both. Its
+  colours come with the [look](#look) (the tokens' grid colours).
+- One view, owned by where the user works. The host sends `View` when the guest's viewport is about
+  to show (on the switch to the guest's workspace, before the first frame it shows) and whenever
+  the host changes the view while the guest's viewport shows (a command, a saved view). The guest
+  sends `ViewChanged` when the user changes the view in its viewport (orbit, zoom, style, grid),
+  at most once a frame; the host takes it as its own view, so the design shows from there when the
+  user goes back.
+- `serial` stops echoes: each side numbers what it sends, and a side does not answer a `View` or
+  `ViewChanged` with one of its own; a guest's `ViewChanged` with an older serial than the host's
+  last `View` is dropped (the host moved since).
+- Each app keeps its own navigation: how a drag orbits is the user's navigation preference
+  (`preferences`' `navigation.preset`), the view it produces is shared here.
+- While the host shows only the layer, `View` still comes on changes of style: the guest draws its
+  layer in the host's style (a wireframe design gets a wireframe mesh).
+
 
 Feature `document`. No Wayland equivalent.
 
@@ -738,7 +785,7 @@ with these parts of version 2 already in:
   - `commands`: `Run` and `Ran`.
 
   Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`,
-  `notices` and `roles`.
+  `notices`, `roles` and `view` (the take-over viewport keeps its own camera, style and no grid).
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the
