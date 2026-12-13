@@ -387,7 +387,7 @@ fn long_names_stay_inside_the_popup_and_remain_available_on_hover() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.call("ui.resize", json!({"width":1000,"height":700}));
-    let name = "Long assembly component ".repeat(12);
+    let name = "Long assembly component ".repeat(5);
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":name})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));

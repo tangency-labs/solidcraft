@@ -326,6 +326,8 @@ pub struct Body {
     pub(crate) color: Option<[f32; 3]>,
     /// Opacity and face colours for export (set by the document; operations drop it).
     pub(crate) paint: Option<std::sync::Arc<Paint>>,
+    /// The physical material a STEP export states for the body ([`Body::with_material`]).
+    pub(crate) material: Option<std::sync::Arc<PhysicalMaterial>>,
     /// Lines the user split faces along (Split Face), as polylines: export keeps the faces on
     /// either side apart where it would otherwise join pieces of one surface.
     pub(crate) splits: Option<std::sync::Arc<Vec<Vec<Vec3>>>>,
@@ -540,6 +542,10 @@ impl KernelForms {
     }
 }
 
+/// A kernel form a body let go of ([`Body::take_kernel_form`]), of either kind: it is freed when
+/// this is dropped, unless an operation is still using it.
+pub type LetGoForm = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// The meshes made of one record (see [`Body::keeping_meshes`]), or its plans (see
 /// [`Body::keeping_plans`]), by tolerance and angle. They answer only for that record: a copy
 /// whose record was replaced makes its own.
@@ -686,11 +692,20 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
+/// A physical material as a STEP file states it (the CAx-IF practice for material identification
+/// and density): its name and its density in g/cm³.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicalMaterial {
+    pub name: String,
+    /// Density (g/cm³).
+    pub density: f64,
+}
+
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
 /// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{MESH_MIN_ANGLE, MeshSpec, PlanStats, ShapeLimit, Unshaped};
+pub use solidcore_tess::{MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -1049,8 +1064,8 @@ impl std::fmt::Debug for OutlinePrep {
 }
 
 /// Boundary samples per curve piece of the faces' trims when a body is prepared for its outline
-/// ([`Body::outline_prepared`]).
-pub const OUTLINE_TRIM_SAMPLES: usize = 1024;
+/// ([`Body::outline_prepared`]): kernel-api's, so a build without solidcore names it too.
+pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 
 /// The relative accuracy [`Body::face_area`] asks solidcore for. Its estimate is cautious: on a
 /// cut sphere 1e-6 already lands within 1e-15 of the exact area; 1e-8 keeps a margin for other
@@ -1101,6 +1116,7 @@ impl Body {
             mesh,
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -1279,8 +1295,9 @@ impl Body {
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
-    /// any mesh from outside is, an error when they do not hold together.
-    fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
+    /// any mesh from outside is, an error when they do not hold together. Its edges carry the
+    /// seams and smooth joins its kernel flags.
+    pub(crate) fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
@@ -1344,6 +1361,74 @@ impl Body {
             Err(()) => None,
             Ok(Some(p)) => Some(Vec3::from(p)),
             Ok(None) => self.record().vertices.get(vertex).map(|v| Vec3::from(v.point)),
+        }
+    }
+
+    /// For each of `edges` (canonical indices), whether its faces meet within `angle` all along
+    /// it, as the kernel holding this body answers ([`solidcraft_kernel_api::HeldBody::edges_within`]);
+    /// `None` when no other kernel holds it, its kernel gives no topology or no answer (an error
+    /// or a panic is logged), or an edge is past the body's edges: the record answers then.
+    pub(crate) fn held_edges_within(&self, edges: &[usize], angle: f64) -> Option<Vec<Option<bool>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids: Vec<u64> = edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<_>>()?;
+        match crate::guard("edges within an angle", || cell.body.edges_within(&ids, angle).transpose().map_err(KernelError::from)) {
+            Ok(Some(given)) if given.len() == edges.len() => Some(given),
+            Ok(Some(given)) => {
+                log::warn!(
+                    "the body {} holds answers {} of {} edges within an angle; its record answers",
+                    cell.body.backend(),
+                    given.len(),
+                    edges.len()
+                );
+                None
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("the body {} holds gives no edges within an angle ({e}); its record answers", cell.body.backend());
+                None
+            }
+        }
+    }
+
+    /// The tangent chain of `seeds` (canonical edge indices, each once) as the kernel holding
+    /// this body walks it ([`solidcraft_kernel_api::HeldBody::edge_chain`]), in canonical
+    /// indices, seeds first; `passed_over` the edges a pick passed over. `None` when no other
+    /// kernel holds it, its kernel gives no topology or no answer (an error or a panic is
+    /// logged), an edge is past the body's edges, or the answer is not the seeds then other
+    /// edges of the body, each once: the record answers then.
+    pub(crate) fn held_tangent_chain(
+        &self,
+        seeds: &[usize],
+        passed_over: &[usize],
+        angles: solidcraft_kernel_api::ChainAngles,
+    ) -> Option<Vec<usize>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids = |edges: &[usize]| edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<Vec<u64>>>();
+        let (seed_ids, passed_ids) = (ids(seeds)?, ids(passed_over)?);
+        let given =
+            match crate::guard("tangent chain", || cell.body.edge_chain(&seed_ids, &passed_ids, angles).transpose().map_err(KernelError::from)) {
+                Ok(given) => given?,
+                Err(e) => {
+                    log::warn!("the body {} holds gives no tangent chain ({e}); its record answers", cell.body.backend());
+                    return None;
+                }
+            };
+        let chain: Option<Vec<usize>> = given.iter().map(|id| numbering.edges.get(id).map(|&e| e as usize)).collect();
+        let fits = |chain: &[usize]| {
+            let mut seen = std::collections::BTreeSet::new();
+            chain.starts_with(seeds) && chain.iter().all(|&e| seen.insert(e))
+        };
+        match chain {
+            Some(chain) if fits(&chain) => Some(chain),
+            _ => {
+                log::warn!(
+                    "the body {} holds gives a tangent chain that is not its seeds then other edges of it; its record answers",
+                    cell.body.backend()
+                );
+                None
+            }
         }
     }
 
@@ -1675,7 +1760,13 @@ impl Body {
                     })
                     .collect::<Result<_>>()?,
             };
-            crate::topology::renumber_history(&given, result, self.topology(), &numberings)
+            // The operands' own topologies, for a history that names faces only: its edges are
+            // read from the faces on each side.
+            let topologies: Vec<Option<crate::topology::BodyTopology<'_>>> = match operands {
+                None => vec![None; given.operands],
+                Some(bodies) => bodies.iter().map(|b| Some(b.topology())).collect(),
+            };
+            crate::topology::renumber_history(&given, result, self.topology(), &numberings, &topologies)
         })())
     }
 
@@ -1763,6 +1854,20 @@ impl Body {
         self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
     }
 
+    /// Whether the body's kernel reads it as it will for measuring and every step after: SMLib's
+    /// form of it for a body solidcore holds ([`Body::smlib`], kept on the body), and nothing to
+    /// read for a body another kernel holds, which that kernel measures and works on itself (no
+    /// record of it is made). A shell's walls are checked this way before the body is kept.
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, in its words.
+    pub fn reads_back(&self) -> Result<()> {
+        if self.held_body().is_some() && self.own().is_none() {
+            return Ok(());
+        }
+        self.smlib().map(|_| ())
+    }
+
     /// The body in SMLib, built from its record the first time it is asked for. The record is
     /// SMLib's own form (`SmBrepData`), imported as given: a record SMLib refuses is an error that
     /// names why, never repaired here.
@@ -1832,6 +1937,13 @@ impl Body {
     pub fn release_kernel_form(&self) {
         self.smlib.release();
         self.ops.release();
+    }
+
+    /// [`Body::release_kernel_form`], the forms handed to `out` instead of freed here: freeing
+    /// those of a large design takes a good part of a second, which a caller can spend elsewhere.
+    pub fn take_kernel_form(&self, out: &mut Vec<LetGoForm>) {
+        out.extend(self.smlib.take().map(|form| form as LetGoForm));
+        out.extend(self.ops.take().map(|form| form as LetGoForm));
     }
 
     /// Snapshot of which kernel forms (`smlib`, `ops`) this body currently holds, for pairing with
@@ -2681,6 +2793,19 @@ impl Body {
         self.color
     }
 
+    /// The physical material a STEP export states for the body, if it is to state one.
+    pub fn material(&self) -> Option<&PhysicalMaterial> {
+        self.material.as_deref()
+    }
+
+    /// The same body with the physical material a STEP export is to state for it (`None`: none).
+    /// The document sets it on the copies it exports ([`PhysicalMaterial`]); a body's own
+    /// material is the document's, not this.
+    pub fn with_material(mut self, m: Option<PhysicalMaterial>) -> Body {
+        self.material = m.map(std::sync::Arc::new);
+        self
+    }
+
     /// The same body with a display colour.
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = solidcraft_kernel_api::look::clean_color(c);
@@ -2787,6 +2912,7 @@ impl Body {
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
+            material: self.material.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -2835,6 +2961,7 @@ impl Body {
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
+            material: self.material.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -3437,6 +3564,17 @@ impl Body {
         }
     }
 
+    /// [`Body::mesh`] at `t`, given the plan [`Body::mesh_plan_shared`] made of this body at `t`:
+    /// the same mesh to the bit, without planning the body again. A body whose mesh is not its
+    /// own plan's (a mesh body, one another kernel holds, a placed copy showing its original's, one
+    /// keeping its meshes) is meshed as [`Body::mesh`] meshes it.
+    pub fn mesh_with_plan(&self, t: &MeshTolerance, plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        if !self.mesh_flagged_for_itself() {
+            return self.mesh(t);
+        }
+        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
+    }
+
     /// The mesh of a plan this body made.
     fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
         self.flagged(made.plan.evaluate().0)
@@ -3446,11 +3584,18 @@ impl Body {
     /// about the faces: for export, never the viewport ([`Body::mesh`]). Strict: a face it cannot
     /// mesh or evaluate is an error naming it. A mesh body gives its own triangles.
     pub fn export_mesh(&self, spec: &MeshSpec) -> Result<(Mesh, PlanStats)> {
+        self.export_mesh_with(spec, PlanarFaces::Shaped)
+    }
+
+    /// [`Body::export_mesh`], with the faces on a plane meshed as `planar` says
+    /// ([`PlanarFaces::Compact`]: from their boundary alone, a box as 12 triangles; #24520).
+    pub fn export_mesh_with(&self, spec: &MeshSpec, planar: PlanarFaces) -> Result<(Mesh, PlanStats)> {
         crate::profile::timed(crate::profile::Kind::Tessellate, "export_mesh", || {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
-            let (plan, stats) = guard("export mesh", || solidcore_tess::mesh(&self.record, spec, self.size(), None).map_err(crate::tess_error))?;
+            let (plan, stats) =
+                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, planar, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
@@ -5411,7 +5556,7 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
 /// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
 /// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
-fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+pub(crate) fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {

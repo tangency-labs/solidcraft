@@ -471,7 +471,14 @@ mod imp {
         let distance = hi - lo;
         let base = plane.offset(lo);
         let top = plane.offset(hi);
-        let r = body.kernel_record();
+        // Each face's surface: from the record, or for a body another kernel holds (another
+        // kernel's cylinder, adopted), what its kernel gives of each face, so no record is made.
+        let surfaces: Vec<solidcore_record::brep::Surface> = if body.held_body().is_some() {
+            (0..body.face_count()).map(|f| body.face_exact(f).map(|exact| exact.surface)).collect::<Option<_>>()
+        } else {
+            Some(body.kernel_record().faces.iter().map(|face| face.surface.clone()).collect())
+        }
+        .ok_or_else(|| failed("cylinder", "a face's surface is not given"))?;
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
         let seg = region.outer.segs.first().copied().ok_or_else(|| KernelError::Failed("cylinder profile segment".into()))?;
@@ -488,15 +495,15 @@ mod imp {
                 _ => None,
             }
         };
-        let mut prov = Vec::with_capacity(r.faces.len());
-        let mut sources = Vec::with_capacity(r.faces.len());
+        let mut prov = Vec::with_capacity(surfaces.len());
+        let mut sources = Vec::with_capacity(surfaces.len());
         let (mut starts, mut ends, mut walls) = (0usize, 0usize, 0usize);
-        for face in &r.faces {
-            if matches!(face.surface, solidcore_record::brep::Surface::Cylinder { .. }) {
+        for surface in &surfaces {
+            if matches!(surface, solidcore_record::brep::Surface::Cylinder { .. }) {
                 walls += 1;
                 prov.push(record::profile(&[0usize]));
                 sources.push(Some(crate::FaceSource::ExtrudeSide { segment: seg, plane: None, coalesced: false }));
-            } else if let Some(pts) = cap_points(&face.surface) {
+            } else if let Some(pts) = cap_points(surface) {
                 if pts.iter().all(|pt| base.height(*pt).abs() <= tol) {
                     starts += 1;
                     prov.push(record::cap(false));
@@ -2981,9 +2988,16 @@ mod imp {
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
-    /// ([`railed_skin`]), capped into a solid.
-    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
+    /// ([`railed_skin`]), capped into a solid. With `runs`, each run of one drawn curve is one
+    /// curve of the skin ([`rail_sections`]), as along one or two rails.
+    pub(crate) fn loft_many_rails(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Body> {
+        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
     }
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)

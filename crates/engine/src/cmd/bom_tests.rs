@@ -1473,6 +1473,28 @@ fn the_bill_of_materials_and_the_physical_properties_weigh_one_measurement() {
     assert_eq!(body.volume().map(f64::to_bits), body.clone().volume().map(f64::to_bits), "a clone shares the measurement");
 }
 
+/// A perforated sheet's holes are not in its body: the bill of materials takes them off what it
+/// weighs, as the physical properties and Measure take them off.
+#[test]
+fn a_perforated_sheet_weighs_without_its_holes() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Panel"], "material": "Steel"}));
+    // A 20 x 10 x 0.8 blank with two holes of diameter 2 through it.
+    let grams = (160.0 - 2.0 * std::f64::consts::PI * 0.8) * s.doc.density("Panel") / 1000.0;
+    let properties = run(&mut s, "component.properties", json!({"component": "root"}))["total"]["mass_g"].as_f64().unwrap();
+    let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
+    let (row, total) = (bom["rows"][0]["mass_g"].as_f64().unwrap(), bom["total_mass_g"].as_f64().unwrap());
+    for (what, weighed) in [("component.properties", properties), ("the row", row), ("the total", total)] {
+        assert!((weighed - grams).abs() < 1e-9 * grams, "{what}: {weighed} g, not {grams} g: {bom}");
+    }
+}
+
 /// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
 /// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
 /// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.

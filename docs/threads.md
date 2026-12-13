@@ -37,14 +37,14 @@ existed is read into them as it opens: its `form` names the series it meant
 
 ## Series
 
-The series are the catalogue's 30 items, in its five groups:
+The series are the catalogue's 31 items, in its five groups:
 
 | Group | Series |
 |---|---|
 | Metric and unified fastener threads | ISO metric coarse (M), ISO metric fine (M), MJ, UNC, UNF, UNEF, UN constant pitch, UNS special sizes, UNJ |
 | Pipe and sealing threads | NPT, NPTF, NPSM, NPSL, NPSH, BSPP (G), BSPT (R, Rp, Rc), Pg |
 | Power transmission and motion threads | Acme, Stub Acme, Trapezoidal (Tr), Square, Buttress, metric (DIN 513), Buttress, inch (ANSI B1.9) |
-| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric |
+| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric, Camera filter (ISO 1948) |
 | Custom threads | Custom: a thread off the standards' lists ([Custom threads](#custom-threads)) |
 
 A series' **sizes** are the catalogue's threads of it, by major diameter and then from the
@@ -206,6 +206,16 @@ face along the thread, not one per half turn. A hole saved before opens with its
 (`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
 keeps them.
 
+A tapped hole with a modelled parallel thread is drilled at the size its thread sets the wall to,
+with its drill point where the tap drill's is, so the thread has no face to move: a second tapped
+hole across the first one is threaded too, where moving its wall to the first hole's radius was
+refused (#28931). The thread is planned on that wall, so a thread down to the drill point ends where
+the wall at size meets the point: a little deeper than the drilled wall did when the size is under
+the drill (M6 drilled 5 mm, at 4.917 mm: (2.5 − 4.917 / 2) / tan 59° = 0.025 mm deeper), a little
+higher when it is over it (M6 6H, at 5.035 mm). A hole saved before opens drilled and then set to
+size, as it was made (`drilled_then_sized`,
+`crates/doc/src/format/pending/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
@@ -355,7 +365,7 @@ end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
 is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
-the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
+the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse, ISO metric fine and Camera filter) a shaft's
 default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
 profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
 it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
@@ -373,7 +383,7 @@ has no groove to measure the depth on, is refused a tip.
 
 - The thread service: solidcore's `threads` module and its family modules, from the federal
   handbooks H28 (1944, 1957, 1969) and FED-STD-H28, the military specifications, the free sample
-  pages of the ISO standards (ISO 68-1, 261, 724, 965, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
+  pages of the ISO standards (ISO 68-1, 261, 724, 965, 1948 / JIS B 7111, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
   each module names its sources and rules, and its tests regenerate the reference database's
   files.
 - ISO 3508 (thread runouts) and ISO 4753 (ends of parts with external threads) for the runout and

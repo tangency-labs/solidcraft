@@ -159,12 +159,22 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
         return None;
     }
     let w0 = at(0, widest)?.1;
-    let dirs: Vec<Vec3> = (0..n)
+    let mut dirs: Vec<Vec3> = (0..n)
         .map(|i| at(i, widest).map(|(x, _)| (x - origin) / radius))
         .collect::<Option<_>>()?;
-    let weights: Vec<f64> = (0..n)
+    let mut weights: Vec<f64> = (0..n)
         .map(|i| at(i, widest).map(|(_, w)| w / w0))
         .collect::<Option<_>>()?;
+    // a full turn ends where it starts: its last control is its first, so the offset's seam
+    // is closed bit for bit, as the general net closes a seam whose ends differ by rounding
+    // (#29345); every point is still held to the turn below
+    let (d0, wf) = (*dirs.first()?, *weights.first()?);
+    if let (Some(dl), Some(wl)) = (dirs.last_mut(), weights.last_mut()) {
+        if (*dl - d0).length() <= near / radius && (*wl - wf).abs() <= RECOGNITION * wf {
+            *dl = d0;
+            *wl = wf;
+        }
+    }
     // the widest column's turn a circle, which the columns below are only held to repeat
     if !unit_circle_chain(&dirs, &weights, axis, near / radius) {
         return None;

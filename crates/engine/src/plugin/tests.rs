@@ -935,6 +935,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("sketch.insert_dxf", Some("file")),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
         ("settings.get", Some("app")),
@@ -1570,6 +1571,41 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
+    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// no command group, and a successful run forgets it.
+    #[test]
+    fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
+        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
+        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err().to_string();
+        let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "make");
+        assert_eq!(failure.message, error);
+        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.at_ms > 0);
+        // Outside a plugin run, nobody's failure is answered.
+        assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
+        assert!(s.execute("plugin.last_failure", &json!({"x": 1})).is_err(), "it takes no parameters");
+        // The next run asks for its last failure and returns the reply as its result.
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.last_failure"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 19\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.last_failure\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["failure"]["message"], json!(error), "{reply}");
+        assert_eq!(reply["result"]["failure"]["entry"], json!("make"));
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "that run succeeded and forgot the failure");
+        assert!(s.plugin_state.run_failures.is_empty());
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
@@ -3854,6 +3890,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));
@@ -3980,6 +4028,28 @@ mod native {
                 let zip = s.execute("plugin.check", &json!({"path":path})).unwrap();
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
+            }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
             }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
@@ -4661,7 +4731,9 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "component.metadata",
         "contact.list",
         "explode.list",
+        "expr.evaluate",
         "joint.list",
+        "model.threads",
         "motion.list",
         "note.list",
         "parameters.list",
@@ -6050,6 +6122,9 @@ mod exporters {
             let e = s.execute("file.export", &p).unwrap_err().to_string();
             assert!(e.contains("own formats"), "{p}: {e}");
         }
+        // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());

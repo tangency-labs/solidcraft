@@ -52,6 +52,14 @@ impl Body {
                         .filter(|p| actual.is_some_and(|actual| super::planar_sources::same_support(p, &actual, at)))
                 })
                 .collect();
+            // Only two faces on one certified plane can be merged: with none, the record (made
+            // for a body another kernel holds) is not read.
+            // (Compared by their bits, a zero of either sign as zero, as `==` compares them.)
+            let bits = |v: Vec3| [v.x, v.y, v.z].map(|c| (c + 0.0).to_bits());
+            let mut seen = std::collections::HashSet::new();
+            if !valid.iter().flatten().any(|p| !seen.insert((bits(p.origin), bits(p.x), bits(p.y)))) {
+                return Ok(None);
+            }
             let record = self.kernel_record();
             let mut shell_of = vec![usize::MAX; record.faces.len()];
             for (k, shell) in record.shells.iter().enumerate() {
