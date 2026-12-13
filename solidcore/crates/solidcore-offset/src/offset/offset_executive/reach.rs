@@ -1237,40 +1237,59 @@ fn curve_pieces(
     interval: crate::geom::extent1d::Extent1d,
     about: Vec3,
 ) -> Result<Option<Vec<Piece>>> {
-    let control = |c: CPoint| {
-        let w = if c.w == NOW { 1.0 } else { c.w };
-        if about == Vec3::ZERO {
-            [c.x, c.y, c.z, w]
-        } else {
-            [
-                (-about.x).mul_add(w, c.x),
-                (-about.y).mul_add(w, c.y),
-                (-about.z).mul_add(w, c.z),
-                w,
-            ]
-        }
-    };
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
-    // every coefficient made from the curve's is a convex combination of them, so no
-    // larger: each combination rounds by `gamma_3` of this
-    let size = nurb
-        .cpts()
-        .iter()
-        .flat_map(|&c| control(c))
-        .fold(0.0_f64, |m, x| m.max(x.abs()));
-    // the Bézier extraction inserts up to `p + 1` knots into each span
-    #[allow(clippy::cast_precision_loss)] // a degree
-    let extraction = (nurb.degree() + 2) as f64 * certified::gamma(4) * size;
-    let translation = if about == Vec3::ZERO {
-        0.0
+    let knots = nurb.knots();
+    if knots
+        .first()
+        .zip(knots.last())
+        .is_some_and(|(first, last)| !(last - first).is_finite())
+    {
+        return Ok(None);
+    }
+    // Translate the homogeneous source before the first knot insertion. Each
+    // coordinate takes one rounding of the local value, even far from the origin.
+    let mut local;
+    let nurb = if about == Vec3::ZERO {
+        nurb
     } else {
-        certified::gamma(1) * size
+        local = nurb.clone();
+        for c in local.cpts_mut() {
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            *c = CPoint::new(
+                (-about.x).mul_add(w, c.x),
+                (-about.y).mul_add(w, c.y),
+                (-about.z).mul_add(w, c.z),
+                c.w,
+            );
+            if c.z == NOZ {
+                return Ok(None);
+            }
+        }
+        &local
     };
+    let control = |c: &CPoint| [c.x, c.y, c.z, if c.w == NOW { 1.0 } else { c.w }];
+    let mut size = 0.0_f64;
+    for x in nurb.cpts().iter().flat_map(control) {
+        if !x.is_finite() {
+            return Ok(None);
+        }
+        size = size.max(x.abs());
+    }
+
+    let segments = create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))?;
+    // Extraction carries points between spans, through at most 1 + ... + (p - 1)
+    // insertion levels (the same chain as in implicit::off_surface_bound).
+    // The two de Casteljau trims add at most 2p levels. Each convex blend's ratio,
+    // complement and arithmetic cost gamma_8. Two more roundings cover the fused
+    // translation and bounding the intermediate scale from the source scale.
+    let degree = nurb.degree();
+    let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
+    let err = round_up(certified::gamma(8 * levels + 2) * size);
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
-    for seg in create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))? {
+    for seg in segments {
         let (Some(&k0), Some(&k1)) = (seg.knots().first(), seg.knots().last()) else {
             continue;
         };
@@ -1278,20 +1297,10 @@ fn curve_pieces(
         if !(a < c && k0 < k1) {
             continue;
         }
-        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(|&p| control(p)).collect();
-        let s0 = (a - k0) / (k1 - k0);
-        let s1 = (c - k0) / (k1 - k0);
-        let (_, right) = split_at(&cp, s0);
-        let cp = if s0 < 1.0 {
-            split_at(&right, (s1 - s0) / (1.0 - s0)).0
-        } else {
-            right
-        };
-        pieces.push(Piece {
-            cp,
-            err: translation + extraction + 2.0 * certified::gamma(3) * size,
-            depth: 0,
-        });
+        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(control).collect();
+        let (_, right) = split_at(&cp, (a - k0) / (k1 - k0));
+        let (cp, _) = split_at(&right, (c - a) / (k1 - a));
+        pieces.push(Piece { cp, err, depth: 0 });
     }
     Ok(Some(pieces))
 }
