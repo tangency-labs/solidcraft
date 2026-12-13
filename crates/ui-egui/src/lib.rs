@@ -305,9 +305,12 @@ mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
 pub(crate) mod display_lod;
+mod drawing_balloon_tool_panel;
+mod drawing_center_line_tool_panel;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
+mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
@@ -2733,6 +2736,9 @@ impl SolveApp {
                             && let Err(error) = self.run("sketch.options", json!({"sketch": sketch, "grid": on}))
                         {
                             self.set_status(error, true);
+                        } else {
+                            // Kept for the next new sketch, as the Sketch Palette's own box is.
+                            self.preferences.sketch_grid_hidden = !on;
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -2940,6 +2946,7 @@ impl SolveApp {
             if !(explicit && sketch_palette::mode(self) == 1) {
                 sketch_palette::apply_mode(self, id, v);
             }
+            sketch_palette::apply_grid_choice(self, id);
         }
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {
@@ -3238,7 +3245,7 @@ impl SolveApp {
     /// A command that needs one choice from a short list: its menu under the button that started it
     /// (a second click closes it), or in the middle of the viewport when started without one
     /// (command search, a shortcut, `ui.start`).
-    fn open_choice_menu(&mut self, opener: Option<egui::Rect>, target: context_menu::Target) {
+    pub(crate) fn open_choice_menu(&mut self, opener: Option<egui::Rect>, target: context_menu::Target) {
         if let Some(rect) = opener {
             context_menu::toggle_for(self, rect, rect.left_bottom(), target);
         } else {
@@ -3472,7 +3479,7 @@ impl SolveApp {
             }
             return;
         }
-        if drawing_workspace::start(self, id) {
+        if drawing_workspace::start_from(self, id, opener) {
             return;
         }
         if drawing_workspace::active(self)

@@ -744,7 +744,12 @@ pub const SECTIONS: &[Section] = &[
     // GD&T sits next to the dimensions (#26059); it may become its own tab once it has five tools.
     Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
-    Section { tab: "DRAWING ANNOTATE", panel: "SYMBOLS", promoted: 3, ids: &["drawing.centre_mark", "drawing.surface_texture", "drawing.weld"] },
+    Section {
+        tab: "DRAWING ANNOTATE",
+        panel: "SYMBOLS",
+        promoted: 4,
+        ids: &["drawing.centre_mark", "drawing.centre_line", "drawing.surface_texture", "drawing.weld"],
+    },
     Section {
         tab: "DRAWING ANNOTATE",
         panel: "ARRANGE",
@@ -1300,6 +1305,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("surface.extrude", "Extrude"),
     ("surface.revolve", "Revolve"),
     ("surface.sweep", "Sweep"),
+    ("surface.loft", "Loft"),
     ("timeline.dependents", "Dependents"),
     ("view.apply", "Restore View"),
     ("view.save", "Save View"),
@@ -2633,6 +2639,13 @@ mod tests {
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
+    }
+
+    #[test]
+    fn surface_loft_has_compact_ribbon_label() {
+        let command = solidcraft_engine_app::find_command("surface.loft").unwrap();
+        assert_eq!(ribbon_button_label(command), "Loft");
+        assert_eq!(command.label, "Surface Loft");
     }
 
     /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).

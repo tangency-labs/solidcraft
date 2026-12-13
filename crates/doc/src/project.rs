@@ -2987,6 +2987,9 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
     for (id, source) in texts {
         match sk.saved_text_source_geometry(&source) {
             Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
+            Ok((_, Some(note))) if !sk.link_curves(&id).is_empty() => {
+                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
+            }
             // (A missing font was told when the links were set, before the solve.)
             Ok((geom, _)) => {
                 if let Err(e) = sk.update_link(&id, &geom) {
@@ -3880,7 +3883,9 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 pub(crate) fn nearest_edge(m: &Mesh, p: Vec3) -> Option<(usize, Vec3, f64)> {
     let mut best: Option<(usize, Vec3, f64)> = None;
     for (i, e) in m.edges.iter().enumerate() {
-        if m.seams.get(i).copied().unwrap_or(false) {
+        // A hidden seam is not picked; an authored split on one smooth surface (a Split Face
+        // edge across a cylinder) is a seam too, but drawn and picked, so it projects (#31921).
+        if m.seams.get(i).copied().unwrap_or(false) && !m.sharp_edges.get(i).copied().unwrap_or(false) {
             continue;
         }
         for w in e.windows(2) {
