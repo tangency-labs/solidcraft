@@ -1382,6 +1382,24 @@ impl Body {
         }
     }
 
+    /// The body made ready for exact queries by the kernel holding it
+    /// ([`solidcraft_kernel_api::HeldBody::queries`]), asked in the body's own indices: what the
+    /// router's `Query` answers it with, no record made. `None` when no other kernel holds it, or
+    /// its kernel gives no queries, refuses or panics making them (logged): the record answers.
+    pub fn held_query(&self) -> Option<crate::held_query::HeldQuery<'_>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let backend = cell.body.backend().0;
+        let made = crate::guard("held queries", || cell.body.queries().transpose().map_err(KernelError::from));
+        match made {
+            Ok(Some(queries)) => Some(crate::held_query::HeldQuery::new(queries, cell.numbering(), backend, self.face_count())),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("the body {backend} holds gives no queries: {e}; its record answers");
+                None
+            }
+        }
+    }
+
     /// What its kernel answers about face `face` (canonical index) with `ask`, when another kernel
     /// holds the body and answers; `past` for a face past the body's faces (no record is read to
     /// say there is none). `None` when no other kernel holds it, its kernel gives no topology to

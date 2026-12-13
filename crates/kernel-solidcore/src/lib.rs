@@ -110,6 +110,7 @@ pub mod fuzz;
 mod heal;
 mod held;
 mod held_kernel;
+pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
