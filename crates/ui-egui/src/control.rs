@@ -2457,6 +2457,10 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    /// While an agent's batch runs on this tab: the answers of the readings it starts with,
+    /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
+    /// rather than computing them on the window thread.
+    pub(crate) read_answers: Option<std::sync::Arc<crate::control_job::ReadAnswers>>,
 }
 
 /// Publish save notifications and recent-file entries collected from background tabs.
@@ -2785,7 +2789,11 @@ fn execute_background(
 
     let saved_from = if matches!(id, "file.save" | "file.save_as") { session.path.clone() } else { None };
     let t0 = crate::now_ms();
-    let result = session.execute(id, &params).map_err(|e| e.to_string());
+    // A reading of an agent's batch already answered on a copy takes that answer.
+    let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
+        Some(reply) => Ok(reply),
+        None => session.execute(id, &params).map_err(|e| e.to_string()),
+    };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
 
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
