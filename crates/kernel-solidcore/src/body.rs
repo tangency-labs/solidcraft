@@ -4330,6 +4330,13 @@ impl Body {
     /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
     /// usable; `Err` for the kernel's failure.
     pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) =
+            self.held_face_answer("point within face outline", face_index, None, |b, id| b.point_within_face_outline(id, at, tolerance))
+        {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4348,6 +4355,11 @@ impl Body {
     /// index out of range, a point or tolerance that is not usable; `Err` for the kernel's
     /// failure.
     pub fn point_lies_on_face(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) = self.held_face_answer("point on face", face_index, None, |b, id| b.point_on_face(id, at, tolerance)) {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
