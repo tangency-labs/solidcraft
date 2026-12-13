@@ -232,6 +232,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut tools = Vec::new();
             for (index, n) in bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
+                // A slab that cuts or joins is a drawn tool: it is built in the feature's component
+                // frame, as the targets are then moved to meet it, so a sheet kept in another
+                // component's frame is brought into it first.
+                let b = if *operation == crate::Operation::NewBody {
+                    b
+                } else {
+                    let frame = doc.component_transform(f.component);
+                    let inverse = crate::mat_inverse(&frame)
+                        .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                    let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
+                    st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?
+                };
                 let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
                     FeatureKind::Form { definition, .. } => Some(definition),
                     _ => None,
