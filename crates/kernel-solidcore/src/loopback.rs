@@ -1028,6 +1028,19 @@ impl HeldBody for Loopback {
         Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
     }
 
+    fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        // solidcore's exact nearest point on its own body; ids are its record's indices.
+        let (Some(faces), Some(edges)) = (LoopbackKernel::indices(faces), LoopbackKernel::indices(edges)) else {
+            return Some(Err(BackendError::Invalid("a face or edge id past the body's".into())));
+        };
+        let to = if edges.is_empty() { crate::Members::Faces(&faces) } else { crate::Members::Edges(&edges) };
+        Some(match crate::distance::point_closest(solidcore_record::Vec3::from(point), &self.body, to) {
+            Ok(found) => Ok(found.map(|d| (d.to.into(), d.distance))),
+            Err(crate::KernelError::Failed(why)) if why.contains("found no closest point") => Ok(None),
+            Err(e) => Err(BackendError::from(e)),
+        })
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1290,6 +1303,25 @@ mod tests {
             assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
             assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
             assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The nearest point of a held body's faces or edges to a point is its kernel's
+    /// ([`HeldBody::closest_to_point`]), the same as solidcore's on its own body, with no record
+    /// made: a drilled box's hole wall and one of its edges, from inside the hole and outside.
+    #[test]
+    fn a_held_bodys_nearest_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..drilled.face_count()).find(|&f| drilled.planar_face(f).is_none()).unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(5.0, 5.0, 12.0), Vec3::new(-4.0, 5.0, 12.0), Vec3::new(12.0, 25.0, 35.0)] {
+            for to in [crate::Members::Faces(&[wall]), crate::Members::Edges(&[0, 3])] {
+                let want = crate::distance::point_closest(p, &drilled, to).unwrap().unwrap();
+                let given = crate::distance::point_closest(p, &held, to).unwrap().unwrap();
+                assert_eq!((given.to, given.distance.to_bits()), (want.to, want.distance.to_bits()), "{p:?}");
+            }
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }

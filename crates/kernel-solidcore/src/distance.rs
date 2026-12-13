@@ -548,6 +548,12 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
 /// closest point or refuses the solve.
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
+    // is made.
+    if let Some(given) = b.held_closest_to_point(p, to) {
+        let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+    }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);

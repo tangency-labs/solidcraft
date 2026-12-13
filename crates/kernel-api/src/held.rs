@@ -604,6 +604,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The point of the faces `faces`, or else of the edges `edges` (its [`HeldTopology`] ids; one
+    /// list is empty), nearest `point`, on the exact trimmed faces or edges, and how far it is:
+    /// `Ok(None)` when it finds none. What following a picked place on a face asks. `None`: the
+    /// router measures the record's.
+    fn closest_to_point(&self, _point: [f64; 3], _faces: &[u64], _edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        None
+    }
+
     /// The tangent chain of `seeds` (its [`HeldTopology`] edge ids, each once): the seeds first,
     /// in order, then every other edge that continues one of them tangentially at a shared
     /// vertex (within `angles.join`), until no more do. An edge only one face uses ends a chain,
