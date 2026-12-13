@@ -2475,12 +2475,18 @@ fn chain_alone(
 /// certify the face's net again, proved now as a reader on another kernel proves it
 /// (`definition_surface_afresh`): what a Roll-over's result must pass before it is taken
 /// (#23148), so a body that would not read back is never made. A definition that cannot be
-/// written or rebuilt does not certify.
+/// written or rebuilt does not certify. A face built with "Certify geometry" off (a marked blend
+/// or offset sheet, a weld bead's face in a shaped end's zone) is not asked: its bound is stated,
+/// its reader is told so and takes it as stated, and it is never refused for want of a proof
+/// (docs/definitions-and-certificates.md §4.7).
 ///
 /// # Errors
 /// A cancel; the topology reads.
 fn definitions_certify(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
     for &f in b.face_list() {
+        if crate::blend_definition::is_unchecked(b, f)? {
+            continue;
+        }
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
         };

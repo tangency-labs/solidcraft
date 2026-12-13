@@ -7034,6 +7034,82 @@ fn a_sloped_rib_rounds_its_notch_as_a_roll_over() {
     }
 }
 
+/// The sloped rib's Roll-over on a body that already carries a round built with "Certify
+/// geometry" off (#23148's review): the Roll-over is taken only where its blend faces'
+/// definitions certify their nets again, but a face built unproved is marked and never refused
+/// for want of a proof (docs/definitions-and-certificates.md §4.7), so the earlier round's face,
+/// far from the notch and not touched by it, does not turn the Roll-over back into the corner's
+/// refusal. The earlier round's record states a bound its net is not within (a sampled bound
+/// proves nothing, §7 inv. 6): read so, its face stays marked, and the notch rounds as on the
+/// bare rib, taking away the same volume.
+#[test]
+fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
+    rig_fixes();
+    let r = 0.3;
+    let bare = sloped_rib(1.0);
+    let b1 = nearest_edge(&bare, [3.0, 1.0, 3.0]);
+    let b2 = nearest_edge(&bare, [-5.0, 1.0, 0.0]);
+    blend(&bare, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+    let rolled = 2216.0 - bare.volume(1e-12).unwrap();
+    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 with the setting off
+    let b = sloped_rib(1.0);
+    let far = nearest_edge(&b, [-20.0, 0.0, -5.0]);
+    let start = vertex_at(&b, [-20.0, -10.0, -5.0]);
+    solidcore_ops::session::certifying(false, || {
+        fillet_variable(&b, far, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0])
+    })
+    .unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let mut unchecked = Vec::new();
+    for (i, f) in record.faces.iter_mut().enumerate() {
+        if let solidcore_record::brep::Surface::Blend { definition } = &mut f.surface {
+            if let solidcore_record::brep::blend::BlendDefinition::Procedural(d) =
+                definition.as_mut()
+            {
+                d.bound *= 1e-9;
+                unchecked.push(i);
+            }
+        }
+    }
+    assert!(
+        !unchecked.is_empty(),
+        "the variable round's record holds no blend face"
+    );
+    let (b, _) = Body::from_record_unchecked(&record, true, &unchecked).unwrap();
+    assert_eq!(b.unchecked_faces().unwrap().len(), unchecked.len());
+    // (picked on the body itself: a copy through the kernel's file proves the marked face)
+    let nearest = |p: [f64; 3]| {
+        solidcore_ops::session::with_body("nearest edge", &b, |k, brep| {
+            let q = Vec3::new(p[0], p[1], p[2]);
+            let mut best = None;
+            for (i, &e) in brep.edge_list().iter().enumerate() {
+                let d = edge_closest_point(k, brep, e, q)?.closest.distance;
+                if best.is_none_or(|(_, m)| d < m) {
+                    best = Some((i, d));
+                }
+            }
+            Ok(best.map(|(i, _)| i))
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let before = b.volume(1e-12).unwrap();
+    let (b1, b2) = (nearest([3.0, 1.0, 3.0]), nearest([-5.0, 1.0, 0.0]));
+    blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        b.unchecked_faces().unwrap().len(),
+        unchecked.len(),
+        "the earlier round's face keeps its mark"
+    );
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        (before - v - rolled).abs() < 1e-9,
+        "{before} - {v} = {} {rolled}",
+        before - v
+    );
+}
+
 /// A wall on a plate's notch (#23148): the plate (0, 0), (15, 0), (15, 4), (27.5, 14),
 /// (0, 14), 4 thick, and the wall [0, 15] x [0, 4] x [0, 21.5]. At V = (15, 4, 4) the wall's
 /// vertical edge above the plate (convex) and the plate's notch edge below it (concave, the
