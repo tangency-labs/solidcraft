@@ -966,8 +966,32 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
         }
         let Some(region) = straight_section(Vec2::new(0.0, 0.0), [Vec2::new(on_flat, 0.0), Vec2::new(0.0, on_end)], face) else { continue };
         let frame = Plane { origin: Vec3::from(root), x: Vec3::from(x), y: Vec3::from(n) };
-        if let Ok(bead) = extrude_planar_regions(&frame, &[region], -wide, wide) {
-            beads.push(bead);
+        // (wider than it ends up, so the outline alone sets its width: no edges in common)
+        let Ok(bead) = extrude_planar_regions(&frame, &[region], -wide - on_flat, wide + on_flat) else { continue };
+        // kept inside the side beads' outline seen along the axis, so the three meet with hips
+        // and nothing stands above their faces past the end (pg2-1: a 30 mm wall in the air
+        // beyond the end disc): from the toes on the face (±wide) to the toes up the bar's side
+        // (shortcut: straight sides, exact for a flat face; a convex or concave face leaves the
+        // hips a little low or proud, fit its arc here if that shows)
+        let top = on_end.min(2.0 * radius);
+        let half = (radius * radius - (top - radius).powi(2)).max(0.0).sqrt();
+        if top <= 1e-6 {
+            continue;
+        }
+        // the line from toe to toe each side, run on a little below the face and above the end
+        // leg's toe (no face or edge in common with the bead)
+        let side_at = |v: f64| (wide - (wide - half) * v / top).max(1e-3);
+        let (low, high) = (-0.1 * top, 1.1 * top);
+        let outline = Loop2::polygon(&[
+            Vec2::new(-side_at(low), low),
+            Vec2::new(side_at(low), low),
+            Vec2::new(side_at(high), high),
+            Vec2::new(-side_at(high), high),
+        ]);
+        let view = Plane { origin: Vec3::from(root), x: Vec3::from(cross(n, a)), y: Vec3::from(n) };
+        let clip = extrude_planar_regions(&view, &[Region2 { outer: outline, holes: Vec::new() }], -2.0 * on_flat, 2.0 * on_flat);
+        if let Some(Ok(Some(kept))) = clip.ok().map(|clip| solidcraft_kernel::boolean(&bead, &clip, BoolOp::Intersect)) {
+            beads.push(kept);
         }
     }
     beads
@@ -2426,7 +2450,10 @@ fn thinner_sheet(picks: &[FilletPick], parts: &[(&str, &Body)]) -> Option<f64> {
         let inside = vsub(pair[i], vscale(n, OFF));
         // in from the face: from just under it to the face behind
         let through = first(body, inside, vscale(n, -1.0)).map(|d| d + OFF);
-        let high = first(body, inside, across).zip(first(body, inside, vscale(across, -1.0))).map(|(up, down)| up + down);
+        // how high a face is only on a flat one: under a curved face (a rod's side) these rays
+        // cut a chord just under it (2·√(2·r·OFF), 2.0 on a 20 mm rod), not the part
+        let flat = body.face_plane_normal(on[i].1).ok().flatten().is_some();
+        let high = flat.then(|| first(body, inside, across).zip(first(body, inside, vscale(across, -1.0))).map(|(up, down)| up + down)).flatten();
         for t in [through, high].into_iter().flatten() {
             thinnest = Some(thinnest.map_or(t, |least| least.min(t)));
         }

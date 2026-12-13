@@ -970,7 +970,23 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
         let got = [bb.min.x.abs().min(bb.max.x.abs()), bb.min.x.abs().max(bb.max.x.abs()), bb.min.y, bb.max.y, bb.min.z, bb.max.z];
         let want = [30.0, 35.0, -15.0, 15.0, 0.0, 5.0];
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "end at x {}: {got:?}", 30.0 * x);
+        // kept inside the side beads seen along the rod (toes ±15 on the plate, ±8.66 at 5 up
+        // the rod), so it meets them with hips: no wall in the air beside the end disc (pg2-1)
+        use solidcraft_kernel::PointClass;
+        let bead = around.iter().find(|b| b.exact_bounds().is_ok_and(|bb| (bb.min.x + bb.max.x) / 2.0 * x > 31.0)).unwrap();
+        let inside = |p: [f64; 3]| bead.classify_point([p[0] * x, p[1], p[2]].into()).unwrap() == PointClass::Inside;
+        // (y, z) 1 past the end disc, and whether the bead is there
+        for (y, z, want) in [(0.0, 2.0, true), (12.0, 1.0, true), (-12.0, 1.0, true), (14.0, 2.0, false), (-11.0, 3.5, false)] {
+            assert_eq!(inside([31.0, y, z]), want, "end at x {}: y {y} z {z}", 30.0 * x);
+        }
     }
+    // a rod 20 thick on a plate 8 thick takes legs of 5: nothing too large (pg2-1: the rays
+    // under the rod's curved side read a 2.0 chord as its thickness)
+    let line = vec![pick_by_ray("rod", &rod, [0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let told = build_weld(&s, &parts).unwrap().notices;
+    assert!(!told.iter().any(|n| matches!(n, WeldNotice::LargerThanParts { .. })), "{told:?}");
+    assert_eq!(super::thinner_sheet(&super::fillet_joints(&super::picked(&s, "line", &parts).unwrap(), &parts).0, &parts), Some(8.0));
     // both sides, each its own size (ISO 2553:2019 5.5.1): a leg of 5 here, of 3 on the far side
     let other = |s: &mut WeldSettings, weld_type: &str, size: (&str, f64)| {
         s.both_sides = true;
