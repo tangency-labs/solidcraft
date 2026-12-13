@@ -460,7 +460,8 @@ pub(crate) fn browser_rows(
     // Weld symbols are the root's: welds belong to the design. Hidden reads live from the design's
     // visibility list (W18), so the row's eye follows what `weld.symbol.visibility` wrote.
     let welds: Vec<(u64, String, bool)> = if component == 0 {
-        let hidden = &app.session.visibility.hidden_weld_symbols;
+        // The hidden ids into a set once, so the row's eye stays flat for many hidden symbols (W18).
+        let hidden: std::collections::HashSet<u64> = app.session.visibility.hidden_weld_symbols.iter().copied().collect();
         crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone(), hidden.contains(&w.id))).collect()
     } else {
         Vec::new()

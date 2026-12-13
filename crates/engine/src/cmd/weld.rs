@@ -385,11 +385,13 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`ids` must list 1..{MAX_VISIBILITY_IDS} welds")));
     }
     let mut ids: Vec<u64> = Vec::with_capacity(params.ids.len());
+    // The ids and the hidden list go into sets once, so the checks stay flat for many ids (#29397).
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(params.ids.len());
     for id in &params.ids {
         if !s.doc.welds.iter().any(|w| w.id == *id) {
             return Err(bad(CMD, format!("weld graphic {id} does not exist")));
         }
-        if ids.contains(id) {
+        if !seen.insert(*id) {
             return Err(bad(CMD, format!("weld graphic {id} is listed twice")));
         }
         ids.push(*id);
@@ -401,8 +403,9 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if params.visible {
         // Asking for the state it already has leaves the list exactly as it was: no reordering,
         // so a redundant show is no change at all (no undo step, no unsaved changes).
+        let asked: std::collections::HashSet<u64> = seen.iter().copied().collect();
         list.retain(|id| {
-            if ids.contains(id) {
+            if asked.contains(id) {
                 changed.push(*id);
                 false
             } else {
@@ -410,8 +413,9 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         });
     } else {
+        let hidden: std::collections::HashSet<u64> = list.iter().copied().collect();
         for id in &ids {
-            if !list.contains(id) {
+            if hidden.insert(*id) {
                 list.push(*id);
                 changed.push(*id);
             }

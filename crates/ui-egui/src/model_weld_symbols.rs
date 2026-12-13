@@ -196,7 +196,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
     // Whether a symbol draws is read live: hiding one changes only the drawing, not the welds.
-    let hidden = &app.session.visibility.hidden_weld_symbols;
+    // The hidden ids go into a set once per frame, so the check stays flat for many hidden symbols.
+    let hidden: std::collections::HashSet<u64> = app.session.visibility.hidden_weld_symbols.iter().copied().collect();
     for w in worked(app).iter().filter(|w| !hidden.contains(&w.id)) {
         let Some(place) = w.place else { continue };
         let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
