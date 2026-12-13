@@ -6603,6 +6603,15 @@ fn onto_axis(base: Plane, at: Vec3, dir: Vec3) -> Result<Plane> {
     Plane::new(origin.into(), x.into(), y.into()).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
 }
 
+/// Plane at Angle with no base: the reference to save and its position at 0° for the handle.
+/// Use XZ when Through the axis cannot align XY to a vertical or nearly vertical axis.
+pub fn angle_axis_plane(origin: Vec3, dir: Vec3) -> Result<(&'static str, Plane)> {
+    match onto_axis(Plane::XY, origin, dir) {
+        Ok(plane) => Ok(("XY", plane)),
+        Err(_) => Ok(("XZ", onto_axis(Plane::XZ, origin, dir)?)),
+    }
+}
+
 /// A standard part (fastener, pin, bearing) inserted as a component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandardPart {

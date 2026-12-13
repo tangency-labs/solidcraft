@@ -517,9 +517,9 @@ clicked, carried on past its edges) and **Picked faces** (that face and any you 
 an axis. Use it to sketch on a slope, for example the angled flange of a bracket.
 
 1. Choose **Construct › Plane at Angle**.
-2. For **Plane**, click the plane or flat face to turn from.
+2. For **Plane**, click the plane or flat face to turn from, or leave it empty for the shortcuts below.
 3. For **Axis**, click the line to turn about: a straight edge, a sketch line or a construction
-   axis. A round edge or a cylinder face gives its own axis.
+   axis, or choose a world X, Y or Z axis. A round edge or a cylinder face gives its own axis.
 4. Type the **Angle** (it starts at 45 deg). A negative angle turns the plane the other way. When
    **Plane** is an origin or construction plane and the option below is **Default**, you can also
    drag the handle in the view.
@@ -533,16 +533,21 @@ The **Axis** option under the angle says how the axis is used:
 | Through the axis | The picked plane is first brought onto the axis, so the new plane contains the whole axis. |
 | Use axis direction only | Only the direction of the axis counts. The plane turns about a line in that direction through **Pivot** (a vertex, sketch point or construction point) projected onto the picked plane, or through the plane's origin if you pick none. |
 
-You can leave **Plane** empty and pick only a straight edge or a sketch line as the **Axis**. The
-new plane goes through it. At 0° it lies on a flat face along the edge, or stands square to the
-line's sketch. So the edge needs a flat face along it, and the line must belong to a 2D sketch,
-not a 3D one. **Use axis direction only** needs a **Plane**.
+Leave **Plane** empty to make the plane pass through the selected **Axis**. The 0° reference depends on the pick:
+
+- **Origin or construction axis:** XY aligned to the axis, or XZ for a vertical or nearly vertical axis.
+- **Straight edge:** a flat face along the edge.
+- **2D sketch line:** a plane perpendicular to the sketch.
+
+**Use axis direction only** needs a **Plane**.
 
 From a script, the command is `construct.plane.at_angle`:
 
 ```json
 [{"command": "construct.plane.at_angle", "params": {"base": "XY", "axis": "Y", "angle": "30 deg"}}]
 ```
+
+Omit `base` to use the axis alone, including an explicit `{"origin": [0, 0, 10], "dir": [1, 0, 0]}`.
 
 ## Cell Grid
 

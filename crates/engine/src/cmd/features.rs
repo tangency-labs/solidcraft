@@ -497,12 +497,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?} (omitted with a body edge as axis: a flat face that meets the edge, so the plane goes through it; omitted with a sketch line {sketch, curve} as axis: the plane goes through the line, square at 0 to its sketch, followed as it changes); ",
+            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ for a vertical or nearly vertical axis); a flat face along a body edge; perpendicular to the sketch for a sketch line. A face axis needs base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
             "pivot?: point ref (only with direction_only; vertex, sketch point, construction point); ",
-            "through_axis?: bool (default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
+            "through_axis?: bool (with a base, default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
             "name?",
         )),
     CommandSpec::new("solid.split_face", "Split Face", crate::checked!("solid.split_face", split_face)).begins_edit()
@@ -6524,9 +6524,9 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.at_angle";
-    // A sketch line places the plane alone (#17274); a body edge alone is read below (#20233).
+    let base = p.get("base").filter(|b| !b.is_null());
     let sketch_line = p.get("axis").is_some_and(super::construct::is_sketch_curve_ref);
-    if sketch_line && p.get("base").is_none_or(Value::is_null) {
+    if sketch_line && base.is_none() {
         return plane_angle_from_line(s, p, cmd);
     }
     // The plane follows the edge, face, sketch line or construction axis it turns about, or the
@@ -6545,7 +6545,11 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let line = line.map(Box::new);
+    let axis_only = base.is_none() && matches!(line.as_deref(), None | Some(GeoRef::Axis { .. } | GeoRef::Datum { .. }));
     let direction_only = crate::params::bool_(p, "direction_only").unwrap_or(false);
+    if axis_only && direction_only {
+        return Err(bad(cmd, "`direction_only` needs `base`: give the plane to project the axis onto"));
+    }
     // With `direction_only` the plane turns about the pivot and never reads the origin, so a
     // parameter in it would only block deleting that parameter.
     if direction_only && line.is_none() && axis_origin.iter().any(|c| !solidcraft_doc::expr::references(c.as_str()).is_empty()) {
@@ -6559,24 +6563,37 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("through_axis").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(cmd, "`through_axis` must be true or false"));
     }
-    let through_axis = crate::params::bool_(p, "through_axis").unwrap_or(false);
+    let through_axis = axis_only || crate::params::bool_(p, "through_axis").unwrap_or(false);
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
-    let at_angle = |base: solidcraft_doc::PlaneRef| solidcraft_doc::PlaneRef::AtAngle {
+    let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
-        axis_origin: axis_origin.clone(),
+        axis_origin,
         axis_dir,
-        angle: angle.clone(),
-        line: line.clone(),
+        angle,
+        line,
         direction_only,
-        pivot: pivot.clone(),
+        pivot,
         through_axis,
     };
+    if axis_only {
+        // Save the reference, not the aligned plane: Through the axis follows later axis edits.
+        let (name, _) = solidcraft_doc::angle_axis_plane(Vec3::ZERO, axis_dir).map_err(|e| bad(cmd, e.to_string()))?;
+        let base = if super::component::moves_into_active_frame(s)
+            && let Some(plane) = cad_values::Plane::named(name)
+        {
+            // A named origin plane would be local to the part, not the world plane we chose.
+            solidcraft_doc::PlaneRef::Custom { plane }
+        } else {
+            solidcraft_doc::PlaneRef::Origin { name: name.into() }
+        };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) });
+    }
     // No reference plane, with a body edge as the axis: a flat face that meets the edge, so the
     // plane goes through the edge and the angle is measured from that face (#20233).
     let found;
-    let base = match p.get("base").filter(|b| !b.is_null()) {
+    let base = match base {
         Some(base) => base,
         None => {
             let face = match line.as_deref() {
@@ -6584,7 +6601,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
                     // In the world, where the edge was named and where the face pick below is read.
                     solidcraft_doc::construct::flat_face_at_edge(&*s.world_state()?, edge).map_err(|e| bad(cmd, e.to_string()))?
                 }
-                _ => return Err(bad(cmd, "`base` is required unless `axis` is a body edge: give the plane the angle is measured from")),
+                _ => return Err(bad(cmd, "`base` is required for this pick: give the plane the angle is measured from")),
             };
             let (body, index, at) =
                 face.ok_or_else(|| bad(cmd, "no flat face runs along this edge: give `base`, the plane the angle is measured from"))?;
@@ -6599,7 +6616,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &captured)?;
         // The capture is already in the authoring frame, but the axis and the pivot are still
         // world geometry (#30211): move the plane without its base, then put the capture back.
-        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }) };
+        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, line) };
         super::component::to_active_frame(s, &mut kind);
         if let FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, .. } } = &mut kind {
             **base = captured;
@@ -6607,7 +6624,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         return add_feature_in(s, p, kind, false);
     }
     let base = plane_param(s, Some(base), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })
+    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) })
 }
 
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0

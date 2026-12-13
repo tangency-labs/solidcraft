@@ -1183,7 +1183,9 @@ pub struct OffsetPlaneParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
+    /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
+    /// brought onto the axis (XZ for a vertical or nearly vertical axis). This always goes through
+    /// the axis and excludes `direction_only`. Omitted with a body edge: a flat face that meets it, so
     /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
     /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
     #[serde(default)]
@@ -1203,7 +1205,7 @@ pub struct PlaneAtAngleParams {
     pub pivot: Option<GeoRefParam>,
     /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
     /// parallel to it), so the plane goes through the whole axis even when it is off the base.
-    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    /// Not with `direction_only`. With an explicit `base`, default false: turn it where it is.
     #[serde(default)]
     pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
