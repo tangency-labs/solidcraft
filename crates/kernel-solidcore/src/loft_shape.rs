@@ -5,8 +5,16 @@
 //! everything round for it in one place.
 //!
 //! No connector and both ends at their default build exactly the loft without them.
+//!
+//! An end's continuity (#20545) is how smoothly the loft meets the straight extrusion of that
+//! section square to its plane (the side walls of a body extruded from it, whose face the
+//! section may be): `g0` passes through the section as the loft always did, `g1` leaves square
+//! to the plane, `g2` with no bend across the section, `g3` with no change of that bend
+//! (solidcore's square ends, `solidcore_ops::sweep::LoftEnd::Square`).
 
-use solidcore_ops::sweep::{LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
+use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
+
+use crate::continuity_order::{Construction, Continuity};
 
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
@@ -65,17 +73,67 @@ impl LoftLeave {
 }
 
 /// A loft's shape control: its connectors, each one point on every section in the order the
-/// sections are given, and how it leaves its first and arrives at its last section given.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// sections are given, how it leaves its first and arrives at its last section given, and how
+/// smoothly it meets each end section's extrusion (`continuity`, `g0` at both ends: as without
+/// it).
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoftShape {
     pub connectors: Vec<Vec<LoftPoint>>,
     pub leave: [LoftLeave; 2],
+    pub continuity: [Continuity; 2],
+    /// The draft (radians) each end above `g0` leaves along: 0 square to the section's plane,
+    /// otherwise along the section's extrusion drafted by it, outward from its inside when
+    /// positive (a body's drafted walls, where the section is its face).
+    pub draft: [f64; 2],
+}
+
+impl Default for LoftShape {
+    fn default() -> Self {
+        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [Continuity::G0; 2], draft: [0.0; 2] }
+    }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector and both ends at their default.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+    }
+
+    /// Whether both ends only pass through their sections (`g0`).
+    pub fn free_ends(&self) -> bool {
+        self.continuity == [Continuity::G0; 2]
+    }
+
+    /// The ends' continuity as solidcore takes it, in the order the loft is built (as
+    /// [`Self::leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its
+    /// extrusion drafted by [`Self::draft`]) with that many derivatives across it, at the
+    /// straight row's speed. Refused past `g3`, and beside an end
+    /// angle or strength or connectors, which measure against the free loft.
+    pub(crate) fn ends(&self, reversed: bool) -> Result<[OpsEnd; 2]> {
+        let mut ends = [OpsEnd::Free; 2];
+        for ((end, g), angle) in ends.iter_mut().zip(self.continuity).zip(self.draft) {
+            let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
+            if g != Continuity::G0 {
+                *end = if angle == 0.0 {
+                    OpsEnd::Square { weight: 1.0, order: g.order() }
+                } else {
+                    OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
+                };
+            }
+        }
+        if !self.free_ends() {
+            if !self.leaves_default() {
+                return Err(KernelError::Invalid(
+                    "an end angle or strength needs both ends of the loft at g0: set the continuity to g0, or set both ends back to angle 0 and strength 1"
+                        .into(),
+                ));
+            }
+            if !self.connectors.is_empty() {
+                return Err(KernelError::Invalid("not supported yet: loft connectors on a loft whose ends are above g0".into()));
+            }
+        }
+        let [a, b] = ends;
+        Ok(if reversed { [b, a] } else { [a, b] })
     }
 
     /// Whether both ends leave as the loft without them does.
@@ -99,13 +157,17 @@ impl LoftShape {
         Ok(if reversed { [b.ops(), a.ops()] } else { [a.ops(), b.ops()] })
     }
 
-    /// The refusal of end angles and strengths on a loft that follows guide rails.
+    /// The refusal of end angles and strengths, and of ends above `g0`, on a loft that follows
+    /// guide rails.
     pub(crate) fn refuse_leave_with_rails(&self, rails: usize) -> Result<()> {
         if rails > 0 && !self.leaves_default() {
             return Err(KernelError::Invalid(
                 "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                     .into(),
             ));
+        }
+        if rails > 0 && !self.free_ends() {
+            return Err(KernelError::Invalid("not supported yet: guide rails on a loft whose ends are above g0".into()));
         }
         Ok(())
     }

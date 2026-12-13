@@ -39,23 +39,29 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("sc_ribbon_search")));
     let labels: Vec<_> = Stage::ALL.iter().map(|stage| app.tr_by_id(stage.label()).to_string()).collect();
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
-    let ready = crate::toolbar::RENDER_JOBS.map(|id| crate::render_workspace::job_ready(app, id));
-    let actions = [
-        ui_kit::StageAction {
-            icon: Some("play"),
-            label: app.tr_label("Render"),
-            enabled: ready[0].is_ok(),
-            primary: true,
-            reason: ready[0].as_ref().err().map(String::as_str),
-        },
-        ui_kit::StageAction {
-            icon: None,
-            label: app.tr_label("Cancel"),
-            enabled: ready[1].is_ok(),
-            primary: false,
-            reason: ready[1].as_ref().err().map(String::as_str),
-        },
-    ];
+    let catalog = app.ribbon_catalog(ui.ctx());
+    let jobs: Vec<_> = catalog
+        .iter()
+        .flat_map(|m| crate::toolbar::tab_sections(&m.root, "render"))
+        .flat_map(crate::toolbar::children)
+        .flat_map(crate::toolbar::children)
+        .filter_map(|node| {
+            let crate::ui_intent::NodeKind::Action(a) = &node.kind else { return None };
+            let crate::ui_intent::ActionRef::Command { id, .. } = &a.action else { return None };
+            (a.availability != crate::ui_intent::Availability::Hidden)
+                .then(|| (node, id, a, ui_kit::present::resolve(&a.label), crate::toolbar::disabled_reason(a)))
+        })
+        .collect();
+    let actions: Vec<_> = jobs
+        .iter()
+        .map(|(_, id, a, label, reason)| ui_kit::StageAction {
+            icon: a.icon.as_ref().map(|icon| icon.0.as_str()),
+            label,
+            enabled: a.availability == crate::ui_intent::Availability::Enabled,
+            primary: id.as_str() == "render.start",
+            reason: reason.as_deref(),
+        })
+        .collect();
     let choice = ui_kit::StageBar::row(ui, rect, false, |ui| {
         ui_kit::StageBar::header(ui, selected, &labels.iter().map(String::as_str).collect::<Vec<_>>(), &actions)
     });
@@ -63,14 +69,14 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         for (stage, chip) in Stage::ALL.iter().zip(choice.chips).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{}", stage.key()), chip);
         }
-        for (id, action) in crate::toolbar::RENDER_JOBS.iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
+        for ((_, id, ..), action) in jobs.iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{id}"), action);
         }
         if let Some(stage) = choice.stage.and_then(|index| Stage::ALL.get(index)) {
             let _ = app.run("view.render_stage", serde_json::json!({"stage":stage.key()}));
         }
-        if let Some(id) = choice.action.and_then(|index| crate::toolbar::RENDER_JOBS.get(index)) {
-            app.start(id);
+        if let Some((node, ..)) = choice.action.and_then(|index| jobs.get(index)) {
+            app.activate_ribbon_node(ui.ctx(), &node.id, None);
         }
     }
     let split = (rect.top() + ui_kit::StageBar::HEADER_HEIGHT).min(rect.bottom());

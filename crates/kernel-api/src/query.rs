@@ -5,7 +5,7 @@
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
 use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 
 use crate::Backend;
 
@@ -100,6 +100,14 @@ pub trait Queries: Backend {
     /// `record` made ready. A curve or surface the kernel cannot read is one the queries cannot
     /// evaluate, as a malformed one.
     fn query<'a>(&self, record: &'a Brep) -> Self::Query<'a>;
+    /// `body` made ready: the record of the form this kernel holds the body in. A body another
+    /// kernel holds has its record made, and that read counted where this is asked from.
+    #[track_caller]
+    fn query_of<'a>(&self, body: &'a Self::Form) -> Self::Query<'a>;
+    /// The record `query` reads.
+    fn query_record<'a>(&self, query: &Self::Query<'a>) -> &'a Brep
+    where
+        Self: 'a;
 
     /// Edge `e`'s point and derivative at `t` on its parameter. `None` for a traced intersection
     /// curve (its tangent is not held).
@@ -154,4 +162,9 @@ pub trait Queries: Backend {
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
+    /// The point of the record surface `surface` at the parameters `uv`, exactly (the surface's
+    /// own closed form or its basis functions, weights divided out). `None` where it has none
+    /// there (`uv` not finite or outside a closed form's range). Refused where the kernel cannot
+    /// evaluate the record.
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused>;
 }

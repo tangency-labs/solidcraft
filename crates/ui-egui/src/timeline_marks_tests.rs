@@ -11,7 +11,7 @@ use crate::test_support::each_shape as each;
 
 /// The sample with Fillet1 failing (the plate made narrower than its fillets).
 fn failing_sample() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&solidcraft_engine::sample::script()).unwrap();
     s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
     SolveApp::new(s, crate::Services::default())
@@ -229,6 +229,23 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
         assert!(icons.iter().all(|colours| colours.len() > 1), "the sketch artwork, not one ink: {icons:?}");
         assert!(icons.windows(2).all(|w| w[0] == w[1]), "every sketch's icon alike");
     }
+}
+
+/// A sketch's own colour (#18115) gives way to the conflict red even while the state icons are
+/// off; a sketch whose constraints solve keeps its own colour.
+#[test]
+fn a_conflicting_sketch_in_its_own_colour_shows_red_with_the_state_icons_off() {
+    let mut h = sketch_states_design();
+    h.app.preferences.sketch_state_icons = false;
+    for name in ["Reach", "Guide"] {
+        h.app.run("sketch.set_color", json!({"sketch": name, "color": [12, 34, 56]})).unwrap();
+    }
+    h.settle();
+    let states = crate::sketch_state::SketchStates::of(&h.app);
+    let t = solidcraft_theme::Tokens::get();
+    let ink = |name: &str| states.ink(&h.app, h.app.session.doc.find_feature(name).unwrap().id, &t);
+    assert_eq!(ink("Reach"), Some(t.error));
+    assert_eq!(ink("Guide"), Some(egui::Color32::from_rgb(12, 34, 56)));
 }
 
 /// With the History docked in the browser, a sketch's row in its History folder takes the state's
