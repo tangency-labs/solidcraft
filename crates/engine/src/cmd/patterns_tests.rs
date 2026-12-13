@@ -10164,6 +10164,49 @@ fn a_pattern_of_a_first_placement_with_a_turned_component_active_copies_along_th
     }
 }
 
+/// A pattern given `components` and `occurrences` copied each component from its first placement
+/// and dropped the placements picked, with no warning: a circular pattern of a part's second
+/// placement round an axis 10 mm from it put its copies 310 mm away, round the first one. Both
+/// are now refused, and `occurrences` alone copies the placement picked.
+#[test]
+fn a_pattern_given_components_and_occurrences_is_refused_not_copied_from_the_first_placement() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "Screw"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 30, "base": [0, 0, 0], "axis": "Z", "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [300, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let axis = json!({"origin": [310, 0, 0], "dir": [0, 0, 1]});
+    let placed = s.doc.occurrences.len();
+    let features = s.doc.features.len();
+    let both = [
+        ("solid.pattern.circular", json!({"components": ["Screw"], "occurrences": [[second]], "axis": axis, "count": 4, "name": "Ring"})),
+        ("solid.pattern.rectangular", json!({"components": ["Screw"], "occurrences": [[second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40})),
+    ];
+    for (id, p) in both {
+        let error = s.execute(id, &p).map(|r| format!("placed {r}")).unwrap_or_else(|e| e.to_string());
+        assert!(error.contains("not both"), "{id}: {error}");
+        assert_eq!((s.doc.occurrences.len(), s.doc.features.len()), (placed, features), "{id}: nothing is placed");
+    }
+    // The placement picked, alone: its copies go round the axis, 10 mm from it.
+    let r = run(&mut s, "solid.pattern.circular", json!({"occurrences": [[second]], "axis": axis, "count": 4}));
+    let mut at: Vec<[f64; 2]> = r["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let o = s.doc.occurrences.iter().find(|o| Some(o.id) == id.as_u64()).unwrap();
+            let t: Vec<f64> = o.transform.iter().flatten().copied().collect();
+            [t[12], t[13]]
+        })
+        .collect();
+    at.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let want = [[310.0, -10.0], [310.0, 10.0], [320.0, 0.0]];
+    assert_eq!(at.len(), want.len(), "{r}");
+    for (got, want) in at.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{at:?}");
+    }
+}
+
 /// Refs #6869: replay the reported command workflow with hand-checkable dimensions.
 #[test]
 fn rectangular_feature_pattern_preserves_parameter_driven_extrusion_length() {
