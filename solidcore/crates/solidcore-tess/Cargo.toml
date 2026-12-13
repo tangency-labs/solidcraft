@@ -24,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 # Constrained Delaunay triangulation, the general face method.
 spade = { version = "2.15", default-features = false, features = ["std"] }
+# The browser build's worker pool (`par::map`); the desktop keeps its Rayon pool.
+solidcore-par = { path = "../solidcore-par" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1.12"

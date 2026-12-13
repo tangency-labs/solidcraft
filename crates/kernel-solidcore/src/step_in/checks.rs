@@ -26,7 +26,7 @@ use std::sync::{
 
 use std::collections::HashMap;
 
-use super::{IDENTITY, ImportIssue, ImportedBody, IssueKind, M4, parallel};
+use super::{IDENTITY, ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, M4, parallel};
 use crate::body::Body;
 use crate::validation::CheckFailure;
 
@@ -73,68 +73,17 @@ pub(super) struct Paints {
     pub opacity: HashMap<u64, f32>,
 }
 
-/// One body of an import replaced by its part healed ([`ImportHeals`]).
-#[derive(Clone, Debug)]
-pub struct HealedBody {
-    /// The body's index in [`super::StepImport::bodies`].
-    pub index: usize,
-    /// The healed part, placed and dressed as the body was.
-    pub body: Body,
-    /// The file face of each of its faces.
-    pub face_origin: Vec<u64>,
-    /// For each of its faces, the face of the body as read it was (the heal only removes
-    /// faces): what a reference to a face of the body as read finds in it.
-    pub face_source: Vec<usize>,
-}
+/// One body of an import replaced by its part healed ([`ImportHeals`]; kernel-api's, over this
+/// adapter's body).
+pub type HealedBody = solidcraft_kernel_api::import::HealedBody<Body>;
 
 /// The bodies of an import whose parts the checks healed, in the order of the import's bodies
-/// ([`ImportChecks::heals`]).
-#[derive(Debug)]
-pub struct ImportHeals {
-    bodies: Vec<HealedBody>,
-    digest: u64,
-}
+/// ([`ImportChecks::heals`]; kernel-api's, over this adapter's body).
+pub type ImportHeals = solidcraft_kernel_api::import::ImportHeals<Body>;
 
-impl ImportHeals {
-    /// The healed body that replaces the import's body `index`, if its part was healed.
-    pub fn body(&self, index: usize) -> Option<&HealedBody> {
-        self.bodies.binary_search_by_key(&index, |b| b.index).ok().and_then(|i| self.bodies.get(i))
-    }
-
-    /// The healed bodies, by index.
-    pub fn bodies(&self) -> &[HealedBody] {
-        &self.bodies
-    }
-
-    /// A digest of what was healed (which bodies, and their faces' file faces). It does not hash
-    /// the healed geometry: the heal of a file is the same every time (deterministic, whatever
-    /// the threads), and a heal is only ever compared with heals of the same text, so equal heals
-    /// of one file have equal digests.
-    pub fn digest(&self) -> u64 {
-        self.digest
-    }
-
-    /// `bodies` (an import's, by index) with the healed ones replaced.
-    pub(super) fn apply(&self, bodies: &mut [ImportedBody]) {
-        for h in &self.bodies {
-            if let Some(b) = bodies.get_mut(h.index) {
-                b.body = h.body.clone();
-                b.face_origin.clone_from(&h.face_origin);
-            }
-        }
-    }
-
-    fn new(mut bodies: Vec<HealedBody>) -> ImportHeals {
-        use std::hash::{Hash, Hasher};
-        bodies.sort_by_key(|b| b.index);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        "import heals".hash(&mut h);
-        for b in &bodies {
-            (b.index, b.body.face_count(), &b.face_origin, &b.face_source).hash(&mut h);
-        }
-        // Never 0, which says "no heals" to a digest that folds this in.
-        ImportHeals { digest: h.finish() | 1, bodies }
-    }
+/// The heals of `bodies`, with their digest.
+fn heals_of(bodies: Vec<HealedBody>) -> ImportHeals {
+    ImportHeals::new(bodies, Body::face_count)
 }
 
 /// What one check found.
@@ -368,7 +317,7 @@ fn heal_parts(
         }
         bodies.extend(done.bodies);
     }
-    let heals = (!stopped && !bodies.is_empty()).then(|| Arc::new(ImportHeals::new(bodies)));
+    let heals = (!stopped && !bodies.is_empty()).then(|| Arc::new(heals_of(bodies)));
     (notes, heals, stopped)
 }
 
@@ -484,26 +433,6 @@ pub(super) type AfterEnd = Box<dyn FnOnce(Ended) + Send>;
 /// A new run's number, which names its row in the operations panel.
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
-/// Which of an import's two background stages is under way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImportCheckStage {
-    /// SMLib's check of the parts, one or more at a time.
-    Checking,
-    /// Healing the parts the checks failed.
-    Healing,
-}
-
-/// How far an import's background checks are, for a window's operations panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImportCheckProgress {
-    /// The stage under way.
-    pub stage: ImportCheckStage,
-    /// Parts (or, healing, items) finished of `total`.
-    pub done: usize,
-    pub total: usize,
-    /// A token stopped the run: it is finishing, and nothing it finds is kept.
-    pub cancelled: bool,
-}
 struct Shared {
     /// The run's number: names its row in the operations panel while it runs, so a later check
     /// of the same import is not taken for this one.
@@ -618,7 +547,7 @@ impl Drop for Handle {
     }
 }
 
-/// SMLib's check of an import's parts ([`super::ImportReport::checks`]), running or done. Copies
+/// SMLib's check of an import's parts (`ImportReport::checks`), running or done. Copies
 /// share the one run; the run stops when no copy is left.
 #[derive(Clone, Default)]
 pub struct ImportChecks(Option<Arc<Handle>>);
@@ -640,6 +569,21 @@ impl PartialEq for ImportChecks {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
+    }
+}
+
+/// The report's view of the run: what it has found, waiting for it, and whether it runs.
+impl solidcraft_kernel_api::import::ImportCheckRun for ImportChecks {
+    fn issues(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        ImportChecks::issues(self)
+    }
+
+    fn wait(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        ImportChecks::wait(self)
+    }
+
+    fn is_running(&self) -> bool {
+        ImportChecks::is_running(self)
     }
 }
 
@@ -667,7 +611,7 @@ impl ImportChecks {
     /// Checks that ended, finding `issues` and healing `bodies`, as a run that ended so does:
     /// an import kept with what its check found ([`super::store`]).
     pub(super) fn ended(issues: Vec<ImportIssue>, bodies: Vec<HealedBody>) -> ImportChecks {
-        let heals = (!bodies.is_empty()).then(|| Arc::new(ImportHeals::new(bodies)));
+        let heals = (!bodies.is_empty()).then(|| Arc::new(heals_of(bodies)));
         ImportChecks::shared(Some(Settled { issues: Arc::new(issues), stopped: false, heals })).0
     }
 

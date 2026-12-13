@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
          travel follows its turn; a limit; contact; a closed loop); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
-         reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded → unconnected: \
+         reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded (nothing is stored) → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
     CommandSpec::new("joint.reach", "Reach Point", crate::checked!("joint.reach", reach))
@@ -241,7 +241,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
     ),
 ];
 
@@ -433,13 +433,10 @@ pub(super) fn place_holding(s: &mut Session, held: &joints::Held) -> joints::Sol
     resolve_with_analysis(s, held, joints::Analysis::Placement, false)
 }
 
-/// [`place_holding`] with the joined groups nothing fixed reaches left where the design has them:
-/// a drive (or a motion behind it) moves nothing in a floating chain, though a solve places the
-/// chain's parts (#26373). The solve's answer for the chain stays in the solution.
-pub(super) fn place_grounded(s: &mut Session, held: &joints::Held) -> joints::Solution {
-    let sol = solution(s, held, joints::Analysis::Placement).grounded_placements();
-    apply_solution(s, &sol, false);
-    sol
+/// A drive applies only placements reached from ground. Keep the information about
+/// floating chains so the caller can also leave their joint values alone.
+pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Solution {
+    solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
@@ -467,7 +464,7 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
 /// something moved.
 /// Applies the solve. A part it moves loses its move not captured, which would hide where the
 /// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
-fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
+pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
@@ -2806,16 +2803,7 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
     } else {
-        let doc = s.doc_mut();
-        let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
-        joints::clamp(j, &mut q);
-        // Moved as far toward `q` as contact sets and closed loops allow. Values left out of
-        // `values` are not driven: in a closed loop they follow.
-        // Driving moves the joint by hand: the values driven drop their expressions (an expression
-        // given here is worked out once, as contact or a loop may stop the motion short of it).
-        for &i in &driven {
-            j.exprs.set_value(i, None);
-        }
+        joints::clamp(joint, &mut q);
         let stop_at_budget = bool_(p, "stop_at_budget").unwrap_or(false);
         let (r, sol) = if let Some(index) = index {
             super::motion::drive_joint_index(s, id, q, index, stop_at_budget)?
@@ -2882,6 +2870,14 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out.requested = Some(named_value_list(j, &requested));
+        if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
+            out.reason = Some(why);
+            out.unconnected = unconnected;
+            if out.unconnected.is_some() {
+                // A refused drive did not reach a limit, even if asked to go past one.
+                return reply(cmd, out);
+            }
+        }
         // A value asked for beyond a limit is held at it: say so (#24243).
         for &i in &driven {
             if let Some(past) = requested.get(i).and_then(|v| super::limit_warnings::beyond(j, i, *v)) {
@@ -2897,16 +2893,13 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
+            && out.reason.is_none()
         {
             out.reason = Some(first.why.clone());
         }
         if !held.is_empty() {
             out.held = Some(held);
         }
-    }
-    if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
-        out.reason = Some(why);
-        out.unconnected = unconnected;
     }
     reply(cmd, out)
 }
@@ -2935,6 +2928,19 @@ fn links_at_limits(s: &Session) -> Vec<String> {
         .collect()
 }
 
+/// What a motion link is, as the replies say it after "motion link": " (gears)", " (screw)"...,
+/// or nothing for a plain link.
+fn coupling_words(l: &MotionLink) -> &'static str {
+    match &l.coupling {
+        Some(joints::Coupling::Gear { .. }) => " (gears)",
+        Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
+        Some(joints::Coupling::Screw { .. }) => " (screw)",
+        Some(joints::Coupling::Cam(_)) => " (cam)",
+        None if l.carried_cam => " (cam)",
+        None => "",
+    }
+}
+
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
 /// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
@@ -2952,14 +2958,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
         let name = names.get(i).copied().unwrap_or("value");
         let why = if let Some(l) = active.assembly.links.iter().find(|l| l.b == j.id && l.ib == i) {
-            let coupling = match &l.coupling {
-                Some(joints::Coupling::Gear { .. }) => " (gears)",
-                Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
-                Some(joints::Coupling::Screw { .. }) => " (screw)",
-                Some(joints::Coupling::Cam(_)) => " (cam)",
-                None if l.carried_cam => " (cam)",
-                None => "",
-            };
+            let coupling = coupling_words(l);
             let from = s.doc.assembly.joints.iter().find(|o| o.id == l.a);
             let coordinate = from.and_then(|o| o.kind.dofs().get(l.ia).copied()).unwrap_or("value");
             if l.a == j.id {
@@ -4135,6 +4134,42 @@ fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKin
     }
 }
 
+/// Refuses changing joint `id` to type `k` while a motion link ties a value the new type does not
+/// have, or has in other units (an angle that would become a distance). The link would go on
+/// with its ratio read in the new units: a gear driving a slider, a link of 0.5 mm per degree
+/// turning its follower 28.6 degrees per degree. The message names the link to delete first.
+fn kind_change_keeps_links(s: &Session, id: u64, k: JointKind, cmd: &str) -> Result<()> {
+    let joint = |jid: u64| s.doc.assembly.joints.iter().find(|j| j.id == jid);
+    let Some(was) = joint(id) else { return Ok(()) };
+    if was.kind == k {
+        return Ok(());
+    }
+    let keeps = |i: usize| i < k.dofs().len() && was.kind.is_angle(i) == k.is_angle(i);
+    for (n, l) in s.doc.assembly.links.iter().enumerate() {
+        let lost = [(l.a, l.ia), (l.b, l.ib)].into_iter().find(|(jid, i)| *jid == id && !keeps(*i));
+        let Some((_, i)) = lost else { continue };
+        let value = was.kind.dofs().get(i).copied().unwrap_or("value");
+        let other = if l.a == id { l.b } else { l.a };
+        let with =
+            if other == id { "its other value".to_string() } else { joint(other).map_or_else(|| "another joint".to_string(), |o| o.name.clone()) };
+        return Err(bad(
+            cmd,
+            format!(
+                "{} cannot become {}: motion link {n}{} ties its {value} to {with}, {}. Delete the link first (joint.delete with link: {n})",
+                was.name,
+                filter::kind_name(k),
+                coupling_words(l),
+                match (i < k.dofs().len(), k.is_angle(i)) {
+                    (false, _) => format!("and a {} joint has no {value}", filter::kind_name(k)),
+                    (true, true) => "which would become an angle".to_string(),
+                    (true, false) => "which would become a distance".to_string(),
+                },
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// joint.edit's change, also run by `assembly.constraint.edit`. `plain`: a change of kind makes a
 /// constraint a plain joint (joint.edit); the constraint command keeps the rule it has just set.
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
@@ -4156,6 +4191,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         Some(t) => Some(JointKind::parse(t).ok_or_else(|| bad(cmd, "unknown joint type"))?),
         None => None,
     };
+    if let Some(k) = kind {
+        kind_change_keeps_links(s, id, k, cmd)?;
+    }
     let offset = match p.get("offset") {
         Some(v) => Some(value(s, v, false, cmd)?),
         None => None,

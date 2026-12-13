@@ -660,18 +660,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = s.interference_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -3056,10 +3045,10 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
             None => {
                 // The shown bodies, listed, as on any design; past the cap a list would be refused
                 // (and slow to show), so they are selected as a scope: see
-                // `Session::selection_all_bodies`.
-                let hidden = &s.visibility.hidden_bodies;
+                // `Session::selection_all_bodies`. Shown as the scope counts it: a hidden
+                // placement, folder or group hides its bodies too.
                 let st = s.world_state()?;
-                match listed_bodies(st.bodies.iter().filter(|b| !hidden.contains(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
+                match listed_bodies(st.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
                     Some(listed) => listed,
                     None => {
                         whole_bodies = true;
