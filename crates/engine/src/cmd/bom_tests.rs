@@ -153,6 +153,52 @@ fn a_body_mirror_of_a_placed_part_counts_its_image_as_a_part() {
     assert_eq!(summary(&r), bolts_and_plates(4), "{r}");
 }
 
+/// A plate, and a bracket of one body placed once: an L of two legs, and with `handed` a third leg
+/// sideways, so that no plane mirrors it onto itself (a left-hand bracket). The bracket's occurrence.
+fn bracketed(handed: bool) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 3, "corner": [0, 0, -20]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 6, "height": 6, "corner": [10, 10, 0], "body_name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 15, "corner": [10, 10, 0], "operation": "join", "targets": ["Bracket"]}));
+    if handed {
+        run(&mut s, "solid.box", json!({"length": 6, "width": 25, "height": 6, "corner": [10, 10, 0], "operation": "join", "targets": ["Bracket"]}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "part_number": "BR-40"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "PL-100"}));
+    (s, bracket)
+}
+
+/// A mirror image of a handed part is its other hand, another part (a left and a right bracket): the
+/// bracket counts once, its image staying one of its bodies as before. A bracket that is its own
+/// mirror image (a plain L, symmetric about its mid-width) counts its image as one more. Either way
+/// the assembly weighs both.
+#[test]
+fn a_body_mirror_of_a_handed_part_is_not_counted_as_the_part() {
+    let brackets = |n: u64| -> [(String, String, u64); 2] { [("BR-40".into(), "Bracket".into(), n), ("PL-100".into(), "Plate".into(), 1)] };
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    for (handed, count) in [(true, 1), (false, 2)] {
+        let (mut s, bracket) = bracketed(handed);
+        let before = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(summary(&before), brackets(1), "handed {handed}: {before}");
+        let one = grams(&before["rows"][0]).unwrap();
+        run(&mut s, "solid.mirror", json!({"bodies": ["Bracket"], "placements": [[bracket]], "plane": "YZ"}));
+        for levels in ["flat", "top", "all"] {
+            let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+            assert_eq!(summary(&r), brackets(count), "handed {handed}, {levels}: {r}");
+            assert_eq!(r["total_occurrences"], count + 1, "handed {handed}, {levels}: {r}");
+            let row = grams(&r["rows"][0]).unwrap();
+            let expected_row = if handed { 2.0 * one } else { one };
+            assert!((row - expected_row).abs() <= 1e-6 * expected_row, "handed {handed}, {levels}: row {row}, expected {expected_row}: {r}");
+            let more = total(&r) - total(&before);
+            assert!((more - one).abs() <= 1e-6 * total(&r), "handed {handed}, {levels}: the assembly weighs one bracket more: {r}");
+        }
+    }
+}
+
 /// Copies a part's own features make of its bodies are part of its design (a part of several bodies),
 /// not more of it: the bill of materials counts the part as placed, as with no copy at all.
 #[test]

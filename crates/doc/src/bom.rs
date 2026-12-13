@@ -542,15 +542,27 @@ fn same_copy_as_seed<'a>(
     true
 }
 
+/// Whether the part made of `seeds` (its own bodies, in its frame) is its own mirror image: symmetric
+/// about one of the mid-planes of its frame, as the kernel decides on its exact faces
+/// ([`crate::occurrence_mirror::symmetric_about`]). Its mirror image anywhere is then the part moved,
+/// not its other hand. A part the kernel cannot decide (a mesh body) is not.
+fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a ModelBody>) -> bool {
+    use crate::occurrence_mirror::{ComponentShape, mid_plane, symmetric_about};
+    let shape = ComponentShape::new(seeds.map(|b| (&b.body, doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY))));
+    !shape.is_empty() && (0..3).any(|axis| mid_plane(&shape, axis).is_some_and(|pl| symmetric_about(&shape, &pl)))
+}
+
 /// The parts that body patterns and mirrors in an assembly around them copied through a placement,
 /// each copy joining the part itself (it does when the part and what holds it are placed once): a
 /// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
 /// are, every one of its own bodies copied that often and matching its seed physically and visually
 /// ([`same_copy_as_seed`]); those copies come off `bodies`, so one of the part weighs and is made of
-/// what one part is. Left as they are: a part whose bodies were copied unevenly or given a per-copy
-/// override (material, appearance, offset scale, or sheet extras), copies the part's own features
-/// made (a part of several bodies), copies that joined another component, and components that place
-/// others.
+/// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
+/// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
+/// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
+/// appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
+/// bracket are two parts), copies the part's own features made (a part of several bodies), copies
+/// that joined another component, and components that place others.
 fn copied_parts<'a>(
     doc: &'a Document,
     children: &HashMap<u64, Vec<Placed>>,
@@ -573,14 +585,16 @@ fn copied_parts<'a>(
         if part == 0 || children.contains_key(&part) || !own.iter().any(|b| b.transferred) {
             continue;
         }
-        // Each copy of the part's bodies made through its placement, with the seed it was copied from.
-        let seeds: HashMap<&'a str, &'a str> = own
+        // Each copy of the part's bodies made through its placement, with the seed it was copied from
+        // and whether a mirror made it.
+        let seeds: HashMap<&'a str, (&'a str, bool)> = own
             .iter()
             .copied()
             .filter(|b| b.transferred)
             .filter_map(|b| {
                 let (f, seed, path) = creators.placed_copy_source(&b.name)?;
-                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), seed))
+                let mirrored = matches!(f.kind, crate::FeatureKind::Mirror { .. });
+                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), (seed, mirrored)))
             })
             .collect();
         if seeds.is_empty() {
@@ -591,14 +605,20 @@ fn copied_parts<'a>(
         let mut per_body: HashMap<&'a str, usize> =
             own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(*n)).map(|n| (n, 0)).collect();
         let mut whole = true;
+        // Whether a copy is the part's other hand: an odd number of mirrors made it.
+        let mut opposite_hand = false;
         for &copy in seeds.keys() {
-            let mut from = copy;
+            let (mut from, mut odd) = (copy, false);
             for _ in 0..seeds.len() {
                 match seeds.get(from) {
-                    Some(&seed) => from = seed,
+                    Some(&(seed, mirrored)) => {
+                        from = seed;
+                        odd ^= mirrored;
+                    }
                     None => break,
                 }
             }
+            opposite_hand |= odd;
             let (Some(n), Some(&copy_body), Some(&seed_body)) = (per_body.get_mut(from), by_name.get(copy), by_name.get(from)) else {
                 whole = false;
                 break;
@@ -612,6 +632,9 @@ fn copied_parts<'a>(
         let mut counts = per_body.values().copied();
         let Some(n) = counts.next() else { continue };
         if whole && n > 0 && counts.all(|m| m == n) {
+            if opposite_hand && !its_own_mirror_image(doc, own.iter().copied().filter(|b| !seeds.contains_key(b.name.as_str()))) {
+                continue;
+            }
             own.retain(|b| !seeds.contains_key(b.name.as_str()));
             copies.insert(part, n);
         }
