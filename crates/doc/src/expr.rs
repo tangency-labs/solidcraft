@@ -922,6 +922,48 @@ pub fn is_bare_number(s: &str) -> bool {
     is_literal(s) && lex(s).is_ok_and(|toks| matches!(toks.as_slice(), [Tok::Num(_)] | [Tok::Op('-' | '+'), Tok::Num(_)]))
 }
 
+/// `s` with `unit` written after each bare number that is added to or taken from something
+/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
+/// number as another unit. A number that scales (`2 * w`) or sits in a call is left alone. Only
+/// when the result reads the same whatever a bare number is read as, and as `s` does with a bare
+/// number read as `scale` millimetres: otherwise `None`.
+pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let additive = |t: Option<&Tok>| matches!(t, Some(Tok::Op('+' | '-')));
+    let edge = |t: Option<&Tok>, close: bool| match t {
+        None => true,
+        Some(Tok::Op('+' | '-')) => true,
+        Some(Tok::Op(c)) => *c == if close { ')' } else { '(' },
+        _ => false,
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        if !matches!(t, Tok::Num(_)) {
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|k| spans.get(k)).map(|x| &x.0);
+        let next = spans.get(i + 1).map(|x| &x.0);
+        if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let was = read(s, scale)?;
+    let same = |x: f64| x.is_finite() && (x - was).abs() <= 1e-9 * was.abs().max(1.0);
+    (same(read(&out, 1.0)?) && same(read(&out, 25.4)?)).then_some(out)
+}
+
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
 pub(crate) fn is_name_shaped(s: &str) -> bool {

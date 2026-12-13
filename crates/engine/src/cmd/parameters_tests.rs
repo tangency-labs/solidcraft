@@ -2319,3 +2319,24 @@ mod param_lookup {
         }
     }
 }
+
+/// A length that adds a bare number to a parameter (`w + 1`) keeps its size through a change of
+/// the design's units, as a plain `w` and `10/2` do: the bare number is 1 mm in a millimetre
+/// design and was 1 in once the design read inches, so the part grew.
+#[test]
+fn a_length_that_adds_a_bare_number_keeps_its_size_through_a_unit_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 2", "width": "w * 2 - 1", "height": "(w + 1) / 2"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 10.0 * 15.0 * 4.5) < 1e-9, "{before}");
+    for unit in ["in", "cm", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+        let reopened = &mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(reopened), before) < 1e-9, "{unit} reopened");
+    }
+    // A number that scales is not given a unit: it would make an area.
+    let lengths: Vec<String> = s.doc.features.iter().flat_map(|f| f.kind.inputs().into_iter().map(|(_, e, _)| e.to_string())).collect();
+    assert!(lengths.iter().any(|e| e.contains("w * 2")), "{lengths:?}");
+}
