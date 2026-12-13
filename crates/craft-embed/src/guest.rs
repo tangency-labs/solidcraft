@@ -56,6 +56,11 @@ pub enum GuestEvent {
     Shown(bool),
     /// The host's view (feature `view`): the app's viewport shows it.
     View(crate::protocol::ViewState),
+    /// The host's look, number `serial`: the app takes it as its own (feature `look`).
+    Look {
+        serial: u32,
+        look: crate::protocol::Look,
+    },
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -362,6 +367,7 @@ impl Guest {
                     self.view = serial;
                     events.push(GuestEvent::View(view));
                 }
+                Some(HostToGuest::Look { serial, look }) => events.push(GuestEvent::Look { serial, look }),
                 Some(HostToGuest::Shown { shown }) => {
                     self.panel_shown = shown;
                     events.push(GuestEvent::Shown(shown));
@@ -583,6 +589,11 @@ impl Guest {
     /// view taken, so a host that sent a newer one since drops it.
     pub fn view_changed(&mut self, view: crate::protocol::ViewState) -> Result<()> {
         self.send(&GuestToHost::ViewChanged { serial: self.view, view })
+    }
+
+    /// Tell the host whether the app took its look number `serial` (feature `look`).
+    pub fn look_taken(&mut self, serial: u32, result: std::result::Result<(), String>) -> Result<()> {
+        self.send(&GuestToHost::LookTaken { serial, result })
     }
 
     /// Ask the host for one [`GuestEvent::DrawNext`].

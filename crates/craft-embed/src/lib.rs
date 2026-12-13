@@ -26,6 +26,7 @@ pub mod eframe_guest;
 pub mod guest;
 pub mod host;
 pub mod locate;
+pub mod look;
 pub mod protocol;
 pub mod stats;
 pub mod surface;
