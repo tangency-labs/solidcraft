@@ -26,20 +26,7 @@ pub fn foot_on_line(a: Vec2, b: Vec2, middle: Vec2, toward: Vec2, keep: f64) -> 
 /// of points): the point of them nearest `toward`, the datum's box. None when no line has a piece
 /// with length, or a point is not a number.
 pub fn foot_on_dimension(lines: &[Vec<Vec2>], toward: Vec2) -> Option<Vec2> {
-    let mut best: Option<(f64, Vec2)> = None;
-    for (a, b) in lines.iter().flat_map(|line| line.iter().zip(line.iter().skip(1))) {
-        let run = *b - *a;
-        let length = run.len();
-        if !(length > 1e-9) {
-            continue;
-        }
-        let foot = *a + run * ((toward - *a).dot(run) / (length * length)).clamp(0.0, 1.0);
-        let away = foot.dist(toward);
-        if away.is_finite() && best.is_none_or(|(least, _)| away < least) {
-            best = Some((away, foot));
-        }
-    }
-    best.map(|(_, foot)| foot)
+    solidcraft_math::nearest_on_polylines(lines, toward)
 }
 
 /// A datum feature's filled triangle on the line it marks at `at`, its base across the leader coming
