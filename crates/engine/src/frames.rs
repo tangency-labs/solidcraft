@@ -80,6 +80,11 @@ enum K {
     /// frame (a cylinder's or a cone's reference edges): into the active component's frame,
     /// whichever body is under them, as the feature's `base` and `axis` go.
     ActivePicks,
+    /// Points on bodies that the feature reads in the world and the active component's frame
+    /// takes in whole afterwards (a sweep's or a pipe's `path_edges`): only a pick on a part
+    /// whose move is not captured goes from where the part is shown to where the design has it
+    /// ([`pending_pick_frame`]).
+    PendingPicks,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -142,7 +147,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The sweep's own geometry (its path on a body's edges, the direction its profile follows)
         // stays in the world, and goes into the active component's frame
         // (`to_active_frame_geometry`).
-        "solid.sweep" => &[("face", Pick), ("face_body", Body)],
+        "solid.sweep" => &[("face", Pick), ("face_body", Body), ("path_edges", PendingPicks)],
+        // These keep the rest of their geometry in the world for `to_active_frame`.
+        "solid.pipe" | "surface.sweep" => &[("path_edges", PendingPicks)],
         // A loft section given as a body face, `{face, body?}`: each in the frame of its body.
         "solid.loft" => &[("sections", Picks)],
         // Edit Feature of a surface revolve (`map_local`): its `{origin, dir}` axis. A new surface
@@ -508,6 +515,26 @@ impl Mapper<'_> {
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
         self.local_point(&m, p)
+    }
+
+    /// [`K::PendingPicks`]: each point of a list.
+    fn pending_points(&mut self, v: &Value) -> Option<Value> {
+        let mut any = false;
+        let moved: Vec<Value> = v
+            .as_array()?
+            .iter()
+            .map(|x| match vec3(x).and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) {
+                Some((p, m)) => {
+                    any = true;
+                    pt(apply_point(&m, p))
+                }
+                None => x.clone(),
+            })
+            .collect();
+        any.then(|| {
+            self.changed = true;
+            Value::Array(moved)
+        })
     }
 
     /// [`K::SheetPoints`]: one point, or each point of a list.
@@ -1176,7 +1203,7 @@ impl Nested {
         });
         if outer {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| !table(i).is_empty())));
+            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)
@@ -1990,6 +2017,7 @@ fn map_local_with_input(
                 Make => m.make(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
+                PendingPicks => m.pending_points(v),
                 HereDir => {
                     let frame = m.f.sketch;
                     m.local_dir(&frame, v)

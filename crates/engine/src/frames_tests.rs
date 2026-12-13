@@ -3017,3 +3017,36 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
     let v = body_volume(&s, "Block");
     assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }
+
+/// A pipe and a sweep along an edge of a block in a part moved and turned in the assembly, with
+/// the part, the root or another component active, the moves captured or left pending: the edge
+/// is picked where the part is shown. With the root or another component active and the moves
+/// pending, it was looked for where the design has the part, and both were refused ("no edge
+/// near a picked point"). A 4 mm tube along the block's 40 mm edge holds pi * 2^2 * 40 mm3.
+#[test]
+fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let want = std::f64::consts::PI * 4.0 * 40.0;
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        let edge = json!({"path_body": "Block", "path_edges": [shown(&frame, 20.0, 0.0, 0.0)], "operation": "new"});
+        let mut pipe = edge.clone();
+        pipe["diameter"] = json!(4);
+        pipe["body_name"] = json!("Tube");
+        run(&mut s, "solid.pipe", pipe);
+        let mut sweep = edge;
+        sweep["sketch"] = json!("Prof");
+        sweep["body_name"] = json!("Rail");
+        run(&mut s, "solid.sweep", sweep);
+        for body in ["Tube", "Rail"] {
+            let got = body_volume(&s, body);
+            assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
+        }
+    }
+}
+
