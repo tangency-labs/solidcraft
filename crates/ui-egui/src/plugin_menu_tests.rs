@@ -5950,7 +5950,7 @@ fn entry_number_slider_hides_conditionally_hidden_fields() {
     field.visible = false;
     form_frame(&ctx, |ui| {
         let before = ui.min_rect();
-        assert_eq!(form_fields::field_row(&app, ui, &plugin, &field, &mut input), (false, false, None));
+        assert_eq!(form_fields::field_row(&app, ui, &plugin, &field, &mut input), (false, false));
         assert_eq!(ui.min_rect(), before, "a hidden slider must not allocate a row");
     });
     assert_eq!(input, Input::Number(20.0));
