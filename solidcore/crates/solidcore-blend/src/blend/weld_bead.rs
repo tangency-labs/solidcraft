@@ -2959,6 +2959,69 @@ pub fn joint_stretches(
     )
 }
 
+/// The angle (radians) between the faces of `joints` among `parts` at the middle of the
+/// longest of their stretches within `max_angle`, the angle alone deciding them
+/// ([`joint_stretches`]): where a bead whose legs are read at one angle is built round a tube on
+/// a tube, so a throat's legs are read where the bead is and not where none is (#24180 W20).
+/// `None` where no joint has a stretch within the angle. The parts are only read.
+///
+/// # Errors
+///
+/// Those of [`joint_stretches`], of the joints' foot blends and their lengths, and of the angle
+/// at the middle ([`crate::blend::foot_blend::FootBlend::angle_at`]).
+pub fn built_middle_angle(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    max_angle: f64,
+) -> Result<Option<f64>> {
+    // the longest stretch: its length, its joint's blend and its middle's share of the joint
+    let mut best: Option<(f64, crate::blend::foot_blend::FootBlend, f64)> = None;
+    for joint in joints {
+        let blend = joint.blend(k, parts)?;
+        let length =
+            Curve::from(blend.leader().clone()).length(k, blend.interval(), LENGTH_ACCURACY)?;
+        for s in joint_stretches(k, parts, joint, max_angle, None)? {
+            let long = (s.span[1] - s.span[0]) * length;
+            if best.as_ref().is_none_or(|(b, ..)| long > *b) {
+                best = Some((long, blend.clone(), 0.5 * (s.span[0] + s.span[1])));
+            }
+        }
+    }
+    match best {
+        Some((_, blend, share)) => angle_at_share(k, &blend, share).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The angle (radians) between the faces of `blend`'s joint at `share` of its length along its
+/// leader over its interval (as a span's fractions are), as
+/// [`crate::blend::foot_blend::FootBlend::angle_at`] reads it.
+///
+/// # Errors
+///
+/// Those of the length and of the angle; a failure where the arc-length search does not
+/// converge.
+pub fn angle_at_share(
+    k: &Kernel,
+    blend: &crate::blend::foot_blend::FootBlend,
+    share: f64,
+) -> Result<f64> {
+    let curve = Curve::from(blend.leader().clone());
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let length = curve.length(k, blend.interval(), LENGTH_ACCURACY)?;
+    let found = curve.find_parameter_at_arc_length(k, lo, share.clamp(0.0, 1.0) * length)?;
+    if !found.converged || found.past_end {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the arc-length search to a share of a joint's length did not converge or ran past its end",
+            },
+        ));
+    }
+    blend.angle_at(k, found.end_param.max(lo).min(hi))
+}
+
 /// The stretches of a joint (`curve` over `interval`) a bead may run on, in order: where
 /// `angle_at` (radians) is at most `max_angle` and `toes_at` holds ([`bead_stretches`], whose
 /// sampling and stops these are). A place whose angle is refused as invalid input (no inside
