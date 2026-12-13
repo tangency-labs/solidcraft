@@ -512,22 +512,67 @@ fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
         .collect()
 }
 
-/// Refuses `piece` (face `f` of `body`, grown or cut alone) where it crosses a face of `body` it
-/// shares no edge with, but those in `skip`, or ends on it: SMLib's imprint of each by the other
-/// ([`meet`]) makes an edge wherever they meet. The faces that
-/// share an edge with `f` are read at the corners its sides run past ([`runs_free`]).
+/// Refuses `piece` (face `f` of `body`, grown or cut alone) where it crosses a face of `body`, but
+/// those in `skip`, or ends on it: SMLib's imprint of each by the other ([`meet`]) makes an edge
+/// wherever they meet. A face that shares an edge with `f` is refused only where they meet off
+/// the edges they share ([`meets_off_shared`]); at the corners its sides run past it is read
+/// too ([`runs_free`]).
 fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<()> {
     let near = neighbours(r, f);
     let chord = body.size().max(1e-6) * 1e-3;
     for h in 0..r.faces.len() {
-        if h == f || near.contains(&h) || skip.contains(&h) {
+        if h == f || skip.contains(&h) {
             continue;
         }
-        if meet(piece, None, body, Some(&[h]), chord)? {
+        let crosses = if near.contains(&h) {
+            meets_off_shared(piece, body, h, &shared_edges(r, f, h), chord)?
+        } else {
+            meet(piece, None, body, Some(&[h]), chord)?
+        };
+        if crosses {
             return Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface")));
         }
     }
     Ok(())
+}
+
+/// The edges of `r` faces `f` and `g` both use.
+fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
+    let uses = |e: &brep::Edge, x: usize| e.uses.iter().any(|u| u.face as usize == x);
+    r.edges.iter().enumerate().filter(|(_, e)| uses(e, f) && uses(e, g)).map(|(i, _)| i).collect()
+}
+
+/// Whether `piece` meets face `g` of `body`, a face it is sewn to along `body`'s edges `shared`,
+/// anywhere but along those edges: SMLib's imprint each way
+/// ([`crate::intersection::meeting_edges`]), less every meeting edge each point of which lies on
+/// one of `shared` (within [`on_tolerance`]). A side run on past a corner and back into another
+/// part of the face it stands on (the far arm of a U) meets it off the edges they share.
+fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize], chord: f64) -> Result<bool> {
+    let mut met = crate::intersection::meeting_edges(piece, None, body, Some(&[g]), chord)?;
+    met.extend(crate::intersection::meeting_edges(body, Some(&[g]), piece, None, chord)?);
+    if met.is_empty() {
+        return Ok(false);
+    }
+    let form = body.ops_body().ok_or_else(|| failed("crossing", "the surface has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let tol = on_tolerance(piece, body);
+    let on_shared = |p: &Vec3| -> Result<bool> {
+        for &e in shared {
+            let near = ops.edge_closest_point(order, e, [p.x, p.y, p.z]).map_err(|err| failed("crossing", err.to_string()))?;
+            if near.is_some_and(|c| c.distance <= tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for m in &met {
+        for p in &m.points {
+            if !on_shared(p)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `a` (or its faces `a_face`) and `b` (or its faces `b_face`) meet anywhere their own
@@ -541,10 +586,10 @@ fn meet(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, 
 }
 
 /// Refuses `out` (a body extended, its history over the body it was) where a face made from one
-/// of the faces in `free` (those with a side run on free past a corner, [`grown`]) crosses a face
-/// of `out` it shares no edge with: read on the result as kept (each face at its final size,
-/// those grown with it included, after any trim back to a target), or ends on one: SMLib's imprint
-/// of each face by the other ([`meet`]).
+/// of the faces in `free` (those with a side run on free past a corner, [`grown`]) crosses another
+/// face of `out`, or ends on one: read on the result as kept (each face at its final size, those
+/// grown with it included, after any trim back to a target), SMLib's imprint of each face by the
+/// other ([`meet`]); a face it shares edges with, off those edges ([`meets_off_shared`]).
 fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
     if free.is_empty() {
         return Ok(());
@@ -558,8 +603,13 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
         }
         let piece = crate::surfaces::taken(out, o, &[(i, false)])?;
         let near = neighbours(o, i);
-        for g in (0..o.faces.len()).filter(|g| *g != i && !near.contains(g)) {
-            if meet(&piece, None, out, Some(&[g]), chord)? {
+        for g in (0..o.faces.len()).filter(|g| *g != i) {
+            let crosses = if near.contains(&g) {
+                meets_off_shared(&piece, out, g, &shared_edges(o, i, g), chord)?
+            } else {
+                meet(&piece, None, out, Some(&[g]), chord)?
+            };
+            if crosses {
                 return Err(KernelError::Invalid(format!("the extended face would cross face {g} of the surface")));
             }
         }
@@ -3277,6 +3327,40 @@ mod tests {
         assert!(e.contains("never meets the extension"), "{e}");
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&base), true));
         assert!(e.contains("doesn't cut the extension"), "{e}");
+    }
+
+    /// A side run on free past a corner and back into the face it stands on is refused. The base
+    /// is a U, one face of 1,100: the polygon (−10, 0), (20, 0), (20, 20), (0, 20), (0, 30),
+    /// (30, 30), (30, 40), (−10, 40), its arms y = 0…20 and y = 30…40 joined at x = −10…0, with
+    /// the issue's strips on its edges x = 20 and y = 20 (1,100 + 100 + 160). The 30° strip's end
+    /// edge pushed 5 runs its side on along x = 20 to y = 25, short of the far arm: 25 more, as on
+    /// the square. Pushed 15, the side runs on to y = 35, across the far arm (y = 30…40 at
+    /// x = 20): refused. The base shares the strip's edge x = 20, y = 0…20, so it was skipped as
+    /// a neighbour; it is read off that edge now.
+    #[test]
+    fn a_free_side_running_back_into_its_own_base_is_refused() {
+        let r = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(-10.0, 0.0),
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, 20.0),
+                Vec2::new(0.0, 20.0),
+                Vec2::new(0.0, 30.0),
+                Vec2::new(30.0, 30.0),
+                Vec2::new(30.0, 40.0),
+                Vec2::new(-10.0, 40.0),
+            ]),
+            holes: vec![],
+        };
+        let u = patch_region(&Plane::XY, &r).unwrap();
+        assert!(rel(area(&u), 1100.0) < 1e-9, "{}", area(&u));
+        let s = with_strips(&u, 30.0, 5.0, 15.0, 8.0);
+        let before = area(&s);
+        assert!(rel(before, 1360.0) < 1e-9, "{before}");
+        let short = extend_surface(&s, &[end_on_x(30.0, 5.0)], &natural(5.0)).unwrap();
+        assert!(rel(area(&short), before + 25.0) < 1e-6, "{}", area(&short));
+        let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &natural(15.0));
+        assert!(e.contains("cross"), "{e}");
     }
 
     /// Up to a target running along the face grown, not across it, the extension is refused, not
