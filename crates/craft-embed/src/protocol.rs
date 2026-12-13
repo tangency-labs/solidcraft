@@ -39,6 +39,9 @@ pub const LAYER3D: (&str, u32) = ("layer3d", 1);
 /// host draws (wgpu's 0 to 1 depth); `reversed_z`: the near plane is at depth 1.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
+    /// One more than the last camera's: the layer frames drawn from it name it.
+    #[serde(default)]
+    pub serial: u32,
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
     pub reversed_z: bool,
@@ -159,6 +162,10 @@ pub enum GuestToHost {
     FrameReady {
         #[serde(default)]
         surface: Surface,
+        /// The serial of the camera a `Layer3d` frame was drawn from (feature `layer3d`); 0 for
+        /// every other surface.
+        #[serde(default)]
+        camera: u32,
         generation: u32,
         index: u32,
         width: u32,
@@ -270,8 +277,14 @@ pub enum HostToGuest {
     },
     /// The host's design is gone; the guest keeps its model (feature `design`).
     DesignClosed,
-    /// The host's camera for the `Layer3d` part, sent when it moves (feature `layer3d`).
+    /// The host's camera for the `Layer3d` part, sent when it moves (feature `layer3d`). It also
+    /// grants a frame, as `DrawNext` does: the guest draws from it at once.
     Camera(Camera),
+    /// Whether the host shows the panel. A guest whose panel is hidden draws only its placed
+    /// parts (a `Layer3d` over the host's view), and nothing into the panel.
+    Shown {
+        shown: bool,
+    },
     /// Run the guest's command `command` (a method of its control channel, such as FieldCraft's
     /// `engine.execute`) with `params`, and answer `Ran` with the same serial (feature `commands`).
     Run {

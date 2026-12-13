@@ -41,8 +41,10 @@ pub enum GuestEvent {
     /// The host named its design as the geometry, or closed it; answer with [`Guest::design_answer`]
     /// (feature `design`).
     Design(crate::design::DesignRequest),
-    /// The host's camera moved (feature `layer3d`).
+    /// The host's camera moved (feature `layer3d`); it grants a frame, as `DrawNext` does.
     Camera(crate::protocol::Camera),
+    /// The host shows the panel, or hides it: a hidden panel is not drawn.
+    Shown(bool),
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -123,6 +125,10 @@ pub struct Guest {
     /// The parts the host placed on their own, each with its own textures and size.
     parts: Vec<Pool>,
     pub dark_mode: bool,
+    /// The serial of the host's newest camera (feature `layer3d`).
+    camera: u32,
+    /// Whether the host shows the panel.
+    panel_shown: bool,
     /// The tool sets the host asked for in `Welcome` (empty: use the embedded default).
     pub requested_tool_sets: Vec<String>,
     closed: bool,
@@ -208,6 +214,8 @@ impl Guest {
             panel: Pool::new(Surface::Panel, width, height, pixels_per_point),
             parts: Vec::new(),
             dark_mode,
+            camera: 0,
+            panel_shown: true,
             requested_tool_sets: tool_sets,
             closed: false,
             host_gone: false,
@@ -323,7 +331,14 @@ impl Guest {
                     events.push(GuestEvent::Design(crate::design::DesignRequest::Changed { serial, path, bodies }));
                 }
                 Some(HostToGuest::DesignClosed) => events.push(GuestEvent::Design(crate::design::DesignRequest::Closed)),
-                Some(HostToGuest::Camera(camera)) => events.push(GuestEvent::Camera(camera)),
+                Some(HostToGuest::Camera(camera)) => {
+                    self.camera = camera.serial;
+                    events.push(GuestEvent::Camera(camera));
+                }
+                Some(HostToGuest::Shown { shown }) => {
+                    self.panel_shown = shown;
+                    events.push(GuestEvent::Shown(shown));
+                }
                 Some(HostToGuest::Close) | None => {
                     self.host_gone |= message.is_none();
                     self.closed = true;
@@ -399,12 +414,32 @@ impl Guest {
     /// GPU: it goes on with input and the next frame while the GPU draws this one. The texture is
     /// busy from here until the host releases it.
     pub fn present_on(&mut self, surface: Surface, index: usize, submission: wgpu::SubmissionIndex) -> Result<()> {
+        self.present_framed(surface, index, submission, 0)
+    }
+
+    fn present_framed(&mut self, surface: Surface, index: usize, submission: wgpu::SubmissionIndex, camera: u32) -> Result<()> {
         let Some(pool) = self.pool_mut(surface) else { return Err(Error(format!("no surface {surface:?}"))) };
         let Some(slot) = pool.busy.get_mut(index) else { return Err(Error(format!("no texture {index} on {surface:?}"))) };
         *slot = true;
-        let ready = GuestToHost::FrameReady { surface, generation: pool.generation, index: index as u32, width: pool.width, height: pool.height };
+        let ready =
+            GuestToHost::FrameReady { surface, camera, generation: pool.generation, index: index as u32, width: pool.width, height: pool.height };
         let frame = Submitted { submission, at: Instant::now(), ready };
         self.gpu_waiter.send(frame).map_err(|_| Error("the GPU waiter thread has stopped".into()))
+    }
+
+    /// [`Guest::present_on`] a `Layer3d` frame drawn from camera `camera` (its serial).
+    pub fn present_layer(&mut self, index: usize, submission: wgpu::SubmissionIndex, camera: u32) -> Result<()> {
+        self.present_framed(Surface::Part(Role::Layer3d), index, submission, camera)
+    }
+
+    /// The serial of the host's newest camera, to name the layer frame drawn from it.
+    pub fn camera(&self) -> u32 {
+        self.camera
+    }
+
+    /// Whether the host shows the panel: a hidden one is not drawn.
+    pub fn panel_shown(&self) -> bool {
+        self.panel_shown
     }
 
     /// [`Guest::present_on`] the panel.
