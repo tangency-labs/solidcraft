@@ -347,6 +347,20 @@ fn outermost_order_and_forbidden_bottom_are_declarative() {
 }
 
 #[test]
+fn a_closed_pinned_panel_reopens_outermost_when_others_took_its_place() {
+    let mut service = fixture_service(false).unwrap();
+    service.dispatch(transaction(vec![fixture_open("fixture.pin", "pin", "pins", Zone::Left, 0).unwrap()])).unwrap();
+    service.dispatch(transaction(vec![Mutation::Close { instance: id("pin") }])).unwrap();
+    // While the pin is closed, another panel takes the outer place on its side.
+    open(&mut service, "one", "first");
+    service
+        .dispatch(transaction(vec![Mutation::Open { kind: PanelKind::new("fixture.pin").unwrap(), instance: id("pin"), destination: None }]))
+        .unwrap();
+    assert_eq!(service.layout().sections.first().unwrap().tabs, vec![id("pin")]);
+    validate(service.layout(), service.registry()).unwrap();
+}
+
+#[test]
 fn joins_intersect_two_dimensional_constraints_without_changing_active_tab() {
     let base = synthetic_registry().unwrap().get(&PanelKind::new("fixture.log").unwrap()).unwrap().clone();
     let mut registry = PanelRegistry::default();

@@ -1197,6 +1197,51 @@ fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &
     })
 }
 
+/// A pinned panel was closed while other panels took the outer places beside its zone. Reopening
+/// it at the remembered index or column would break the pin, so it opens in a new section ahead
+/// of the zone's other sections and takes that section's column, not its remembered one. The
+/// flag says whether placement memory still applies.
+fn pin_outermost(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    reservations: &Reservations<'_>,
+    p: &PanelInstance,
+    destination: Destination,
+) -> PanelResult<(Destination, bool)> {
+    if registry.get(&p.kind)?.edge_rule != EdgeRule::PinOuter {
+        return Ok((destination, true));
+    }
+    let location = match &destination {
+        Destination::JoinTab { section, .. } => layout.section(section)?.location.clone(),
+        Destination::NewSection { location, .. } => location.clone(),
+        Destination::Relative { .. } => return Ok((destination, true)),
+    };
+    let zone = location.zone();
+    if !matches!(zone, Zone::Left | Zone::Right) {
+        return Ok((destination, true));
+    }
+    let Some(first) = layout.sections.iter().position(|s| s.location.zone() == zone) else {
+        return Ok((destination, true));
+    };
+    let first_column = layout.columns.iter().find(|c| c.zone == zone && layout.sections.iter().any(|s| s.column.as_ref() == Some(&c.id)));
+    let outermost =
+        |section: &Section| layout.sections[first].id == section.id && first_column.is_none_or(|c| section.column.as_ref() == Some(&c.id));
+    match &destination {
+        Destination::JoinTab { section, .. } if outermost(layout.section(section)?) => return Ok((destination, true)),
+        Destination::NewSection { index, .. } if *index <= first && first_column.is_none() => return Ok((destination, true)),
+        _ => {}
+    }
+    Ok((
+        Destination::NewSection {
+            section: next_section_id_with_reservations(layout, reservations.sections)?,
+            index: first,
+            location,
+            size: p.memory.size,
+        },
+        false,
+    ))
+}
+
 fn inherited_extent_preference(source: Zone, target: Zone, preferred_extent: Option<f32>, extent_priority: u16) -> (Option<f32>, u16) {
     // Free placements retain latent intent; only concrete dock axes establish incompatibility.
     if source.docked() && target.docked() && source.side() != target.side() { (None, 0) } else { (preferred_extent, extent_priority) }
@@ -1258,6 +1303,13 @@ fn apply(
                 let mut destination = match destination {
                     Some(destination) => destination,
                     None => reopen_destination(layout, registry, reservations, &p)?,
+                };
+                let remembered = if remembered {
+                    let (placed, keep_memory) = pin_outermost(layout, registry, reservations, &p, destination)?;
+                    destination = placed;
+                    keep_memory
+                } else {
+                    remembered
                 };
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
                 let created = !matches!(&destination, Destination::JoinTab { .. });
