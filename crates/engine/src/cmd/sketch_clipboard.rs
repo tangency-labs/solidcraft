@@ -6,7 +6,8 @@
 //! copied geometry (to the origin, to projected edges, to other curves) are left behind, as are
 //! fixes, so the pasted geometry can be moved straight away. External `Equal` constraints are
 //! dropped when pasting into another sketch or design, or if the referenced curve no longer
-//! exists.
+//! exists. An offset copied with all its sources is pasted as an offset of their copies, with its
+//! own dimension (#31484); one copied in part is pasted as plain geometry.
 
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,7 @@ use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_geom::Aabb2;
-use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{ConstraintKind, CopiedOffsets, CurveKind, LinkKind, LinkSource, Sketch};
 
 use super::sketch::edit;
 use super::sketch_store;
@@ -131,6 +132,8 @@ pub struct SketchClip {
     pub curves: Vec<ClipCurve>,
     pub constraints: Vec<ClipConstraint>,
     pub external_equals: Vec<ClipExternalEqual>,
+    /// The offsets copied with all their sources, over the copied curves' ids in their sketch.
+    pub offsets: CopiedOffsets,
     /// Text sources (their outlines are made again on paste). A path, when kept, is the index of
     /// a clipboard curve.
     pub texts: Vec<(LinkSource, Option<usize>)>,
@@ -303,6 +306,11 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             clip.lone.push(n);
         }
     }
+    // Replace takes an offset as the geometry it made.
+    if !whole {
+        let copied: BTreeSet<&str> = clip.curves.iter().map(|c| c.id.as_str()).collect();
+        clip.offsets = sk.offsets_among(&copied);
+    }
     // A group copied whole is copied as a group; one copied in part comes as plain geometry.
     let mut whole_groups = Vec::new();
     for b in &sk.groups {
@@ -317,15 +325,15 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
     // Where each copied constraint went in the clipboard, by its id.
     let mut copied: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &sk.constraints {
-        // Pattern or offset relations stay with the original, and so do the fixes of a part copy.
-        if matches!(
-            c.kind,
-            ConstraintKind::PatternPoint { .. }
-                | ConstraintKind::PatternRadius { .. }
-                | ConstraintKind::PatternSpacing { .. }
-                | ConstraintKind::OffsetDistance { .. }
-        ) || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
-        {
+        // Pattern relations stay with the original, and so do the dimension of an offset that
+        // isn't copied and the fixes of a part copy.
+        let stays = match &c.kind {
+            ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } | ConstraintKind::PatternSpacing { .. } => true,
+            ConstraintKind::OffsetDistance { output, .. } => !clip.offsets.owns_output(output),
+            ConstraintKind::Fix { .. } => !whole,
+            _ => false,
+        };
+        if stays {
             continue;
         }
         // A held constraint comes as it would drive once released; one of a group copied in part
@@ -671,6 +679,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             curve.spline_control_polygon_of = polygon;
         }
     }
+    let mut ids = BTreeMap::new();
+    for (c, i) in clip.curves.iter().zip(&made) {
+        if let Some(cu) = sk.curves.get(*i) {
+            ids.insert(c.id.clone(), cu.id.clone());
+        }
+    }
+    for (old, i) in clip.point_ids.iter().zip(&pts) {
+        if let Some(q) = sk.points.get(*i).filter(|_| !old.is_empty()) {
+            ids.insert(old.clone(), q.id.clone());
+        }
+    }
+    // Before the constraints: an offset's dimension is refused without the offset.
+    sk.add_copied_offsets(&clip.offsets, &mut ids)?;
     let mut cons = Vec::new();
     // Each clipboard constraint's id in the sketch, once pasted.
     let mut pasted: Vec<Option<String>> = Vec::with_capacity(clip.constraints.len());
@@ -679,6 +700,12 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         if !kind.remap(&|q| pts.get(q).copied(), &|k| made.get(k).copied()) {
             pasted.push(None);
             continue;
+        }
+        // An offset's dimension names its curve by id.
+        if let ConstraintKind::OffsetDistance { output, .. } = &mut kind
+            && let Some(copy) = ids.get(output)
+        {
+            output.clone_from(copy);
         }
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
@@ -712,17 +739,6 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         sk.set_group_held(&group.group, &held);
         if b.show_held {
             sk.set_group_show_held(&group.group, true)?;
-        }
-    }
-    let mut ids = BTreeMap::new();
-    for (c, i) in clip.curves.iter().zip(&made) {
-        if let Some(cu) = sk.curves.get(*i) {
-            ids.insert(c.id.clone(), cu.id.clone());
-        }
-    }
-    for (old, i) in clip.point_ids.iter().zip(&pts) {
-        if let Some(q) = sk.points.get(*i).filter(|_| !old.is_empty()) {
-            ids.insert(old.clone(), q.id.clone());
         }
     }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
