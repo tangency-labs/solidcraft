@@ -1899,6 +1899,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut t = s.scratch();
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
+    let mut unmoved = Vec::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1906,7 +1907,20 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
-        let (r, _) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
+        // `motion.play` names them: their samples stand still, and the reply says why.
+        if k == 0 {
+            let keyed_joints: BTreeSet<u64> = m.keys.iter().map(|key| key.joint).collect();
+            unmoved = keyed_joints
+                .into_iter()
+                .filter_map(|id| {
+                    let (reason, _) = cannot_move(&t, &sol, id)?;
+                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
+                    Some(UnmovedJoint { joint: id, name, reason })
+                })
+                .collect();
+        }
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
             step,
@@ -1952,10 +1966,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
         );
     }
-    typed_reply(cmd, StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, param_warnings: Vec::new() })
+    typed_reply(
+        cmd,
+        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+    )
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
