@@ -125,6 +125,8 @@ mod dimension_create_ui_tests;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
 pub mod documents;
+#[cfg(test)]
+mod documents_close_tests;
 pub mod drag_extrude;
 pub mod drag_snap;
 pub mod easyprint_ui;
@@ -287,6 +289,7 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod file_kind_start;
 mod file_load;
 mod file_picker;
 pub(crate) mod frame_watch;
@@ -302,9 +305,12 @@ mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
 pub(crate) mod display_lod;
+mod drawing_balloon_tool_panel;
+mod drawing_center_line_tool_panel;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
+mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
@@ -1149,6 +1155,10 @@ pub struct SolveApp {
     /// How long OK waits for a feature before computing it off the window thread, saying so;
     /// `None`: it waits as long as it takes (headless use, tests). The desktop app sets it.
     pub apply_off_thread: Option<std::time::Duration>,
+    /// While an agent's batch runs here: the answers of the readings it starts with, computed
+    /// ahead on a copy ([`control_job::ReadAnswers`]), which those steps take rather than
+    /// computing them on the window thread.
+    pub(crate) read_answers: Option<std::sync::Arc<control_job::ReadAnswers>>,
     /// One bounded native render proof/retirement owner, independent of tab state.
     /// Boxed: about 60 KB, a quarter of the app, which tests keep on the stack several times over.
     pub(crate) render_preparation: Box<render_workspace::prepare::State>,
@@ -1323,6 +1333,9 @@ pub struct SolveApp {
     /// The operations under way, in the view's corner ([`operations`]).
     pub operations: operations::Panel,
     pub synthetic: Vec<egui::Event>,
+    /// The window's time and the time egui was given in the last frame that took queued input
+    /// ([`SolveApp::synthetic_input`]); none between bursts.
+    synthetic_clock: Option<(f64, f64)>,
     /// Whether this frame's control-channel input began a primary gesture.
     synthetic_primary_press: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
@@ -1641,6 +1654,7 @@ impl SolveApp {
             timeline_playback: None,
             delete_check: None,
             apply_off_thread: None,
+            read_answers: None,
             render_preparation: Default::default(),
             #[cfg(test)]
             apply_gate: None,
@@ -1722,6 +1736,7 @@ impl SolveApp {
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
             synthetic: Vec::new(),
+            synthetic_clock: None,
             synthetic_primary_press: false,
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
@@ -2417,7 +2432,12 @@ impl SolveApp {
         let r = if removes_open_file {
             Err("Close designs using this file before renaming, moving, or trashing it".into())
         } else {
-            self.session.execute(id, &params).map_err(|e| e.to_string()).and_then(|reply| {
+            // A reading of an agent's batch already answered on a copy takes that answer.
+            let answered = match self.read_ahead_answer(id, &params) {
+                Some(reply) => Ok(reply),
+                None => self.session.execute(id, &params).map_err(|e| e.to_string()),
+            };
+            answered.and_then(|reply| {
                 panel_runtime::apply_placement_command(self, id, &reply).map_err(solidcraft_engine::panels::commands::error_text)?;
                 render_workspace::apply_command(self, id, &reply)?;
                 Ok(reply)
@@ -2716,6 +2736,9 @@ impl SolveApp {
                             && let Err(error) = self.run("sketch.options", json!({"sketch": sketch, "grid": on}))
                         {
                             self.set_status(error, true);
+                        } else {
+                            // Kept for the next new sketch, as the Sketch Palette's own box is.
+                            self.preferences.sketch_grid_hidden = !on;
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -2923,6 +2946,7 @@ impl SolveApp {
             if !(explicit && sketch_palette::mode(self) == 1) {
                 sketch_palette::apply_mode(self, id, v);
             }
+            sketch_palette::apply_grid_choice(self, id);
         }
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {
@@ -3221,7 +3245,7 @@ impl SolveApp {
     /// A command that needs one choice from a short list: its menu under the button that started it
     /// (a second click closes it), or in the middle of the viewport when started without one
     /// (command search, a shortcut, `ui.start`).
-    fn open_choice_menu(&mut self, opener: Option<egui::Rect>, target: context_menu::Target) {
+    pub(crate) fn open_choice_menu(&mut self, opener: Option<egui::Rect>, target: context_menu::Target) {
         if let Some(rect) = opener {
             context_menu::toggle_for(self, rect, rect.left_bottom(), target);
         } else {
@@ -3455,7 +3479,7 @@ impl SolveApp {
             }
             return;
         }
-        if drawing_workspace::start(self, id) {
+        if drawing_workspace::start_from(self, id, opener) {
             return;
         }
         if drawing_workspace::active(self)
@@ -3708,8 +3732,9 @@ impl SolveApp {
         // a refusal is answered on the tab the user started from, as a disabled command above
         // already is (#10540).
         // Measure only reads the model, so it opens where the user is, the Sketch tab in a sketch
-        // included, and leaves the ribbon there (#25368).
-        if id != "inspect.measure" {
+        // included, and leaves the ribbon there (#25368). So do Save Mesh and the Send to commands,
+        // which write the bodies out and change nothing in the design (#31430).
+        if id != "inspect.measure" && !dialogs_save_mesh::opens(id) {
             self.command_tab_before_start = Some(self.ui.tab.clone());
             workspace::select_command_tab(self, id);
         }
@@ -6167,7 +6192,18 @@ impl SolveApp {
     fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
         self.synthetic_primary_press = false;
         if self.synthetic.is_empty() {
+            self.synthetic_clock = None;
             return;
+        }
+        // Queued input keeps a clock of its own: a frame that takes it comes at most one 60 Hz step
+        // after the last frame that did, as a window drawing at 60 Hz sees it. So a slow window (safe
+        // graphics) can't spread a click past egui's click time, or a double-click's second click past
+        // its double-click delay. The clock never runs ahead of the window's, so time never goes back.
+        if let Some(window) = raw.time {
+            let given =
+                self.synthetic_clock.map_or(window, |(last_window, last_given)| last_given + (window - last_window).clamp(0.0, SYNTHETIC_STEP));
+            raw.time = Some(given);
+            self.synthetic_clock = Some((window, given));
         }
         // Text and modifier prefixes may precede a pointer event. Never drain past that event.
         let n = self
@@ -6736,7 +6772,7 @@ impl SolveApp {
                         o.remove("allow_open_design");
                         o.remove("param_check");
                     }
-                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params, req.chat_turn.as_ref()) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),
                     })
@@ -7033,6 +7069,9 @@ fn finite_input(raw: &mut egui::RawInput) {
         _ => true,
     });
 }
+
+/// How far apart two frames of queued input are at most, in seconds: one frame at 60 Hz.
+const SYNTHETIC_STEP: f64 = 1.0 / 60.0;
 
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
 /// corner on the origin; #2980): the status line names them, and its Undo button undoes the move.
