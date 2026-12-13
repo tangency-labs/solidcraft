@@ -1,7 +1,7 @@
 {
   "case": "31237-offset-tilted-rounded-thread-fixed-cap-inward",
   "area": "shell",
-  "records": "31237-offset-tilted-rounded-thread-fixed-cap-outward.bodies.json.gz",
+  "records": "31237-offset-tilted-rounded-thread-fixed-cap-inward.bodies.json.gz",
   "bodies": {
     "b1": {
       "trusted": true,
