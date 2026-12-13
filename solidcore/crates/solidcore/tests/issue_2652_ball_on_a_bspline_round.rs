@@ -528,6 +528,104 @@ fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
     assert!(removed_2_5 > removed_2, "{built:?}");
 }
 
+/// #23594's wave, reduced: a crest that bends tighter than the ball at the edge and wider
+/// where the ball touches it. In [`wave_block`] an upright wall at x = 8 cos 0.2 = 7.841
+/// cuts a crest, an ellipse of semi-axes 8 along x and B(y) down, 0.2 radians below its tip;
+/// the edge between them, at (7.841, y, -B sin 0.2), is rounded R1. The ellipse's radius of
+/// curvature at angle t is (64 sin² t + B² cos² t)^(3/2) / (8 B): at the edge 1.488 at the
+/// ends (B = 2.9) and 0.829 in the middle (B = 1.415), the reporter's 0.828876, so it crosses
+/// the ball's 1 along the edge. The ball R1, its centre 1 off the wall (x = 6.841), touches
+/// the crest 0.457 radians below its tip in the middle, where the crest's radius is 4.66
+/// (2.32 at the ends): wider than the ball wherever it rolls, the wall's contact 0.598 above
+/// the edge. It was refused as wide as the ball along part of the edge (`OffsetCollapses`,
+/// naming 0.829 less the fit margin, as the reporter's design named 0.818876): judged at the
+/// edge, not at the contact. It builds: Level 2 clean, a manifold solid, one round (7 faces,
+/// 15 edges, 10 vertices before; the edge becomes the round, its two rails and its ends on
+/// the two caps: 8, 18, 12). It is the ball's: off every point of it, the ball's centre is 1
+/// from the wall and 1 from the crest (to 1e-6).
+#[test]
+fn a_ball_wider_than_a_wave_s_crest_at_the_edge_rounds_where_it_touches() {
+    let mut k = kernel();
+    let mut b = wave_block(&mut k);
+    assert_eq!(counts(&b), (7, 15, 10, 0));
+    let wall_x = WAVE_A * det::cos(WAVE_TIP);
+    let edge: Vec<EdgeId> = b
+        .edges()
+        .ids()
+        .filter(|&e| {
+            ends(&b, e)
+                .iter()
+                .all(|p| (p.x - wall_x).abs() < 1e-9 && p.z < 0.0)
+        })
+        .collect();
+    assert_eq!(edge.len(), 1);
+    // the wall and the crest: the walls through both of the edge's ends
+    let [p, q] = ends(&b, edge[0]);
+    let faces: Vec<Surface> = b
+        .faces()
+        .ids()
+        .map(|f| b.face(f).unwrap().surface.clone().unwrap())
+        .filter(|s| matches!(s.kind(), SurfaceKind::BSpline(_)))
+        .filter(|s| gap(&k, s, p).max(gap(&k, s, q)) < 1e-7)
+        .collect();
+    assert_eq!(faces.len(), 2);
+    fillet_edges(&mut k, &mut b, &edge, 1.0, 1, 1, 1.0).unwrap_or_else(|e| panic!("{e:?}"));
+    b.refresh_cached_topology();
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    assert_eq!(counts(&b), (8, 18, 12, 1));
+    let kr = &k;
+    let walls: Vec<Distance<'_>> = faces
+        .iter()
+        .map(|s| -> Distance<'_> { Box::new(move |c: Point3| gap_inside(kr, s, c)) })
+        .collect();
+    let (worst, judged) = round_off_its_faces(&k, &b, 1.0, &walls);
+    eprintln!("worst {worst:e} over {judged} points");
+    assert!(judged > 500, "judged {judged}");
+    assert!(worst <= 1e-6, "worst {worst:e}");
+}
+
+/// The wave's crest: an ellipse of semi-axes [`WAVE_A`] along x and B(y) down, cut by the
+/// wall [`WAVE_TIP`] radians past its tip.
+const WAVE_A: f64 = 8.0;
+const WAVE_TIP: f64 = 0.2;
+
+/// The block of #23594's wave, reduced, 10 long in y: its outline at y (in x, z) the crest's
+/// quarter ellipse from its bottom (0, -B) to the wall's foot (8 cos 0.2, -B sin 0.2), the
+/// wall up to z = 2, the top back to x = -2, the back down to -B and the bottom to the crest.
+/// B is 2.9 at the ends and 1.316 on the middle two rows (cubic in y: 1.415 at y = 5).
+fn wave_block(k: &mut Kernel) -> Brep {
+    let (s, c) = det::sin_cos(WAVE_TIP);
+    let at = |y: f64, b: f64| {
+        let p = |x: f64, z: f64| Point3::new(x, y, z);
+        let mut crest = arc(
+            Point3::ZERO,
+            1.0,
+            -std::f64::consts::FRAC_PI_2,
+            -WAVE_TIP,
+            Point3::new(0.0, -1.0, 0.0),
+            Point3::new(c, -s, 0.0),
+        );
+        for q in &mut crest.points {
+            *q = p(WAVE_A * q.x, b * q.y);
+        }
+        let foot = p(WAVE_A * c, -b * s);
+        vec![
+            crest,
+            line(foot, p(foot.x, 2.0)),
+            line(p(foot.x, 2.0), p(-2.0, 2.0)),
+            line(p(-2.0, 2.0), p(-2.0, -b)),
+            line(p(-2.0, -b), p(0.0, -b)),
+        ]
+    };
+    let b = [2.9, 2.9, 1.316, 1.316, 2.9, 2.9];
+    let rows: [Vec<Piece>; 6] = std::array::from_fn(|j| at(10.0 * ROWS[j], b[j]));
+    swept_block(k, &rows)
+}
+
 /// How far a part's rounds are from rounds of radius `r`, and the number of points judged.
 /// Over a 101 x 9 grid of each round by its definition (v from a tenth to nine tenths
 /// across), a point x with unit normal n has its ball's centre c at x + r n or x - r n (the
