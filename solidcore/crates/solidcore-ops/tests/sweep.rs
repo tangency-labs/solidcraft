@@ -5162,3 +5162,118 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
         }
     }
 }
+
+/// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole
+/// (`0.0001..0.0005` mm in radius) far from the origin (`(50_000, 50_000, 0)` and
+/// `(100_000, -200_000, 50_000)`) must build one valid solid (`CheckLevel::All`) matching
+/// the exact Pappus volume, without `status 1005` or `SmTrimmingTools::Test #3 Loop Orientation`.
+#[test]
+fn issue_31749_revolve_tiny_hole_far_from_origin() {
+    use solidcore_ops::session;
+
+    let origin0 = [0.0, 0.0, 0.0];
+    let mid = [50_000.0, 50_000.0, 0.0];
+    let far = [100_000.0, -200_000.0, 50_000.0];
+
+    // (label, origin, x_dir, y_dir, axis_dir, hole_radii)
+    let placements: &[(&str, [f64; 3], [f64; 3], [f64; 3], [f64; 3], &[f64])] = &[
+        (
+            "origin-z",
+            origin0,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            &[0.0002],
+        ),
+        (
+            "50k-z",
+            mid,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            &[0.00015, 0.0002, 0.0003, 0.0005, 0.001],
+        ),
+        (
+            "far-z",
+            far,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            &[0.00015, 0.0002, 0.0003, 0.0005, 0.001],
+        ),
+        (
+            "far-x",
+            far,
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            &[0.0001, 0.0002, 0.0003],
+        ),
+    ];
+
+    let lift = |o: [f64; 3], x: [f64; 3], y: [f64; 3], u: f64, v: f64| -> [f64; 3] {
+        [
+            o[0] + u * x[0] + v * y[0],
+            o[1] + u * x[1] + v * y[1],
+            o[2] + u * x[2] + v * y[2],
+        ]
+    };
+
+    let profiles: &[(&str, &[[f64; 2]], f64, f64)] = &[
+        ("triangle", &[[0.0, 0.0], [15.0, 0.0], [0.0, -20.0]], 150.0, 5.0),
+        (
+            "rectangle",
+            &[[0.0, 0.0], [15.0, 0.0], [15.0, -20.0], [0.0, -20.0]],
+            300.0,
+            7.5,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+                .unwrap();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for &(pname, pts2, area, centroid) in profiles {
+            for &(place, origin, x_dir, y_dir, axis_dir, radii) in placements {
+                for &r in radii {
+                    let pts3: Vec<[f64; 3]> = pts2
+                        .iter()
+                        .map(|&[u, v]| lift(origin, x_dir, y_dir, u + r, v))
+                        .collect();
+                    let profile = polygon(&pts3);
+                    let want_vol = TAU * (r + centroid) * area;
+                    let tag = format!("all_on={all_on} {pname} {place} r={r}");
+                    match revolve(&profile, origin, axis_dir, TAU, true) {
+                        Ok(body) => {
+                            let chk = body.check(CheckLevel::All).unwrap();
+                            if !chk.is_valid() {
+                                failures.push(format!("{tag}: invalid:\n{}", chk.text));
+                                continue;
+                            }
+                            let solids = body.solid_count().unwrap();
+                            if solids != 1 {
+                                failures.push(format!("{tag}: solids={solids}, want 1"));
+                                continue;
+                            }
+                            let vol = body.volume(1e-7).unwrap();
+                            if !vol.is_finite() || (vol - want_vol).abs() > 1e-9 * want_vol {
+                                failures.push(format!("{tag}: vol={vol:.9}, want={want_vol:.9}"));
+                            }
+                        }
+                        Err(e) => failures.push(format!("{tag}: err={e:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#31749 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
