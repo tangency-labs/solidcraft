@@ -4812,9 +4812,12 @@ fn export_to_stamped(
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
         (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        if s.moved_uncaptured() {
+            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+        }
         bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
