@@ -44,7 +44,9 @@
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
 //! definition, read by the rows of its arc ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
-//! round's stations, the station invariant the rows' held pieces take).
+//! round's stations, the station invariant the rows' held pieces take). The sign
+//! ([`volume_sign`]) reads every face on its net first and the rounds' definitions only
+//! where the nets leave it undecided.
 //! The enclosure refines the cell of widest enclosure, one bisection at a time,
 //! until it is as narrow as asked ([`enclose_volume`]) or decides the sign
 //! ([`volume_sign`]), or until [`CELL_BUDGET`] refinement cells are spent or no cell is left to cut
@@ -644,14 +646,21 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// decides; [`VolumeSign::Undecided`] only when the enclosure still holds 0 when
 /// refinement ends ([`VolumeSign::Undecided`] says when).
 ///
+/// The sign is read on the faces' nets first, as stored: a body whose nets decide it costs
+/// what it did before rounds were read by their definitions. Only where the nets leave it
+/// undecided and a face is a round of one radius between NURBS faces
+/// ([`definition_enclosable`]) is it read again with the rounds on their definitions
+/// ([`Work::defs`]), which may decide it; where that reading is refused, the nets' answer
+/// stands.
+///
 /// # Errors
 ///
-/// Those of [`enclose_volume`].
+/// Those of [`enclose_volume`] on the nets.
 pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     // each decision a call of this scope (feature `profile`; nothing without it)
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    volume_sign_work(Work::new(k, b)?)
+    sign_of(k, b, usize::MAX, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
@@ -667,25 +676,46 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 pub fn volume_sign_within_cells(k: &Kernel, b: &mut Brep, cells: usize) -> Result<VolumeSign> {
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    volume_sign_work(Work::over_within(
-        k,
-        b,
-        Quantity::Moment { x: 0, y: 0, z: 0 },
-        None,
-        cells,
-    )?)
+    sign_of(k, b, cells, None)
 }
 
 /// [`volume_sign`] within `budget` refinement cells.
 #[cfg(test)]
 fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeSign> {
-    let mut w = Work::new(k, b)?;
-    w.budget = budget;
-    volume_sign_work(w)
+    sign_of(k, b, usize::MAX, Some(budget))
+}
+
+/// The volume, the moment of order zero.
+const VOLUME: Quantity = Quantity::Moment { x: 0, y: 0, z: 0 };
+
+/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
+/// nets, then, where they leave it undecided and a face is a round of one radius between
+/// NURBS faces, by the rounds' definitions.
+fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Result<VolumeSign> {
+    let sign = |w: &mut Work<'_>| {
+        if let Some(budget) = budget {
+            w.budget = budget;
+        }
+        volume_sign_work(w)
+    };
+    let (on_nets, enclosable) = {
+        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every)?;
+        (sign(&mut w)?, w.enclosable)
+    };
+    if !matches!(on_nets, VolumeSign::Undecided(_)) || !enclosable {
+        return Ok(on_nets);
+    }
+    match Work::over_within(k, b, VOLUME, None, cap, Nets::Besides(&[]))
+        .and_then(|mut w| sign(&mut w))
+    {
+        Ok(by_definitions) => Ok(by_definitions),
+        Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
+        Err(_) => Ok(on_nets),
+    }
 }
 
 /// Refines `w` until its volume sign is decided or its stop condition ends refinement.
-fn volume_sign_work(mut w: Work<'_>) -> Result<VolumeSign> {
+fn volume_sign_work(w: &mut Work<'_>) -> Result<VolumeSign> {
     // the settled cells and the fixed terms are symmetric about 0: once their half width is
     // at least the magnitude of everything else, 0 stays inside however the rest is refined
     let e = w.refine(
@@ -3340,6 +3370,25 @@ struct Item {
 /// A face's loops as the integrator walks them: each edge use's edge, pcurve and direction.
 type Loops = Vec<Vec<(EdgeId, NurbsCurve, f64)>>;
 
+/// Which faces an enclosure reads on their nets.
+#[derive(Clone, Copy, Debug)]
+enum Nets<'f> {
+    /// Every face, as stored: the sign's first reading ([`volume_sign`]).
+    Every,
+    /// Every face but a round read by its definition ([`Work::defs`]), and those listed.
+    Besides(&'f [FaceId]),
+}
+
+impl Nets<'_> {
+    /// Whether face `f` may be read by its definition.
+    fn by_definition(self, f: FaceId) -> bool {
+        match self {
+            Self::Every => false,
+            Self::Besides(listed) => !listed.contains(&f),
+        }
+    }
+}
+
 /// The enclosure under construction.
 pub struct Work<'a> {
     k: &'a Kernel,
@@ -3353,6 +3402,9 @@ pub struct Work<'a> {
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
     defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
+    /// Whether a face is a round of one radius between NURBS faces
+    /// ([`definition_enclosable`]), which a reading by definitions may read on its definition.
+    enclosable: bool,
     /// Owned pcurves and closing/run segments, indexed by [`Piece::curve`] and [`StripGeo::sides`].
     curves: Vec<NurbsCurve>,
     pieces: Vec<Piece>,
@@ -3671,17 +3723,19 @@ impl<'a> Work<'a> {
         quantity: Quantity,
         only: Option<&[FaceId]>,
     ) -> Result<Self> {
-        Self::over_within(k, b, quantity, only, usize::MAX)
+        Self::over_within(k, b, quantity, only, usize::MAX, Nets::Besides(&[]))
     }
 
     /// [`Work::over`] evaluating at most `cap` cells: refused ([`SolidError::Unsupported`])
     /// once its starting cells pass `cap`, and its refinement budget cut to the cells left.
+    /// `nets` says which faces are read on their nets.
     fn over_within(
         k: &'a Kernel,
         b: &'a mut Brep,
         quantity: Quantity,
         only: Option<&[FaceId]>,
         cap: usize,
+        nets: Nets<'_>,
     ) -> Result<Self> {
         let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
         let mid = bbox.mid();
@@ -3716,6 +3770,7 @@ impl<'a> Work<'a> {
             weight,
             faces: Vec::new(),
             defs: Vec::new(),
+            enclosable: false,
             curves: Vec::new(),
             pieces: Vec::new(),
             strips: Vec::new(),
@@ -3742,14 +3797,14 @@ impl<'a> Work<'a> {
         let mut loops = Vec::new();
         for f in faces {
             k.check_cancelled(OP)?;
-            loops.push(w.gather_face(k, &mut *b, f)?);
+            loops.push(w.gather_face(k, &mut *b, f, nets.by_definition(f))?);
         }
         let b: &'a Brep = b;
         w.defs = w
             .faces
             .iter()
             .map(|fg| match face2::surface(b, fg.id)? {
-                Some(s) if definition_enclosable(s) => {
+                Some(s) if nets.by_definition(fg.id) && definition_enclosable(s) => {
                     let d = gn_def_face_of(k, s)?;
                     let [on_u, on_v] = fg.trims_on_domain;
                     let along_s = if d.swapped { on_v } else { on_u };
@@ -3803,8 +3858,15 @@ impl<'a> Work<'a> {
     }
 
     /// Face `f`'s surface and levels (a [`FaceGeo`]), and its loops as the integrator walks
-    /// them, for [`Work::add_loops`].
-    fn gather_face(&mut self, k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Loops> {
+    /// them, for [`Work::add_loops`]; cut about its leader's knots too where it is a round
+    /// read `by_definition` ([`leader_cuts`]).
+    fn gather_face(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        by_definition: bool,
+    ) -> Result<Loops> {
         use crate::topology::edgeuse::p1 as eu1;
         // the caller's body: its links are public, and `enclose_volume` does not validate it
         let up = crate::topology::face::p2::upward_faceuse(b, f)?
@@ -3851,7 +3913,9 @@ impl<'a> Work<'a> {
             }
         };
         // (only on a round read by its rows, [`on_the_leader`])
-        let def = if definition_enclosable(surface) {
+        let enclosable = definition_enclosable(surface);
+        self.enclosable |= enclosable;
+        let def = if by_definition && enclosable {
             Some(gn_def_face_of(k, surface)?)
         } else {
             None
