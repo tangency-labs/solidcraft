@@ -1,0 +1,1 @@
+blend: chamfers and rounds that meet in a notch reach their crossing behind its apex on walls that are not planes, where the blend failed (#28112)
