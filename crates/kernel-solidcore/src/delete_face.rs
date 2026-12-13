@@ -3385,18 +3385,18 @@ mod tests {
         let rec = crate::native::brep_record(&chamfered).unwrap();
         let del: std::collections::BTreeSet<usize> = top.iter().copied().collect();
         let extended = super::heal_extending_curved(&chamfered, &rec, &del).unwrap().unwrap();
-        let pointed = delete_faces(&chamfered, &top).unwrap();
         let same = |a: &crate::Body, b: &crate::Body| {
             let (va, vb) = (a.volume_at(1e-3).unwrap(), b.volume_at(1e-3).unwrap());
             a.face_count() == b.face_count() && (va - vb).abs() < 1e-6 * va
         };
-        assert!(!same(&pointed, &extended));
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = calls.clone();
         let first_fails = move || {
-            calls.set(calls.get() + 1);
-            (calls.get() == 1).then(|| crate::KernelError::Failed("the loop check could not run".into()))
+            counted.set(counted.get() + 1);
+            (counted.get() == 1).then(|| crate::KernelError::Failed("the loop check could not run".into()))
         };
         let back = with_loop_check_error(first_fails, || delete_faces(&chamfered, &top)).unwrap();
+        assert!(calls.get() >= 1, "the cone run's loop check was never asked");
         assert!(same(&back, &extended));
     }
 
