@@ -5920,7 +5920,8 @@ fn interference_window_copies_its_results() {
 /// picked on, in a moved or turned component: OK on an unchanged form took the shown points for
 /// points of the component. Offset, Extend, Untrim, Blend, Patch, Fillet, Chamfer and Pipe were
 /// refused ("no face of PB at [70, 35, 25]"), and Unstitch and Reverse Normal kept the shown
-/// points as their picks.
+/// points as their picks. So did the stored points the form shows no pick for: a Blend's seam and
+/// align points, a Patch's point off the faces and an Extend's up-to point off its target.
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -5939,7 +5940,66 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     let run = |command: &'static str, params: Value| -> Make {
         Box::new(move |h| h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap())
     };
+    fn two_sheets(h: &mut crate::scenario::Harness) {
+        patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+        patch(h, "U", json!("XY"), [50, 0], [90, 40], "Srf3");
+    }
+    fn blend(h: &mut crate::scenario::Harness, key: &str, points: Value) -> u64 {
+        two_sheets(h);
+        let mut p = json!({"from": {"body": "Srf", "edges": [[40, 20, 0]]}, "to": {"body": "Srf3", "edges": [[50, 20, 0]]}});
+        p[key] = points;
+        h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
+    }
     let cases: Vec<(&str, Make)> = vec![
+        ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
+        ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
+        (
+            "surface.patch point",
+            Box::new(move |h| {
+                block(h);
+                run("surface.patch", json!({"edges": [[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]], "body": "PB", "points": [[30, 20, 25]]}))(
+                    h,
+                )
+            }),
+        ),
+        (
+            "surface.extend up_to",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [10, 0], [40, 40], "Srf");
+                patch(h, "W", json!("YZ"), [-50, -50], [50, 50], "Wall");
+                h.app
+                    .run("surface.extend", json!({"body": "Srf", "edges": [[10, 20, 0]], "up_to": {"body": "Wall", "point": [2, 20, 0]}}))
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.untrim",
+            Box::new(|h| {
+                h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+                h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+                h.app.run("sketch.circle.center", json!({"center": [20, 20], "diameter": 10})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "Srf"})).unwrap();
+                h.app.run("surface.untrim", json!({"face": {"body": "Srf", "point": [5, 5, 0]}})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.chamfer",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "T", json!("XZ"), [0, 0], [40, 30], "Srf2");
+                h.app
+                    .run(
+                        "surface.chamfer",
+                        json!({"a": {"body": "Srf", "point": [20, 20, 0]}, "b": {"body": "Srf2", "point": [20, 0, -15]}, "distance": 4}),
+                    )
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
         (
             "surface.offset",
             Box::new(move |h| {
@@ -6015,6 +6075,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             }),
         ),
     ];
+    let mut failed = Vec::new();
     for (command, make) in &cases {
         for (placing, matrix) in [
             ("moved", json!({"translate": [40, 15, 5]})),
@@ -6052,10 +6113,18 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             let before = shown(&h.app);
             h.app.edit_feature(id);
             let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
-            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command} {placing}: {e}"));
-            assert_eq!(shown(&h.app), before, "{command} {placing}: after an unchanged OK");
+            match crate::dialogs::run_dialog(&mut h.app, &d) {
+                Err(e) => failed.push(format!("{command} {placing}: {e}")),
+                Ok(_) => {
+                    let after = shown(&h.app);
+                    if after != before {
+                        failed.push(format!("{command} {placing}: {before:?} became {after:?}"));
+                    }
+                }
+            }
         }
     }
+    assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
 /// The Motion Trace dialog's preview, a frame of its rows at a time.
