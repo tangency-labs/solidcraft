@@ -4695,6 +4695,92 @@ fn ray_bounds_entry_is_never_beyond_the_hit() {
     }
 }
 
+/// #7961 review: a body whose exact box is not measured yet culls rays with its loose box (its
+/// vertices', edges' and faces' own boxes, grown by tolerance), and gets the same hits as with the
+/// exact box. Each shape is built twice: one copy is fired at fresh, the other after its exact box
+/// is measured. A sphere, a torus, and a loft through circles of radius 5, 12 and 5 whose side
+/// bulges 7 mm past its end edges; the rays pass through each, graze each bulge just inside and
+/// just outside, and miss. The loose box must hold the exact one, the fresh copy must still have
+/// no exact box after firing (so it was the loose box that culled), and the loft's loose box must
+/// differ from its exact one (so that path is reached).
+#[test]
+fn rays_culled_by_the_loose_box_hit_what_the_exact_box_lets_through() {
+    let loft_of = || {
+        loft(&[
+            (Plane::XY, Loop2::circle(Vec2::ZERO, 5.0)),
+            (Plane::XY.offset(10.0), Loop2::circle(Vec2::ZERO, 12.0)),
+            (Plane::XY.offset(20.0), Loop2::circle(Vec2::ZERO, 5.0)),
+        ])
+        .unwrap()
+    };
+    let x = Vec3::X;
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    // (shape, its two copies, rays as (origin, direction))
+    let cases: Vec<(&str, Body, Body, Vec<(Vec3, Vec3)>)> = vec![
+        (
+            "sphere",
+            sphere(Vec3::ZERO, 10.0).unwrap(),
+            sphere(Vec3::ZERO, 10.0).unwrap(),
+            vec![
+                (Vec3::new(-50.0, 0.0, 0.0), x),
+                (Vec3::new(-50.0, 9.99, 0.0), x),
+                (Vec3::new(-50.0, 10.01, 0.0), x),
+                (Vec3::new(0.0, 0.0, 50.0), down),
+                (Vec3::new(30.0, 30.0, 50.0), down),
+            ],
+        ),
+        (
+            "torus",
+            torus(Vec3::ZERO, 10.0, 3.0).unwrap(),
+            torus(Vec3::ZERO, 10.0, 3.0).unwrap(),
+            vec![
+                (Vec3::new(-50.0, 10.0, 2.99), x),
+                (Vec3::new(-50.0, 10.0, 3.01), x),
+                (Vec3::new(12.99, 0.0, 50.0), down),
+                (Vec3::new(13.01, 0.0, 50.0), down),
+                (Vec3::new(0.0, 0.0, 50.0), down),
+            ],
+        ),
+        (
+            "bulging loft",
+            loft_of(),
+            loft_of(),
+            vec![
+                (Vec3::new(-50.0, 0.0, 10.0), x),
+                (Vec3::new(-50.0, 11.9, 10.0), x),
+                (Vec3::new(-50.0, 12.1, 10.0), x),
+                (Vec3::new(11.0, 0.0, 50.0), down),
+                (Vec3::new(30.0, 0.0, 50.0), down),
+            ],
+        ),
+    ];
+    let mut loose_differs = false;
+    for (name, fresh, measured, rays) in &cases {
+        assert!(!fresh.has_cached_bounds(), "{name}: the fresh copy has no exact box yet");
+        let loose = fresh.ray_box().expect("a loose box");
+        let exact = measured.exact_bounds().unwrap();
+        let holds = |v: f64, lo: f64, hi: f64| v >= lo - 1e-9 && v <= hi + 1e-9;
+        for (e, l, h) in [
+            (exact.min.x, loose.min.x, loose.max.x),
+            (exact.max.x, loose.min.x, loose.max.x),
+            (exact.min.y, loose.min.y, loose.max.y),
+            (exact.max.y, loose.min.y, loose.max.y),
+            (exact.min.z, loose.min.z, loose.max.z),
+            (exact.max.z, loose.min.z, loose.max.z),
+        ] {
+            assert!(holds(e, l, h), "{name}: the loose box {loose:?} holds the exact one {exact:?}");
+        }
+        loose_differs |= loose != exact;
+        let by_loose = crate::ray_pick::fire_rays_at(&[fresh], rays, true);
+        let by_exact = crate::ray_pick::fire_rays_at(&[measured], rays, true);
+        assert!(fresh.cached_bounds().is_none(), "{name}: firing left the fresh copy on its loose box");
+        assert_eq!(by_loose, by_exact, "{name}: the same hits with the loose box as with the exact one");
+        let hits = by_loose.iter().filter(|h| !h.is_empty()).count();
+        assert!(hits >= 2 && hits < rays.len(), "{name}: some rays hit and some miss ({hits} of {})", rays.len());
+    }
+    assert!(loose_differs, "at least one loose box is not the exact box, so the loose path is reached");
+}
+
 /// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
 /// miss, a ray that is no ray (its own error, the others still answered), a ray from inside.
 #[test]
