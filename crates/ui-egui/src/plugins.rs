@@ -1137,7 +1137,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     for program in program_grants {
         if ui_kit::button(ui, tr!("plugin_program.review"), ui_kit::Button::Normal).clicked() {
             app.plugin_install.program_review =
-                Some(json!({"path":plugin.path,"approval":plugin.approval,"program":{"name":program.name,"path":program.path,"version":""}}));
+                Some(serde_json::json!({"path":plugin.path,"approval":plugin.approval,"program":{"name":program.name,"path":program.path,"version":""}}));
         }
     }
     if let Some(error) = app.session.plugin_state.listener_failures.get(&plugin.id) {
