@@ -549,10 +549,26 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body under the affine `matrix` (4x4, by columns) the router does not move as a rigid
+    /// motion ([`HeldBody::moved`]): a mirror image, a scaling or a shear. Held by the kernel,
+    /// with its history over `[self]`
+    /// (each face from the face it is: a mirror image may number them afresh). What Mirror and a
+    /// scaled copy ask. `None`: the router maps the record.
+    fn transformed(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The body's volume, area and centre, integrated by its kernel on its exact faces: what
     /// measuring the body reads. `None`: the router integrates the record's (a fallback for a
     /// kernel outside solidcore).
     fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        None
+    }
+
+    /// The exact area (mm²) of face `face` (its [`HeldTopology`] id), as trimmed, to within
+    /// `accuracy` of it (relative), `Ok(None)` when the kernel cannot tell: what telling a face of
+    /// no area from a sliver asks. `None`: the router integrates the record's.
+    fn face_area(&self, _face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
         None
     }
 

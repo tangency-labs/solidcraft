@@ -984,6 +984,11 @@ impl HeldBody for Loopback {
         Some(Ok(Arc::new(Loopback { body })))
     }
 
+    fn transformed(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's transform of its own body, with its history over it.
+        Some(crate::ops::transform_matrix(&self.body, matrix).map(LoopbackKernel::hold_made).map_err(BackendError::from))
+    }
+
     fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
         // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
         Some(crate::validation::validity(&self.body).map_err(BackendError::from))
@@ -999,6 +1004,14 @@ impl HeldBody for Loopback {
         // solidcore's integration of its own body, kept on it as for any body it measures.
         let m = crate::measure::measure_mass(&self.body);
         Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
+    }
+
+    fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        // solidcore's integration on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(crate::topo::own_face_area(&self.body, face, accuracy)))
     }
 
     fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
@@ -1405,6 +1418,39 @@ mod tests {
             let held_other = hold(other);
             assert_eq!(crate::distance::interiors_disjoint(&held, &held_other), want, "{what}");
             assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
+    /// as solidcore's transform of its own body, with a history over the held body that checks.
+    /// A drilled box mirrored across x = 0 and scaled by 2 along z.
+    #[test]
+    fn a_held_body_mirrored_or_scaled_is_its_kernels() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let stretch = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, m) in [("mirror", mirror), ("stretch", stretch)] {
+            let want = crate::ops::transform_matrix(&drilled, m).unwrap();
+            let held = hold(drilled.clone());
+            let made = held.held_body().unwrap().transformed(m).unwrap().unwrap();
+            let given = crate::adopt::made_of(made, &[&held]).unwrap();
+            assert_eq!(given.record(), want.record(), "{what}");
+            assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
+        }
+    }
+
+    /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
+    /// as solidcore's on its own body, with no record made: every face of a drilled box.
+    #[test]
+    fn a_held_bodys_face_areas_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
+            assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
