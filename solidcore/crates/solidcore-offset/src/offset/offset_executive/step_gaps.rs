@@ -36,7 +36,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
-use crate::math::{max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -1675,13 +1675,13 @@ impl OffsetExecutive {
         }
         let far_point = b.vertex(far)?.point;
         let delta = far_point - vertex_point;
-        let meets = delta.x.hypot(delta.y).hypot(delta.z) <= tol;
+        let meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
         if !meets {
             let Some(trim_end) = trim_end else {
                 return Ok(false);
             };
             let delta = far_point - trim_end;
-            let trim_meets = delta.x.hypot(delta.y).hypot(delta.z) <= tol;
+            let trim_meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
             if !trim_meets {
                 return Ok(false);
             }
