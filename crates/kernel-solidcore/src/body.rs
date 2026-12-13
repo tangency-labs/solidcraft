@@ -3165,6 +3165,42 @@ impl Body {
         }
     }
 
+    /// A box that holds the body's exact box ([`Body::exact_bounds`]), known without measuring
+    /// it: the exact box itself when it is known (measured, a mesh body's, another kernel's), else
+    /// one proved from the record without building its kernel form ([`record_enclosure`]). For a
+    /// body placed lazily and not moved yet, its part's box (measured or proved) moved by the
+    /// placement, with the part's own should the move fail; the record is not moved. `None` where
+    /// no box is proved. A query about a point or a line far from the body can pass it over with
+    /// this box, where the exact box of a part read from a file first builds its kernel form.
+    pub fn enclosing_bounds(&self) -> Option<Aabb3> {
+        if let Some(held) = self.held_bounds() {
+            return Some(held);
+        }
+        if self.is_mesh() {
+            return Some(self.outline_bounds());
+        }
+        if let Some(b) = self.cached_bounds() {
+            return Some(b);
+        }
+        let b = match &self.record {
+            RecordCell::Held(_) => return None,
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
+                let measured = lazy.source_bounds().lock().ok().and_then(|g| *g);
+                let part = match measured {
+                    Some(b) => b.inflated(record_slack(lazy.source(), &b)),
+                    None => record_enclosure(lazy.source())?,
+                };
+                let (lo, hi) =
+                    solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
+                        .ok()?;
+                let moved = Aabb3 { min: v3(lo), max: v3(hi) };
+                moved.inflated(record_slack(lazy.source(), &moved)).union(&part)
+            }
+            RecordCell::Ready(_) | RecordCell::Moved(_) => record_enclosure(self.record())?,
+        };
+        (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then_some(b)
+    }
+
     /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
     /// ([`solidcraft_kernel_api::HeldBody::bounds`]), kept. `None` when no other kernel holds it
     /// or its kernel gives no box. Its kernel is asked with the cell unlocked: a kernel may keep
@@ -5729,6 +5765,112 @@ fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
     Some(b)
 }
 
+/// A box holding every point of a record's vertices, edges and faces, so its exact box (the
+/// extrema of each on its exact curve or surface), proved from the record alone
+/// ([`Body::enclosing_bounds`]): its vertices, its edges' box ([`record_edge_bounds`]) and, for each
+/// face, a box holding what its surface reaches past its edges ([`face_reach`]), grown by
+/// [`record_slack`]. `None` where an edge or a face is not bounded so, or a number is not finite.
+fn record_enclosure(record: &Brep) -> Option<Aabb3> {
+    let mut b = record_edge_bounds(record)?;
+    for v in &record.vertices {
+        hold_point(&mut b, v3(v.point))?;
+    }
+    for f in &record.faces {
+        face_reach(f, &mut b)?;
+    }
+    if b.is_empty() {
+        return None;
+    }
+    Some(b.inflated(record_slack(record, &b)))
+}
+
+/// How far a record's exact box may stand past the box of its exact curves and surfaces: four
+/// times its largest tolerance (a face is trimmed by curves in its own parameters, which lie
+/// within its edges' tolerance of the edges), and a millionth of the box's reach from the origin
+/// and of its size, for the rounding of the kernel's extrema and of a move.
+fn record_slack(record: &Brep, b: &Aabb3) -> f64 {
+    let tol = record.vertices.iter().map(|v| v.tolerance).chain(record.edges.iter().map(|e| e.tolerance)).fold(record.tolerance, f64::max);
+    let mut origin = Aabb3::EMPTY;
+    origin.add(Vec3::new(0.0, 0.0, 0.0));
+    4.0 * tol.max(0.0) + 1e-6 * (1.0 + b.union(&origin).diagonal())
+}
+
+/// Grows `b` by a box holding the points of `face` that the box of its edges may not hold
+/// ([`record_enclosure`]). Why it holds them, in exact arithmetic:
+/// - a face on a plane lies within the hull of its edges;
+/// - a face on a cylinder or a cone too: its surface is a straight line along `v` at each `u`, and
+///   at each `u` the face spans pieces of that line whose ends lie on its edges (or are its
+///   apex, a vertex);
+/// - a face on a sphere or a ball patch lies in the sphere's box, and one on a torus in the box of
+///   the sphere about its centre with the radii's sum for radius;
+/// - a face on a spline (or one parameterised on its NURBS form, which is then its geometry),
+///   with its domain within the knots' (degree at least 1, knots finite and not decreasing) and
+///   every weight above zero, is a convex combination of the control points there.
+///
+/// A revolution, a blend or a sweep by its definition, or a spline that fails those checks gives
+/// no box.
+fn face_reach(face: &brep::Face, b: &mut Aabb3) -> Option<()> {
+    if let Some(form) = &face.nurbs {
+        return surface_hull(form, face.domain, b);
+    }
+    match &face.surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => Some(()),
+        Surface::Sphere { frame, radius } => hold_ball(b, frame.origin, *radius),
+        Surface::BallPatch { center, radius } => hold_ball(b, *center, *radius),
+        Surface::Torus { frame, major_radius, minor_radius, .. } => hold_ball(b, frame.origin, major_radius.abs() + minor_radius.abs()),
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => surface_hull(&face.surface, face.domain, b),
+        Surface::PlacedRevolution { .. } | Surface::Blend { .. } | Surface::Sweep { .. } => None,
+    }
+}
+
+/// Grows `b` by the box of the ball of `radius` about `center` ([`face_reach`]).
+fn hold_ball(b: &mut Aabb3, center: [f64; 3], radius: f64) -> Option<()> {
+    let r = radius.abs();
+    if !r.is_finite() {
+        return None;
+    }
+    let reach = Vec3::new(r, r, r);
+    hold_point(b, v3(center) - reach)?;
+    hold_point(b, v3(center) + reach)
+}
+
+/// Grows `b` by the control points of a spline surface over `domain` (`[[u0, u1], [v0, v1]]`),
+/// as [`face_reach`] says; `None` for any other surface, or one that fails its checks.
+fn surface_hull(surface: &Surface, [[u0, u1], [v0, v1]]: [[f64; 2]; 2], b: &mut Aabb3) -> Option<()> {
+    let (u_knots, v_knots, rows) = match surface {
+        Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len()),
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len()),
+        _ => return None,
+    };
+    let columns = match surface {
+        Surface::Spline { points, .. } => points.first().map(Vec::len),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.first().map(Vec::len),
+        _ => None,
+    }?;
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    within_knots(u_knots, rows, u0.min(u1), u0.max(u1))?;
+    within_knots(v_knots, columns, v0.min(v1), v0.max(v1))?;
+    match surface {
+        Surface::Spline { points, .. } => points.iter().try_for_each(|row| {
+            (row.len() == columns).then_some(())?;
+            row.iter().try_for_each(|p| hold_point(b, v3(*p)))
+        }),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().try_for_each(|row| {
+            (row.len() == columns).then_some(())?;
+            row.iter().try_for_each(|h| {
+                let w = h[3];
+                if !(w > 0.0) {
+                    return None;
+                }
+                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
+            })
+        }),
+        _ => None,
+    }
+}
+
 /// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
 fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
     if !(t0.is_finite() && t1.is_finite()) {
@@ -5891,3 +6033,7 @@ mod section_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "enclosing_bounds_tests.rs"]
+mod enclosing_bounds_tests;

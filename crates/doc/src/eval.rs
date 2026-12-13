@@ -6463,6 +6463,9 @@ fn hole_reads(vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> O
         .iter()
         .enumerate()
         .filter(|(_, b)| {
+            if surely_clear(b, |e| line_meets_box(p, dir, &e.inflated(pad))) {
+                return false;
+            }
             let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
             bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() || line_meets_box(p, dir, &bb.inflated(pad))
         })
@@ -15238,7 +15241,8 @@ fn hole_surface_eps(st: &ModelState) -> f64 {
 /// nothing there to meet (in an assembly of hundreds of parts, most of them).
 fn hole_axis_misses(b: &ModelBody, p: Vec3, dir: Vec3, eps: f64) -> bool {
     let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
-    b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad)))
+    surely_clear(b, |bb| line_meets_box(p, dir, &bb.inflated(pad)))
+        || b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad)))
 }
 
 /// Where `p` lies against `b`, as the kernel says.
@@ -17386,7 +17390,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
         let tol = b.body.tolerance().max(1e-9);
-        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
+        if surely_clear(b, |bounds| bounds.inflated(tol).contains(p)) || b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }
         match b.body.classify_point(p) {
@@ -18242,14 +18246,27 @@ struct HoleBuilt {
     tools: Vec<Traced>,
 }
 
-/// The scale a hole's tools are sized by: the largest body the hole's axis meets (#2904), so a
-/// large body elsewhere in the model changes neither the tool's reach above the face nor its
-/// depth. A hole whose axis meets no body is sized by the
-/// largest body of the model, as before.
+/// Whether `b` is surely clear of what `meets` looks for: a box that holds its exact box, known
+/// without measuring that one ([`kernel::Body::enclosing_bounds`]), does not meet it. `meets` must
+/// meet every box holding one it meets, so the exact box does not meet it either. A part far from a
+/// hole is passed over so: the exact box of a part read from a file first builds its kernel form,
+/// most of a hole's time in an assembly of hundreds of parts.
+fn surely_clear(b: &ModelBody, meets: impl FnOnce(&solidcraft_geom::Aabb3) -> bool) -> bool {
+    b.body.enclosing_bounds().is_some_and(|bb| !meets(&bb))
+}
+
 /// Whether `p` may lie in or on `b`: within its exact box grown by the display tolerance, as
 /// [`hole_axis_size`] reads it. A point beyond is outside the body.
 fn may_hold(b: &ModelBody, p: Vec3) -> bool {
+    if surely_clear(b, |bb| box_may_hold(b, bb, p)) {
+        return false;
+    }
     let Ok(bb) = b.body.exact_bounds() else { return true };
+    box_may_hold(b, &bb, p)
+}
+
+/// Whether `p` lies within `bb` grown by twice `b`'s display tolerance ([`may_hold`]).
+fn box_may_hold(b: &ModelBody, bb: &solidcraft_geom::Aabb3, p: Vec3) -> bool {
     let pad = 2.0 * b.display_tol();
     !bb.is_empty()
         && (bb.min.x - pad..=bb.max.x + pad).contains(&p.x)
@@ -18277,7 +18294,14 @@ fn hole_point_classes<'a>(st: &'a ModelState, p: Vec3, mesh_scope: &'a [String])
 /// Whether a hole's axis through `position` along `dir` (an unbounded line) meets body `b`'s
 /// exact box, grown by twice the body's display tolerance less `slack` ([`hole_axis_size`]).
 fn hole_axis_meets(b: &ModelBody, position: &Vec3, dir: Vec3, slack: f64) -> bool {
-    let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+    if surely_clear(b, |bb| axis_meets_box(b, bb, position, dir, slack)) {
+        return false;
+    }
+    axis_meets_box(b, &b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds()), position, dir, slack)
+}
+
+/// Whether the axis of [`hole_axis_meets`] meets `bb` grown as it grows `b`'s exact box.
+fn axis_meets_box(b: &ModelBody, bb: &solidcraft_geom::Aabb3, position: &Vec3, dir: Vec3, slack: f64) -> bool {
     if bb.is_empty() {
         return false;
     }
@@ -18304,6 +18328,10 @@ fn hole_axis_met_size(st: &ModelState, position: &Vec3, dir: Vec3, slack: f64) -
     st.bodies.iter().filter(|b| hole_axis_meets(b, position, dir, slack)).map(|b| b.body.size()).fold(0.0, f64::max)
 }
 
+/// The scale a hole's tools are sized by: the largest body the hole's axis meets (#2904), so a
+/// large body elsewhere in the model changes neither the tool's reach above the face nor its
+/// depth. A hole whose axis meets no body is sized by the
+/// largest body of the model, as before.
 fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
     // The axis (an unbounded line) against the bodies' exact boxes, grown by the display tolerance.
     let met = hole_axis_met_size(st, position, dir, 0.0);
@@ -18347,11 +18375,14 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
             .iter()
             .enumerate()
             .filter(|(_, b)| {
+                let pad = wide + 2.0 * b.display_tol() + 4.0 * b.body.tolerance() + 1e-3;
+                if surely_clear(b, |e| spots.iter().any(|p| line_meets_box(*p, n, &e.inflated(pad)))) {
+                    return false;
+                }
                 let Ok(bb) = b.body.exact_bounds() else { return true };
                 if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
                     return true;
                 }
-                let pad = wide + 2.0 * b.display_tol() + 4.0 * b.body.tolerance() + 1e-3;
                 spots.iter().any(|p| line_meets_box(*p, n, &bb.inflated(pad)))
             })
             .map(|(i, _)| i)
@@ -18398,7 +18429,11 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let slack = 2.0 * b.body.tolerance() + 1e-6;
         // The body's exact box (grown by its tolerance), when the kernel gives one: clear of the
-        // column, or wholly at or below the face, it has nothing in the run-on's way.
+        // column, or wholly at or below the face, it has nothing in the run-on's way. A box that
+        // holds it, clear of the column, tells the first without measuring it.
+        if surely_clear(b, |e| !more::boxes_apart(&Some(e.inflated(slack)), &column_box)) {
+            continue;
+        }
         let bb = more::exact_box(&b.body);
         if more::boxes_apart(&bb, &column_box) {
             continue;
