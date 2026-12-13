@@ -1674,18 +1674,23 @@ impl OffsetExecutive {
             return Ok(false);
         }
         let far_point = b.vertex(far)?.point;
-        let delta = far_point - vertex_point;
-        let meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
-        if !meets {
-            let Some(trim_end) = trim_end else {
-                return Ok(false);
-            };
-            let delta = far_point - trim_end;
-            let trim_meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
-            if !trim_meets {
+        let move_to_far = if let Some(trim_end) = trim_end {
+            let delta = far_point - vertex_point;
+            let meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
+            if !meets {
+                let delta = far_point - trim_end;
+                let trim_meets = det::hypot(det::hypot(delta.x, delta.y), delta.z) <= tol;
+                if !trim_meets {
+                    return Ok(false);
+                }
+            }
+            !meets
+        } else {
+            if far_point.distance(vertex_point) > tol {
                 return Ok(false);
             }
-        }
+            false
+        };
         let mut across = None;
         let mut orig_eus = self.edgeuse_to_edgeuses.firsts(u);
         if orig_eus.is_empty() {
@@ -1711,7 +1716,7 @@ impl OffsetExecutive {
         if self.operation() != OffsetOperation::LocalOperation && across.is_none() {
             return Ok(false);
         }
-        if !meets {
+        if move_to_far {
             let key_of = notifications.result_key_of;
             crate::topology::vertex::set_point(
                 b,
