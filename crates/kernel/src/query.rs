@@ -6,7 +6,7 @@ use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Brep;
 use solidcraft_kernel_api::{OpKind, Queries};
 
-pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
+pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
 
 use crate::{Which, which};
 use solidcraft_kernel_solidcore::backend::{QueryForm, Solidcore};
@@ -156,6 +156,23 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         kernel().query_ray_known(&self.form, o, d, accept, reach)
+    }
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
+    /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be
+    /// read.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        kernel().query_cylinder_angle_in_v(&self.form, f)
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm, together with whether every edge met
+    /// `tolerance`. `None` when `f` is out of range, not a cylinder, `tolerance` is not finite
+    /// and positive, an edge cannot be evaluated, or the boundary has no axial height.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        kernel().query_cylinder_axial_extent(&self.form, f, tolerance)
     }
 }
 

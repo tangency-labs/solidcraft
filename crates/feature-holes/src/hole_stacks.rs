@@ -10,8 +10,9 @@
 //! coaxial `Cone` face whose narrow rim is the wall's own circle, and the wall's extent runs on
 //! through it. A cylinder with two whole circular rims gets its axial extent from the
 //! rim planes, even when the face's NURBS swaps U and V. A wall whose NURBS puts the angle in
-//! `v` (its seam or sides run along `u`) and whose rims are not two whole circles gets it from
-//! points of its boundary edges, measured along the axis. Other extents use the faces'
+//! `v` (its seam or sides run along `u`) and whose rims are not two whole circles gets its axial
+//! extent from the kernel's cylinder boundary-extent query, refusing a capped result that did not
+//! meet [`SAG`]. Other extents use the faces'
 //! `v` domains held to the `v` their loops' pcurves' control points bound. Axes, radii
 //! and rims come from the faces' analytic data, the rest from
 //! the boundary edges' evaluated ends and middles. Nothing here meshes the body, and no `u`
@@ -33,7 +34,6 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use cad_geom::det::DetMath;
-use cad_geom::vec_geom::span_along;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
@@ -66,8 +66,8 @@ const KEYWAY_OVER: f64 = 0.1;
 const MAX_CROSSES: u64 = 4_000_000;
 /// Two axes are parallel when their unit vectors' dot is this close to one either way round.
 const PARALLEL: f64 = 1.0 - 1e-5;
-/// How far, in mm, a wall's boundary edges may bow from the chords between the points read off
-/// them for its extent ([`boundary_extent`]): a hundredth of the micrometre holes compare at.
+/// Axial-extent tolerance, in mm, requested from the kernel's cylinder boundary-extent query:
+/// a hundredth of the micrometre holes compare at.
 const SAG: f64 = 1e-5;
 
 /// One bore of one body: a round hole, or an obround slot (`slot`).
@@ -580,21 +580,17 @@ fn wall<'a>(
     let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
     let mut sides = Vec::new();
-    // The edges that run along the axis: the seam and the sides.
-    let mut axial = Vec::new();
     let mut rim = None;
     for (e, n) in &uses {
         let ([a, b], mid) = edges.get(*e).and_then(|x| x.as_ref())?;
-        let along = (*b - *a).dot(axis);
-        let perp = (*b - *a) - axis * along;
         if *n >= 2 {
-            axial.push(*e);
             continue; // the seam, in its two uses
         }
+        let along = (*b - *a).dot(axis);
+        let perp = (*b - *a) - axis * along;
         if perp.len() <= NEAR {
             if along.abs() > NEAR {
                 sides.push(*a); // an edge along the axis: its end carries its angle
-                axial.push(*e);
             }
         } else if rim.is_none() {
             // An edge around the axis, between the sides: its middle lies in the covered arc.
@@ -602,11 +598,22 @@ fn wall<'a>(
         }
     }
     // A form with the angle in `v` has no height in its `v` domain: reading it would give the
-    // wall's circumference as its extent.
+    // wall's circumference as its extent. Ask the kernel for its boundary extent and do not treat
+    // a capped result as exact.
     let t = match circular_rim_extent(&uses, &record.edges, point, axis, radius) {
         Some(t) => t,
-        None if angle_in_v(f, &axial) => boundary_extent(record, query, &uses, edges, point, axis)?,
-        None => frame_extent(f)?,
+        None => {
+            let q = query.get_or_init(|| Query::new(record));
+            if q.cylinder_angle_in_v(face) == Some(true) {
+                let extent = q.cylinder_axial_extent(face, SAG)?;
+                if !extent.within_tolerance {
+                    return None;
+                }
+                extent.range
+            } else {
+                frame_extent(f)?
+            }
+        }
     };
     let rims = rim_edges(&uses, axis, edges);
     let whole = |covered: f64, piece: bool, opening: Option<Vec3>| Wall {
@@ -692,79 +699,6 @@ fn circular_rim_extent(uses: &BTreeMap<usize, usize>, edges: &[Edge], point: Vec
         }
         lo = lo.min(z);
         hi = hi.max(z);
-    }
-    (lo < hi).then_some([lo, hi])
-}
-
-/// Whether a face's NURBS form puts the angle round the axis in `v` and the height in `u` (an
-/// extruded ring's bore): its edges along the axis (`axial`, its seam and sides) keep one angle,
-/// so their pcurves then run along `u`. `false` for a face without such edges or whose pcurves
-/// for them cannot be read: the form is then taken as SMLib makes a cylinder's, the angle in `u`.
-fn angle_in_v(f: &Face, axial: &[usize]) -> bool {
-    // How far the pcurves of the edges along the axis reach in u and in v.
-    let mut reach = [0.0_f64; 2];
-    let mut seen = false;
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
-        for u in edges.iter().filter(|u| axial.contains(&(u.edge as usize))) {
-            let points: Vec<[f64; 2]> = match &u.pcurve {
-                Curve2::Spline { points, .. } => points.clone(),
-                Curve2::RationalSpline { homogeneous, .. } => {
-                    let mut out = Vec::new();
-                    for h in homogeneous {
-                        if !(h[2].is_finite() && h[2] > 0.0) {
-                            return false;
-                        }
-                        out.push([h[0] / h[2], h[1] / h[2]]);
-                    }
-                    out
-                }
-            };
-            for (k, slot) in reach.iter_mut().enumerate() {
-                let (lo, hi) = points.iter().map(|p| p[k]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
-                if !(lo.is_finite() && hi.is_finite()) {
-                    return false;
-                }
-                *slot = slot.max(hi - lo);
-            }
-            seen = true;
-        }
-    }
-    seen && reach[0] > reach[1]
-}
-
-/// A wall's extent along `axis` from `point`, from its boundary: the points of every edge its
-/// face uses (seam, rims, sides), read within [`SAG`] of the edge, so the extremes are met to
-/// within it. An edge the query cannot sample gives its ends and middle. `None` when a point is
-/// not finite or the edges have no height.
-fn boundary_extent<'a>(
-    record: &'a Brep,
-    query: &OnceCell<Query<'a>>,
-    uses: &BTreeMap<usize, usize>,
-    edges: &[Option<([Vec3; 2], Vec3)>],
-    point: Vec3,
-    axis: Vec3,
-) -> Option<[f64; 2]> {
-    let query = query.get_or_init(|| Query::new(record));
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &e in uses.keys() {
-        let points: Vec<Vec3> = match query.edge_points(e, SAG) {
-            Some(sampled) => sampled.into_iter().map(|(_, p)| p).collect(),
-            None => {
-                let ([a, b], mid) = edges.get(e)?.as_ref()?;
-                vec![*a, *b, *mid]
-            }
-        };
-        for p in points {
-            // A point is a box of no size: both ends of its span are its height.
-            let [h, _] = span_along(p, p, point, axis);
-            if !h.is_finite() {
-                return None;
-            }
-            lo = lo.min(h);
-            hi = hi.max(h);
-        }
     }
     (lo < hi).then_some([lo, hi])
 }
