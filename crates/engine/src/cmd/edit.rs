@@ -4811,15 +4811,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
-    // A pattern of components redefined with the same components (the Pattern dialog sends them
-    // by name) keeps copying them from the placements it copied them from.
-    if let (FeatureKind::Pattern { components, seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
-        (&old.kind, &mut new.kind)
+    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
+    // each old seed whose component stays in the new list.
+    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
         && copied_from.is_empty()
-        && after == components
+        && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
     {
-        copied_from.clone_from(seeds);
+        copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
     }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()

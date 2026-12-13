@@ -10244,3 +10244,64 @@ fn deleting_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
     assert!(row_copies.iter().all(|id| s.doc.occurrences.iter().all(|o| o.id != *id)), "the copies go with their pattern");
     assert_eq!(s.doc.occurrence_of(screw).map(|o| o.id), Some(screw_first));
 }
+
+/// Editing a component pattern to change its component list keeps every old seed whose component
+/// remains in the pattern: dropping another part leaves the surviving part's copies on its later
+/// placement and following it when a joint moves it, while dropping the seeded part clears its
+/// seed.
+#[test]
+fn redefining_a_seeded_pattern_to_drop_another_part_keeps_its_seed_and_follows_it() {
+    let (mut s, plate, shaft, first, second) = shaft_placed_twice_one_on_a_slider();
+    placed_box_component(&mut s, "Washer");
+    let washer = s.doc.components.iter().find(|c| c.name == "Washer").map(|c| c.id).expect("Washer");
+    let washer_first = s.doc.occurrence_of(washer).unwrap().id;
+    let p = json!({"occurrences": [[second], [washer_first]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 104, "name": "Pair"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert_eq!(pattern_seeds_of(&s.doc, feature), [second]);
+    assert_eq!(pattern_copies(&s.doc, feature).len(), 4);
+
+    // Edit the pattern to drop Washer (sending components by name, as the Pattern dialog does).
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": feature,
+            "command": "solid.pattern.rectangular",
+            "params": {"components": ["Shaft"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 104}
+        }),
+    );
+    assert_eq!(pattern_seeds_of(&s.doc, feature), [second]);
+    let copies = pattern_copies(&s.doc, feature);
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert_eq!(placements_of(&s, "Washer"), 1);
+    let seed = s.doc.occurrences.iter().find(|o| o.id == second).unwrap();
+    for (i, &copy) in copies.iter().enumerate() {
+        let o = s.doc.occurrences.iter().find(|o| o.id == copy).unwrap();
+        assert_eq!((o.component, o.parent), (shaft, 0));
+        let shift = 104.0 * (i + 1) as f64;
+        for (k, (got, want)) in o.transform.iter().flatten().zip(seed.transform.iter().flatten()).enumerate() {
+            let want = if k == 12 { want + shift } else { *want };
+            assert!((got - want).abs() < 1e-9, "copy {i} stays on the second placement: {:?}", o.transform);
+        }
+    }
+    let ids = [plate, first, second, copies[0], copies[1]];
+    let before: Vec<f64> = ids.iter().map(|id| placed_x(&s, *id)).collect();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+    let moved: Vec<f64> = ids.iter().zip(&before).map(|(id, b)| placed_x(&s, *id) - b).collect();
+    for (got, want) in moved.iter().zip([50.0, 0.0, 50.0, 50.0, 50.0]) {
+        assert!((got - want).abs() < 1e-6, "plate, second placement and surviving copies move 50 mm while first stays: {moved:?}");
+    }
+
+    // Dropping the seeded part itself does not leave its seed behind.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": feature,
+            "command": "solid.pattern.rectangular",
+            "params": {"components": ["Washer"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 104}
+        }),
+    );
+    assert!(pattern_seeds_of(&s.doc, feature).is_empty());
+}
