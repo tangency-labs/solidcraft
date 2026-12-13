@@ -5550,14 +5550,18 @@ impl Body {
     /// each the lumps listed with the voids inside them. The parts carry their history over
     /// `[self]`, as lumps do.
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
-        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
-        let record = self.kernel_record();
-        let regions = record.material_regions();
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
         if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
             return Err(KernelError::Invalid("lumps: face source table does not match the body".into()));
         }
+        // The kernel holding the body cuts it, before its record is made.
+        if let Some(parts) = self.held_parts(groups)? {
+            return Ok(parts);
+        }
+        // Solidcore's operation, on its own form of the body ([`Body::kernel_record`]).
+        let record = self.kernel_record();
+        let regions = record.material_regions();
         groups
             .iter()
             .map(|group| {
@@ -5575,6 +5579,45 @@ impl Body {
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
+    }
+
+    /// [`Body::parts`] as the kernel holding this body cuts it
+    /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
+    /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
+    /// shape: each face's construction source, from the face of this body it is (by the
+    /// history), and this body's regularization protection. `Ok(None)` when no other kernel
+    /// holds the body or its kernel gives no answer, or one with another number of parts than
+    /// groups (logged): the record answers then. A position that is not a lump is refused as
+    /// the record path refuses it; the kernel's own refusal (or panic) is returned.
+    fn held_parts(&self, groups: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
+        use crate::history::FaceOrigin;
+        let Some(held) = self.held_body() else { return Ok(None) };
+        let lumps = self.material_region_count();
+        if let Some(k) = groups.iter().flatten().find(|&&k| k >= lumps) {
+            return Err(KernelError::Invalid(format!("no lump {k}")));
+        }
+        let Some(made) = crate::guard("parts", || held.parts(groups).transpose().map_err(KernelError::from))? else { return Ok(None) };
+        if made.len() != groups.len() {
+            log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
+            return Ok(None);
+        }
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self)).collect::<Result<Vec<_>>>()?;
+        let Some(all) = self.face_sources.as_ref() else {
+            return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
+        };
+        let with_sources = |part: Body| {
+            let Some(history) = part.history() else {
+                log::warn!("parts: the kernel holding the body gives no history; the faces have no construction sources");
+                return part.inherit_regularization_protection(self);
+            };
+            let source = |f: usize| match history.faces.get(f).map(|p| p.origins.as_slice()) {
+                Some([FaceOrigin::Face { operand: 0, face }]) => all.get(*face).cloned().flatten(),
+                _ => None,
+            };
+            let sources = std::sync::Arc::new((0..part.face_count()).map(source).collect::<Vec<_>>());
+            part.with_face_sources(Some(sources)).inherit_regularization_protection(self)
+        };
+        Ok(Some(parts.into_iter().map(with_sources).collect()))
     }
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
