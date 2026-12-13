@@ -12329,7 +12329,7 @@ fn index_counts_the_solid_items_in_its_walk() {
     let mut rd = Reader::new(ex.clone(), 1);
     rd.index();
     assert_eq!(rd.solid_items, expected);
-    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
     assert_eq!(reading.rd.solid_items, expected);
 }
 
@@ -12422,7 +12422,7 @@ fn benchmark_structure_read() {
     let mut best = f64::INFINITY;
     for run in 0..5 {
         let mark = solidcraft_profile::mark();
-        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
         let report = mark.report();
         assert!(!reading.tree.is_empty());
         drop(reading);
