@@ -13615,24 +13615,43 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
 #[test]
 fn a_loft_cut_to_a_nearly_centred_tangent_tip_keeps_the_pole() {
     all_fixes();
-    let block = make_box([4.0, 0.0, 0.0], [6.0, 4.0, 6.0]).unwrap();
-    let loft = solidcore_ops::sweep::loft_to_point_tangent(
-        &[Curve::Arc {
-            center: [7.0, 0.0, 3.0],
-            axis: [0.0, -1.0, 0.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: 1.0,
-            start: 0.0,
-            end: TAU,
-        }],
-        [7.0 - 1e-10, 1.0, 3.0 - 2e-10],
-    )
-    .unwrap();
-    assert!(loft.check(CheckLevel::All).unwrap().is_valid());
-    let cut = boolean(block, loft, BooleanOp::Subtract).unwrap().unwrap();
+    // Both fits used to change the tip's chart. The first opened the pole into a
+    // revolution's small ring. The second kept the net but gave it a sphere definition.
+    for ([x, z], [dx, dz]) in [([7.0, 3.0], [-1e-10, -2e-10]), ([0.0, 0.0], [2e-10, 1e-10])] {
+        let block = make_box([x - 3.0, 0.0, z - 3.0], [6.0, 4.0, 6.0]).unwrap();
+        let tip = [x + dx, 1.0, z + dz];
+        let loft = solidcore_ops::sweep::loft_to_point_tangent(
+            &[Curve::Arc {
+                center: [x, 0.0, z],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 1.0,
+                start: 0.0,
+                end: TAU,
+            }],
+            tip,
+        )
+        .unwrap();
+        assert!(loft.check(CheckLevel::All).unwrap().is_valid());
+        let cut = boolean(block, loft, BooleanOp::Subtract).unwrap().unwrap();
 
-    // The box keeps its six faces, twelve edges and eight vertices. The pocket adds
-    // one wall, a rim and a seam, and two vertices (the seam's ends on rim and tip).
-    one_valid_solid_of_volume(&cut, [7, 14, 10], 144.0 - 2.0 * PI / 3.0, 1e-9);
-    assert_eq!(cut.to_record().unwrap().0.shells.len(), 1);
+        // The box keeps its six faces, twelve edges and eight vertices. The pocket adds
+        // one wall, a rim and a seam, and two vertices (the seam's ends on rim and tip).
+        one_valid_solid_of_volume(&cut, [7, 14, 10], 144.0 - 2.0 * PI / 3.0, 1e-9);
+        let record = cut.to_record().unwrap().0;
+        assert_eq!(record.shells.len(), 1);
+        assert_eq!(
+            record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, Surface::RationalSpline { .. }))
+                .count(),
+            1,
+            "the wall keeps its rational spline at {tip:?}"
+        );
+        assert!(
+            record.vertices.iter().any(|v| v.point == tip),
+            "the cut keeps the exact pole at {tip:?}"
+        );
+    }
 }
