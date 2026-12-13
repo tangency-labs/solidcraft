@@ -125,7 +125,7 @@ pub fn foot_step(
 /// never ends the search while it moves the iterate. Inside the domain the steps, and when
 /// they stop, are upstream's.
 ///
-/// An iterate that stays where it is ends the search (#30357): every later one is the same.
+/// An iterate that stays where it is ends the search (#30357, #27669): every later one is the same.
 /// It is the foot. Only a side cuts such a step, say `v`'s, with `u`'s below its rounding. A
 /// side whose distance falls outward is held and takes no step, so there the distance does
 /// not fall outward while the step `dv` goes outward. From `b du + c dv = rv` with `rv` zero or
@@ -158,7 +158,9 @@ pub fn foot_on_surface(
         uv = next;
         // a step the domain cut short ends on a side the held step has not been taken from:
         // the next iterate takes it (the cut is no measure of how near the foot is)
-        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
+        if next == free
+            && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs())
+        {
             return Ok(Some(uv));
         }
     }
