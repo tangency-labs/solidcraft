@@ -2898,6 +2898,79 @@ pub fn update_tsect_point_at_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?S
     Ok(())
 }
 
+/// Snap a trace step to a target, keeping a knot station's arriving evaluation.
+/// A target inside the arriving span may shorten it if the new span passes the same tests.
+fn snap_trace_point<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    prev: TsectId,
+    next: TsectId,
+    target: TsectId,
+    uvs: Option<[Point2; 2]>,
+) -> Result<bool> {
+    let si = v.intersector_mut();
+    let target_point = si.point(target)?;
+    let surfaces = [SrfIndex::First, SrfIndex::Second];
+    let uvs = uvs.unwrap_or_else(|| surfaces.map(|s| target_point.uv_pos(s)));
+    if si.knot_departure.as_ref().is_none_or(|(id, _)| *id != next) {
+        update_tsect_point_at_with(v, k, prev, next, target, uvs)?;
+        return Ok(true);
+    }
+
+    let mut snapped = si.point(next)?.clone();
+    snapped.user_doubles = target_point.user_doubles;
+    snapped.user_pointer.clone_from(&target_point.user_pointer);
+    let at_station = uvs == surfaces.map(|s| snapped.uv_pos(s));
+    if !at_station {
+        let from = si.point(prev)?;
+        let station = (
+            snapped.crv_pos(),
+            snapped.crv_deriv(),
+            snapped.curve_parameter,
+        );
+        let side = |a, b| if a < b { Side::Right } else { Side::Left };
+        let sides = surfaces.map(|s| {
+            let a = from.uv_pos(s);
+            let b = at(&uvs, s);
+            (side(a.x, b.x), side(a.y, b.y))
+        });
+        if ignored(si.compute_point_values_on(k, uvs, &mut snapped, Some(from), None, sides))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        // A target after the station belongs to the departing span.
+        let delta = snapped.crv_pos() - from.crv_pos();
+        snapped.curve_parameter = from.curve_parameter + delta.length();
+        let gap = snapped
+            .srf_pos(SrfIndex::First)
+            .distance(snapped.srf_pos(SrfIndex::Second));
+        if !(gap <= si.this_approx_tol_3d
+            && delta.dot(from.crv_deriv()) > 0.0
+            && (snapped.crv_pos() - station.0).dot(station.1) < 0.0
+            && snapped.curve_parameter < station.2)
+        {
+            return Ok(false);
+        }
+        let original = std::mem::replace(si.point_mut(next)?, snapped.clone());
+        let accuracy = si.test_span_accuracy(k, prev, next);
+        *si.point_mut(next)? = original;
+        let Some(accuracy) = ignored(accuracy)?.filter(|a| a.found_good_point) else {
+            return Ok(false);
+        };
+        snapped.deviation = snapped
+            .deviation
+            .max(accuracy.deviation_found.unwrap_or_default());
+    }
+    let parameter = snapped.curve_parameter;
+    *si.point_mut(next)? = snapped;
+    let target_point = si.point_mut(target)?;
+    if target_point.curve_parameter < 0.0 {
+        target_point.curve_parameter = parameter;
+    }
+    Ok(true)
+}
+
 /// Not upstream (#17218): the through point's uv on each surface, moved by whole periods
 /// (where `si` has one) to the image nearest `prev`'s uv.
 ///
@@ -2975,18 +3048,16 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let mut shifted = through_tsp;
         *shifted.uv_pos_mut(SrfIndex::First) = uvs[0];
         *shifted.uv_pos_mut(SrfIndex::Second) = uvs[1];
-        if on_through
+        if (on_through
             || is_point_on_tsect_curve(
                 k,
                 &shifted,
                 v.intersector().point(p1)?,
                 v.intersector().point(next)?,
                 tol,
-            )?
+            )?)
+            && snap_trace_point(v, k, p1, next, through, Some(uvs))?
         {
-            // modify the rNextTSP to correspond to the through point
-            update_tsect_point_at_with(v, k, p1, next, through, uvs)?;
-
             // remove the through point from the list - we're done with it
             unlink(&mut v.intersector_mut().through_points, through);
 
@@ -3043,10 +3114,8 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
-        )? {
-            // Modify the rNextTSP to correspond to that start point
-            update_tsect_point_with(v, k, p1, next, start)?;
-
+        )? && snap_trace_point(v, k, p1, next, start, None)?
+        {
             // Remove the start point we just crossed (not singular or tangent ones)
             let next_type = v.intersector().point(next)?.point_type;
             let start_tsp = v.intersector().point(start)?.clone();
@@ -3129,9 +3198,9 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                         v.intersector().point(next)?,
                         tol,
                     )?)
+                && snap_trace_point(v, k, p1, next, sp, None)?
             {
                 // Have found loop around
-                update_tsect_point_with(v, k, p1, next, sp)?;
                 v.intersector_mut().curve_is_closed = true;
                 return Ok(Some(true));
             }
@@ -3160,8 +3229,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     on_seam = true;
                 }
             }
-            if !on_seam {
-                update_tsect_point_with(v, k, p1, next, ep)?;
+            if !on_seam && snap_trace_point(v, k, p1, next, ep, None)? {
                 return Ok(Some(true));
             }
         }

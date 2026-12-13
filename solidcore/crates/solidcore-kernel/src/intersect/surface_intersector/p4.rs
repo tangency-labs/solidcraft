@@ -1777,7 +1777,17 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 None => span_end_bits(v.intersector().point(next)?),
             };
             trace_test(v, k, next, &mut done)?;
-            v.intersector_mut().point_mut(next)?.deviation = st.deviation;
+            let si = v.intersector_mut();
+            let at_knot = si
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == next);
+            let point = si.point_mut(next)?;
+            point.deviation = if at_knot {
+                st.deviation.max(point.deviation)
+            } else {
+                st.deviation
+            };
             // a point TestPoint left bit for bit where it was ends a span the span test
             // certified
             if done || span_end_bits(v.intersector().point(next)?) != before_test {
