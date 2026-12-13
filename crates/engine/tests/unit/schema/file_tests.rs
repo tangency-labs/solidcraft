@@ -15,7 +15,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp"]);
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "flat_faces", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
@@ -230,6 +230,7 @@ fn replies_match_the_output_schema() {
         newer_file: None,
         warnings: None,
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
@@ -252,6 +253,7 @@ fn replies_match_the_output_schema() {
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
