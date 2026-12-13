@@ -32,6 +32,7 @@ use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface,
 use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::{Body, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface};
 
 use crate::Result as DocResult;
@@ -274,10 +275,10 @@ pub(crate) fn components(q: &Query, walls: &[usize]) -> DocResult<Vec<Vec<usize>
     }
     let mut group: Vec<usize> = (0..walls.len()).collect();
     for (i, &f) in walls.iter().enumerate() {
-        for l in &entry(&q.record().faces, f, "face")?.loops {
-            let Bounds::Edges { edges } = l else { continue };
+        for l in &face_loops(q, f)? {
+            let TopoLoop::Edges(edges) = l else { continue };
             for oe in edges {
-                for g in q.edge_faces(oe.edge as usize) {
+                for g in q.edge_faces(oe.0 as usize) {
                     if let Some(j) = walls.iter().position(|w| *w == g && g != f) {
                         let (a, b) = (root(&mut group, i), root(&mut group, j));
                         // In range: `root` returns a place in `group`.
@@ -300,15 +301,21 @@ pub(crate) fn components(q: &Query, walls: &[usize]) -> DocResult<Vec<Vec<usize>
     Ok(out.into_iter().map(|(_, list)| list).collect())
 }
 
+/// Face `f`'s loops through the router Query (no record made of a body another kernel holds); a
+/// face the body does not have is [`crate::DocError::Missing`].
+fn face_loops(q: &Query, f: usize) -> DocResult<Vec<TopoLoop>> {
+    q.face_loops(f).ok_or(crate::DocError::Missing { what: "face", index: f, count: q.face_count() })
+}
+
 /// Which of `folded`'s pieces the edges of `walls` lie in, by their places in its list. A wall
 /// that isn't a face of `q`'s record is [`crate::DocError::Missing`].
 pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> DocResult<BTreeSet<usize>> {
     let mut out = BTreeSet::new();
     for &f in walls {
-        for l in &entry(&q.record().faces, f, "face")?.loops {
-            let Bounds::Edges { edges } = l else { continue };
+        for l in &face_loops(q, f)? {
+            let TopoLoop::Edges(edges) = l else { continue };
             for oe in edges {
-                for (_, p) in q.edge_points(oe.edge as usize, sag).unwrap_or_default() {
+                for (_, p) in q.edge_points(oe.0 as usize, sag).unwrap_or_default() {
                     if let Some((k, _)) = folded.read(p) {
                         out.insert(k);
                     }
@@ -344,7 +351,6 @@ pub(crate) fn same_surface(
 /// others are read at their inner points (a line at its middle), where a face it left holds them
 /// apart from its outline, which its loops draw only to their pcurves' rounding.
 pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
-    use solidcraft_kernel::api::topology::TopoLoop;
     // Each body's loops, exact surfaces and queries through the router and Body::face_exact:
     // no record is made of a body another kernel holds.
     let (qa, qb) = (Query::of(was), Query::of(now));
