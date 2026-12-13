@@ -14021,9 +14021,19 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     // Measure measures pieces: a box there keeps each edge piece it took alone, as a pick does
     // (Measure still takes a whole circle's pieces as one item).
     let measuring = measuring_mesh_edges(app);
+    // One grouping pass for the whole box, in one world read on the first item that needs it:
+    // a held body's whole-edge table that cannot be finished is not kept on the body, so a pass
+    // per edge would work it out again for every edge in the box (#30729 review).
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    let mut world = None;
     let mut grouped = Vec::new();
     for item in out {
-        let pieces = if measuring && matches!(item, Sel::Edge { .. }) { vec![item] } else { grouped_selection(&app.session, &item) };
+        let pieces = if measuring && matches!(item, Sel::Edge { .. }) {
+            vec![item]
+        } else {
+            let st = world.get_or_insert_with(|| app.session.world_state().unwrap_or_default());
+            grouping.group(st, &item)
+        };
         for piece in pieces {
             if !grouped.iter().any(|x| crate::selection::same_item(x, &piece)) {
                 grouped.push(piece);
