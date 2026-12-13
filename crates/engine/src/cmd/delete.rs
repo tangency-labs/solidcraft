@@ -436,6 +436,16 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         sub(s, "joint.delete", json!({"joint": id}))?;
         done = true;
     }
+    // A point picked with a curve it ends, that a curve left out of the selection also uses,
+    // is an end the two share: a box round two of three joined lines takes it with them, and
+    // deleting it would take the third line, which nobody picked (#31717). It stays, with that
+    // curve; a point picked alone still takes its curves.
+    if let Some(sk) = s.active_sketch.and_then(|id| s.model.state().sketch(id).map(|ss| ss.sketch.clone())) {
+        let picked: std::collections::BTreeSet<usize> = entities.iter().filter_map(|id| sk.curve_index(id)).collect();
+        let ends_picked = |q: usize| picked.iter().any(|&c| sk.curves.get(c).is_some_and(|c| c.kind.uses(q)));
+        let used_elsewhere = |q: usize| sk.curves.iter().enumerate().any(|(c, curve)| !picked.contains(&c) && curve.kind.uses(q));
+        entities.retain(|id| sk.curve_index(id).is_some() || sk.point_index(id).is_none_or(|q| !(ends_picked(q) && used_elsewhere(q))));
+    }
     if !entities.is_empty() {
         if s.active_sketch.is_none() {
             skip("sketch entities are deleted while editing their sketch".into());
@@ -1630,6 +1640,41 @@ mod tests {
         let id = s.model.state().sketch(sk).unwrap().sketch.curves[0].id.clone();
         run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": id}]}));
         assert!(s.model.state().sketch(sk).unwrap().sketch.curves.is_empty());
+    }
+
+    /// #31717: a box round the first two of three joined lines takes them and their ends, the
+    /// end the second shares with the third included. Delete takes the two lines and their own
+    /// ends; the third line and the end it shares stay. A point picked alone still takes the
+    /// lines it ends.
+    #[test]
+    fn a_box_round_two_of_three_joined_lines_deletes_only_those_two() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 10]]}));
+        let sketch = |s: &Session| s.model.state().sketch(sk).unwrap().sketch.clone();
+        let (lines, ends): (Vec<String>, Vec<Vec<String>>) = {
+            let k = sketch(&s);
+            assert_eq!(k.curves.len(), 3, "three joined lines");
+            let ends = k.curves.iter().map(|c| c.kind.point_ids().iter().map(|&q| k.points[q].id.clone()).collect()).collect();
+            (k.curves.iter().map(|c| c.id.clone()).collect(), ends)
+        };
+        let shared = ends[1].iter().find(|q| ends[2].contains(q)).cloned().expect("the second and third lines share an end");
+        let mut items: Vec<Value> = lines[..2].iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        let mut points: Vec<String> = ends[0].iter().chain(&ends[1]).cloned().collect();
+        points.sort();
+        points.dedup();
+        items.extend(points.iter().map(|id| json!({"type": "sketch_point", "id": id})));
+        run(&mut s, "selection.delete", json!({ "items": items }));
+        let k = sketch(&s);
+        assert_eq!(k.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[2].clone()], "only the third line stays");
+        assert!(k.point_index(&shared).is_some(), "the end it shares stays with it");
+        let gone: Vec<&String> = points.iter().filter(|q| **q != shared).collect();
+        assert!(gone.iter().all(|q| k.point_index(q).is_none()), "the two lines' own ends go: {gone:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sketch(&s).curves.len(), 3);
+        // The shared end picked on its own takes both lines it ends.
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_point", "id": shared}]}));
+        assert_eq!(sketch(&s).curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[0].clone()]);
     }
 
     /// A rectangle picked by clicking inside it (a profile) goes with Delete while sketching
