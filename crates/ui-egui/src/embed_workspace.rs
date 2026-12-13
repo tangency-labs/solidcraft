@@ -223,7 +223,17 @@ mod desktop {
         view: Option<ViewState>,
         /// The colours and darkness last given to the app (feature `look`).
         look_key: Option<(u64, bool)>,
+        /// A design changed while the app's workspace is hidden, and since when it has held still:
+        /// it goes to the app once the user pauses ([`DESIGN_SETTLE`]).
+        design_pending: Option<(DesignKey, std::time::Instant)>,
     }
+
+    /// A design as given to the app: its session, revision, file and whether it had unsaved changes.
+    type DesignKey = (u64, u64, Option<String>, bool);
+
+    /// How long a design changed in another workspace holds still before it goes to the app, so
+    /// the app keeps up while the user works without a copy written for every step of an edit.
+    const DESIGN_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
     fn known(which: EmbedApp) -> Known {
         match which {
@@ -324,6 +334,7 @@ mod desktop {
             design: None,
             view: None,
             look_key: None,
+            design_pending: None,
         });
         state.shown = true;
         Ok(program)
@@ -397,10 +408,18 @@ mod desktop {
         let shown = state.shown;
         if let Some(hosted) = &mut state.hosted {
             hosted.host.set_shown(shown);
+            // With its panel hidden the app still runs its passes when it asks, drawing nothing,
+            // so it keeps up with the design and the view; on show its first frame is current.
+            if !shown && ctx.input(|input| input.viewport().visible()) != Some(false) {
+                hosted.host.begin_frame();
+            }
         }
         let said = std::mem::take(&mut state.said);
         share_view(app);
         share_look(app);
+        if !shown {
+            share_design(app, false);
+        }
         tell(app, said);
         let state = &mut app.embed_workspace.desktop;
         if !state.shown
@@ -629,16 +648,34 @@ mod desktop {
     /// Name the design open in SolidCraft to the app as its geometry, when it changed since it was
     /// last named (feature `design`): the saved file, or, with unsaved changes or none saved yet, a
     /// copy written to SolidCraft's cache folder for the app to read.
-    fn share_design(app: &mut SolveApp) {
-        let Some(hosted) = &app.embed_workspace.desktop.hosted else { return };
+    fn share_design(app: &mut SolveApp, now: bool) {
+        let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
         if !hosted.host.is_connected() || !hosted.host.speaks(craft_embed::protocol::DESIGN) {
             return;
         }
         let session = &app.session;
-        let key = (session.uid, session.revision, session.path.clone(), session.is_dirty());
+        let key: DesignKey = (session.uid, session.revision, session.path.clone(), session.is_dirty());
         if hosted.design.as_ref() == Some(&key) {
+            hosted.design_pending = None;
             return;
         }
+        // Changed in another workspace: given once the user pauses, not for every step.
+        if !now {
+            let since = match &hosted.design_pending {
+                Some((pending, since)) if *pending == key => *since,
+                _ => {
+                    hosted.design_pending = Some((key, std::time::Instant::now()));
+                    if let Some(ctx) = &app.embed_workspace.desktop.ctx {
+                        ctx.request_repaint_after(DESIGN_SETTLE);
+                    }
+                    return;
+                }
+            };
+            if since.elapsed() < DESIGN_SETTLE {
+                return;
+            }
+        }
+        hosted.design_pending = None;
         let name = session.path.as_deref().and_then(|path| std::path::Path::new(path).file_stem()).map_or_else(|| "Untitled".to_owned(), |stem| stem.to_string_lossy().into_owned());
         let path = match &session.path {
             Some(path) if !key.3 => Ok(path.clone()),
@@ -714,7 +751,7 @@ mod desktop {
     }
 
     pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-        share_design(app);
+        share_design(app, true);
         // The app takes the area Design's view takes, under the floating ribbon, so one camera
         // draws one picture in both; what it draws over its view keeps to the part SolidCraft's
         // cards and controls leave uncovered (`Resize`'s `clear`).
@@ -728,7 +765,14 @@ mod desktop {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("embed-workspace").max_rect(rect));
         let ui = &mut child;
         let Some(reason) = hosted.stopped.clone() else {
-            hosted.panel.show(ui, &mut hosted.host, render_state);
+            if hosted.host.panel_current() {
+                hosted.panel.show(ui, &mut hosted.host, render_state);
+            } else {
+                // Until the app has drawn since its workspace showed, its last frame is from before
+                // (another design, another view): SolidCraft's own view stands in, the same picture.
+                hosted.panel.place(ui, &mut hosted.host);
+                crate::viewport::show(app, ui);
+            }
             tell(app, said);
             return;
         };
