@@ -638,6 +638,7 @@ fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId
     let triangles = bp3::edit_brep(kernel, source, |k, source, scope| {
         let mut triangles = BTreeSet::new();
         for face in candidates {
+            k.check_cancelled(OP_SHELL)?;
             if replace_planar_chart(k, source, face, scope.env)? {
                 triangles.insert(face);
             }
@@ -651,6 +652,7 @@ fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId
     let mut joins = Vec::new();
     let mut ends = BTreeSet::new();
     for edge in bp1::edges(source, None)? {
+        kernel.check_cancelled(OP_SHELL)?;
         let faces = crate::topology::edge::faces(source, edge, None)?;
         let [a, b] = faces.as_slice() else {
             continue;
