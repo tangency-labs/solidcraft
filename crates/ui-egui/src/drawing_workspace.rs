@@ -24,10 +24,10 @@ mod panels;
 pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
-pub(crate) mod title_block;
 mod revision_table;
 pub(crate) mod table_window;
 mod templates;
+pub(crate) mod title_block;
 mod view_bodies;
 
 use panels::Tool;
