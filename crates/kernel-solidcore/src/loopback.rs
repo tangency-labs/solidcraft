@@ -218,6 +218,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
+    fn union_all(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::union_all(&own))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -471,6 +476,14 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn stitch(&self, bodies: &[&dyn HeldBody], tol: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
         Self::held(crate::stitch(&own, tol))
+    }
+
+    fn join_pieces(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<Body> = bodies.iter().map(|b| Self::own(*b).cloned()).collect::<Option<_>>()?;
+        match crate::join_apart(&own) {
+            Ok(made) => Self::held(Ok(made?)),
+            Err(e) => Some(Err(BackendError::from(e))),
+        }
     }
 
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -917,6 +930,20 @@ impl HeldBody for Loopback {
         Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
     }
 
+    fn sketch_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices. Undecided (stopped
+        // before it decided) is left to the router.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        match self.body.sketch_plane_of_face(face) {
+            crate::body::SketchPlane::Flat(p) => Some(Ok(Some(HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) }))),
+            crate::body::SketchPlane::NotFlat => Some(Ok(None)),
+            crate::body::SketchPlane::Undecided => None,
+        }
+    }
+
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
         let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
         Some(
@@ -931,6 +958,7 @@ impl HeldBody for Loopback {
         let shape = Body {
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -970,6 +998,11 @@ impl HeldBody for Loopback {
         Some(Ok(Arc::new(Loopback { body })))
     }
 
+    fn transformed(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's transform of its own body, with its history over it.
+        Some(crate::ops::transform_matrix(&self.body, matrix).map(LoopbackKernel::hold_made).map_err(BackendError::from))
+    }
+
     fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
         // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
         Some(crate::validation::validity(&self.body).map_err(BackendError::from))
@@ -979,6 +1012,82 @@ impl HeldBody for Loopback {
         // solidcore's proof of its own body's faces built fast; ids are its record's indices.
         let asked: Option<Vec<usize>> = faces.map(|f| f.iter().filter_map(|&id| usize::try_from(id).ok()).collect());
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
+    }
+
+    fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+        // solidcore's integration of its own body, kept on it as for any body it measures.
+        let m = crate::measure::measure_mass(&self.body);
+        Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
+    }
+
+    fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        // solidcore's integration on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(crate::topo::own_face_area(&self.body, face, accuracy)))
+    }
+
+    fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        // solidcore's exact test on its own body; ids are its record's indices.
+        let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(crate::blend::edges_within(&self.body, &edges, angle).map_err(BackendError::from))
+    }
+
+    fn edge_chain(&self, seeds: &[u64], passed_over: &[u64], angles: solidcraft_kernel_api::ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
+        // solidcore's walk on its own body; ids are its record's indices.
+        let index = |ids: &[u64]| ids.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>();
+        let (Some(seeds), Some(passed_over)) = (index(seeds), index(passed_over)) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(
+            crate::blend::chain_walk(&self.body, &seeds, &passed_over, angles)
+                .map(|c| c.into_iter().map(|e| e as u64).collect())
+                .map_err(BackendError::from),
+        )
+    }
+
+    fn merge_faces(&self, edges: &[u64]) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        // SMLib's join on its own body, as solidcore joins a body it holds; ids are its record's
+        // indices.
+        let Some(mut edges) = LoopbackKernel::indices(edges) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        edges.sort_unstable();
+        edges.dedup();
+        let merged = crate::body::planar_regularize::merge_edges(&self.body, &edges);
+        Some(
+            merged
+                .map(|m| m.map(|(body, h)| LoopbackKernel::hold_made(body.with_checked_history(Some(h), &crate::record::counts(&[&self.body])))))
+                .map_err(BackendError::from),
+        )
+    }
+
+    fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        // solidcore's exact distances on its own body; ids are its record's indices.
+        let near = self.body.face_distances_near(solidcore_record::Vec3::from(point), reach);
+        Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+    }
+
+    fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        // solidcore's certified test on the two bodies it holds.
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
+    }
+
+    fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        // solidcore's exact nearest point on its own body; ids are its record's indices.
+        let (Some(faces), Some(edges)) = (LoopbackKernel::indices(faces), LoopbackKernel::indices(edges)) else {
+            return Some(Err(BackendError::Invalid("a face or edge id past the body's".into())));
+        };
+        let to = if edges.is_empty() { crate::Members::Faces(&faces) } else { crate::Members::Edges(&edges) };
+        Some(match crate::distance::point_closest(solidcore_record::Vec3::from(point), &self.body, to) {
+            Ok(found) => Ok(found.map(|d| (d.to.into(), d.distance))),
+            Err(crate::KernelError::Failed(why)) if why.contains("found no closest point") => Ok(None),
+            Err(e) => Err(BackendError::from(e)),
+        })
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -1093,6 +1202,39 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    /// Which edges of a held body join smoothly is the loopback's exact answer
+    /// ([`HeldBody::edges_within`]), the same as solidcore's on its own body: a rounded box's
+    /// round meets its faces smoothly, its other edges are creases.
+    #[test]
+    fn a_held_bodys_smooth_joins_are_its_kernels() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let edges: Vec<usize> = (0..rounded.edge_count()).collect();
+        let want = crate::blend::smooth_joins(&rounded, &edges).unwrap();
+        assert!(want.iter().any(|s| *s) && want.iter().any(|s| !*s), "{want:?}");
+        assert_eq!(held.held_edges_within(&edges, crate::smooth_edges::ANGLE).map(|g| g.len()), Some(edges.len()), "the loopback answers");
+        assert_eq!(crate::blend::smooth_joins(&held, &edges).unwrap(), want);
+    }
+
+    /// A held body's tangent chain is the loopback's walk ([`HeldBody::edge_chain`]), the
+    /// same chain, points and closing as solidcore's on its own body, and no record of it is
+    /// made: a box with its four vertical edges rounded, its top outline picked at one edge.
+    #[test]
+    fn a_held_bodys_tangent_chain_is_its_kernels_with_no_record() {
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 30.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+        let rounded = crate::fillet(&block, &corners, 5.0).unwrap();
+        let pick = [Vec3::new(20.0, 30.0, 20.0)];
+        let (want_edges, want_points) =
+            (crate::blend::tangent_chain_edges(&rounded, &pick).unwrap(), crate::blend::tangent_chain(&rounded, &pick).unwrap());
+        assert_eq!(want_edges.len(), 8, "the top outline: {want_edges:?}");
+        let held = hold(rounded.clone());
+        assert_eq!(crate::blend::tangent_chain_edges(&held, &pick).unwrap(), want_edges);
+        assert_eq!(crate::blend::tangent_chain(&held, &pick).unwrap(), want_points);
+        assert!(crate::blend::tangent_chain_closes(&held, pick[0]).unwrap());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     #[test]
     fn a_held_body_operates_as_its_record_once_read() {
         let solid = boxed();
@@ -1196,6 +1338,152 @@ mod tests {
             assert!(held.retained_bytes() <= solid.retained_bytes(), "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// A held body's volume, area and centre are the loopback's answer ([`HeldBody::mass`]):
+    /// solidcore's integration of its own body, to the bit, for a drilled box.
+    #[test]
+    fn a_held_bodys_mass_is_solidcores_integration() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::measure::measure_mass(&drilled).unwrap();
+        let held = hold(drilled);
+        let given = held.held_body().and_then(|h| h.mass()).unwrap().unwrap();
+        assert_eq!(given.volume.to_bits(), want.volume.to_bits());
+        assert_eq!(given.area.to_bits(), want.area.to_bits());
+        assert_eq!(given.centroid.map(f64::to_bits), [want.centroid.x, want.centroid.y, want.centroid.z].map(f64::to_bits));
+    }
+
+    /// Two faces of a held body on one plane are joined by its kernel ([`HeldBody::merge_faces`]),
+    /// as solidcore joins them on its own body: a box with one side split in two, joined back to
+    /// the box's six faces, with a history over the split box.
+    #[test]
+    fn a_held_bodys_faces_on_one_plane_are_joined_by_its_kernel() {
+        use solidcraft_geom::prelude::*;
+        let block = boxed();
+        let on_side = |b: &Body, f: usize| b.planar_face(f).is_some_and(|p| p.normal().dot(Vec3::X) > 0.999);
+        let side = (0..block.face_count()).find(|&f| on_side(&block, f)).unwrap();
+        let across = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 15.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&block, &[side], &crate::SplitTool::Plane(across)).unwrap();
+        assert_eq!(split.face_count(), 7);
+        let topology = split.topology();
+        let seam: Vec<usize> = (0..split.edge_count())
+            .filter(|&e| {
+                let faces: Vec<u32> = topology.edge_uses(e).into_iter().flatten().map(|u| u.face).collect();
+                faces.len() == 2 && faces.iter().all(|&f| on_side(&split, f as usize))
+            })
+            .collect();
+        assert_eq!(seam.len(), 1, "the split line");
+        let (want, _) = crate::body::planar_regularize::merge_edges(&split, &seam).unwrap().expect("solidcore joins them");
+        let held = hold(split);
+        let made = held.held_body().unwrap().merge_faces(&[seam[0] as u64]).unwrap().unwrap().expect("the loopback joins them");
+        let joined = Body::held(made);
+        assert_eq!(joined.face_count(), 6);
+        assert_eq!(joined.record(), want.record());
+        assert!(matches!(joined.kernel_history(Some(&[&held])), Some(Ok(_))), "a history over the split box");
+    }
+
+    /// The face a point lies on, and the faces near it, are found on a held body by its kernel's
+    /// distances ([`HeldBody::face_distances`]), as solidcore finds them on its own body, with no
+    /// record made: a drilled box, at a corner, on its top, on the hole's wall and off the body.
+    #[test]
+    fn a_held_bodys_faces_at_a_point_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 15.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(50.0, 50.0, 50.0)] {
+            assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
+            assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
+            assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The nearest point of a held body's faces or edges to a point is its kernel's
+    /// ([`HeldBody::closest_to_point`]), the same as solidcore's on its own body, with no record
+    /// made: a drilled box's hole wall and one of its edges, from inside the hole and outside.
+    #[test]
+    fn a_held_bodys_nearest_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..drilled.face_count()).find(|&f| drilled.planar_face(f).is_none()).unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(5.0, 5.0, 12.0), Vec3::new(-4.0, 5.0, 12.0), Vec3::new(12.0, 25.0, 35.0)] {
+            for to in [crate::Members::Faces(&[wall]), crate::Members::Edges(&[0, 3])] {
+                let want = crate::distance::point_closest(p, &drilled, to).unwrap().unwrap();
+                let given = crate::distance::point_closest(p, &held, to).unwrap().unwrap();
+                assert_eq!((given.to, given.distance.to_bits()), (want.to, want.distance.to_bits()), "{p:?}");
+            }
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether two held bodies overlap is their kernel's certified answer
+    /// ([`HeldBody::interiors_disjoint`]), the same as solidcore's on its own bodies, with no
+    /// record made: a box against a block overlapping it, one touching it flush, and one apart.
+    #[test]
+    fn held_bodies_overlap_as_their_kernel_says_with_no_record() {
+        let block = |x: f64| crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+        let solid = boxed();
+        let held = hold(solid.clone());
+        for (what, other) in [("overlapping", block(8.0)), ("flush", block(10.0)), ("apart", block(20.0))] {
+            let want = crate::distance::interiors_disjoint(&solid, &other);
+            assert!(want.is_some(), "{what}: solidcore decides");
+            let held_other = hold(other);
+            assert_eq!(crate::distance::interiors_disjoint(&held, &held_other), want, "{what}");
+            assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
+    /// as solidcore's transform of its own body, with a history over the held body that checks.
+    /// A drilled box mirrored across x = 0 and scaled by 2 along z.
+    #[test]
+    fn a_held_body_mirrored_or_scaled_is_its_kernels() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let stretch = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, m) in [("mirror", mirror), ("stretch", stretch)] {
+            let want = crate::ops::transform_matrix(&drilled, m).unwrap();
+            let held = hold(drilled.clone());
+            let made = held.held_body().unwrap().transformed(m).unwrap().unwrap();
+            let given = crate::adopt::made_of(made, &[&held]).unwrap();
+            assert_eq!(given.record(), want.record(), "{what}");
+            assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
+        }
+    }
+
+    /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
+    /// as solidcore's on its own body, with no record made: every face of a drilled box.
+    #[test]
+    fn a_held_bodys_face_areas_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
+            assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The plane a sketch on a held body's face lies in is its kernel's answer
+    /// ([`HeldBody::sketch_plane`]), the same as solidcore's on its own body, with no record made:
+    /// every face of a box with a rounded edge (planes and the round, not flat).
+    #[test]
+    fn a_held_bodys_sketch_planes_are_its_kernels_with_no_record() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let mut flat = 0;
+        for f in 0..rounded.face_count() {
+            let want = rounded.sketch_plane_of_face(f);
+            flat += usize::from(matches!(want, crate::body::SketchPlane::Flat(_)));
+            assert_eq!(held.sketch_plane_of_face(f), want, "face {f}");
+        }
+        assert_eq!(flat, rounded.face_count() - 1, "every face but the round");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

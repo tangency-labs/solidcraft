@@ -15,7 +15,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp"]);
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "flat_faces", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
@@ -619,4 +619,30 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     assert!(e.contains("qualty"), "{e}");
     assert!(!dir.join("c.stl").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown
+/// one (`background`, `note`) are in the command's published output schema, and the engine's own
+/// reply leaves both out.
+#[test]
+fn doc_open_describes_the_opened_behind_keys_the_engine_leaves_out() {
+    let d = dir("behind");
+    let path = d.join("part.sc").to_string_lossy().to_string();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("file.save_as", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    let design = s.execute("doc.open", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(design.get("background").is_none() && design.get("note").is_none(), "{design}");
+
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap_or_else(|e| panic!("{e}"));
+    let output = &described["output"];
+    assert_eq!(output["properties"]["background"]["type"], "boolean", "{output}");
+    assert!(output["properties"]["note"].is_object(), "{output}");
+    let mut behind = design.clone();
+    behind["background"] = json!(true);
+    behind["note"] = json!("Opened behind the shown design.");
+    for reply in [&design, &behind] {
+        assert!(conforms(output, output, reply), "{reply} doesn't match {output}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
