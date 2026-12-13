@@ -451,7 +451,11 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         return n.clone();
     }
     let mut faces = Vec::new();
-    if let Ok(bytes) = read_file(path) {
+    let read = read_file(path);
+    // A file that can't be read now is not kept as nameless: its stamp may be the same when it
+    // can be read again (permission given back), so the next lookup must try it.
+    let readable = read.is_ok();
+    if let Ok(bytes) = read {
         let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1).min(64);
         for index in 0..count {
             let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
@@ -474,7 +478,8 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         }
     }
     let faces = Arc::new(faces);
-    if let Some(stamp) = stamp
+    if readable
+        && let Some(stamp) = stamp
         && let Ok(mut c) = cache.lock()
         && (c.len() < MAX_FONT_FILES || c.contains_key(path))
     {
@@ -918,6 +923,28 @@ mod tests {
     /// A face of family "Arial" whose full name is `full`.
     fn face(full: &str, bold: bool, italic: bool) -> FaceNames {
         FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
+    }
+
+    /// A font file that could not be read once is read again: giving permission back changes
+    /// neither its length nor its time, so an empty answer must not be kept under that stamp.
+    #[cfg(unix)]
+    #[test]
+    fn names_of_a_font_file_that_could_not_be_read_are_not_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("sc-font-unreadable-{}.ttf", std::process::id()));
+        std::fs::write(&path, DEFAULT_FONT).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        // Root reads it all the same: there is nothing to fail then.
+        let unreadable = std::fs::read(&path).is_err();
+        let before = face_names(&path).len();
+        mode(0o644);
+        let after = face_names(&path).len();
+        let _ = std::fs::remove_file(&path);
+        if unreadable {
+            assert_eq!(before, 0);
+        }
+        assert_eq!(after, 1, "the file is read once it can be");
     }
 
     #[test]

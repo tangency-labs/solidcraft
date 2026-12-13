@@ -12,8 +12,13 @@
 //! Deviations: new construction. Interval inverses use at most 48 contractions;
 //! family subdivision uses at most 4096 cells and depth 32, without recursion.
 
+mod cylinder_slab;
+pub use cylinder_slab::{slab_cylinder_band, CylinderSlab};
+
 use super::screw_offset::ScrewOffsetSection;
-use crate::blend::fillet_section::interval::box3::{boxed, cross, dot, norm, subtract};
+use crate::blend::fillet_section::interval::box3::{
+    boxed, cross, dot, norm, scale as scale_box, subtract, Box3,
+};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
 use crate::kernel::CancelToken;
@@ -80,6 +85,54 @@ pub struct Inverse {
 impl Inverse {
     pub(super) const fn parameter(&self) -> Ivl {
         self.source
+    }
+
+    /// The moving section meets a cylinder with radius rho(phi, h, lambda).
+    /// Include the height dependence in both the edit and azimuth derivatives.
+    ///
+    /// # Errors
+    /// A motion bound is non-finite, or the coupled radial intersection is not
+    /// proved transverse or bounded.
+    pub fn follow_cylinder(
+        mut self,
+        radius_rate: Ivl,
+        radius_by_angle: f64,
+        radius_by_height: f64,
+        rise: Ivl,
+    ) -> Result<(Self, Ivl, f64)> {
+        if !radius_rate.is_finite()
+            || !radius_by_angle.is_finite()
+            || !radius_by_height.is_finite()
+            || !rise.is_finite()
+        {
+            return Err(bad(
+                "thread flank crossing has unbounded cylindrical motion",
+            ));
+        }
+        if radius_by_height == 0.0 {
+            return Ok((self, radius_rate, radius_by_angle));
+        }
+        let rho_h = Ivl::new(-radius_by_height, radius_by_height);
+        // From h = G(r,lambda) + rise*phi and r = rho(phi,h,lambda):
+        // (1 - G_r*rho_h) h_lambda = G_lambda + G_r*rho_lambda.
+        let transverse = Ivl::from(1.0) - self.height_by_radius * rho_h;
+        if !transverse.is_finite() || transverse.lo <= 0.0 {
+            return Err(bad(
+                "thread flank crossing does not prove a transverse cylinder intersection",
+            ));
+        }
+        self.height_rate = self.height_rate / transverse;
+        let rate = radius_rate + rho_h * self.height_rate;
+        let azimuth = ((Ivl::from(radius_by_angle)
+            + Ivl::from(radius_by_height) * Ivl::from(rise.mag()))
+            / transverse)
+            .hi;
+        if !self.height_rate.is_finite() || !rate.is_finite() || !azimuth.is_finite() {
+            return Err(bad(
+                "thread flank crossing has unbounded cylindrical motion",
+            ));
+        }
+        Ok((self, rate, azimuth))
     }
 }
 
@@ -774,13 +827,30 @@ impl Band {
     }
 }
 
+/// Enclose the unit direction of the stored screw axis, preserving exact
+/// coordinate axes as point intervals.
+///
+/// # Errors
+/// A finite nonzero axis is not proved.
+pub fn unit_screw_axis(axis: Vec3) -> Result<Box3> {
+    let v = boxed(axis.to_array());
+    if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis) {
+        return Ok(v);
+    }
+    let length = norm(v);
+    if !length.is_finite() || length.lo <= 0.0 {
+        return Err(bad("thread cap needs a finite nonzero axis"));
+    }
+    Ok(scale_box(v, Ivl::from(1.0) / length))
+}
+
 /// Axial motion of a helix/plane endpoint. Unlike an interior fixed-azimuth
 /// point, the endpoint also changes azimuth to stay on the tilted plane.
 ///
 /// # Errors
 /// The cone of directions at the plane does not prove a transverse crossing.
 pub fn cap_axial_motion(
-    plane: &crate::geom::axis2_placement::Axis2Placement,
+    planes: [&crate::geom::axis2_placement::Axis2Placement; 2],
     axis: Vec3,
     rise: Ivl,
     radius: Ivl,
@@ -788,12 +858,17 @@ pub fn cap_axial_motion(
     radius_rate: Ivl,
     radius_by_angle: f64,
 ) -> Result<f64> {
+    let [old, plane] = planes;
+    if old.x_axis() != plane.x_axis() || old.y_axis() != plane.y_axis() {
+        return Err(bad("a moving thread cap must keep its normal"));
+    }
     let normal = cross(
         boxed(plane.x_axis().to_array()),
         boxed(plane.y_axis().to_array()),
     );
-    let axial = dot(normal, boxed(axis.to_array()));
-    let transverse = norm(cross(normal, boxed(axis.to_array())));
+    let axis = unit_screw_axis(axis)?;
+    let axial = dot(normal, axis);
+    let transverse = norm(cross(normal, axis));
     // Differentiate n·(rho*e(phi)+axis*(G(rho, lambda)+h*phi)-p)=0.
     // At a fixed azimuth, root.height_rate includes the radial motion.
     // The angular derivative adds G_rho*rho_phi and rho_phi*e(phi),
@@ -807,10 +882,20 @@ pub fn cap_axial_motion(
     if denominator.lo <= 0.0 {
         return Err(bad("thread cap crossing is not proved transverse"));
     }
-    // Substituting phi_lambda cancels the axial part of the numerator.
-    let motion = transverse
+    // Substituting phi_lambda cancels the axial part of the numerator. The
+    // translated plane contributes h * n·(p_new - p_old) to it.
+    let plane_motion = dot(
+        normal,
+        subtract(
+            boxed(plane.origin().to_array()),
+            boxed(old.origin().to_array()),
+        ),
+    );
+    let rise = Ivl::from(rise.mag());
+    let motion = (transverse
         * (transverse_by_angle * Ivl::from(root.height_rate.mag())
-            + (Ivl::from(rise.mag()) + height_by_angle) * Ivl::from(radius_rate.mag()))
+            + (rise + height_by_angle) * Ivl::from(radius_rate.mag()))
+        + rise * Ivl::from(plane_motion.mag()))
         / denominator;
     if !motion.hi.is_finite() {
         return Err(bad("thread cap endpoint motion is unbounded"));
@@ -835,8 +920,9 @@ pub fn cap_slab(
         boxed(placement.x_axis().to_array()),
         boxed(placement.y_axis().to_array()),
     );
-    let axial = dot(n, boxed(axis.to_array()));
-    let normal_perp = cross(n, boxed(axis.to_array()));
+    let axis = unit_screw_axis(axis)?;
+    let axial = dot(n, axis);
+    let normal_perp = cross(n, axis);
     let amplitude = norm(normal_perp) * Ivl::from(radius_max);
     if axial.mig() <= 0.0 || (Ivl::from(rise.mig()) * Ivl::from(axial.mig())).lo <= amplitude.hi {
         return Err(bad(
@@ -853,12 +939,53 @@ pub fn cap_slab(
     Ok((c + Ivl::new(-amplitude.hi, amplitude.hi)) / axial)
 }
 
-/// Enclose the common point of a normal-offset flank, a parallel cylinder and
-/// a transverse cap. The cylinder bounds the section radius. The cap slab and
-/// pitch bound the unwrapped turn, including a stored cap with a slight tilt.
+/// Prove a common meridian from a coordinate plane containing the exact screw
+/// axis and both full affine sections. The radial vector need not itself be
+/// a world axis. Projection onto its outward-rounded unit direction gives
+/// the original radius in this plane, so the affine-domain proof still applies.
+pub fn screw_meridian(origin: Vec3, axis: Vec3, points: &[Vec3]) -> Option<(Vec3, [Box3; 2])> {
+    if points.is_empty() {
+        return None;
+    }
+    let aligned = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    let positive = |unit: Box3| {
+        points.iter().all(|p| {
+            let from_origin = subtract(boxed(p.to_array()), boxed(origin.to_array()));
+            dot(from_origin, unit).lo > 0.0
+        })
+    };
+    for normal in [Vec3::X, Vec3::Y, Vec3::Z] {
+        if axis.dot(normal) != 0.0 || points.iter().any(|p| p.dot(normal) != origin.dot(normal)) {
+            continue;
+        }
+        let radial = axis.cross(normal);
+        let components = boxed(radial.to_array());
+        let length = norm(components);
+        if length.lo <= 0.0 || !length.hi.is_finite() {
+            continue;
+        }
+        let unit = if aligned.contains(&radial) {
+            components
+        } else {
+            scale_box(components, Ivl::from(1.0) / length)
+        };
+        if positive(unit) {
+            return Some((radial, [unit, boxed(normal.to_array())]));
+        }
+        let opposite = unit.map(|component| Ivl::new(-component.hi, -component.lo));
+        if positive(opposite) {
+            return Some((-radial, [opposite, boxed(normal.to_array())]));
+        }
+    }
+    None
+}
+
+/// Enclose the common point of a normal-offset flank, a cylinder and a
+/// transverse cap. The height slab and pitch bound the unwrapped turn.
+/// The cylinder's radius envelope and its axial drift bound the section radius.
 ///
 /// # Errors
-/// Invalid geometry or an inverse whose radial root cannot be isolated.
+/// Invalid geometry or a crossing whose transversality cannot be proved.
 pub fn thread_cap_corner(
     k: &crate::kernel::Kernel,
     wall: &super::ProceduralSweep,
@@ -872,34 +999,51 @@ pub fn thread_cap_corner(
     };
     let axis = motion.axis();
     let origin = motion.origin();
-    let Some(band) = parallel_cylinder_band(cylinder, origin, axis, tolerance)? else {
-        return Ok(None);
-    };
-    let radius = band.radius;
-    let [start, end] = source.points;
-    let Some(radial) = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
-        .into_iter()
-        .find(|&e| {
-            let f = axis.cross(e);
-            axis.dot(e) == 0.0
-                && [start, end].into_iter().all(|p| {
-                    let relative = subtract(boxed(p.to_array()), boxed(origin.to_array()));
-                    dot(relative, boxed(e.to_array())).lo > 0.0
-                        && [p.x, p.y, p.z]
-                            .into_iter()
-                            .zip([origin.x, origin.y, origin.z])
-                            .zip([f.x, f.y, f.z])
-                            .all(|((p, o), f)| f == 0.0 || p == o)
-                })
-        })
-    else {
-        return Ok(None);
-    };
     let lead =
         Ivl::from(motion.pitch()) / Ivl::checked(std::f64::consts::TAU, std::f64::consts::TAU);
     if lead.mig() <= 0.0 {
         return Ok(None);
     }
+    let cap_height = |radius| cap_slab(cap, origin, axis, lead, radius);
+    let (radius, angular, axial) =
+        if let Some(band) = parallel_cylinder_band(cylinder, origin, axis, tolerance)? {
+            (band.radius, band.radius_by_angle, 0.0)
+        } else {
+            let cylinder = cylinder.canonical();
+            let limit = 2.0 * cylinder.radius;
+            if cylinder.semi_angle_deg != 0.0 || !limit.is_finite() || limit <= 0.0 {
+                return Ok(None);
+            }
+            let Some(band) = slab_cylinder_band(
+                &cylinder.origin,
+                origin,
+                axis,
+                cap_height(limit)?,
+                Ivl::from(cylinder.radius),
+            ) else {
+                return Ok(None);
+            };
+            if band.radius.hi >= limit {
+                return Ok(None);
+            }
+            (band.radius, band.radius_by_angle, band.radius_by_height)
+        };
+    let [start, end] = source.points;
+    let Some((radial, [e, normal])) = screw_meridian(origin, axis, &source.points) else {
+        return Ok(None);
+    };
+    let k_axis = unit_screw_axis(axis)?;
+    // The azimuth tangent has the orientation of k × e, while the
+    // coordinate-plane proof provides its exact, signed cardinal direction.
+    let f = if axis
+        .cross(radial)
+        .dot(Vec3::new(normal[0].lo, normal[1].lo, normal[2].lo))
+        > 0.0
+    {
+        normal
+    } else {
+        normal.map(|x| Ivl::new(-x.hi, -x.lo))
+    };
     let [w0, w1] = source.parameters.map(Ivl::from);
     let native = wall.profile().natural_interval();
     let domain = Ivl::new(
@@ -915,30 +1059,21 @@ pub fn thread_cap_corner(
         radius: Affine {
             origin: dot(
                 subtract(boxed(start.to_array()), boxed(origin.to_array())),
-                boxed(radial.to_array()),
+                e,
             ),
-            rate: dot(
-                subtract(boxed(end.to_array()), boxed(start.to_array())),
-                boxed(radial.to_array()),
-            ),
+            rate: dot(subtract(boxed(end.to_array()), boxed(start.to_array())), e),
         },
         distance: fixed(Ivl::from(source.distance)),
         radial,
         cancel: k.cancel.clone(),
     };
-    let root = flank.inverse(domain, fixed(radius), Ivl::from(0.0))?;
-    if band.radius_by_angle > 0.0 {
-        cap_axial_motion(
-            cap,
-            axis,
-            lead,
-            radius,
-            &root,
-            Ivl::from(0.0),
-            band.radius_by_angle,
-        )?;
+    let (root, rate, azimuth) = flank
+        .inverse(domain, fixed(radius), Ivl::from(0.0))?
+        .follow_cylinder(Ivl::from(0.0), angular, axial, lead)?;
+    if azimuth > 0.0 {
+        cap_axial_motion([cap, cap], axis, lead, radius, &root, rate, azimuth)?;
     }
-    let height = cap_slab(cap, origin, axis, lead, radius.hi)?;
+    let height = cap_height(radius.hi)?;
     let angle = (height - root.height) / lead;
     let profile = root.parameter();
     let phase = flank
@@ -954,12 +1089,7 @@ pub fn thread_cap_corner(
     }
     let (sin, cos) = sin_cos_certified(angle);
     let mut bounds = boxed(origin.to_array());
-    for (((coordinate, k), e), f) in bounds
-        .iter_mut()
-        .zip(boxed(axis.to_array()))
-        .zip(boxed(radial.to_array()))
-        .zip(boxed(axis.cross(radial).to_array()))
-    {
+    for (((coordinate, k), e), f) in bounds.iter_mut().zip(k_axis).zip(e).zip(f) {
         *coordinate = *coordinate + k * height + radius * (e * cos + f * sin);
     }
     let point = bounds.map(Ivl::mid);
@@ -988,8 +1118,11 @@ pub fn plane_clears_thread(
         n,
         subtract(boxed(origin.to_array()), boxed(p.origin().to_array())),
     );
-    let axial = dot(n, boxed(axis.to_array())) * height;
-    let transverse = (norm(cross(n, boxed(axis.to_array()))) * Ivl::from(radius)).hi;
+    let Ok(axis) = unit_screw_axis(axis) else {
+        return false;
+    };
+    let axial = dot(n, axis) * height;
+    let transverse = (norm(cross(n, axis)) * Ivl::from(radius)).hi;
     let signed = centre + axial + Ivl::new(-transverse, transverse);
     let margin = (norm(n) * Ivl::from(tolerance)).hi;
     signed.lo.is_finite()
@@ -998,9 +1131,8 @@ pub fn plane_clears_thread(
         && (signed.lo > margin || signed.hi < -margin)
 }
 
-/// Parameter enclosure of the entire cap disk. The carrier axis is one of the
-/// signed coordinate axes, as checked by the thread-class recognizer. Inverting
-/// the literal Gram matrix retains stored tilt and scale without normalization.
+/// Parameter enclosure of the entire cap disk. Inverting the plane's literal
+/// Gram matrix retains its stored tilt and scale.
 ///
 /// # Errors
 /// The plane placement is singular.
@@ -1012,17 +1144,39 @@ pub fn cap_disk_parameters(
     radius_max: f64,
     height: Ivl,
 ) -> Result<[Ivl; 2]> {
-    let [kx, ky, kz] = [axis.x, axis.y, axis.z];
-    let disk = [kx, ky, kz].map(|k| {
-        if k == 0.0 {
-            Ivl::new(-radius_max, radius_max)
-        } else {
-            Ivl::from(k) * height
-        }
-    });
+    let cardinal = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    let disk = if cardinal.contains(&axis) {
+        axis.to_array().map(|k| {
+            if k == 0.0 {
+                Ivl::new(-radius_max, radius_max)
+            } else {
+                Ivl::from(k) * height
+            }
+        })
+    } else {
+        let [x, y, z] = unit_screw_axis(axis)?;
+        // The radius projected onto a world coordinate is the disk radius
+        // times the length of the other two components of the unit axis.
+        [(x, y, z), (y, z, x), (z, x, y)].map(|(k, a, b)| {
+            let transverse = ((a.square() + b.square()).sqrt() * Ivl::from(radius_max)).hi;
+            k * height + Ivl::new(-transverse, transverse)
+        })
+    };
     let [x, y, z] = boxed(origin.to_array());
     let [a, b, c] = disk;
-    let q = subtract([x + a, y + b, z + c], boxed(placement.origin().to_array()));
+    cap_box_parameters(placement, scale, [x + a, y + b, z + c])
+}
+
+/// Enclose the plane parameters of a world-space box.
+///
+/// # Errors
+/// The plane placement is singular.
+pub fn cap_box_parameters(
+    placement: &crate::geom::axis2_placement::Axis2Placement,
+    scale: [f64; 2],
+    bounds: [Ivl; 3],
+) -> Result<[Ivl; 2]> {
+    let q = subtract(bounds, boxed(placement.origin().to_array()));
     let x = boxed(placement.x_axis().to_array());
     let y = boxed(placement.y_axis().to_array());
     let xx = dot(x, x);
@@ -1040,6 +1194,10 @@ pub fn cap_disk_parameters(
 
 /// Radius and angular derivative bounds for a parallel cylindrical support.
 pub struct CylinderBand {
+    /// Effective radius about the cylinder's own centre, including placement scale.
+    pub circle_radius: Ivl,
+    /// Derivative of radial distance along a fixed screw ray by effective circle radius.
+    pub radius_by_circle: Ivl,
     /// All radial distances measured from the screw axis.
     pub radius: Ivl,
     /// Upper bound on the absolute derivative of that distance with azimuth.
@@ -1073,7 +1231,6 @@ pub fn parallel_cylinder_band(
     let frame = cone.canonical();
     if frame.semi_angle_deg != 0.0
         || ![Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
-        || (frame.origin.z_axis() != axis && frame.origin.z_axis() != -axis)
     {
         return Ok(None);
     }
@@ -1105,6 +1262,8 @@ pub fn parallel_cylinder_band(
     }
     if transverse.iter().all(|x| x.lo == 0.0 && x.hi == 0.0) {
         return Ok(Some(CylinderBand {
+            circle_radius: circle,
+            radius_by_circle: Ivl::from(1.0),
             radius: circle,
             radius_by_angle: 0.0,
         }));
@@ -1113,12 +1272,18 @@ pub fn parallel_cylinder_band(
     if e.hi > centre_budget || circle.lo <= e.hi {
         return Ok(None);
     }
-    let square_root = (circle * circle - e * e).sqrt();
+    let smallest_circle = Ivl::from(circle.lo);
+    let square_root = (smallest_circle * smallest_circle - e * e).sqrt();
+    // The positive root's derivative is R/sqrt(R²-|q|²+(q·e)²).
+    // It is at least one, and its upper bound decreases as R grows.
+    let gain = (smallest_circle / square_root).hi;
     let radius_by_angle = (e * (Ivl::from(1.0) + e / square_root)).hi;
-    if !radius_by_angle.is_finite() {
+    if !radius_by_angle.is_finite() || !gain.is_finite() {
         return Ok(None);
     }
     Ok(Some(CylinderBand {
+        circle_radius: circle,
+        radius_by_circle: Ivl::new(1.0, gain),
         radius: circle + Ivl::new(-e.hi, e.hi),
         radius_by_angle,
     }))
@@ -1128,6 +1293,88 @@ pub fn parallel_cylinder_band(
 mod tests {
     use super::*;
     use crate::surface::procedural_sweep::ScrewMotion;
+
+    #[test]
+    fn cylinder_motion_refuses_non_finite_bounds_before_the_zero_height_shortcut() {
+        let root = || Inverse {
+            source: Ivl::from(0.5),
+            height: Ivl::from(0.0),
+            height_rate: Ivl::from(0.5),
+            height_by_radius: Ivl::from(0.5),
+        };
+        let rate = Ivl::new(-0.25, 0.5);
+        let angle = 0.125;
+        let rise = Ivl::from(0.75);
+        let (unchanged, returned_rate, returned_angle) =
+            root().follow_cylinder(rate, angle, 0.0, rise).unwrap();
+        assert_eq!(unchanged.height_rate, Ivl::from(0.5));
+        assert_eq!(returned_rate, rate);
+        assert_eq!(returned_angle, angle);
+
+        for value in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            let unbounded = Ivl::from(value);
+            for result in [
+                root().follow_cylinder(unbounded, angle, 0.0, rise),
+                root().follow_cylinder(rate, value, 0.0, rise),
+                root().follow_cylinder(rate, angle, value, rise),
+                root().follow_cylinder(rate, angle, 0.0, unbounded),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SolidError::InvalidInput { operation: OP, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_translating_perpendicular_cap_adds_its_axial_travel() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let cap = Axis2Placement::new(Vec3::new(0.0, 0.0, 15.0), Vec3::X, Vec3::Y);
+        let moved = Axis2Placement::new(Vec3::new(0.0, 0.0, 14.75), Vec3::X, Vec3::Y);
+        let tilted = Axis2Placement::new(Vec3::new(0.0, 0.0, 14.75), Vec3::X, Vec3::Z);
+        let root = Inverse {
+            source: Ivl::from(0.5),
+            height: Ivl::from(0.0),
+            height_rate: Ivl::from(0.5),
+            height_by_radius: Ivl::from(0.5),
+        };
+        let bound = |new| {
+            cap_axial_motion(
+                [&cap, new],
+                Vec3::Z,
+                Ivl::from(0.5),
+                Ivl::from(9.0),
+                &root,
+                Ivl::from(-0.25),
+                0.0,
+            )
+        };
+
+        // A plane perpendicular to the screw axis fixes the endpoint's height.
+        // Its motion is exactly the plane's own axial travel.
+        assert!(bound(&cap).unwrap() <= 1e-12);
+        assert!((0.25..=0.25 + 1e-12).contains(&bound(&moved).unwrap()));
+        assert!(bound(&tilted).is_err());
+    }
+
+    #[test]
+    fn a_tilted_cap_disk_keeps_its_transverse_projection() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let [u, v] = cap_disk_parameters(
+            &Axis2Placement::IDENTITY,
+            [1.0; 2],
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.6, 0.8),
+            2.0,
+            Ivl::from(0.0),
+        )
+        .unwrap();
+        assert!(u.lo <= -2.0 && u.hi >= 2.0);
+        assert!(v.lo <= -1.6 && v.hi >= 1.6);
+    }
 
     #[test]
     fn a_parallel_land_bounds_the_actual_radius_and_azimuthal_rate() {
@@ -1155,6 +1402,20 @@ mod tests {
             .unwrap();
         assert!(band.radius.lo <= 4.999 && band.radius.hi >= 5.001);
         assert!(band.radius_by_angle >= 0.001);
+
+        let moved = cylinder(Vec3::new(0.001, 0.0, 40.0), 4.8);
+        let after = parallel_cylinder_band(&moved, Vec3::ZERO, Vec3::Z, 0.002)
+            .unwrap()
+            .unwrap();
+        let gain = band.radius_by_circle.hull(after.radius_by_circle);
+        let radial_motion = (after.circle_radius - band.circle_radius) * gain;
+        let e = Ivl::from(0.001);
+        // Along the ray perpendicular to the centre shift, the crossing is
+        // sqrt(R²-e²). Along the parallel ray it moves exactly by the radius change.
+        let perpendicular = |radius: Ivl| (radius * radius - e * e).sqrt();
+        let normal_motion = perpendicular(Ivl::from(4.8)) - perpendicular(Ivl::from(5.0));
+        assert!(radial_motion.lo <= normal_motion.lo && radial_motion.hi >= normal_motion.hi);
+        assert!(radial_motion.lo <= -0.2 && radial_motion.hi >= -0.2);
 
         let touching_axis = cylinder(Vec3::new(5.0, 0.0, 0.0), 5.0);
         assert!(

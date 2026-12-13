@@ -2081,8 +2081,13 @@ impl Brep {
         &self.trim_cover_raises
     }
 
-    /// Sets [`Brep::trim_cover_raises`].
-    pub fn set_trim_cover_raises(&mut self, raises: TrimCoverRaises) {
+    /// Sets [`Brep::trim_cover_raises`], retaining only entries for entities currently live
+    /// in this B-rep.
+    pub fn set_trim_cover_raises(&mut self, mut raises: TrimCoverRaises) {
+        raises.edges.retain(|&e, _| self.edges.get(e).is_some());
+        raises
+            .vertices
+            .retain(|&v, _| self.vertices.get(v).is_some());
         *self.trim_cover_raises = raises;
     }
 
@@ -2341,6 +2346,9 @@ impl Brep {
             .ok_or_else(|| not_found("topology::Brep::remove_edge_record", id))
             .inspect(|_| self.removals.push(EntityRef::Edge(id)))?;
         self.geometry_owner_keys.remove(&EntityRef::Edge(id));
+        if self.trim_cover_raises.edges.contains_key(&id) {
+            self.trim_cover_raises.edges.remove(&id);
+        }
         Ok(edge)
     }
 
@@ -2362,10 +2370,15 @@ impl Brep {
     /// Removes a vertex record without scanning `vertex_list`.
     /// Callers must compact `vertex_list` afterwards via [`Self::retain_vertex_list`].
     pub(crate) fn remove_vertex_record_unlisted(&mut self, id: VertexId) -> Result<Vertex> {
-        self.vertices
+        let vertex = self
+            .vertices
             .remove(id)
             .ok_or_else(|| not_found("topology::Brep::remove_vertex_record", id))
-            .inspect(|_| self.removals.push(EntityRef::Vertex(id)))
+            .inspect(|_| self.removals.push(EntityRef::Vertex(id)))?;
+        if self.trim_cover_raises.vertices.contains_key(&id) {
+            self.trim_cover_raises.vertices.remove(&id);
+        }
+        Ok(vertex)
     }
 
     /// Drops every id in `removed` from the B-rep's vertex list in one linear pass.
