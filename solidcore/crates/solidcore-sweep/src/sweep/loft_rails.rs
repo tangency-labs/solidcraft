@@ -34,16 +34,20 @@
 //! ([`station_map`]) puts the guided points on those points: with one rail it turns about the
 //! loft's direction and sizes about the station's middle (its curves' centroid by length),
 //! shifted along the loft as far as the rail leads or lags; with two it moves with the first,
-//! turns and sizes with the line between them, and leans to follow the second. The loft's
+//! turns and sizes with the line between them, and leans to follow the second. Its size and
+//! its lean are taken over the chord's own measure of its part across the loft's direction, so
+//! the guided points land within the rounding of the move (`turn_map`). The loft's
 //! direction at a station is the central difference of the plain loft's middles over `1e-4`
 //! of the loft parameter, SolidCraft's convention. A side of the loft whose edge lies in one
 //! plane in every section, a plane one of its one or two rails lies in, keeps it: the station is
 //! sized along and across the plane instead of turned ([`mod@side_planes`]), so a half
 //! body's face on its symmetry plane stays flat there. Which move a station gets is decided
-//! from the geometry before either is built: it is turned as before where the sizes the rails
-//! ask cannot keep every kept plane (a rail crossing a plane, a way the chord does not run, two
-//! almost parallel kept planes the rails size apart; [`mod@side_planes`], "When the station
-//! turns instead"). With three or more rails ([`MAX_RAILS`] at
+//! from the geometry before either is built: it is sized that way only where the geometry
+//! certifies that the move lands its guided points and keeps every kept plane, and it is turned
+//! as before elsewhere (a rail crossing a plane, a way the chord does not run, two almost
+//! parallel kept planes the rails size apart, a move whose rounding would pass the tolerance;
+//! [`mod@side_planes`], "What a kept move guarantees" and "When the station turns instead").
+//! With three or more rails ([`MAX_RAILS`] at
 //! most) each station is warped instead ([`warp`]): the curves are refined to
 //! [`warp::WARP_SPANS`] spans or one per rail, whichever is more, one affine move fits the guided points, and an
 //! inverse-multiquadric field takes up the rest, solved through the curves.
@@ -92,7 +96,10 @@
 //! is a kernel curve crossed exactly ([`crate::sweep::stations`]), so a rail crossing a station's
 //! or section's plane more than once is refused instead of taking the next crossing. SolidCraft
 //! places a fixed count of stations evenly and does not bound the skin between them; here they
-//! are placed where the certificate asks. No recursion: the refinement is a loop.
+//! are placed where the certificate asks. SolidCraft's station map divides its size and its lean
+//! by the length of the chord's part across the loft's direction; here they are divided by the
+//! chord's own measure of that part (`turn_map`), which the map multiplies them by, so rails
+//! almost in line along the loft land on both. No recursion: the refinement is a loop.
 
 pub mod centerline;
 pub mod side_planes;
@@ -727,16 +734,19 @@ pub fn loft_side_planes(
 /// rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
 /// loft's unit direction there, `size` the loft's size and `planes` the planes the loft keeps
 /// ([`loft_side_planes`]): turned about `dir` and sized, or with them sized along and across them
-/// where the sizes the rails ask keep every plane, decided from the geometry before the move is
-/// built (else turned; [`mod@side_planes`], "When the station turns instead"). The curves keep
-/// their degree, knots and weights.
+/// where the geometry certifies that this lands the guided points and keeps every plane, decided
+/// before the move is built (else turned; [`mod@side_planes`], "What a kept move guarantees" and
+/// "When the station turns instead"). The curves keep their degree, knots and weights. The
+/// station is not certified against the rails here: its guided points land within the bound of
+/// the move it gets (a kept move's, or the rounding of the turn's size and lean, stated there),
+/// and [`loft_rails`] bounds every guided edge against its rail after its stations are made.
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a value not finite, `dir` not of unit length, a plane's normal not of
-/// unit length, planes in more than two directions, not one or two rails, rails through the
-/// station's middle or meeting (the station would shrink to nothing); those of the curves'
-/// checks.
+/// `InvalidInput` for a value not finite, `dir` not of unit length (within `1e-9`; it is then
+/// taken as its unit vector), a plane's normal not of unit length, planes in more than two
+/// directions, not one or two rails, rails through the station's middle or meeting (the
+/// station would shrink to nothing); those of the curves' checks.
 pub fn move_rail_station(
     station: &[SectionCurve],
     pairs: &[(Point3, Point3)],
@@ -764,6 +774,12 @@ pub fn move_rail_station(
     if !((dir.length() - 1.0).abs() <= 1e-9) {
         return Err(invalid("a loft's direction at a station is a unit vector"));
     }
+    // A direction within 1e-9 of unit length is taken as its unit vector, as [`loft_rails`]
+    // gives its own: the turn reads the chord's part across it, and a direction 4e-10 too long
+    // leaves a short chord nearly along it with a part across that runs back against it.
+    let dir = dir
+        .unitize()
+        .map_err(|_| invalid("a loft's direction at a station is a unit vector"))?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !planes
         .iter()
@@ -968,8 +984,9 @@ impl Affine {
 /// its rail's point), the station's middle `middle`, the loft's unit direction there `dir`,
 /// `size` the loft's size (module docs). With `planes` (the planes the loft keeps,
 /// [`side_planes()`]) the station is sized along and across them instead of turned where the
-/// geometry lets the sizes keep them ([`kept_map`], decided before it builds a move); else, and
-/// always first for its refusals, it is turned ([`turn_map`]).
+/// geometry certifies that this lands the guided points and keeps the planes ([`kept_map`],
+/// decided before it builds a move); else, and always first for its refusals, it is turned
+/// ([`turn_map`]).
 fn station_map(
     pairs: &[(Point3, Point3)],
     planes: &[SidePlane],
@@ -985,6 +1002,22 @@ fn station_map(
 /// The station turned about the loft's direction `dir` and sized about its middle (one rail) or
 /// with the line between the rails (two), leaning along `dir` (SolidCraft's `station_map`;
 /// module docs).
+///
+/// The chord `a` (from the middle to the guided point, or between the two guided points) has the
+/// part `ap` across `dir`, of unit way `u0`; the rail's chord `r` has `rp`. The move multiplies
+/// its size and its lean by `a . u0`, so both are taken over that number, the chord's own
+/// measure of its part across: the chord's part across then goes to `rp` and its lead to the
+/// rail's lead whatever rounding `ap` carries. (`|ap|` is the same number in exact arithmetic
+/// and not in rounding: `ap` is what is left of `a` when its part along `dir` cancels, and a
+/// `dir` that is a unit vector only to the last bit leaves it a little along `dir`, which `a`
+/// multiplies by its whole length. Divided by `|ap|`, a chord of 200 running 3e-4 across a
+/// `dir` of (1e-9, 1, 0), with a lead of 300, landed 1.3e-4 off its rail.) What is left is the
+/// rounding of the move's products with the chord: the guided points land within
+/// `16 EPSILON reach (1 + k + |lean|)` of their rails' points, for the size `k`
+/// (`|rp| / (a . u0)`), the lean (the lead over `a . u0`, none with one rail) and `reach` the
+/// longest of the loft's size and the two chords, and the rounding of the point as stored
+/// ([`mod@side_planes`], "What a kept move guarantees"). A chord whose own measure across is not
+/// positive has nothing across `dir` to size, as one within `1e-6` of the loft's size.
 fn turn_map(
     pairs: &[(Point3, Point3)],
     middle: Point3,
@@ -1003,14 +1036,15 @@ fn turn_map(
     let (Ok(u0), Ok(u1)) = (ap.unitize(), rp.unitize()) else {
         return Err(shrinks(two));
     };
+    let across = a.dot(u0);
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-    if !(ap.length() > tiny && rp.length() > tiny) {
+    if !(ap.length() > tiny && rp.length() > tiny && across > 0.0) {
         return Err(shrinks(two));
     }
-    let mut m = rail_frame(dir, u0, dir, u1, rp.length() / ap.length(), fit);
+    let mut m = rail_frame(dir, u0, dir, u1, rp.length() / across, fit);
     let lead = (r - a).dot(dir);
     if two {
-        let lean = lead / ap.length();
+        let lean = lead / across;
         for (col, e) in m.iter_mut().zip([Vec3::X, Vec3::Y, Vec3::Z]) {
             *col += dir * (lean * e.dot(u0));
         }

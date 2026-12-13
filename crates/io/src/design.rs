@@ -115,6 +115,12 @@ impl From<solidcraft_format::FormatError> for IoError {
     fn from(e: solidcraft_format::FormatError) -> Self {
         match e {
             solidcraft_format::FormatError::Cancelled => cancelled(),
+            solidcraft_format::FormatError::TooLarge { size, limit } => invalid(format!(
+                "expanded package too large ({} unpacked; the limit is {}). {}",
+                crate::limits::describe(size),
+                crate::limits::describe(limit),
+                crate::limits::how_to_raise()
+            )),
             e => invalid(e),
         }
     }
@@ -6347,6 +6353,43 @@ mod tests {
         let end = excessive.windows(4).rposition(|v| v == b"PK\x05\x06").unwrap();
         excessive[end + 8..end + 12].copy_from_slice(&[0xff; 4]);
         assert!(crate::read_design(&excessive).is_err());
+    }
+
+    #[test]
+    fn an_unpacked_size_refusal_names_the_size_the_limit_and_the_remedy() {
+        let mut bomb = write_design_container(&document()).unwrap();
+        let central = bomb.windows(4).position(|v| v == b"PK\x01\x02").unwrap();
+        let name_length = u16::from_le_bytes([bomb[central + 28], bomb[central + 29]]) as usize;
+        let name = String::from_utf8(bomb[central + 46..central + 46 + name_length].to_vec()).unwrap();
+        let size = part_limit(&name) + 1;
+        bomb[central + 24..central + 28].copy_from_slice(&(size as u32).to_le_bytes());
+        let message = crate::read_design(&bomb).unwrap_err().to_string();
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(size as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(part_limit(&name) as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
+    #[test]
+    fn a_total_unpacked_size_refusal_names_the_whole_total() {
+        const MIB: usize = 1 << 20;
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut total = 0;
+        for i in 0..4 {
+            zip.start_file(format!("cache/{i}.bin"), options).unwrap();
+            zip.write_all(&vec![0; 5 * MIB]).unwrap();
+            total += 5 * MIB;
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        crate::limits::test_cap::set(Some(8 * MIB));
+        let limit = max_expanded();
+        let message = crate::read_design(&bytes).unwrap_err().to_string();
+        crate::limits::test_cap::set(None);
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(total as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(limit as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
     }
 
     /// Printable text that compresses poorly (93 characters: about 6.5 bits each). No `*`, so

@@ -1653,9 +1653,19 @@ impl Stitch<'_> {
                     }
 
                     // First set the position of the surviving vertex to the midpoint
-                    // of the two, to keep tolerances from growing excessively.
-                    let mid = (vertex::point(b, v)? + vertex::point(b, new_v)?) * 0.5;
-                    self.edit_set_point(k, b, v, mid)?;
+                    // of the two, to keep tolerances from growing excessively — unless
+                    // exactly one sits on a closed face's singular pole, in which case
+                    // keep the pole position so gluing does not expose an unedged seam stub.
+                    let p_v = vertex::point(b, v)?;
+                    let p_new = vertex::point(b, new_v)?;
+                    let v_pole = !vertex::poles_at(k, b, v, p_v)?.is_empty();
+                    let new_pole = !vertex::poles_at(k, b, new_v, p_new)?.is_empty();
+                    if new_pole && !v_pole {
+                        self.edit_set_point(k, b, v, p_new)?;
+                    } else if !v_pole || new_pole {
+                        let mid = (p_v + p_new) * 0.5;
+                        self.edit_set_point(k, b, v, mid)?;
+                    }
 
                     // (status not checked upstream; passed on here, WR-658)
                     self.edit_glue_vertices(k, b, v, new_v, None)?;
@@ -1672,7 +1682,7 @@ impl Stitch<'_> {
                         Some(TopologyToUpdate::Vertex(v)),
                         dist_to_edge,
                         0.0,
-                        false,
+                        v_pole != new_pole,
                     )?;
                     update_object_tolerance(
                         k,
@@ -1858,12 +1868,35 @@ pub fn stitch_into_solid_with(
         // region's outer shell first.
         let old = b.editing_enabled();
         b.set_editing_enabled(false);
-        let r = find_and_set_infinite_region(k, b, None, SetRegionVoidType::NestedSolid, None);
+        let r = finalize_stitched_regions(k, b);
         b.set_editing_enabled(old);
         r?;
         out.produces_a_solid = true;
     }
     Ok(out)
+}
+
+/// The stitch's last pass classifies the outside before covering the joined edges.
+/// On the two sides of one closed shell, continue with the same classified region:
+/// covering the edges establishes their tolerances, which cannot change the outside.
+fn finalize_stitched_regions(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let regions = bp1::regions(b, None)?;
+    if regions.len() == 2 && b.infinite_region() == regions.first().copied() {
+        let shells = bp1::shells(k, b, None)?;
+        match shells.as_slice() {
+            [a, c]
+                if b.shell(*a)?.is_faceuse_shell()
+                    && b.shell(*c)?.is_faceuse_shell()
+                    && b.shell(*a)?.is_closed(b, *a)?
+                    && b.shell(*c)?.is_closed(b, *c)? =>
+            {
+                return bp1::set_region_is_void_flags_for_nested_solids(k, b);
+            }
+            _ => {}
+        }
+    }
+    find_and_set_infinite_region(k, b, None, SetRegionVoidType::NestedSolid, None)
 }
 
 /// `SmStitch::StitchIntoShell`: stitches with the default callback, no region nesting,
