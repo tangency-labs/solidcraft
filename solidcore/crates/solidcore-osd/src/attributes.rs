@@ -155,6 +155,26 @@ pub struct MeshGroup {
     pub color: Option<[f64; 3]>,
 }
 impl MeshGroup {
+    /// Transfer the connectivity to a 32-bit index buffer for a mesh body.
+    /// Validate it before handing the mesh to the document layer.
+    pub fn take_triangle_indices(&mut self) -> Result<(usize, std::sync::Arc<[u32]>), String> {
+        let vertices = self.positions.len() / 3;
+        if !self.triangles.len().is_multiple_of(3)
+            || self
+                .triangles
+                .iter()
+                .any(|&i| i >= vertices || u32::try_from(i).is_err())
+        {
+            return Err("Invalid OSD mesh connectivity".into());
+        }
+        let count = self.triangles.len() / 3;
+        let indices = std::mem::take(&mut self.triangles)
+            .into_iter()
+            .map(|i| i as u32)
+            .collect();
+        Ok((count, indices))
+    }
+
     pub fn replace_geometry(&mut self, mesh: Mesh) {
         self.positions = mesh.points.into_iter().flatten().collect();
         self.triangles = mesh.indices;

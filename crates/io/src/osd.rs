@@ -45,12 +45,13 @@ fn large_mesh_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Documen
     let groups = solidcraft_kernel::osd::decode_large_mesh(bytes, name)?;
     let mut meshes = Vec::with_capacity(groups.len());
     let mut count = 0;
-    for group in groups {
-        count += group.triangles.len() / 3;
+    for mut group in groups {
+        let (faces, triangles) = group.take_triangle_indices()?;
+        count += faces;
         meshes.push(solidcraft_doc::MeshData {
             name: group.name,
             positions: group.positions.into_iter().map(f64::from).collect(),
-            triangles: group.triangles.into_iter().map(u32::try_from).collect::<Result<_, _>>().map_err(|_| "OSD vertex index out of range")?,
+            triangles,
             corner_normals: group.corner_normals.into_iter().map(f64::from).collect(),
             fan_diagonals: Default::default(),
             color: group.color.map(|rgb| rgb.map(|c| c as f32)),

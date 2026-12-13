@@ -495,10 +495,15 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].color, Some([0., 0., 1.]));
         assert_eq!(groups[1].color, Some([1., 0., 0.]));
-        for g in groups {
+        for mut g in groups {
             assert_eq!(g.triangles, group.triangles);
             assert_eq!(g.positions, group.positions);
             assert_eq!(g.corner_normals, group.corner_normals);
+            let (count, indices) = g.take_triangle_indices().unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(&*indices, &[0, 1, 2]);
+            g.triangles = vec![0, 1, 3];
+            assert!(g.take_triangle_indices().is_err());
         }
         bytes.push(10);
         assert!(decode_large_mesh(&bytes, "Part").is_err());
