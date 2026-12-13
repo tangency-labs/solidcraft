@@ -2595,8 +2595,19 @@ mod native {
         f
     }
 
+    // Catalog installation is process-wide: every independently runnable locale test must
+    // install the same list, including the regional tag exercised below.
+    fn install_dialog_hook_catalogs() {
+        static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
+        static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
+        static EN_GB: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en-GB", "English (UK)", "{}");
+        static CATALOGS: &[&solidcraft_ui_text::Catalog] = &[&EN, &DE, &EN_GB];
+        solidcraft_ui_text::install(CATALOGS);
+    }
+
     #[test]
     fn dialog_hook_import_context_preserves_values_and_file_facts() {
+        install_dialog_hook_catalogs();
         let file = dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
         for language in ["de", "en"] {
             let _language = solidcraft_ui_text::scope(language);
@@ -2609,6 +2620,7 @@ mod native {
 
     #[test]
     fn dialog_hook_general_context_preserves_values_and_overrides_locale() {
+        install_dialog_hook_catalogs();
         let values = json!({"mode":"parts", "count":3, "locale":"caller-value"});
         for language in ["de", "en-GB", "en"] {
             let _language = solidcraft_ui_text::scope(language);
@@ -2620,10 +2632,7 @@ mod native {
 
     #[test]
     fn dialog_hook_context_contains_ui_locale() {
-        static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
-        static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
-        static CATALOGS: &[&solidcraft_ui_text::Catalog] = &[&EN, &DE];
-        solidcraft_ui_text::install(CATALOGS);
+        install_dialog_hook_catalogs();
         for language in ["de", "en"] {
             let _language = solidcraft_ui_text::scope(language);
             // The guest checks the actual JSON string delivered across the WIT boundary.
