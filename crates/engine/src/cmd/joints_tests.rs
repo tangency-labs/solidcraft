@@ -669,6 +669,36 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
 }
 
+/// A motion study that keys a joint whose picked face is gone exports samples that all stand
+/// still. The export now lists that joint under `unmoved`, as `motion.play` does, and leaves the
+/// list out when every keyed joint can move.
+#[test]
+fn an_export_of_a_study_keying_a_joint_whose_face_is_gone_says_why_the_samples_stand_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 2, "keys": [{"joint": "Hinge", "points": [[0, 0], [2, 90]]}]}));
+    let moves = |r: &Value| {
+        let at = |k: usize| r["samples"][k]["positions"].to_string();
+        at(0) != at(2)
+    };
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(moves(&r) && r.get("unmoved").is_none(), "{r}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(!moves(&r), "the joint cannot turn B: {r}");
+    let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unmoved.len() == 1 && unmoved[0]["name"] == "Hinge" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("no longer exists")),
+        "{r}"
+    );
+}
+
 /// The session keeps what the last solve after a change said of each joint it left out, for the
 /// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
 /// joint, cleared by its undo, set again by the redo, gone with the joint.
