@@ -1424,39 +1424,58 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
 /// `is_kind` accepts, to read `src` instead, and report it: one undo step, the link and its 3D
 /// curves keep their ids (constraints and features naming them stay), as Edit Text keeps a text's.
-pub(super) fn relink(s: &mut Session, cmd: &str, link: &str, src: LinkSource, is_kind: impl Fn(&LinkSource) -> bool) -> Result<LinkMade> {
+/// `check` reads `src` in the model it is resolved against first (its refusal refuses the change),
+/// and its answer comes back with the link.
+///
+/// A source sketch the link already read is read where it was captured, as the link's refresh
+/// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
+/// nor resolve it there. The 3D curves the change no longer makes go with their 3D constraints,
+/// as deleting them would.
+pub(super) fn relink<T>(
+    s: &mut Session,
+    cmd: &str,
+    link: &str,
+    src: LinkSource,
+    is_kind: impl Fn(&LinkSource) -> bool,
+    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
+) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
-        let kind = match sk.link(link) {
-            Some(l) if is_kind(&l.source) => l.kind,
+        let old = match sk.link(link) {
+            Some(l) if is_kind(&l.source) => l.clone(),
             Some(l) => return Err(bad(cmd, format!("`{link}` is {}, not what this command makes", l.source.describe()))),
             None => return Err(bad(cmd, format!("the sketch being edited has no link `{link}`"))),
         };
         let what = src.describe();
+        // As `refresh`: captured frames are read against the design as committed, the rest where
+        // the viewport shows it.
+        let captured = doc;
         let doc = placed_candidate(s, doc);
         let (vals, _) = doc.param_values();
         let st = s.model.state_before(id);
         let st = state_for_sketch(s, &doc, id, &st, &src.bodies())?;
         let plane = sketch_plane(&doc, id, &st)?;
         let frame = sketch_frame(s, &doc, id);
-        let r = resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        if !r.geom.is_empty() {
-            return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
-        }
         // The new source's captured sketch frames, as a new link gets them (none when it reads no
-        // sketch of another component). A source sketch the link already read keeps the frame it
-        // was captured with: an edit of the distance alone must not re-pin it to where its
-        // component stands now. Only new source sketches are captured; ones it no longer reads go.
-        let kept: Vec<solidcraft_sketch::SketchPlacement> = sk.link(link).map(|l| l.sketch_placements.clone()).unwrap_or_default();
-        let sketch_placements = match &frame {
-            Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, *author, frame, &r.source)
+        // sketch of another component); one it already read keeps its own, and ones it no longer
+        // reads go.
+        let sketch_placements: Vec<solidcraft_sketch::SketchPlacement> = match &frame {
+            Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, *author, frame, &src)
                 .map_err(|e| bad(cmd, format!("{what}: {e}")))?
                 .into_iter()
-                .map(|fresh| kept.iter().find(|old| old.sketch == fresh.sketch).cloned().unwrap_or(fresh))
+                .map(|fresh| old.sketch_placements.iter().find(|kept| kept.sketch == fresh.sketch).cloned().unwrap_or(fresh))
                 .collect(),
             None => Vec::new(),
         };
+        let reading = solidcraft_sketch::Link { source: src.clone(), sketch_placements: sketch_placements.clone(), ..old.clone() };
+        let st = solidcraft_doc::project::state_for_link(captured, &st, &reading, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let checked = check(&st, &src).map_err(|e| bad(cmd, e.to_string()))?;
+        let r = resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        if !r.geom.is_empty() {
+            return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
+        }
+        let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
@@ -1464,9 +1483,14 @@ pub(super) fn relink(s: &mut Session, cmd: &str, link: &str, src: LinkSource, is
         sk.set_link_lost(link, false);
         sk.set_link_wires(link, &r.wires)?;
         sk.set_link_wire_curves(link, &r.exact)?;
-        let (curves, points) = link_parts(sk, link);
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        Ok(LinkMade { link: link.to_string(), curves, points, wires })
+        // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
+        // constraints on the pieces that went would name curves the sketch no longer has.
+        for gone in before.iter().filter(|w| !wires.contains(w)) {
+            sk.drop_wire_constraints_on(gone);
+        }
+        let (curves, points) = link_parts(sk, link);
+        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked))
     })
 }
 

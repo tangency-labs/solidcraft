@@ -267,3 +267,46 @@ fn the_status_line_gives_the_deviation_and_a_cut() {
     );
     assert_eq!(status(&json!({"link": "j1"})), None);
 }
+
+/// Remember dialog values on: an Edit's OK keeps its values for the next Offset Curve, but not
+/// its link. A new Offset Curve from the ribbon after an Edit adds a curve of its own, and the
+/// edited curve stays where the Edit put it.
+#[test]
+fn a_new_offset_curve_after_an_edit_adds_a_curve_and_keeps_the_edited_one() {
+    let (mut h, _, _) = plate();
+    h.app.preferences.remember_dialog_values = true;
+    // The bottom edge, 5 in (y = 5), then edited to 8 (y = 8) in the dialog.
+    let made = h.app.run("surface.offset_curve", json!({"face": [20, 15, 0], "body": "Plate", "from": {"edge": [20, 0, 0]}, "distance": 5})).unwrap();
+    h.settle();
+    let (link, wire) = (made["link"].as_str().unwrap().to_string(), made["wires"][0].as_str().unwrap().to_string());
+    assert!(edit(&mut h.app, &link));
+    h.settle();
+    opts_mut(&mut h).distance = "8 mm".into();
+    settle_preview(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let edited = links(&h);
+    assert_eq!(edited.len(), 1);
+    // A new Offset Curve: the Edit's distance comes back, its link does not.
+    h.app.start("surface.offset_curve");
+    h.settle();
+    let mm = |h: &Harness, t: &str| crate::length_input::eval(&h.app.session.doc, t, ValueKind::Length).unwrap();
+    let o = opts(&h).clone();
+    assert_eq!((mm(&h, &o.distance), o.link), (8.0, None));
+    // The left edge (x = 0), 8 in: the line x = 8 across the plate.
+    let from = edge(&h, Vec3::new(0.0, 15.0, 0.0));
+    let sels = picks(&h, (20.0, 15.0), from);
+    set_picks(&mut h, sels);
+    settle_preview(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let now = links(&h);
+    assert_eq!(now.len(), 2, "a new curve, not the edited one changed again: {now:?}");
+    assert_eq!(now[0], edited[0], "the edited curve is as the Edit left it");
+    assert!(wire_points(&h, &wire).iter().all(|q| (q.y - 8.0).abs() < 1e-9 && q.z.abs() < 1e-9));
+    assert_eq!(now[1].2.len(), 1);
+    let pts = wire_points(&h, &now[1].2[0]);
+    assert!(pts.iter().all(|q| (q.x - 8.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{pts:?}");
+}

@@ -166,7 +166,7 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
 /// link, from their current relative placement to the one captured with the link. Their solved
 /// curves and points remain live. Each link starts from `st`, so separately picked contexts do
 /// not change one another.
-fn state_for_link<'a>(
+pub fn state_for_link<'a>(
     doc: &Document,
     st: &'a ModelState,
     link: &Link,

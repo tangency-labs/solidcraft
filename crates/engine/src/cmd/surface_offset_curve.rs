@@ -49,27 +49,31 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of an offset curve's link"))?.to_string()),
     };
     let src = LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip };
-    // The kernel's report (deviation, cut by the boundary), and its refusal word for word, from
-    // the model the link resolves against: the one before the active sketch, in the sketch's
-    // frame, where its picks are (a part placed apart from the sketch's component is shown there).
-    let report = match super::sketch_store::active(s) {
-        Some(id) => {
-            let before = s.model.state_before(id);
-            let doc = super::sketch_project::placed_candidate(s, &s.doc);
-            // A further placement the picks name by body (`Block (Part:2)`) is in it too, where
-            // it is, as the link finds it (#9957).
-            let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
-            let st = super::sketch_project::state_for_sketch(s, &doc, id, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
-            solidcraft_doc::project::face_offset(&st, &src)
+    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::face_offset(st, src).map(|r| r.2);
+    let (made, report) = match link {
+        None => {
+            // The kernel's report (deviation, cut by the boundary), and its refusal word for word,
+            // from the model the link resolves against: the one before the active sketch, in the
+            // sketch's frame, where its picks are (a part placed apart from the sketch's component
+            // is shown there).
+            let r = match super::sketch_store::active(s) {
+                Some(id) => {
+                    let before = s.model.state_before(id);
+                    let doc = super::sketch_project::placed_candidate(s, &s.doc);
+                    // A further placement the picks name by body (`Block (Part:2)`) is in it too,
+                    // where it is, as the link finds it (#9957).
+                    let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
+                    let st = super::sketch_project::state_for_sketch(s, &doc, id, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
+                    report(&st, &src)
+                }
+                None => report(&s.model.state(), &src),
+            }
+            .map_err(|e| bad(cmd, e.to_string()))?;
+            (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
-        None => solidcraft_doc::project::face_offset(&s.model.state(), &src),
-    }
-    .map_err(|e| bad(cmd, e.to_string()))?
-    .2;
-    let made = match link {
-        None => one_link(s, cmd, LinkKind::Include, src)?,
-        // An offset curve already in the sketch takes the new values (the dialog's Edit).
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::FaceOffset { .. }))?,
+        // An offset curve already in the sketch takes the new values (the dialog's Edit), read in
+        // the model that link reads, with the frames its source sketch was captured in.
+        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::FaceOffset { .. }), report)?,
     };
     serde_json::to_value(OffsetCurveResult { made, deviation: report.deviation, clipped: report.clipped, created: None, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
