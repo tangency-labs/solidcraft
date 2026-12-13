@@ -53,6 +53,10 @@ const STEPS: u32 = 24;
 const PARTS: &str =
     "the faces carry the side they share on along different curves: their extensions part";
 
+/// The refusal of a face with another picked edge that must move on to meet a corner.
+const TWO: &str = "a face with another picked edge would have to move on to meet its \
+     neighbour at a corner (it grows once, by one distance, past all its picked edges)";
+
 /// The refusal of a face that would have to move more than [`STRETCH`] times the distance.
 const SHALLOW: &str = "a face would have to move its edge more than four times the distance to \
      meet its neighbour at the corner (they meet the side they share at very different angles)";
@@ -93,18 +97,18 @@ struct Pick {
 /// it grows alone ([`extend_trim`] on a plane, [`extend_trim_on_surface`] on a curved surface,
 /// continued as `how` says), at every distance: a side is told kept from lengthened within half
 /// the distance where that is under ten of the tolerance, so a short distance is solved as a long
-/// one is. Every pick is checked before anything is solved, flagged trimmed or not. `b` is only
-/// read.
+/// one is. Every pick is checked before anything is solved, flagged trimmed or not (its face's
+/// alone, on its outer loop); what is not a corner (a free side, a side three faces share, a
+/// neighbour with no pick ending there) is left at `distance`, as its faces grow without one.
+/// `b` is only read.
 ///
 /// # Errors
 ///
 /// - `InvalidInput`: a distance not finite and positive; no picks, or not as many `trimmed` as
 ///   picks; a picked edge not on its face's outer loop, or not its face's alone (shared with
 ///   another face, or another face's);
-/// - `Unsupported`: two picked edges of one face at a solved corner (not supported yet); a picked
-///   edge whose face shares the side at its end with a face whose edge at that corner is not
-///   picked, or with more than one face, and faces picked at the two ends of a side they share
-///   (each only where a trimmed face is at that side: an untrimmed pick's sides are no corners); a
+/// - `Unsupported`: a face with another picked edge that must move on to meet a corner (a face
+///   at a corner whose faces already meet keeps the distance, whatever else is picked on it); a
 ///   face's grown trim that does not keep the side or carry it on, or whose corner does not move
 ///   on along it as the face's edge moves out; a face that would have to move more than
 ///   [`STRETCH`] times the distance; two faces that carry their side along different curves
@@ -172,16 +176,6 @@ pub fn corner_distances(
     if corners.is_empty() {
         return Ok(moved);
     }
-    for c in &corners {
-        for i in [c.a, c.b] {
-            let f = picks.get(i).map(|p| p.0);
-            if picks.iter().filter(|p| Some(p.0) == f).count() > 1 {
-                return Err(unsupported(
-                    "two picked edges of one face at a corner (not supported yet)",
-                ));
-            }
-        }
-    }
     // each face at a corner grown by the distance, then moved on where it falls short of one
     let meet = 0.5 * tol;
     let near = kept_within(distance, tol);
@@ -213,6 +207,15 @@ pub fn corner_distances(
                 (c.b, pb, pa)
             };
             let p = pick_of(&found, short)?;
+            // the face grows once by one distance past all its picked edges: one that must move
+            // on for this corner would move its other edges on too
+            if picks
+                .iter()
+                .enumerate()
+                .any(|(n, q)| n != short && q.0 == p.face)
+            {
+                return Err(unsupported(TWO));
+            }
             let now = *moved
                 .get(short)
                 .ok_or_else(|| SolidError::invalid_input(OP, "a pick"))?;
@@ -307,54 +310,48 @@ fn shared_end(b: &Brep, e: EdgeId, side: EdgeId) -> Result<(Point3, Point3)> {
     Ok((b.vertex(at)?.point, b.vertex(far)?.point))
 }
 
-/// The corners of the picks: each side at a picked edge's end that another face shares, with
-/// that face's pick at the same end of it. A side only the picked face bounds is free.
+/// The corners of the picks: each end of a side at a picked edge's end that one other face
+/// shares, with that face's pick ending there too, a trimmed face (`trimmed`) at it. Anything
+/// else at a picked edge's end is no corner to solve, its faces left at the distance to grow
+/// alone as they do without one (the caller's sewing says whether they still meet): a free side
+/// (only the picked face's), a side three faces share, a neighbour with no pick ending there (not
+/// picked, or picked at the side's other end), two untrimmed faces (their surfaces grown past
+/// their boxes' sides meet as they are).
 fn corners_of(b: &Brep, picks: &[Option<Pick>], trimmed: &[bool]) -> Result<Vec<Corner>> {
+    let one = 10.0 * b.tolerance().max(1e-9);
+    let trims = |i: usize| trimmed.get(i) == Some(&true);
     let mut out: Vec<Corner> = Vec::new();
     for (i, p) in picks.iter().enumerate() {
         let Some(p) = p else { continue };
         for &side in &p.sides {
-            if out.iter().any(|c| c.side == side) {
+            let (at, far) = shared_end(b, p.edge, side)?;
+            if out
+                .iter()
+                .any(|c| c.side == side && (c.at - at).length() <= one)
+            {
                 continue;
             }
             let others: Vec<FaceId> = faces_of(b, side)?
                 .into_iter()
                 .filter(|&g| g != p.face)
                 .collect();
-            // an untrimmed pick's side is no corner to solve (its face grows its surface past a
-            // side of its box, as it does alone): refused only where a trimmed face is at it
-            let trims = |i: usize| trimmed.get(i) == Some(&true);
-            let g = match others.as_slice() {
-                [] => continue,
-                [g] => *g,
-                _ if !trims(i) => continue,
-                _ => {
-                    return Err(unsupported(
-                        "a side at a picked edge's end that three faces share",
-                    ))
-                }
+            let [g] = others.as_slice() else {
+                continue;
             };
-            let Some(j) = picks.iter().position(|q| {
-                q.as_ref()
-                    .is_some_and(|q| q.face == g && q.sides.contains(&side))
-            }) else {
-                if !trims(i) {
+            let mut j = None;
+            for (n, q) in picks.iter().enumerate() {
+                let Some(q) = q else { continue };
+                if n == i || q.face != *g || !q.sides.contains(&side) {
                     continue;
                 }
-                return Err(unsupported(
-                    "a side the picked edge's face shares with a face whose edge at that corner is not picked",
-                ));
-            };
+                if (shared_end(b, q.edge, side)?.0 - at).length() <= one {
+                    j = Some(n);
+                    break;
+                }
+            }
+            let Some(j) = j else { continue };
             if !trims(i) && !trims(j) {
                 continue;
-            }
-            let (at, far) = shared_end(b, p.edge, side)?;
-            let other = pick_of(picks, j)?;
-            let (other_at, _) = shared_end(b, other.edge, side)?;
-            if (other_at - at).length() > 10.0 * b.tolerance().max(1e-9) {
-                return Err(unsupported(
-                    "faces picked at the two ends of a side they share",
-                ));
             }
             out.push(Corner {
                 side,
@@ -631,6 +628,11 @@ mod tests {
                 p(0.0, 20.0, 0.0),
             ],
         );
+        wall_faces(k, nb);
+    }
+
+    /// [`flat_corner`]'s walls alone, built into `nb`: their bottoms free.
+    fn wall_faces(k: &mut Kernel, nb: &mut Brep) {
         plane_face(
             k,
             nb,
@@ -721,10 +723,10 @@ mod tests {
         }
     }
 
-    /// What the corner cannot solve, refused with the reason: only wall A's top picked (its
-    /// extension would run past wall B, whose edge at that corner is not picked); A's top and
-    /// picked twice beside B's top (two edges of one face at a corner); the shared
-    /// edge itself; a distance not finite or not positive; no picks. Moved 5e-6, the walls' corners
+    /// What the corner cannot solve, refused with the reason: both tops with wall B's far end
+    /// from (20, 0, 0) to (20, 0, 4), B being the face that must move on to meet A's corner (it
+    /// grows once past both its edges, so its far end would move on too); the shared edge
+    /// itself; a distance not finite or not positive; no picks. Moved 5e-6, the walls' corners
     /// are 5e-6 (sqrt 1.09 - sqrt 1.04) = 1.2e-7 apart, within half the tolerance: left as they
     /// are.
     #[test]
@@ -734,13 +736,14 @@ mod tests {
         let a = face_at(&k, &b, p(0.0, 10.0, 5.0));
         let bb = face_at(&k, &b, p(10.0, 0.0, 6.0));
         let natural = Continuity::Natural;
-        let e = corner_distances(&mut k, &b, &[a], &[true], 5.0, natural).unwrap_err();
-        assert!(format!("{e:?}").contains("not picked"), "{e:?}");
-        let e = corner_distances(&mut k, &b, &[a, bb, a], &[true; 3], 5.0, natural).unwrap_err();
-        assert!(
-            format!("{e:?}").contains("two picked edges of one face"),
-            "{e:?}"
-        );
+        let far = face_at(&k, &b, p(20.0, 0.0, 2.0));
+        for picks in [[a, bb, far], [far, a, bb]] {
+            let e = corner_distances(&mut k, &b, &picks, &[true; 3], 5.0, natural).unwrap_err();
+            assert!(
+                format!("{e:?}").contains("another picked edge would have to move on"),
+                "{e:?}"
+            );
+        }
         let shared = edge_at(&k, &b, p(0.0, 0.0, 4.0));
         let e = corner_distances(&mut k, &b, &[(a.0, shared)], &[true], 5.0, natural).unwrap_err();
         assert!(format!("{e:?}").contains("not its face's alone"), "{e:?}");
@@ -776,6 +779,40 @@ mod tests {
             Continuity::Natural,
         )
         .unwrap();
+        assert_eq!(d, vec![5.0, 5.0]);
+    }
+
+    /// What is no corner keeps the distance, as its faces grow without one (main's face-by-face
+    /// extension, the caller's sewing judging whether they still meet): wall A's top alone, its
+    /// neighbour B not picked; A's top picked twice beside B's, and A's top with its far end from
+    /// (0, 20, 0) to (0, 20, 2) beside B's top (the face with another pick is the one whose corner
+    /// is the farther, so it keeps 5 and B alone moves on, 5 sqrt(1.09 / 1.04)); with no floor,
+    /// A's top and B's bottom, which end at the two ends of the side they share.
+    #[test]
+    fn what_is_no_corner_keeps_the_distance() {
+        let natural = Continuity::Natural;
+        let on = 5.0 * (1.09f64 / 1.04).sqrt();
+        let close = |d: &[f64], want: &[f64]| {
+            d.len() == want.len() && d.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-12)
+        };
+        let mut k = Kernel::default();
+        let b = flat_corner(&mut k);
+        let a = face_at(&k, &b, p(0.0, 10.0, 5.0));
+        let bb = face_at(&k, &b, p(10.0, 0.0, 6.0));
+        let a_far = face_at(&k, &b, p(0.0, 20.0, 1.0));
+        let d = corner_distances(&mut k, &b, &[a], &[true], 5.0, natural).unwrap();
+        assert_eq!(d, vec![5.0]);
+        let d = corner_distances(&mut k, &b, &[a, bb, a], &[true; 3], 5.0, natural).unwrap();
+        assert!(close(&d, &[5.0, on, 5.0]), "{d:?}");
+        let d = corner_distances(&mut k, &b, &[a, a_far, bb], &[true; 3], 5.0, natural).unwrap();
+        assert!(close(&d, &[5.0, 5.0, on]), "{d:?}");
+
+        let mut nb = sheet(&mut k);
+        wall_faces(&mut k, &mut nb);
+        let walls = stitched(&mut k, nb);
+        let a = face_at(&k, &walls, p(0.0, 10.0, 5.0));
+        let bottom = face_at(&k, &walls, p(10.0, 0.0, 0.0));
+        let d = corner_distances(&mut k, &walls, &[a, bottom], &[true; 2], 5.0, natural).unwrap();
         assert_eq!(d, vec![5.0, 5.0]);
     }
 

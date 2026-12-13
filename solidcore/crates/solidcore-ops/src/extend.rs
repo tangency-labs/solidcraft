@@ -703,9 +703,8 @@ fn side_extended(
 /// # Errors
 /// - [`Error::Argument`]: a distance not finite and positive, no edges, an edge past the record's
 ///   list or of no face;
-/// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (two
-///   picked edges of one face at a corner, a corner whose other face's edge is not picked, a face
-///   that would move more than four times the distance to meet a corner, faces that carry their
+/// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (a face
+///   with another picked edge that must move on to meet a corner, a face that would move more than four times the distance to meet a corner, faces that carry their
 ///   shared side along different curves, corners that do not settle) and those of each face's
 ///   grown trim ([`extend_trim`], [`extend_trim_on_surface`]);
 /// - [`Error::NotExact`]: an offset or a corner not met to the kernel's stop;

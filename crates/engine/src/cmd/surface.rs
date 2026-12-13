@@ -4652,6 +4652,67 @@ mod tests {
         }
     }
 
+    /// Wall A on x = 0 from (0, 0, 0) (0, 20, 0) (0, 20, 4) (0, 0, 8) and wall B on y = 0 from
+    /// (0, 0, 0) (20, 0, 0) (20, 0, 4) (0, 0, 8), stitched: both tops and B's far end (x = 20)
+    /// extended 5 together. The tops fall 0.2 a unit alike, so each moved 5 along its in-plane
+    /// normal carries the shared edge up to z = 8 + 5 sqrt 1.04: the corner already meets, no face
+    /// moves on, and B, the face with a second pick, grows past both its edges by 5 as it did
+    /// before the corner solve. One sheet of two faces whose one shared edge ends at
+    /// (0, 0, 8 + 5 sqrt 1.04); A grows by its width times that rise, 120 to 120 + 100 sqrt 1.04.
+    #[test]
+    fn extend_both_tops_and_a_far_end_of_two_walls_that_meet() {
+        let rise = 5.0 * 1.04f64.sqrt();
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            two_walls(&mut s, [[20.0, 4.0], [0.0, 8.0]], [[20.0, -4.0], [0.0, -8.0]]);
+            run(&mut s, "surface.extend", json!({"body": "WallA", "edges": [[0, 10, 6], [10, 0, 6], [20, 0, 2]], "distance": 5, "mode": mode}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("WallA").unwrap().body;
+            assert_eq!(body.face_count(), 2, "{mode}");
+            let r = body.record();
+            let shared: Vec<_> = r.edges.iter().filter(|e| e.uses.len() == 2).collect();
+            assert_eq!(shared.len(), 1, "{mode}: shared edges");
+            let ends: Vec<[f64; 3]> = shared[0].vertices.iter().map(|&v| r.vertices[v as usize].point).collect();
+            let want = [0.0, 0.0, 8.0 + rise];
+            assert!(
+                ends.iter().any(|q| q.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-6)),
+                "{mode}: the shared edge ends at {ends:?}, not {want:?}"
+            );
+            let areas: Vec<f64> = (0..body.face_count()).map(|f| crate::cmd::measure_exact::face_area(body, f).unwrap()).collect();
+            let a = 120.0 + 20.0 * rise;
+            assert!(areas.iter().any(|x| (x - a).abs() < a * 1e-6), "{mode}: no face of {a} in {areas:?}");
+        }
+    }
+
+    /// The sloping walls of [`extend_both_sloping_tops_of_two_whole_box_flat_walls`] with B's far
+    /// end (x = 20, from z = 0 to 4) picked too: B is the face that must move on to meet A's
+    /// corner, 5 sqrt(1.09 / 1.04), and it grows once past both its edges, so its far end would
+    /// move on with it: refused with the reason, the design as it was.
+    #[test]
+    fn extend_refuses_a_face_that_must_move_on_with_a_second_pick() {
+        let mut s = Session::default();
+        two_walls(&mut s, [[20.0, 2.0], [0.0, 8.0]], [[20.0, -4.0], [0.0, -8.0]]);
+        let before = s.doc.features.len();
+        let e = s
+            .execute("surface.extend", &json!({"body": "WallA", "edges": [[0, 10, 5], [10, 0, 6], [20, 0, 2]], "distance": 5}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("can't meet at their corner") && e.contains("another picked edge would have to move on"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// Wall A patched on YZ and wall B on XZ from sketches (0, 0) (20, 0) and their tops `a`, `b`
+    /// (sketch points), stitched into the sheet WallA.
+    fn two_walls(s: &mut Session, a: [[f64; 2]; 2], b: [[f64; 2]; 2]) {
+        for (plane, name, body, top) in [("YZ", "WA", "WallA", a), ("XZ", "WB", "WallB", b)] {
+            run(s, "sketch.create", json!({"plane": plane, "name": name}));
+            run(s, "sketch.line", json!({"points": [[0.0, 0.0], [20.0, 0.0], top[0], top[1]], "closed": true, "infer": false}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": name, "body_name": body}));
+        }
+        run(s, "surface.stitch", json!({"bodies": ["WallA", "WallB"], "allow_open": true}));
+    }
+
     /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
     /// cylinder), up to the plane z = 30 (10 · π/2 · 30), and by tangent and curvature run-offs
     /// along a straight edge, 20 long: each SMLib's G1 or G2 extension of the surface, so the
