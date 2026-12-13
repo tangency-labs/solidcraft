@@ -1942,6 +1942,28 @@ fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
     }
 }
 
+/// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
+#[test]
+fn a_negative_face_extrude_cuts_a_filleted_cylinder_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":10,"body_name":"Body1"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[10,0,10]],"radius":2}));
+    run(&mut s, "solid.extrude", json!({"face":[0,0,10],"face_body":"Body1","distance":-9,"operation":"cut"}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["closed"], true);
+    // Start with pi*10^2*10, remove the radius-8 cap down 9 mm, and the
+    // outer top corner rounded at R2. Revolving the removed corner about Z
+    // gives 2*pi*integral_0^2 (8+x)*(2-sqrt(4-x^2)) dx
+    // = 2*pi*(8*(4-pi)+4/3).
+    let expected = 1000.0 * PI - 64.0 * PI * 9.0 - 2.0 * PI * (8.0 * (4.0 - PI) + 4.0 / 3.0);
+    let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-5, "{volume} vs {expected}");
+}
+
 /// Refs #2939: clearance on a partial spherical pocket must accept both face-edit commands.
 #[test]
 fn spherical_pocket_offset_and_press_pull_preserve_clearance_volume() {
