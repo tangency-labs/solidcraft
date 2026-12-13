@@ -91,6 +91,7 @@ Wayland: `wl_registry`, one version per interface.
 | `look` | 1 | no | `Look`, `LookTaken` |
 | `preferences` | 1 | no | `Preferences`, `PreferencesTaken` |
 | `notices` | 1 | no | `Notice` |
+| `roles` | 1 | no | `Hello.roles`, `HostOwns` |
 | `settings` | 1 | no | `SettingsOffered`, `SettingChanged`, `SetSetting`, `SettingSet` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
@@ -632,6 +633,38 @@ the guest reports.
   are not rows of the host's switcher: workspaces are the host's to name and order.
 - On its own the guest keeps its workspaces apart, each its own switcher row.
 
+### Commands the host owns
+
+Feature `roles`. Wayland: none.
+
+```
+guest  Hello { ..., roles: Vec<CommandRole> }
+host   HostOwns { roles: Vec<CommandRole> }
+```
+
+Some of the guest's commands do what the host already does for the whole window: open a file, bring
+geometry in, save, close. Shown twice, the user has two of each and cannot tell which one counts.
+The host says which of these it owns, by role, and the guest takes those commands out of its
+interface. The host never names the guest's commands: they are the guest's, and change between its
+versions.
+
+- `CommandRole` is one of `Open` (open or start another document: `file.open`, `file.new`, samples),
+  `Import` (bring geometry or another model in), `Save` (save and save as), `Export` (write a file
+  for another program), `Close` (close the document), `Quit`, `Preferences` (the guest's settings
+  window). New roles are added here, never renamed.
+- The guest lists in `Hello.roles` the roles its commands are tagged with; it tags each command with
+  at most one. The host sends `HostOwns` after `Welcome`, and again when what it owns changes.
+- A command whose role the host owns is not shown: not in the guest's ribbon, menus, context menus
+  or command search, and its keyboard shortcut does nothing (the host's has the key). The host may
+  still `Run` it ([Commands](#commands)): it is hidden from the user, not removed.
+- Roles follow from features: a host that agreed `document` owns `Save`; one that sent a design
+  ([Design](#design)) owns `Open` and `Import`, because the design is the guest's geometry. A host
+  lists them in `HostOwns` all the same; `HostOwns` is how it owns the others (`Export`, `Close`,
+  `Quit`, `Preferences`).
+
+Version 1 has no `roles`: FieldCraft hides its open, import and save commands itself when the host
+agreed `document` and sent a design, from a list of its own command ids.
+
 ## Fences
 
 Feature `fences`. Wayland: `wp_linux_drm_syncobj_v1`.
@@ -704,8 +737,8 @@ with these parts of version 2 already in:
   - `design`: all five messages, `bodies` included;
   - `commands`: `Run` and `Ran`.
 
-  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`
-  and `notices`.
+  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`,
+  `notices` and `roles`.
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the
