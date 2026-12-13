@@ -3970,6 +3970,13 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     }
     j.values.resize(k.dofs().len(), 0.0);
     j.limits.resize(k.dofs().len(), None);
+    // A limit whose value changes unit with the type goes, as its expression does below: a turn's
+    // 0..90 degrees kept as a slide's 0..1.5708 mm held the slide at 1.57 mm.
+    for (i, limit) in j.limits.iter_mut().enumerate() {
+        if was.is_angle(i) != k.is_angle(i) {
+            *limit = None;
+        }
+    }
     j.dynamics.truncate(k.dofs().len());
     j.exprs.values.truncate(k.dofs().len());
     j.exprs.limits.truncate(k.dofs().len());
