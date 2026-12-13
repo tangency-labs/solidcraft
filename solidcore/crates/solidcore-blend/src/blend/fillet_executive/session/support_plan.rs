@@ -686,6 +686,7 @@ struct Walk {
 /// The cutting plane against the ball section `section`: the signed distances of the side
 /// foot and of the fixed foot (negative on the start's side), and the crossings strictly
 /// between them by `tol`.
+#[derive(Debug)]
 struct SeamCut {
     side_foot: f64,
     fixed_foot: f64,
@@ -734,6 +735,38 @@ fn seam_cut(
         crossings,
         reach,
     })
+}
+
+/// The pattern in which the cutting plane meets the transfers' ball sections, from their
+/// cuts in walk order (`cuts`), where the rail on the fixed face ends after `fixed_place` of
+/// them: a chain where each section from the first one met on is crossed once, with the fixed
+/// rail ending before them (or after them all where none is met); twice where only the last
+/// is met, crossed twice with both its feet before the plane. `None` for any other.
+fn run_out_of(cuts: &[SeamCut], fixed_place: usize, tol: f64) -> Option<RunOut> {
+    let met = cuts
+        .iter()
+        .position(|c| !(c.crossings.is_empty() && c.side_foot < -tol && c.fixed_foot < -tol))
+        .unwrap_or(cuts.len());
+    let tail = cuts.get(met..).unwrap_or_default();
+    let once = |c: &SeamCut| c.crossings.len() == 1 && c.side_foot < -tol && c.fixed_foot > tol;
+    let twice = |c: &SeamCut| c.crossings.len() == 2 && c.side_foot < -tol && c.fixed_foot < -tol;
+    if tail.iter().all(once) {
+        // the fixed rail ends before the first of the sections crossed, or after them all
+        let expected = if tail.is_empty() { cuts.len() } else { met };
+        let ks = tail
+            .iter()
+            .filter_map(|c| c.crossings.first().map(|x| x.1))
+            .collect();
+        (fixed_place == expected).then_some(RunOut::Chain { ks })
+    } else if let ([last], true) = (tail, tail.iter().all(twice)) {
+        let (side_k, plane_k) = (last.crossings.first()?, last.crossings.get(1)?);
+        (fixed_place == cuts.len()).then_some(RunOut::Twice {
+            k_plane: plane_k.1,
+            k_side: side_k.1,
+        })
+    } else {
+        None
+    }
 }
 
 impl FilletSession<'_> {
@@ -1295,37 +1328,7 @@ fn finish_plan(
         };
         cuts.push(cut);
     }
-    let met = cuts
-        .iter()
-        .position(|c| !(c.crossings.is_empty() && c.side_foot < -tol && c.fixed_foot < -tol))
-        .unwrap_or(cuts.len());
-    let tail = cuts.get(met..).unwrap_or_default();
-    let once = |c: &SeamCut| c.crossings.len() == 1 && c.side_foot < -tol && c.fixed_foot > tol;
-    let twice = |c: &SeamCut| c.crossings.len() == 2 && c.side_foot < -tol && c.fixed_foot < -tol;
-    let run_out = if tail.iter().all(once) {
-        // the fixed rail ends before the first of the sections crossed, or after them all
-        let expected = if tail.is_empty() { cuts.len() } else { met };
-        if *fixed_place != expected {
-            return Ok(Err(NoPlan::RunOut));
-        }
-        RunOut::Chain {
-            ks: tail
-                .iter()
-                .filter_map(|c| c.crossings.first().map(|x| x.1))
-                .collect(),
-        }
-    } else if let ([last], true) = (tail, tail.iter().all(twice)) {
-        let (Some(side_k), Some(plane_k)) = (last.crossings.first(), last.crossings.get(1)) else {
-            return Ok(Err(NoPlan::RunOut));
-        };
-        if *fixed_place != cuts.len() {
-            return Ok(Err(NoPlan::RunOut));
-        }
-        RunOut::Twice {
-            k_plane: plane_k.1,
-            k_side: side_k.1,
-        }
-    } else {
+    let Some(run_out) = run_out_of(&cuts, *fixed_place, tol) else {
         return Ok(Err(NoPlan::RunOut));
     };
     // Q, R and the vertex span a plane
@@ -1460,4 +1463,156 @@ fn finish_plan(
         bound,
         event_radius,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stepped block whose side is a wall, a cylindrical strip tangent to it and a slanted
+    /// plane tangent to the strip along the line `(x, line[0], line[1])`, with the slant's
+    /// outward unit normal `slant`; the step face is `top[0] x + top[1] z = top[2]` and the
+    /// end face `end[0] x + end[1] z = end[2]`, the body below both.
+    struct Step {
+        line: [f64; 2],
+        slant: [f64; 2],
+        top: [f64; 3],
+        end: [f64; 3],
+    }
+
+    /// End face square to the strip's axis.
+    const SQUARE: Step = Step {
+        line: [20.0, 30.0],
+        slant: [12.0 / 13.0, -5.0 / 13.0],
+        top: [1.0, 1.0, 46.0],
+        end: [1.0, 0.0, 15.0],
+    };
+    /// Drafted end face.
+    const DRAFTED: Step = Step {
+        line: [20.0, 27.0],
+        slant: [0.8, -0.6],
+        top: [3.0, 4.0, 164.0],
+        end: [12.0, 5.0, 337.0],
+    };
+
+    impl Step {
+        /// The ball of radius `r` that touches the step face and the side on the tangent line
+        /// of the strip with the slant: the section at which the round of the step face's
+        /// edges crosses onto the slant. Side 0 is the step face (fixed), side 1 the side.
+        fn seam(&self, r: f64) -> Section {
+            let [sx, sz, sd] = self.top;
+            let len = det::hypot(sx, sz);
+            let step = Vec3::new(sx / len, 0.0, sz / len);
+            let slant = Vec3::new(0.0, self.slant[0], self.slant[1]);
+            // the centre is r under the slant at the line and r under the step face
+            let (cy, cz) = (self.line[0] - r * slant.y, self.line[1] - r * slant.z);
+            let cx = (sd - sz * cz - r * len) / sx;
+            let centre = Point3::new(cx, cy, cz);
+            Section {
+                centre,
+                feet: [centre + step * r, centre + slant * r],
+                normal: step.cross(slant).unitize().unwrap(),
+                station: 0.0,
+            }
+        }
+
+        /// The end face against the seam's section at `r`, and the pattern.
+        fn run_out(&self, r: f64) -> (SeamCut, Option<RunOut>) {
+            let tol = 2.0e-5;
+            let [ex, ez, ed] = self.end;
+            let len = det::hypot(ex, ez);
+            let normal = Vec3::new(ex / len, 0.0, ez / len);
+            let point = Point3::new(ed / ex, 0.0, 0.0);
+            let section = self.seam(r);
+            let cut = seam_cut(&section, 1, point, normal, tol).unwrap();
+            // the rail on the step face ends before the seam where the seam's foot on it is
+            // past the end face
+            let fixed_place = usize::from(cut.fixed_foot < 0.0);
+            let cuts = [cut];
+            let pattern = run_out_of(&cuts, fixed_place, tol);
+            let [cut] = cuts;
+            for (_, k) in &cut.crossings {
+                assert!(normal.dot(*k - point).abs() < 1e-12, "{r}: {k:?}");
+                assert!((k.distance(section.centre) - r).abs() < 1e-12, "{r}: {k:?}");
+            }
+            (cut, pattern)
+        }
+
+        /// The patterns on each side of the three thresholds: `r_e`, where the side rail's
+        /// end on the end face reaches the smooth edge; `r1`, where the step face's rail
+        /// does; `r_t`, where the end face last touches the seam's section.
+        fn assert_thresholds(&self, r_e: f64, r1: f64, r_t: f64) {
+            for (threshold, step) in [(r_e, 1e-4), (r1, 1e-4), (r_t, 1e-4)] {
+                assert!(threshold - step > 0.0 && step < 0.01);
+            }
+            // below r_e the seam is past the end face on both rails: the walk meets no
+            // transfer, and the section alone is no pattern
+            let (cut, pattern) = self.run_out(r_e - 1e-4);
+            assert!(cut.side_foot > 0.0 && cut.fixed_foot > 0.0, "{cut:?}");
+            assert_eq!(pattern, None);
+            // r_e to r1: the end face crosses the seam's section once
+            for r in [r_e + 1e-4, 0.5 * (r_e + r1), r1 - 1e-4] {
+                let (cut, pattern) = self.run_out(r);
+                assert!(cut.side_foot < 0.0 && cut.fixed_foot > 0.0, "{r}: {cut:?}");
+                let Some(RunOut::Chain { ks }) = pattern else {
+                    panic!("{r}: {pattern:?}");
+                };
+                assert_eq!(ks.len(), 1, "{r}");
+            }
+            // r1 to r_t: twice, both feet before the end face
+            for r in [r1 + 1e-4, 0.5 * (r1 + r_t), r_t - 1e-4] {
+                let (cut, pattern) = self.run_out(r);
+                assert!(cut.side_foot < 0.0 && cut.fixed_foot < 0.0, "{r}: {cut:?}");
+                let Some(RunOut::Twice { k_plane, k_side }) = pattern else {
+                    panic!("{r}: {pattern:?}");
+                };
+                // the crossing nearer the step face's foot is the plane's
+                let section = self.seam(r);
+                let fixed = *section.feet.first().unwrap();
+                assert!(k_plane.distance(fixed) < k_side.distance(fixed), "{r}");
+            }
+            // past r_t: clear of the section, a chain of none
+            for r in [r_t + 1e-4, 1.5 * r_t] {
+                let (cut, pattern) = self.run_out(r);
+                assert!(cut.crossings.is_empty(), "{r}: {cut:?}");
+                assert_eq!(pattern, Some(RunOut::Chain { ks: Vec::new() }), "{r}");
+            }
+        }
+    }
+
+    /// The end face square to the strip: `r_e = 1 / (5/13 + sqrt 2)`, `r1 = 1 / (5/13 + 1 /
+    /// sqrt 2)`, and `r_t` from the definition worked out apart from the kernel.
+    #[test]
+    fn the_run_out_pattern_changes_at_the_three_thresholds_of_a_square_end() {
+        let root2 = std::f64::consts::SQRT_2;
+        let r_e = 1.0 / (5.0 / 13.0 + root2);
+        let r1 = 1.0 / (5.0 / 13.0 + 0.5 * root2);
+        assert!((r_e - 0.555_917_226_968_220_7).abs() < 1e-15);
+        assert!((r1 - 0.915_983_966_731_538_4).abs() < 1e-15);
+        SQUARE.assert_thresholds(r_e, r1, 0.939_827_097_923_006_6);
+    }
+
+    /// The drafted end face: 55/74, 10/7 and 1.459159173662.
+    #[test]
+    fn the_run_out_pattern_changes_at_the_three_thresholds_of_a_drafted_end() {
+        DRAFTED.assert_thresholds(55.0 / 74.0, 10.0 / 7.0, 1.459_159_173_662);
+    }
+
+    /// The radii the body tests build or leave: 0.7 crosses the seam once and 0.93 twice
+    /// (neither is kept yet), 1.0 and 2.0 are clear.
+    #[test]
+    fn the_run_out_patterns_of_the_radii_tested_on_bodies() {
+        assert!(matches!(SQUARE.run_out(0.7).1, Some(RunOut::Chain { ks }) if ks.len() == 1));
+        assert!(matches!(SQUARE.run_out(0.93).1, Some(RunOut::Twice { .. })));
+        for r in [1.0, 2.0] {
+            assert_eq!(SQUARE.run_out(r).1, Some(RunOut::Chain { ks: Vec::new() }));
+        }
+        assert!(matches!(
+            DRAFTED.run_out(1.45).1,
+            Some(RunOut::Twice { .. })
+        ));
+        for r in [1.5, 2.5] {
+            assert_eq!(DRAFTED.run_out(r).1, Some(RunOut::Chain { ks: Vec::new() }));
+        }
+    }
 }
