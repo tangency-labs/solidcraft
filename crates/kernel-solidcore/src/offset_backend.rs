@@ -91,7 +91,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             ..
         } if op == "offset faces" => KernelError::Invalid(format!(
             "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
-            crate::blend::trimmed_mm(*largest)
+            crate::blend::trimmed_mm(largest)
         )),
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
         | SmError::RefusedWithDiagnostic {
