@@ -134,6 +134,10 @@ fn swept_joint(s: &Session, p: &Value, cmd: &str) -> Result<(u64, String, JointK
     if joint.kind.dofs().is_empty() {
         return Err(bad(cmd, "a rigid joint does not move"));
     }
+    // A suppressed joint places nothing and keeps its value, so there is nothing to sweep.
+    if super::keeps_value(&s.doc, id) {
+        return Err(bad(cmd, format!("{} is suppressed: it moves nothing (joint.edit with suppressed: false turns it back on)", joint.name)));
+    }
     Ok((id, joint.name.clone(), joint.kind))
 }
 
