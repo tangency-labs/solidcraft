@@ -256,14 +256,20 @@ impl NumberedLoop {
     /// joined segments wraps round the loop's end (as it is when every segment joins the next).
     #[must_use]
     pub fn starting_a_run(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
-        let segs = &self.lp.segs;
-        let n = segs.len();
-        let joined = |i: usize| matches!((segs.get((i + n - 1) % n), segs.get(i)), (Some(s), Some(t)) if joins(s, t));
         let mut out = self.clone();
-        if let Some(k) = (0..n).find(|&i| !joined(i)) {
+        if let Some(k) = self.run_start(joins) {
             out.rotate_left(k);
         }
         out
+    }
+
+    /// The first segment `joins` does not join to the one before it, where
+    /// [`NumberedLoop::starting_a_run`] starts the loop (none when every segment joins the next).
+    pub fn run_start(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> Option<usize> {
+        let segs = &self.lp.segs;
+        let n = segs.len();
+        let joined = |i: usize| matches!((segs.get((i + n - 1) % n), segs.get(i)), (Some(s), Some(t)) if joins(s, t));
+        (0..n).find(|&i| !joined(i))
     }
 
     /// Split segment `k` in half, both halves over what it ran over.

@@ -1,1 +1,0 @@
-exchange: a B-spline on unclamped knots (a closed loop on its own knots) is evaluated on the curve at its domain's ends, not at a control point

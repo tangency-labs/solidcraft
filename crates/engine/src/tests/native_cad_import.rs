@@ -14,6 +14,44 @@ const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/sketch_only.FCStd");
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
+const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
+
+/// A placed FreeCAD box whose lines are held 705 m from their edges used to import and measure
+/// correctly but write a record its reader refused. Exercise the real import → linked design →
+/// save → fresh uncached reopen path, not just the still-live bodies from the saving session.
+#[test]
+fn a_freecad_box_on_far_held_lines_survives_a_linked_design_round_trip() {
+    let (dir, path) = file("far-held-lines", "far_line_block.FCStd", FAR_LINE_FCSTD);
+    let source = dir.join("source.sc");
+    let host = dir.join("host.sc");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": path, "reader": "cadmpeg"}));
+    assert!((volume(&mut part) - 6000.0).abs() < 1e-6);
+    run(&mut part, "file.save_as", json!({"path": source, "cache": false}));
+    drop(part);
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": source, "structure": true}));
+    let names = body_names(&assembly);
+    assert_eq!(names.len(), 1);
+    // Keep the records but no evaluated-body cache: a reopen must actually read the record
+    // that Insert Design made from the placed body, rather than reuse its live geometry.
+    run(&mut assembly, "file.save_as", json!({"path": host, "linked_bodies": true, "cache": false}));
+    drop(assembly);
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut reopened = Session::default();
+    let reply = run(&mut reopened, "doc.open", json!({"path": host}));
+    assert_eq!(body_names(&reopened), names, "the placed box must not disappear: {reply}");
+    assert!((volume(&mut reopened) - 6000.0).abs() < 1e-6);
+    assert!(
+        reopened.model.results.iter().all(|r| r
+            .import_report
+            .as_ref()
+            .is_none_or(|report| { report.issues.iter().all(|i| !solidcraft_doc::import_defects::lost_kind(i.kind)) })),
+        "{reply}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
 
 /// `bytes` saved as `name` in a fresh temp directory.
 fn file(tag: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {

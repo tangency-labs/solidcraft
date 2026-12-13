@@ -690,6 +690,114 @@ fn contact_check_finds_plates_crossing_face_to_face() {
     }
 }
 
+/// #29845: a body in a contact set the check can't look at (here a mesh body, a scanned tetrahedron
+/// pushed into a box) used to be left out with no word, so the check said "no collision". It is
+/// still not checked, but the reply names it and says why.
+#[test]
+fn contact_check_names_the_bodies_it_could_not_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-contact-unchecked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Scan.stl");
+    let corners = [[2, 2, 2], [12, 2, 2], [2, 12, 2], [2, 2, 12]];
+    let mut stl = String::from("solid t\n");
+    for [a, b, c] in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+        stl += "facet normal 0 0 0\nouter loop\n";
+        for i in [a, b, c] {
+            let [x, y, z] = corners[i];
+            stl += &format!("vertex {x} {y} {z}\n");
+        }
+        stl += "endloop\nendfacet\n";
+    }
+    std::fs::write(&path, stl + "endsolid t\n").unwrap();
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let scan = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("the mesh body");
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": "Solid"}));
+    run(&mut s, "component.create", json!({"name": "Scanned", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": [scan], "component": "Scanned"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Scanned:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the mesh body is named: {r}"));
+    assert_eq!(unchecked.len(), 1, "{r}");
+    assert_eq!((&unchecked[0]["occurrence"], &unchecked[0]["body"]), (&json!("Scanned:1"), &json!(scan)), "{r}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|w| w.contains("mesh body")), "{r}");
+    assert_eq!(unchecked[0]["code"], "mesh", "{r}");
+    // A set whose bodies are all checked says nothing more.
+    let mut s = hinged_plates(240.0);
+    let r = run(&mut s, "contact.check", json!({}));
+    assert!(r.get("unchecked").is_none(), "{r}");
+}
+
+/// #29845: the check tests at most 200000 sample points (and edges) of a body against another.
+/// A pair whose bodies have more, where no collision turned up among the points tested, is not
+/// known to be clear, so the reply names the body cut short instead of saying nothing. Here the
+/// cap is set to 10 for the test: a block and a sphere in two parts, the sphere's box reaching
+/// 0.5 into the block's (so the pair is tested) but the sphere clear of it (its centre is
+/// (12, 12, 5), 2√2 > 2.5 from the block's nearest edge). With the cap, both are named as partly
+/// checked and no collision is claimed; without it, the pair is checked whole and nothing is
+/// named. Pushed into the block, a collision is still found with the cap.
+#[test]
+fn contact_check_names_a_body_it_only_partly_checked() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Ball", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.sphere", json!({"radius": 2.5, "center": [12, 12, 5], "body_name": "Sphere"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Ball:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!(r.get("unchecked").is_none(), "checked whole: {r}");
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(Some(10)));
+    let r = run(&mut s, "contact.check", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Ball:1", "translate": [-3, -3, 0]}));
+    let pushed = run(&mut s, "contact.check", json!({}));
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(None));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the bodies cut short are named: {r}"));
+    let named: Vec<(&str, &str)> = unchecked.iter().map(|u| (u["occurrence"].as_str().unwrap_or(""), u["body"].as_str().unwrap_or(""))).collect();
+    assert_eq!(named, [("Solid:1", "Block"), ("Ball:1", "Sphere")], "{r}");
+    assert!(unchecked.iter().all(|u| u["reason"].as_str().is_some_and(|w| w.starts_with("only part of it was checked"))), "{r}");
+    assert!(unchecked.iter().all(|u| u["code"] == "partly"), "{r}");
+    assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "pushed in, the collision is found with the cap too: {pushed}");
+}
+
+/// #29845: Enable All Contact checks the bodies of every component against each other. A body
+/// made in the root is in no component, so it was left out with no word: here a block in the root
+/// that a part's block passes through read "no collision". It is still not checked, but the reply
+/// names it (no occurrence, code `not_in_component`). A contact set that names its occurrences
+/// leaves the root body out by definition and says nothing about it.
+#[test]
+fn contact_all_names_a_body_in_no_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Loose"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 5], "operation": "new", "body_name": "Inside"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Other", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Apart"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "contact.enable_all", json!({}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "the parts are apart: {r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the root body is named: {r}"));
+    assert_eq!(unchecked.len(), 1, "{r}");
+    assert_eq!(
+        (&unchecked[0]["occurrence"], &unchecked[0]["body"], &unchecked[0]["code"]),
+        (&json!(""), &json!("Loose"), &json!("not_in_component")),
+        "{r}"
+    );
+    // A set naming its occurrences: the root body is not a member, and nothing is said of it.
+    run(&mut s, "contact.disable_all", json!({}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Part:1", "Other:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert!(r.get("unchecked").is_none(), "{r}");
+}
+
 #[test]
 fn contact_uses_preserved_body_placements_after_component_reassignment() {
     let mut s = Session::default();
@@ -817,6 +925,45 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
     let applied = s.pending_moves.get(&b).copied().expect("the applied step keeps B shown apart");
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
+}
+
+/// A study keying a suppressed joint moves nothing there, and leaves the joint as it was: its
+/// value and the expression it follows. Playing it stored the keyed value, so the part jumped to
+/// it when the joint was unsuppressed, as a drive of a suppressed joint once did (#9742).
+#[test]
+fn a_study_leaves_a_suppressed_joint_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "{}", b_x(&s));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let rail =
+        |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| (j.values.clone(), j.exprs.value(0).map(|e| e.to_string())));
+    let before = rail(&s);
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 10, "quiet": true}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    assert_eq!(rail(&s), before, "playing the study changed the suppressed joint");
+    // Sweeping it, which drives it the same way, is refused with the reason.
+    for (cmd, p) in [("joint.sweep", json!({"joint": "Rail", "from": 10, "to": 30, "apply": true})), ("joint.find_limits", json!({"joint": "Rail"}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("Rail is suppressed"), "{cmd}: {e}");
+    }
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "unsuppressed, B jumped to {}", b_x(&s));
+    // Unsuppressed, the study moves it.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
+    assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
@@ -2478,7 +2625,7 @@ fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
         let near = rng.point(centre, 1.5 * scale);
         let b = make(&mut rng, near);
         for tol in [1e-4 * scale.max(1.0), 0.0, 1e-2 * scale] {
-            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol));
+            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol).0);
             assert_eq!(got.to_bits(), want.to_bits(), "case {case}, tol {tol}: {got} vs {want}");
             deep += usize::from(want > tol);
         }
@@ -2516,7 +2663,7 @@ fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
             for (mb, sb) in &posts {
                 let tol = 1e-4 * sa.max(*sb).max(1.0);
                 for (x, y) in [(&turned, mb), (mb, &turned)] {
-                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol));
+                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol).0);
                     assert_eq!(got.to_bits(), want.to_bits(), "{deg}°: {got} vs {want}");
                     overlapping += usize::from(want > tol);
                 }
@@ -3841,6 +3988,91 @@ fn route_check_judges_each_pose_on_its_own_spans() {
     assert_eq!(samples[1]["span"], 1, "{checked}");
     assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
     assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `routed_mm` is the cable along the path the route lays, bends included, beside the anchor
+/// polyline `lengths_mm`: two 10 mm legs rounded at R5 lay 10 + 5π/2 of cable where the
+/// polyline is 20, and a pose whose arcs do not fit lays none.
+#[test]
+fn route_check_gives_the_routed_length_of_a_rounded_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), 2, "{checked}");
+    for length in routed {
+        assert!((length.as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+
+    // The pose whose outgoing leg is too short for its arc has no routed length.
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let fits = checked["rounded"]["samples"][0]["length_mm"].as_f64().expect("the first pose fits");
+    assert_eq!(checked["routed_mm"], json!([fits, null]), "{checked}");
+}
+
+/// A route with lengths lays the cable its shape solves: `routed_mm` is that cable's length at
+/// each pose it solves, not the anchors' chord, and `null` where the cable is too short.
+#[test]
+fn route_check_gives_the_routed_length_of_a_cable_of_set_length() {
+    let mut s = lid();
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    let open = json!([
+        {"occurrence": "Lid", "point": [0.0, 30.0 * (-0.5) - 6.0 * 0.75f64.sqrt(), 30.0 * 0.75f64.sqrt() + 6.0 * (-0.5)]},
+        {"occurrence": "Base", "point": [10, -25, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"anchors": open, "lengths": [45.0]}));
+    let checked = run(&mut s, "route.check", json!({"route": made["route"], "joint": "Hinge", "from": 120, "to": 0, "samples": 13}));
+    let samples = checked["shape"]["samples"].as_array().unwrap();
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), samples.len(), "{checked}");
+    assert!(checked["lengths_mm"][0].as_f64().is_some_and(|chord| chord < 40.0), "{checked}");
+    for (sample, length) in samples.iter().zip(routed) {
+        if sample["result"] == "solved" {
+            assert!((length.as_f64().unwrap_or(f64::NAN) - 45.0).abs() < 1e-6, "{checked}");
+        } else {
+            assert!(length.is_null(), "{checked}");
+        }
+    }
+    assert!(samples.iter().any(|k| k["result"] == "too_short"), "{checked}");
+}
+
+/// Without lengths or rounded corners the route's path is its polyline: `routed_mm` is
+/// `lengths_mm`, sample by sample.
+#[test]
+fn route_check_gives_the_polyline_as_the_routed_length_of_a_plain_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert_eq!(checked["routed_mm"], checked["lengths_mm"], "{checked}");
+    assert_eq!(checked["routed_mm"].as_array().map(Vec::len), Some(5), "{checked}");
 }
 
 /// `round` on an end of the route, or on a corner with no radius to round at, is refused

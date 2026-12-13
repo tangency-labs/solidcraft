@@ -1897,6 +1897,27 @@ fn coplanar_curved_booleans() {
     }
 }
 
+/// #29944: a cylinder r 20 m, 30 m tall, its top rim chamfered 3 m across by 4 m down, shelled
+/// from below 5999.99 thick, just short of the wall that closes the chamfer's inner cone (6000).
+/// That cone is left a band 0.0083 mm wide 14 m from the axis. Read back from its record, its
+/// cone was worked out of that band again, tilted 3e-9 rad, and the body's check refused a gap of
+/// 4.2e-5 at its edge. The cavity is the cylinder shrunk by t less the ring the chamfer grown by t
+/// leaves (Pappus); the solid is 127223843759914799987/18000000 π = 22204749606533.555 mm³.
+#[test]
+fn shell_just_short_of_closing_a_rim_chamfer_builds() {
+    let c = cylinder(Vec3::ZERO, Vec3::Z, 20000.0, 30000.0).unwrap();
+    let rim = Vec3::new(12000.0, 16000.0, 30000.0);
+    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
+    let t = 5999.99;
+    let s = shell(&b, &[Vec3::ZERO], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+    let (a, h) = (3000.0 - t / 2.0, 4000.0 - 2.0 * t / 3.0);
+    let ring = 2.0 * PI * (17000.0 - t / 2.0 + 2.0 * (20000.0 - t)) / 3.0 * (a * h / 2.0);
+    let cavity = PI * (20000.0 - t) * (20000.0 - t) * (30000.0 - t) - ring;
+    let want = 11772e9 * PI - cavity;
+    let v = measure(&s).unwrap().volume;
+    assert!(rel(v, want) < 1e-12, "{v} vs {want}");
+}
+
 #[test]
 fn shell_non_convex() {
     // An L-shaped block opened at the top of its tall part.
@@ -5255,5 +5276,52 @@ fn shell_a_body_revolved_from_one_spline_from_the_axis_back_to_it() {
         let ms = measure(&s).unwrap();
         assert!(rel(ms.volume, want) < 1e-6, "wall {wall}: {} vs {want}", ms.volume);
         assert_eq!((ms.faces, ms.shells), (2, 2), "wall {wall}");
+    }
+}
+
+/// #30822: rounding all 12 outer edges of a hollowed block with a closed cavity far from the
+/// origin (~230 m away) must preserve the cavity shell and its exact volume instead of dropping
+/// it when `nest_shells` classifies the untouched cavity against the newly closed outer shell.
+/// Expected volume for a 0.6 x 0.4 x 0.25 mm block with 0.03 mm wall and 0.05 mm round:
+/// - rounded outer block: 0.6*0.4*0.25 - (4 - pi)*0.05^2*(0.5 + 0.3 + 0.15) - (8 - 4*pi/3)*0.05^3
+///   = 0.0574848813278741 mm^3
+/// - closed cavity: 0.54 * 0.34 * 0.19 = 0.034884 mm^3
+/// - solid part: 0.0226008813278741 mm^3 (2 shells, 32 faces).
+#[test]
+fn fillet_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
+    let r = 0.05_f64;
+    let wall = 0.03_f64;
+    let (lx, ly, lz) = (0.6_f64, 0.4_f64, 0.25_f64);
+    let expected_outer = lx * ly * lz - (4.0 - PI) * r * r * ((lx - 2.0 * r) + (ly - 2.0 * r) + (lz - 2.0 * r)) - (8.0 - 4.0 * PI / 3.0) * r * r * r;
+    let expected_cavity = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - 2.0 * wall);
+    let expected_vol = expected_outer - expected_cavity;
+
+    for (name, c) in [("origin", Vec3::ZERO), ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
+        let b = box_solid(c, c + Vec3::new(lx, ly, lz)).unwrap();
+        let s = shell(&b, &[], wall).unwrap();
+        let ms = measure(&s).unwrap();
+        assert_eq!((ms.shells, ms.faces), (2, 12), "{name} shell");
+        let edges = [
+            c + Vec3::new(0.5 * lx, 0.0, 0.0),
+            c + Vec3::new(0.5 * lx, 0.0, lz),
+            c + Vec3::new(0.5 * lx, ly, 0.0),
+            c + Vec3::new(0.5 * lx, ly, lz),
+            c + Vec3::new(0.0, 0.5 * ly, 0.0),
+            c + Vec3::new(0.0, 0.5 * ly, lz),
+            c + Vec3::new(lx, 0.5 * ly, 0.0),
+            c + Vec3::new(lx, 0.5 * ly, lz),
+            c + Vec3::new(0.0, 0.0, 0.5 * lz),
+            c + Vec3::new(0.0, ly, 0.5 * lz),
+            c + Vec3::new(lx, 0.0, 0.5 * lz),
+            c + Vec3::new(lx, ly, 0.5 * lz),
+        ];
+        for (ov_name, ov) in [("KeepEdges", crate::blend::FilletOverflow::KeepEdges), ("RollPast", crate::blend::FilletOverflow::RollPast)] {
+            let _g = crate::blend::fillet_overflow_scope(ov);
+            let f = fillet(&s, &edges, r).unwrap_or_else(|e| panic!("{name} {ov_name}: {e}"));
+            let mf = measure(&f).unwrap();
+            assert_eq!((mf.shells, mf.faces), (2, 32), "{name} {ov_name}: shells/faces");
+            assert!(rel(mf.volume, expected_vol) < 1e-6, "{name} {ov_name}: volume {} vs expected {expected_vol}", mf.volume);
+            assert!(f.validity().is_empty(), "{name} {ov_name}: {:?}", f.validity());
+        }
     }
 }
