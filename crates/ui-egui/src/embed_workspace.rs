@@ -670,13 +670,15 @@ mod desktop {
 
     pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         share_design(app);
-        // The ribbon floats over the top of the central area: the app starts below its cards.
-        let area = ui.max_rect();
-        let top = app.shell.cards.iter().map(egui::Rect::bottom).fold(area.top(), f32::max);
-        let rect = egui::Rect::from_min_max(egui::pos2(area.left(), top.min(area.bottom())), area.max);
+        // The app takes the area Design's view takes, under the floating ribbon, so one camera
+        // draws one picture in both; what it draws over its view keeps to the part SolidCraft's
+        // cards and controls leave uncovered (`Resize`'s `clear`).
+        let rect = ui.max_rect();
         app.viewport.rect = Some(rect);
+        let clear = uncovered(rect, &crate::shell::covered_rects(app));
         let state = &mut app.embed_workspace.desktop;
         let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        hosted.host.set_clear(clear);
         let said = take_events(hosted);
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("embed-workspace").max_rect(rect));
         let ui = &mut child;
@@ -703,6 +705,13 @@ mod desktop {
         });
         tell(app, said);
         run_chosen(app, chosen);
+    }
+
+    /// The part of `rect` that `covered` leaves free, `[x, y, width, height]` from `rect`'s corner,
+    /// as `Resize` carries it; `None` when nothing covers it (or nothing is left).
+    fn uncovered(rect: egui::Rect, covered: &[egui::Rect]) -> Option<[f32; 4]> {
+        let free = crate::viewport_layout::free_rect(rect, covered);
+        (free != rect && free.is_positive() && rect.contains_rect(free)).then(|| [free.left() - rect.left(), free.top() - rect.top(), free.width(), free.height()])
     }
 
     /// Run what a button chose, through the command, so a click and an agent take one path.
