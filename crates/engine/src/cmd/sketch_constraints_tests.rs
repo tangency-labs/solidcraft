@@ -2704,6 +2704,44 @@ fn over_constrain_message_leaves_out_the_refused_dimensions_own_id() {
     assert_eq!(sketch(&s).constraints.last().unwrap().id, "k7");
 }
 
+/// A refused dimension names the constraints it conflicts with, as a refused constraint does:
+/// all of them, and none that has nothing to do with it. The solve's own list named a line's
+/// join to the origin against an angle between parallel lines, and named nothing against two
+/// fixed points.
+#[test]
+fn over_constrain_message_names_what_the_dimension_conflicts_with() {
+    let named = |e: &str| -> Vec<String> {
+        let list = e.split("conflicts with ").nth(1).unwrap_or_default();
+        let mut ids: Vec<String> = list.trim_end_matches(')').split(", ").map(str::to_string).filter(|x| !x.is_empty()).collect();
+        ids.sort();
+        ids
+    };
+    let id_of = |s: &Session, f: &dyn Fn(&ConstraintKind) -> bool| sketch(s).constraints.iter().find(|c| f(&c.kind)).unwrap().id.clone();
+
+    // Parallel lines, one of them joined to the origin: an angle between them conflicts with
+    // the Parallel alone.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 5]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 19]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    let parallel = id_of(&s, &|k| matches!(k, ConstraintKind::Parallel { .. }));
+    let e = s.execute("sketch.dimension", &json!({"entities": ["a", "b"], "type": "angle", "value": "30 deg"})).unwrap_err().to_string();
+    assert_eq!(named(&e), vec![parallel], "{e}");
+
+    // Two fixed points 10 apart: a distance of 30 conflicts with both Fixes.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [5, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 5], "id": "q"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["p", "q"]}));
+    let mut want: Vec<String> =
+        sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Fix { .. })).map(|c| c.id.clone()).collect();
+    want.sort();
+    assert_eq!(want.len(), 2);
+    let e = s.execute("sketch.dimension", &json!({"entities": ["p", "q"], "value": 30})).unwrap_err().to_string();
+    assert_eq!(named(&e), want, "{e}");
+}
+
 /// #9735: "neither entity can move … (they are fixed or fully constrained)" fired for sketches
 /// with free degrees of freedom. The refusal now lists the constraints the new one conflicts
 /// with by id, as the over-constrain message does.

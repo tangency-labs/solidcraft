@@ -99,7 +99,8 @@ pub(crate) fn face_pick_form(value: &Value) -> std::result::Result<FacePickForm<
     Ok(FacePickForm { point, fixed, body, index, path })
 }
 
-/// The message when no face holds the picked point (and, given, carries the picked index).
+/// The message when no face of the picked body that holds the picked point carries the picked
+/// index. A pick by its point alone that no face holds says where it is instead.
 const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose another face or an explicit fixed plane";
 
 /// No face holds the picked point (or carries the picked index): the one refusal a stale face
@@ -317,7 +318,14 @@ fn capture_impl(
         if let Some(why) = unread {
             return Err(bad(cmd, format!("face capture: {why}")));
         }
-        return Ok(Err(NoSuchFace(bad(cmd, NO_SUCH_FACE))));
+        // A pick by its point alone that no face holds was picked off every face, not lost.
+        let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+        let missing = match (requested_index, requested_body) {
+            (Some(_), _) => NO_SUCH_FACE.to_string(),
+            (None, Some(body)) => format!("no face of {body} is at {at}; pick a point on one of its flat faces, or a plane"),
+            (None, None) => format!("no face of a body is at {at}; pick a point on a flat face, or a plane"),
+        };
+        return Ok(Err(NoSuchFace(bad(cmd, missing))));
     };
     if fixed {
         return Ok(Ok(PlaneRef::Custom { plane }));

@@ -148,7 +148,10 @@ impl ClosednessReport {
 ///   certified bare net with `def.bound()` accounted for in the sheet tolerance.
 /// - `Sphere` and `Torus` (which `solidcore` evaluates through their exact rational NURB)
 ///   resolve to that exact rational `BSplineSurface`.
-fn surface_for_incidence_proof(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+pub(crate) fn surface_for_incidence_proof(
+    k: &Kernel,
+    surface: &Surface,
+) -> Result<Option<Surface>> {
     if let Some(def) = surface.offset_definition() {
         if matches!(def.base().kind(), SurfaceKind::BSpline(_))
             && def.base().procedural_definition().is_none()
@@ -163,10 +166,20 @@ fn surface_for_incidence_proof(k: &Kernel, surface: &Surface) -> Result<Option<S
         return Ok(None);
     }
     match surface.kind() {
-        SurfaceKind::Plane(_)
-        | SurfaceKind::Cone(_)
-        | SurfaceKind::BSpline(_)
-        | SurfaceKind::OffsetSurface(_) => Ok(Some(surface.clone())),
+        SurfaceKind::Plane(_) | SurfaceKind::BSpline(_) | SurfaceKind::OffsetSurface(_) => {
+            Ok(Some(surface.clone()))
+        }
+        SurfaceKind::Cone(c) => {
+            // `curve_on_surfaces` handles full-turn cones analytically; partial-turn cones
+            // (e.g. 90° fillet cylinders or partial circular step walls) evaluate through
+            // their exact rational NURB, just like spheres and tori.
+            let turn = c.rev().anal_uv_domain.u_interval().length();
+            if turn >= 360.0 {
+                Ok(Some(surface.clone()))
+            } else {
+                Ok(with_nurb(k, surface)?.map(|cow| Surface::from(cow.into_owned())))
+            }
+        }
         SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
             Ok(with_nurb(k, surface)?.map(|cow| Surface::from(cow.into_owned())))
         }

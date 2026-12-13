@@ -122,6 +122,41 @@ fn a_modelled_tapped_hole_is_listed_by_model_threads() {
     assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
 }
 
+/// A Mirror or Pattern of a body copies the grooves of its modelled threads, so `model.threads`
+/// lists the thread on every copy, as it lists a cosmetic one: moved with the copy, and turned
+/// the other way by a mirror. The model cache keeps them.
+#[test]
+fn a_modelled_thread_is_listed_on_each_copy_of_its_body() {
+    for (copy, want) in [
+        (json!({"bodies": ["Plate"], "plane": "YZ"}), [("Plate", 15.0, 20.0, "right"), ("Plate (2)", -15.0, 20.0, "left")]),
+        (
+            json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}),
+            [("Plate", 15.0, 20.0, "right"), ("Plate (2)", 15.0, 70.0, "right")],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6", "depth": 8, "modeled": true}));
+        let command = if copy.get("plane").is_some() { "solid.mirror" } else { "solid.pattern.rectangular" };
+        run(&mut s, command, copy);
+        let check = |s: &mut Session, when: &str| {
+            let listed = run(s, "model.threads", json!({}));
+            let mut threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+            threads.sort_by(|a, b| a["body"].as_str().cmp(&b["body"].as_str()));
+            assert_eq!(threads.len(), 2, "{command} {when}: {listed}");
+            for (t, (body, x, y, hand)) in threads.iter().zip(want) {
+                assert!(t["designation"] == "M6" && t["body"] == body && t["hand"] == hand, "{command} {when}: {t}");
+                let at = |k: usize| t["axis_point"][k].as_f64().unwrap_or(f64::NAN);
+                assert!((at(0) - x).abs() < 1e-6 && (at(1) - y).abs() < 1e-6, "{command} {when}: on the copy's hole: {t}");
+            }
+        };
+        check(&mut s, "built");
+        let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+        s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+        check(&mut s, "reopened");
+    }
+}
+
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
 /// its records must be kept before that: model.threads lists both grouped threads.
 #[test]
@@ -4027,6 +4062,36 @@ fn a_modelled_thread_leaves_the_next_hole_a_cylinder_to_thread() {
         let t3 = s.execute("solid.thread", &json!({"face": [22.5 + gap, 40.0, 10.0], "designation": "M6", "modeled": true}));
         assert!(t3.is_ok(), "gap {gap}: the second hole takes a modelled thread: {t3:?}");
     }
+}
+
+/// Refs #4537: threading one hole must leave another hole available for a modelled
+/// thread, including holes drawn together in the plate's original sketch.
+#[test]
+fn two_sketched_holes_accept_successive_modelled_threads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    for x in [8, 22] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    for x in [11, 25] {
+        run(&mut s, "solid.thread", json!({"face": [x, 10, 2.5], "designation": "M6x1", "modeled": true}));
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["shells"], 1);
+    let actual = body["volume_mm3"].as_f64().unwrap();
+    // A 30 x 20 x 5 plate minus two through holes. The M6x1 profile fits
+    // between coaxial cylinders of radii 2 and 3.5 mm (allowing for its
+    // crests, roots and end runout). These enclose the answer independently
+    // of the helical faces' integration and exclude a filled or lost plate.
+    let lower = 3000.0 - 2.0 * PI * 3.5 * 3.5 * 5.0;
+    let upper = 3000.0 - 2.0 * PI * 2.0 * 2.0 * 5.0;
+    assert!(actual > lower && actual < upper, "two threaded holes: {actual}, bounds {lower}..{upper}");
 }
 
 #[test]
