@@ -415,7 +415,8 @@ fn a_line_edge_of_no_length_between_two_vertices_at_one_point_is_left_out_of_its
         let twin: u64 = first.split('#').nth(2).unwrap().trim_end_matches(',').parse().unwrap();
         // The corner's own vertex: the other VERTEX_POINT whose CARTESIAN_POINT is written as the
         // twin's.
-        let body = |n: u64| w.s.lines().find(|l| l.starts_with(&format!("#{n}="))).unwrap().split_once('=').unwrap().1.trim_end_matches(';').to_string();
+        let body =
+            |n: u64| w.s.lines().find(|l| l.starts_with(&format!("#{n}="))).unwrap().split_once('=').unwrap().1.trim_end_matches(';').to_string();
         let point_of = |n: u64| body(body(n).split('#').nth(1).unwrap().trim_end_matches(')').parse().unwrap());
         let at = point_of(twin);
         let corner = w.s.lines().filter(|l| l.contains("=VERTEX_POINT(")).map(id).find(|&v| v != twin && point_of(v) == at).unwrap();
