@@ -1787,6 +1787,12 @@ struct SelectedConfiguration {
     parameters: Option<&'static LinkParameters>,
 }
 
+/// Why the row a link selected no longer matches its source: the source deleted the row (nothing
+/// has its id), or another row now has that id (a row made again after an undo).
+fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
+    if doc.configs.rows.iter().any(|r| r.id == row) { "was replaced" } else { "was deleted from the source design" }
+}
+
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     let parameters = LinkParameters::intern(&link.parameters);
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
@@ -2851,7 +2857,8 @@ fn evaluate_parsed_design(
         && let Some(row) = selected.row
         && doc.configs.row_identity(row) != selected.identity
     {
-        return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
+        let why = configuration_mismatch(&doc, row);
+        return Err(EngineError::Other(format!("{shown}: configuration `{row}` {why}; select a configuration again")));
     }
     let has_own_links = !doc.links.is_empty();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
