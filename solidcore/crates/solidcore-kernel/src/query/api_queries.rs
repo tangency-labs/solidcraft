@@ -932,10 +932,12 @@ const MATERIAL_STEP_ROUNDS: usize = 6;
 /// `max` faces spread evenly over its face list (not upstream). From a face's interior point
 /// ([`face_internal_point`]) the probe steps along the face's normal there, to either side, and
 /// keeps the first point that classifies in a material region. The first step is a hundredth of
-/// the body box's diagonal; each round that finds no material tries a quarter as far (a thin
-/// wall), while the step stays well above the body's zone tolerance. Unlike points taken from
-/// the body's box (its centre, its quarters), these lie in the material of a hollow body too:
-/// a tube, a shell, a ring. A face whose point, normal or classification fails gives none.
+/// the body box's diagonal (at least four times the body's zone tolerance, so a small or
+/// high-tolerance body still tries a step strictly outside its boundary zone); each round that
+/// finds no material tries a quarter as far (a thin wall), clamped at that tolerance floor.
+/// Unlike points taken from the body's box (its centre, its quarters), these lie in the material
+/// of a hollow body too: a tube, a shell, a ring. A face whose point, normal or classification
+/// fails gives none.
 ///
 /// # Errors
 ///
@@ -986,7 +988,7 @@ pub fn material_points(k: &Kernel, brep: &mut Brep, max: usize) -> Result<Vec<Po
 }
 
 /// The first point of [`material_points`]' probe from `p` along `n` (either way) that lies in a
-/// material region of the classifier's body, the step starting at `first`.
+/// material region of the classifier's body, the step starting at `first` (at least `4 * tol`).
 fn material_step(
     k: &Kernel,
     classifier: &mut BrepClassifier<'_, '_>,
@@ -994,11 +996,16 @@ fn material_step(
     (p, n): (Point3, Vec3),
     first: f64,
 ) -> Result<Option<Point3>> {
-    let mut step = first;
+    let min_step = 4.0 * tol;
+    if !(min_step.is_finite() && min_step > 0.0) {
+        return Ok(None);
+    }
+    let mut step = if first.is_finite() && first > min_step {
+        first
+    } else {
+        min_step
+    };
     for _ in 0..MATERIAL_STEP_ROUNDS {
-        if !(step.is_finite() && step > 100.0 * tol) {
-            break;
-        }
         for q in [p - n * step, p + n * step] {
             let Some(pc) = ignored(classifier.point_3d_classify(k, q, tol, true))? else {
                 continue;
@@ -1016,7 +1023,10 @@ fn material_step(
                 return Ok(Some(q));
             }
         }
-        step *= 0.25;
+        if step <= min_step {
+            break;
+        }
+        step = (step * 0.25).max(min_step);
     }
     Ok(None)
 }
@@ -3534,6 +3544,35 @@ mod tests {
         let points = material_points(&k, &mut plate, 64).unwrap();
         assert_eq!(points.len(), 6, "{points:?}");
         assert!(points.iter().all(|p| p.z > 0.0 && p.z < 0.01), "{points:?}");
+    }
+
+    /// A small body with a large tolerance (box diagonal under `1e4 * tol`) still tries a step at
+    /// `4 * tol` and returns material points; a degenerate sub-tolerance body returns empty cleanly.
+    #[test]
+    fn material_points_of_small_high_tolerance_body_tries_tolerance_step() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut small = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        small.set_tolerance(1e-2);
+        let points = material_points(&k, &mut small, 64).unwrap();
+        assert_eq!(points.len(), 6, "{points:?}");
+        let tol = brep_zone_tol_3d(&k, &small, SmallTopoType::NormalSize);
+        let mut classifier = BrepClassifier::of_brep(&small);
+        for p in &points {
+            assert!(
+                p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0 && p.z > 0.0 && p.z < 1.0,
+                "{p:?}"
+            );
+            let pc = classifier.point_3d_classify(&k, *p, tol, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{p:?}");
+        }
+
+        let mut tiny = create_box(&mut k, Point3::ZERO, 0.005, 0.005, 0.005).unwrap();
+        tiny.set_tolerance(1e-2);
+        assert!(material_points(&k, &mut tiny, 64).unwrap().is_empty());
     }
 
     #[test]
