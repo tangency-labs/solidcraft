@@ -144,13 +144,18 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
 
 /// The frames of one cross-section picked as an edge chain of a body, for a section the blend
 /// holds by position alone (an interior one, or an end at G0): the chain at the stations
-/// [`section_frames`] puts on it, each leaving along `leave` and bending nowhere. No face of the
-/// body is read, so the run may leave the chain in any direction.
+/// [`section_frames`] puts on it (the same chain walk and arc lengths), each leaving along `leave`
+/// and bending nowhere. No face of the body is read, so the run may leave the chain in any
+/// direction.
 pub fn section_positions(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
     let chain = crate::bridge::chain(body, edges)?;
-    let points: Vec<[f64; 3]> = crate::bridge::chain_stations(body, &chain, stations)?.into_iter().map(|p| [p.x, p.y, p.z]).collect();
-    let frames = railed::position_frames(&points, [leave.x, leave.y, leave.z])
-        .map_err(|_| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    let leave =
+        leave.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+    let (ops, order) = &*form;
+    let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
+    let frames = railed::section_positions_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations)
+        .map_err(|e| crate::body::ops_failure("loft blend", e))?;
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
 }

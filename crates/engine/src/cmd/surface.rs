@@ -5662,6 +5662,28 @@ mod tests {
         assert!(e.to_string().contains("lies in no face at the picked edges"), "{e}");
     }
 
+    /// An end held at G1 leaves through its sheet, here down the wall of the first sheet, while the
+    /// far end, held by position, lies across the second sheet's normal: it builds as one face
+    /// through both edges' ends.
+    #[test]
+    fn surface_loft_with_a_g1_end_and_a_far_end_across_a_sheets_normal_builds() {
+        let mut s = Session::default();
+        for (name, y) in [("A", 0.0), ("C", 1.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            let l = run(&mut s, "sketch.line", json!({"points": [[0.0, y], [10.0, y]]}));
+            let l = l["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": name, "curves": [l], "distance": 20, "body_name": name}));
+        }
+        let sections = json!([{"body": "A", "edges": [[5.0, 0.0, 20.0]]}, {"body": "C", "edges": [[5.0, 1.0, 0.0]]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "continuity": ["g1", "g0"], "body_name": "Through"}));
+        let body = s.world_state().unwrap().body("Through").unwrap().body.clone();
+        assert!(body.is_surface() && body.face_count() == 1, "{}", body.face_count());
+        let bb = bbox(&s, "Through");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "{bb:?}");
+        assert!(bb.min.z <= 1e-6 && bb.max.z >= 20.0 - 1e-6 && bb.min.y <= 1e-6 && bb.max.y >= 1.0 - 1e-6, "{bb:?}");
+    }
+
     /// `surface.stitch` honours `body_name` (including after `surface.unstitch`), reports the
     /// requested name in open-boundary warnings, and survives undo, redo, reopen and `body.rename`.
     #[test]

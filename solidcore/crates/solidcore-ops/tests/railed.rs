@@ -13,8 +13,8 @@ mod common;
 use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
-    loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, position_frames,
-    section_frames, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
+    loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, section_frames,
+    section_positions, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
 use solidcore_ops::Error;
@@ -288,19 +288,22 @@ fn a_polyline_rail_is_a_degree_one_nurbs_and_guides_a_loft() {
     assert!(polyline_rail(&[[0.0, 0.0, 0.0]]).is_err());
 }
 
-/// A section held by position alone keeps its stations, leaves along the unit of `leave`, and
-/// bends nowhere; a `leave` with no length or no finite value is refused.
+/// A section held by position alone sits on the stations `section_frames` reads on the same
+/// rim, leaves along the unit of `leave` and bends nowhere; an edge off the body is refused.
 #[test]
-fn position_frames_leave_along_the_unit_direction_and_bend_nowhere() {
-    let stations = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
-    let frames = position_frames(&stations, [0.0, 0.0, 5.0]).unwrap();
-    assert_eq!(frames.len(), 2);
-    for (f, p) in frames.iter().zip(stations) {
-        assert_eq!(f.p, p);
-        assert_eq!(f.leave, [0.0, 0.0, 1.0]);
-        assert_eq!((f.bend, f.bend_change), ([0.0; 3], [0.0; 3]));
+fn a_section_held_by_position_sits_on_its_frames_stations() {
+    let lower = make_cylinder([0.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let rim = [edge_at(&lower, [0.0, 5.0, 10.0])];
+    let frames = section_frames(&lower, &rim, [0.0, 0.0, 1.0], 17, 0.2).unwrap();
+    let held = section_positions(&lower, &rim, [0.0, 0.0, 5.0], 17).unwrap();
+    assert_eq!(held.len(), 17);
+    for (h, f) in held.iter().zip(&frames) {
+        assert_eq!(h.p, f.p);
+        assert_eq!(h.leave, [0.0, 0.0, 1.0]);
+        assert_eq!((h.bend, h.bend_change), ([0.0; 3], [0.0; 3]));
     }
-    for bad in [[0.0; 3], [f64::NAN, 0.0, 1.0], [f64::INFINITY, 0.0, 0.0]] {
-        assert_eq!(position_frames(&stations, bad).err(), Some(Error::Argument));
-    }
+    assert_eq!(
+        section_positions(&lower, &[99_999], [0.0, 0.0, 1.0], 5).err(),
+        Some(Error::Argument)
+    );
 }
