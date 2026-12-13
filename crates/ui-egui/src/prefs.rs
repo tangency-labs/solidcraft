@@ -28,7 +28,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
 /// for the next change.
 pub fn migration_unwritten(stored: Option<&str>) -> bool {
     let Some(v) = stored.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else { return false };
-    v.get("preferences").and_then(serde_json::Value::as_object).is_some_and(|p| p.get("origin_display_migrated") != Some(&serde_json::Value::Bool(true)))
+    v.get("preferences")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|p| p.get("origin_display_migrated") != Some(&serde_json::Value::Bool(true)))
 }
 
 #[cfg(test)]
