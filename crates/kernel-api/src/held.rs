@@ -614,6 +614,14 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The union of `bodies` (two or more, all this kernel's) in one operation, held by this
+    /// kernel, with its history over `bodies` in order, which the router renumbers and checks: a
+    /// feature that unites many bodies at once (the copies of a pattern that meet, say) asks this
+    /// instead of one boolean after another. `None`: the router runs solidcore's.
+    fn union_all(&self, _bodies: &[&dyn HeldBody]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// Constant-radius rounds of the edges of `body` (a body this kernel holds) nearest `edges`,
     /// turning at side edges as `turn` says, held by this kernel, with its history over `[body]`.
     /// `None`: the router runs solidcore's.
