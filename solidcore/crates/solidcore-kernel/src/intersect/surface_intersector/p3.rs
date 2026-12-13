@@ -3725,15 +3725,20 @@ mod tests {
     /// line so it uses the tangent from the arriving side at both ends.
     #[test]
     fn a_crossing_step_lands_on_a_smooth_surface_knot() {
-        trace_across_a_smooth_surface_knot(false);
+        trace_across_a_smooth_surface_knot(None);
     }
 
     #[test]
     fn a_through_point_on_a_smooth_knot_preserves_the_incoming_trim() {
-        trace_across_a_smooth_surface_knot(true);
+        trace_across_a_smooth_surface_knot(Some(0.0));
     }
 
-    fn trace_across_a_smooth_surface_knot(snap: bool) {
+    #[test]
+    fn a_rounded_through_point_on_a_smooth_knot_keeps_the_departure() {
+        trace_across_a_smooth_surface_knot(Some(EFF_ZERO / 8.0));
+    }
+
+    fn trace_across_a_smooth_surface_knot(snap: Option<f64>) {
         use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
@@ -3758,7 +3763,7 @@ mod tests {
             .expect("surface"),
         );
         let diagonal = std::f64::consts::FRAC_1_SQRT_2;
-        let z = if snap { -1.0 } else { 1.0 };
+        let z = if snap.is_some() { -1.0 } else { 1.0 };
         let cutter = plane(
             [0.0, 0.0, -0.5 * z],
             [diagonal, diagonal, 0.0],
@@ -3794,12 +3799,23 @@ mod tests {
         let arriving = end.uv_deriv(SrfIndex::First);
         assert!((arriving.y - 2.0 * arriving.x).abs() < 1e-12);
 
-        let through = snap.then(|| {
+        let through = snap.map(|roundoff| {
+            let mut uvs = exactly_on_knot;
+            uvs[1].x -= roundoff;
             let mut point = TsectPnt::new();
-            si.compute_point_values(&k, exactly_on_knot, &mut point, None, None)
+            si.compute_point_values(&k, uvs, &mut point, None, None)
                 .expect("through point");
             assert!(point.crv_deriv().x < 0.0);
             let id = si.alloc_point(point);
+            if roundoff > 0.0 {
+                let station = si.point(next).unwrap().curve_parameter;
+                assert!(snap_trace_point(&mut si, &k, prev, next, id, None).unwrap());
+                assert_eq!(
+                    si.point(next).unwrap().curve_parameter,
+                    station,
+                    "rounding in the other chart must leave the solved station in place"
+                );
+            }
             si.add_through_point(id).expect("register through point");
             id
         });
@@ -3834,15 +3850,19 @@ mod tests {
         };
         let before_knot = knots.iter().rev().copied().find(|t| t < station).unwrap();
         let t = (before_knot + station) / 2.0;
-        let trim = uv.evaluate_point(&k, t).unwrap();
-        let image = surface
-            .evaluate_point(&k, Point2::new(trim.x, trim.y))
-            .unwrap();
-        let error = image.distance(curves.curves_3d[0].evaluate_point(&k, t).unwrap());
-        assert!(
-            error <= si.this_approx_tol_3d,
-            "incoming trim error {error}"
-        );
+        let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
+        for (support, trims) in [&surface, &cutter].into_iter().zip(&curves.uv_curves) {
+            let trim = &trims[0];
+            let trim = trim.evaluate_point(&k, t).unwrap();
+            let image = support
+                .evaluate_point(&k, Point2::new(trim.x, trim.y))
+                .unwrap();
+            let error = image.distance(spatial);
+            assert!(
+                error <= si.this_approx_tol_3d,
+                "incoming trim error {error}"
+            );
+        }
         let before = uv.evaluate(&k, *station, 1, false, false).unwrap()[1];
         let after = uv.evaluate(&k, *station, 1, true, false).unwrap()[1];
         assert!(before.x > 0.0 && after.x > 0.0);
