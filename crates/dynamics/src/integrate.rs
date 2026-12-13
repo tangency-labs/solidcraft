@@ -11,6 +11,7 @@ use crate::endstop::{Bound, Impact, ImpactOn, MAX_IMPACTS};
 use crate::model::{Integrator, MAX_MAGNITUDE, MAX_STEPS, Model, Settings};
 use crate::system::{StopPush, System};
 use crate::{DynamicsError, Result, Sample, Stats, Trajectory};
+use cad_geom::det::DetMath;
 
 mod events;
 
@@ -254,7 +255,7 @@ impl Run<'_> {
             .zip(y.iter().zip(&y5))
             .map(|(e, (a, b))| {
                 let scale = abs_tol + rel_tol * a.abs().max(b.abs());
-                (e / scale).powi(2)
+                (e / scale).det_powi(2)
             })
             .sum();
         Ok((y5, (sum / n).sqrt()))
@@ -292,7 +293,7 @@ impl Run<'_> {
                     let h = h_next.clamp(min_step, max_step).min(remaining);
                     let (mut next, err) = self.dopri(*t, y, h, rel_tol, abs_tol).map_err(|e| at_time(e, *t))?;
                     // The usual controller: 0.9·err^(−1/5), within [0.2, 5].
-                    let factor = if err > 0.0 { (0.9 * err.powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
+                    let factor = if err > 0.0 { (0.9 * err.det_powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
                     if err <= 1.0 {
                         let landed = h >= remaining;
                         let t0 = *t;

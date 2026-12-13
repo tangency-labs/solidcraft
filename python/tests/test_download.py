@@ -150,6 +150,35 @@ def test_an_older_path_cli_is_passed_over_for_the_download(tmp_path):
     assert r.stdout.splitlines()[0] == '["downloaded", "x"]'
 
 
+def app_cli(tmp_path: Path, version: str) -> None:
+    """A stand-in for the installed app's ``solidcraft-cli`` (on macOS, Linux and FreeBSD the
+    launcher that runs ``SolidCraft --cli``), in the per-user place ``installed_app_clis`` checks."""
+    if sys.platform == "darwin":
+        p = tmp_path / "home/Applications/SolidCraft.app/Contents/MacOS/solidcraft-cli"
+    else:
+        p = tmp_path / "app-bin/solidcraft-cli"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f'#!{sys.executable}\nimport sys\nprint("solidcraft-cli {version}" if sys.argv[1:] == ["--version"] else "app-cli")\n')
+    p.chmod(0o755)
+
+
+def test_the_installed_apps_cli_is_used_before_a_download(tmp_path):
+    major, minor = VERSION.split(".")[:2]
+    app_cli(tmp_path, f"{major}.{minor}.0")
+    r = run(["x"], env_for(tmp_path, (tmp_path / "nowhere").as_uri(), XDG_BIN_HOME=str(tmp_path / "app-bin")))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "app-cli"
+
+
+def test_an_older_installed_app_is_passed_over_for_the_download(tmp_path):
+    major, minor = VERSION.split(".")[:2]
+    app_cli(tmp_path, f"{major}.{int(minor) - 1}.9" if int(minor) else "0.0.1")
+    folder = release(tmp_path, fake_binary("downloaded"))
+    r = run(["x"], env_for(tmp_path, folder.as_uri(), XDG_BIN_HOME=str(tmp_path / "app-bin")))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0] == '["downloaded", "x"]'
+
+
 def test_install_cli_copies_it_to_the_user_bin_folder(tmp_path):
     folder = release(tmp_path, fake_binary("downloaded"))
     env = env_for(tmp_path, folder.as_uri(), XDG_BIN_HOME=str(tmp_path / "bin"))

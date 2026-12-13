@@ -507,7 +507,7 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     // No thread to test on: the test ends with that failure now, rather than run forever.
-    match std::thread::Builder::new().name("agent connection test".into()).spawn(move || {
+    match crate::worker::spawn("agent connection test", move || {
         let _ = tx.send(test());
     }) {
         Ok(_) => Test::Running(rx),
@@ -3245,5 +3245,34 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom:ultrafast"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.preferences.agent_service_tiers.get("openai-custom").copied(), Some(agents::ServiceTier::Ultrafast));
+    }
+
+    /// #26214: a connection test the operating system has no thread for ends with that reason at
+    /// once. Started with `std::thread::spawn`, it ended the app; and a test that waits on a thread
+    /// that never ran would read "testing" forever.
+    #[test]
+    fn a_connection_test_without_a_thread_ends_with_why() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let entry = agents::Entry {
+            id: "custom-agent".into(),
+            name: "Custom".into(),
+            kind: Kind::Acp,
+            argv: vec!["custom-agent-that-never-starts".into()],
+            version: None,
+            login: "",
+            found: false,
+            base_url: String::new(),
+            model: String::new(),
+            key: false,
+            allow_insecure_http: false,
+            request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            problem: None,
+            install: "",
+        };
+        let test = crate::worker::refused(|| super::start_test(&app, &entry, None));
+        let Test::Done(Err(error)) = test else { panic!("still running, or passed, with no thread to test on") };
+        assert!(error.message().contains("failed to spawn thread"), "{}", error.message());
     }
 }
