@@ -386,7 +386,7 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?}`: `grid` and `axes` as the window shows
+/// `ui.render {path?, width?, height?, grid?, axes?, labels?}`: `grid` and `axes` as the window shows
 /// them when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
@@ -397,6 +397,13 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub labels: Option<RenderLabels>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RenderLabels {
+    Bodies,
 }
 
 impl Render {

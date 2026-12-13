@@ -2486,6 +2486,115 @@ fn a_frustum_screwed_across_a_ring_sector_cuts_its_groove() {
     );
 }
 
+/// #31191: a tilted box pushed aslant wholly through a plate (the benchmark case
+/// `swept/tilted-box-pushed-aslant-through-plate`). The plate is the box from (-15, -15, 0) to
+/// (15, 15, 4). The tool is the 4 x 3 x 2 box about (-2, -1, -8) with its edges along the
+/// orthonormal `e1 = (2, 1, 2)/3`, `e2 = (-2, 2, 1)/3` and `e3 = (1, 2, -2)/3`, slid without
+/// turning by `d = (4, 2, 18)` from wholly below the plate to wholly above it. What it passes
+/// over is the box where it starts and its three leading faces (those facing along the slide:
+/// `e1 . d`, `e2 . d` and `-e3 . d` are positive) each swept by `d`: three slanted prisms,
+/// whose walls are planes and were surfaces of extrusion, which the unions took 2.6 s to
+/// intersect.
+///
+/// Every level of the plate loses the box's shadow along `d`, a hexagon of area
+/// `H = (6 |e1 . d| + 8 |e2 . d| + 12 |e3 . d|) / 18 = 362/27` (each pair of faces, of areas
+/// 6, 8 and 12, shadows its area times `|n . d| / d_z`), so the volume is `3600 - 4 H`. The
+/// hole's six walls are the box's silhouette edges, two each of `4 e1`, `3 e2` and `2 e3`,
+/// swept by the `4/18` of `d` that crosses the plate, so the area is
+/// `2280 - 2 H + (4/9) (|4 e1 x d| + |3 e2 x d| + |2 e3 x d|)`, the lengths `56 sqrt(5)/3`,
+/// `10 sqrt(29)` and `68 sqrt(2)/3`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_tilted_box_pushed_aslant_through_a_plate_cuts_a_hexagonal_hole_of_planes() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let add =
+        |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
+    let e1 = [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0];
+    let e2 = [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0];
+    // e1 x e2 = -e3
+    let f3 = [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0];
+    let centre = [-2.0, -1.0, -8.0];
+    let slide = [4.0, 2.0, 18.0];
+    // the rectangle about `origin`, `u` either way along `x` and `v` either way along `y`
+    let rect = |origin: [f64; 3], x: [f64; 3], u: f64, y: [f64; 3], v: f64| -> Vec<Curve> {
+        let at = |a: f64, b: f64| add(add(origin, x, a), y, b);
+        let p = [at(-u, -v), at(u, -v), at(u, v), at(-u, v)];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let planes_only = |b: &Body, what: &str| {
+        let native = b.kernel();
+        for &f in native.face_list() {
+            let plane = native
+                .face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            assert!(plane, "{what}: a face is no plane");
+        }
+    };
+    let mut swept = extrude(
+        &rect(add(centre, f3, -1.0), e1, 2.0, e2, 1.5),
+        f3,
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let leading = [
+        rect(add(centre, e1, 2.0), e2, 1.5, f3, 1.0),
+        rect(add(centre, e2, 1.5), f3, 1.0, e1, 2.0),
+        rect(add(centre, f3, 1.0), e1, 2.0, e2, 1.5),
+    ];
+    for face in &leading {
+        let start = match &face[0] {
+            Curve::Line { start, .. } => *start,
+            _ => unreachable!(),
+        };
+        let path = [Curve::Line {
+            start,
+            end: add(start, slide, 1.0),
+        }];
+        let (prism, _, _) = sweep_placed(face, &path, SweepFrame::Follow, true).unwrap();
+        assert_eq!(prism.counts().unwrap(), [6, 12, 8]);
+        planes_only(&prism, "a slanted prism");
+        swept = boolean(swept, prism, BooleanOp::Union).unwrap().unwrap();
+    }
+    let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 4.0]).unwrap();
+    let cut = boolean(plate, swept, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    planes_only(&cut, "the plate with its hole");
+    assert_eq!(
+        cut.kernel().face_list().len(),
+        12,
+        "the plate's six faces and the hole's six"
+    );
+
+    let shadow = 362.0 / 27.0;
+    let want_volume = 3600.0 - 4.0 * shadow;
+    let walls = 56.0 * 5.0_f64.sqrt() / 3.0 + 10.0 * 29.0_f64.sqrt() + 68.0 * 2.0_f64.sqrt() / 3.0;
+    let want_area = 2280.0 - 2.0 * shadow + 4.0 / 9.0 * walls;
+    let (v, a) = (volume(&cut), cut.area(1e-8).unwrap());
+    assert!(
+        (v - want_volume).abs() <= 1e-6 * want_volume,
+        "volume {v} vs {want_volume}"
+    );
+    assert!(
+        (a - want_area).abs() <= 1e-6 * want_area,
+        "area {a} vs {want_area}"
+    );
+}
+
 /// #13295: a bar of L section (100 long; its step's top edge along x at y 12.527, z 19.567)
 /// cut by a circle of radius 4.717 sketched on the plane at 45 degrees through that edge and
 /// extruded into the bar. The sketch puts the circle's centre 7.9e-6 off the edge, so the cut
@@ -5838,8 +5947,19 @@ fn a_notch_passing_within_a_tolerance_outside_a_balls_seam_corner_cuts_it() {
         let report = res.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "d {d}: {}", report.text);
         assert_eq!(res.solid_count().unwrap(), 1, "d {d}");
-        // the ball, the cap, the notch's side and bottom
-        assert_eq!(res.counts().unwrap(), [4, 8, 6], "d {d}");
+        // the ball, the cap, the notch's side and bottom. At d = 2e-5 the notch's top circle
+        // crosses the cap's edge d / cos 3.40 deg = 2.0035e-5 from the seam's corner C (the
+        // chord from C to the notch's centre, of length r + d on the cap's circle of radius
+        // R = 1.6, meets the circle's tangent at C at an angle of cosine
+        // sqrt(1 - ((r + d) / 2R)^2) = 0.99824; MEASURED 2.0035e-5 between the two
+        // vertices), past the body's 2e-5 tolerance: the crossing and the corner are two
+        // vertices, with the cap edge's 2.0035e-5 piece between them, an edge and a vertex
+        // more. (The kernel merged them before, raising the corner's tolerance to 8e-5 and
+        // moving it 1.8e-7 off the corner. A crossing 1.0018 tolerances away is on the
+        // tolerance's edge, where rounding decides; det's maths now keeps both points where
+        // they are.)
+        let counts: [usize; 3] = if d < 2e-5 { [4, 8, 6] } else { [4, 9, 7] };
+        assert_eq!(res.counts().unwrap(), counts, "d {d}");
         // the seam meridian: radius 2 about the origin in the xz plane, on +x
         let (gap, tol) = seam_vertex_gap(&res, [edge, 0.0, cap], |[x, y, z]| {
             det::hypot(y, det::hypot(x, z) - big)
@@ -12233,6 +12353,113 @@ fn torus_flat_circle_tangency_with_box_edge_and_cylinder_generator() {
             );
         }
     }
+}
+
+/// The hub of tangency-labs/solidcraft#4280 cut by its groove: the hub revolved about z from a
+/// flat ring (z = 0, r 50 to 60) that runs tangent into an arc of radius 50 about (50, 0, 50),
+/// and the groove a tube of radius 2 swept along a lead-in line, that arc and the ring. The
+/// tube's profile circle starts on +y, square to the path's plane, so the seam of every wall of
+/// the tube lies along the hub's surface: in the ring's plane along the ring. Where the ring
+/// ends at r 50, the groove's edge on the ring runs 1.6e-5 beside the seam of the tube's torus
+/// wall, within the tolerance, and the seam test refused the cut (test 36, "Face Near missing
+/// Seam"). The same tube from two half circles, its walls split along +y and -y where the seam
+/// was, has no seam there: both cuts take out the same material, so they have the same volume,
+/// and the cut and the hub's common part with the tube make up the hub.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+fn a_groove_whose_tube_seam_lies_along_a_flat_ring_is_cut() {
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    // about (50, 0, 50), its angles rising: about -y the point at angle t is
+    // (50 + 50 cos t, 0, 50 + 50 sin t), about +y (50 + 50 cos t, 0, 50 - 50 sin t)
+    let arc = |down: bool, start: f64, end: f64| Curve::Arc {
+        center: p(50.0, 50.0),
+        axis: [0.0, if down { -1.0 } else { 1.0 }, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 50.0,
+        start,
+        end,
+    };
+    // (10, 20) on the arc: (-40, -30) from its centre
+    let top = det::atan2(-30.0, -40.0);
+    let hub = || {
+        let section = [
+            line(p(0.0, -10.0), p(60.0, -10.0)),
+            line(p(60.0, -10.0), p(60.0, 0.0)),
+            line(p(60.0, 0.0), p(50.0, 0.0)),
+            arc(false, PI / 2.0, -top),
+            line(p(10.0, 20.0), p(0.0, 20.0)),
+            line(p(0.0, 20.0), p(0.0, -10.0)),
+        ];
+        revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+    };
+    // the lead-in comes down along the arc's tangent at (10, 20), (0.6, 0, -0.8)
+    let path = [
+        line(p(7.0, 24.0), p(10.0, 20.0)),
+        arc(true, top, -PI / 2.0),
+        line(p(50.0, 0.0), p(66.0, 0.0)),
+    ];
+    let circle = |start: f64, end: f64| Curve::Arc {
+        center: p(7.0, 24.0),
+        axis: [0.6, 0.0, -0.8],
+        reference: [0.0, 1.0, 0.0],
+        radius: 2.0,
+        start,
+        end,
+    };
+    let tube = |profile: &[Curve]| {
+        sweep_placed(profile, &path, SweepFrame::Follow, true)
+            .unwrap()
+            .0
+    };
+    let whole = [circle(0.0, TAU)];
+    let halves = [circle(0.0, PI), circle(PI, TAU)];
+    let cut = boolean(hub(), tube(&whole), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let split = boolean(hub(), tube(&halves), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(split.check(CheckLevel::All).unwrap().is_valid());
+    let common = boolean(hub(), tube(&whole), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (v, v_split, v_common, v_hub) = (
+        volume(&cut),
+        volume(&split),
+        volume(&common),
+        volume(&hub()),
+    );
+    assert!(
+        near(v, v_split),
+        "the cut {v}, the cut by the split tube {v_split}"
+    );
+    assert!(
+        near(v + v_common, v_hub),
+        "the cut {v} and the common part {v_common}: the hub {v_hub}"
+    );
+    // The hub by Pappus: 2π times the integral of x over its section. Below z = 0 a 60 × 10
+    // block, 10 · 60² / 2; above it x runs to X(z) = 50 - s, with u = z - 50 from -50 to -30
+    // and s = sqrt(2500 - u²), so X² = 5000 - u² - 100 s, whose integral over u is
+    // 5000 · 20 - (50³ - 30³) / 3 - 100 · [u s / 2 + 1250 asin(u / 50)] from -50 to -30.
+    let s_int = (-30.0 * 40.0 / 2.0 + 1250.0 * det::asin(-0.6)) - 1250.0 * det::asin(-1.0);
+    let x2_int = 5000.0 * 20.0 - (125_000.0 - 27_000.0) / 3.0 - 100.0 * s_int;
+    let want_hub = TAU * (10.0 * 60.0 * 60.0 / 2.0 + x2_int / 2.0);
+    assert!(
+        (v_hub - want_hub).abs() <= 1e-6 * want_hub,
+        "the hub {v_hub}, by Pappus {want_hub}"
+    );
+    // The common part lies inside the tube, of volume 4π times its path's length: the lead-in
+    // of 5, the arc of 50 from `top` to -π/2 and the ring's line of 16.
+    let tube_volume = PI * 4.0 * (5.0 + 50.0 * (-PI / 2.0 - top) + 16.0);
+    assert!(
+        v_common > 0.0 && v_common < tube_volume,
+        "the common part {v_common}, the tube {tube_volume}"
+    );
 }
 
 /// #30924: Cylinder A (r = 5, h = 20, Z, base (0, 0, -10)) cut by Torus B (centre (5, 0, 0),
