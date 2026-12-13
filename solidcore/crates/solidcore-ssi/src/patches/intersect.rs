@@ -32,7 +32,9 @@
 //! Ported from Form Studio's `src/kernel/intersect.js` (same author) as of its
 //! 2026-10-22 fixes, and grown past it since.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::patches::surface3::Surf;
 
@@ -46,13 +48,20 @@ use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{
     boxes_apart, cross, curve_at, curve_hull, dot, loop_free, norm, pieces_apart, scale,
-    slab_apart, split_curve, sub, unit, Eval, Piece, H, V3,
+    slab_apart, split_curve, sub, unit, Eval, Hull, Piece, H, V3,
 };
 use crate::patches::quadric;
 use crate::patches::small::{newton_step, solve_damped, solve_regularized, System};
 use crate::patches::trace2d;
 use crate::patches::Error;
 use solidcore::math::det;
+
+mod refusal_witness;
+
+enum PassResult {
+    Answer(Intersection),
+    RefusalWitness,
+}
 
 /// Every option [`intersect_bodies`] takes. Lengths are fractions of the bodies' size.
 #[derive(Clone, Copy, Debug)]
@@ -281,10 +290,11 @@ pub(crate) fn intersect_bodies_with_exact(
             .collect()
     };
     let (pre_a, pre_b) = (quadric(body_a, body_b), quadric(body_b, body_a));
-    match intersect_with(
-        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false,
+    match intersect_pass(
+        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false, true,
     ) {
-        Err(refused @ Error::Tangent { .. }) => {
+        first @ (Err(Error::Tangent { .. }) | Ok(PassResult::RefusalWitness)) => {
+            let exact_refusal = first.err();
             let (mut forms_a, mut forms_b) = (none(body_a), none(body_b));
             let mut fitters: Vec<(bool, usize, Fitter)> = body_a
                 .iter()
@@ -342,7 +352,32 @@ pub(crate) fn intersect_bodies_with_exact(
             // (`trace2d::trace_local`), only once the forms are known not to
             // exist: where one does, its exact field is the better proof, and a
             // local field taken first left eight such cases wrong.
+            #[cfg(test)]
+            if refusal_witness::test_mode() == 1 {
+                forms_a.fill(None);
+                forms_b.fill(None);
+            }
             if forms_a.iter().chain(&forms_b).all(Option::is_none) {
+                // Without a fitted form, the first refusal's location and
+                // budget reason may be observable. Recover it verbatim.
+                let refused = if let Some(e) = exact_refusal {
+                    e
+                } else {
+                    #[cfg(test)]
+                    refusal_witness::count(7);
+                    match intersect_pass(
+                        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false, false,
+                    ) {
+                        Err(e @ Error::Tangent { .. }) => e,
+                        Err(e) => return Err(e),
+                        Ok(PassResult::Answer(answer)) => return Ok(answer),
+                        Ok(PassResult::RefusalWitness) => {
+                            return Err(Error::BadPatch(
+                                "unexpected repeated refusal witness".into(),
+                            ))
+                        }
+                    }
+                };
                 if short.budget < options.budget && exhausted(&refused) {
                     return intersect_with(
                         body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
@@ -353,11 +388,21 @@ pub(crate) fn intersect_bodies_with_exact(
                 )
                 .map_err(|_| refused);
             }
+            #[cfg(test)]
+            {
+                if exact_refusal.is_none() {
+                    refusal_witness::count(6);
+                }
+                if refusal_witness::test_mode() == 2 {
+                    return Err(Error::BadPatch("test failure from the fitted retry".into()));
+                }
+            }
             intersect_with(
                 body_a, body_b, options, &forms_a, &forms_b, exact_a, exact_b, true,
             )
         }
-        other => other,
+        Ok(PassResult::Answer(answer)) => Ok(answer),
+        Err(e) => Err(e),
     }
 }
 
@@ -386,6 +431,28 @@ fn intersect_with(
     exact_b: Option<&[Option<ExactPatchSource>]>,
     local: bool,
 ) -> Result<Intersection, Error> {
+    match intersect_pass(
+        body_a, body_b, options, forms_a, forms_b, exact_a, exact_b, local, false,
+    )? {
+        PassResult::Answer(answer) => Ok(answer),
+        PassResult::RefusalWitness => Err(Error::BadPatch(
+            "unexpected refusal witness outside the first pass".into(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_pass(
+    body_a: &[Patch],
+    body_b: &[Patch],
+    options: &Options,
+    forms_a: &[Option<Algebraic>],
+    forms_b: &[Option<Algebraic>],
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
+    local: bool,
+    allow_witness: bool,
+) -> Result<PassResult, Error> {
     let fields_a: Vec<Option<Field>> = body_a
         .iter()
         .zip(forms_a)
@@ -579,6 +646,27 @@ fn intersect_with(
             }
         }
     }
+    // This is after all intersection-discovery shortcuts. In the strictly
+    // no-field, nonlocal traversal, an unresolved reachable terminal forces
+    // refusal (or an earlier budget refusal) before any deferred leaf traces.
+    if allow_witness
+        && !local
+        && coincident.is_empty()
+        && body_a.len() == 1
+        && body_b.len() == 1
+        && fields_a.iter().chain(&fields_b).all(Option::is_none)
+    {
+        #[cfg(test)]
+        let allow_witness = refusal_witness::test_enabled();
+        if allow_witness {
+            if let ([a], [b]) = (pieces_a.as_slice(), pieces_b.as_slice()) {
+                if refusal_witness::witness(a, b, &ctx) {
+                    return Ok(PassResult::RefusalWitness);
+                }
+            }
+        }
+    }
+
     // A piece that the other patch's analytic surface proves apart from it is
     // dropped from the search, whatever its box and normal cone say.
     let analytic_apart = |a: &Piece, b: &Piece| {
@@ -667,13 +755,7 @@ fn intersect_with(
                     }
                 }
             }
-            let split_a = if a.size() >= b.size() {
-                a.size() >= ctx.resolution
-            } else {
-                b.size() < ctx.resolution
-            };
-            let piece = if split_a { a } else { b };
-            if piece.size() < ctx.resolution {
+            let Some((split_a, dir)) = subdivision(a, b, ctx.resolution) else {
                 let at = a.evaluate(0.5, 0.5).point;
                 return Err(Error::Tangent {
                     at: Some(at),
@@ -682,8 +764,8 @@ fn intersect_with(
                         at[0], at[1], at[2]
                     ),
                 });
-            }
-            let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+            };
+            let piece = if split_a { a } else { b };
             for half in piece.halves(dir) {
                 stack.push(if split_a { (half, b) } else { (a, half) });
             }
@@ -710,7 +792,7 @@ fn intersect_with(
             unique_vertices.push(v);
         }
     }
-    Ok(Intersection {
+    Ok(PassResult::Answer(Intersection {
         curves,
         points,
         vertices: unique_vertices,
@@ -722,7 +804,26 @@ fn intersect_with(
             leaves: leaves.len(),
             arcs: arc_count,
         },
-    })
+    }))
+}
+
+/// Choose exactly the same side, axis and resolution stop for the reference
+/// traversal and for the refusal probe. Relational comparisons are kept as
+/// written: replacing the second comparison with a negated one treats NaN
+/// differently.
+#[inline]
+fn subdivision(a: &Piece, b: &Piece, resolution: f64) -> Option<(bool, usize)> {
+    let split_a = if a.size() >= b.size() {
+        a.size() >= resolution
+    } else {
+        b.size() < resolution
+    };
+    let piece = if split_a { a } else { b };
+    if piece.size() < resolution {
+        return None;
+    }
+    let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+    Some((split_a, dir))
 }
 
 /// The item of a per-patch list that a piece's patch has (its patch, its
@@ -796,11 +897,29 @@ fn normal(piece: &Piece, s: f64, t: f64, e: &Eval) -> V3 {
 // ---------------------------------------------------------------------------
 // Curve against surface: the seeds
 
-struct Node<'p> {
+/// A surface split changes the piece, not the curve. Both children keep
+/// the same controls and hull; a curve split starts two new segments.
+struct EdgeSegment {
     c: Vec<H>,
+    hull: OnceCell<Hull>,
+}
+
+impl EdgeSegment {
+    fn shared(c: Vec<H>) -> Rc<Self> {
+        Rc::new(Self {
+            c,
+            hull: OnceCell::new(),
+        })
+    }
+}
+
+mod edge_shadow;
+
+struct Node<'p> {
+    segment: Rc<EdgeSegment>,
     t0: f64,
     t1: f64,
-    piece: &'p Piece,
+    view: edge_shadow::View<'p>,
 }
 
 /// Every isolated point [t, s, u] where the homogeneous curve `curve` (t in
@@ -813,13 +932,18 @@ struct Node<'p> {
 /// other surface), and its roots are no seeds, so none are returned; the arc
 /// is marched from its two ends, which the neighbouring boundary curves meet
 /// transversally.
-fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64; 3]>, Error> {
+fn curve_surface(
+    curve: &[H],
+    surface: &Piece,
+    cache: &edge_shadow::Cache,
+    ctx: &mut Ctx,
+) -> Result<Vec<[f64; 3]>, Error> {
     let mut roots: Vec<([f64; 3], V3)> = Vec::new();
     let mut stack = vec![Node {
-        c: curve.to_vec(),
+        segment: EdgeSegment::shared(curve.to_vec()),
         t0: 0.0,
         t1: 1.0,
-        piece: surface,
+        view: edge_shadow::View::original(surface),
     }];
     let residual_at = |x: [f64; 3]| {
         norm(sub(
@@ -900,9 +1024,11 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
     };
     while let Some(node) = stack.pop() {
         ctx.visit()?;
-        let hull = curve_hull(&node.c);
-        let piece = node.piece;
-        if boxes_apart(&hull.bounds, piece.bounds(), ctx.pad) {
+        let segment = node.segment;
+        let hull = segment.hull.get_or_init(|| curve_hull(&segment.c));
+        let view = node.view;
+        let piece = view.net;
+        if view.apart(surface, &hull.bounds, ctx.pad) {
             continue;
         }
         if let Some(cone) = piece.cone() {
@@ -910,7 +1036,7 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
                 continue;
             }
         }
-        let small = hull.size < ctx.resolution && piece.size() < ctx.resolution;
+        let small = hull.size < ctx.resolution && view.size_test(surface, |x| x < ctx.resolution);
         let mut transversal = false;
         if let (Some(hc), Some(pc)) = (hull.cone, piece.cone()) {
             let theta = det::acos(dot(hc.axis, pc.axis).clamp(-1.0, 1.0));
@@ -941,29 +1067,28 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
                 continue;
             }
         }
-        if hull.size >= piece.size() {
-            let (l, r) = split_curve(&node.c);
+        if view.size_test(surface, |x| hull.size >= x) {
+            let (l, r) = split_curve(&segment.c);
             let mid = (node.t0 + node.t1) / 2.0;
             stack.push(Node {
-                c: l,
+                segment: EdgeSegment::shared(l),
                 t0: node.t0,
                 t1: mid,
-                piece,
+                view,
             });
             stack.push(Node {
-                c: r,
+                segment: EdgeSegment::shared(r),
                 t0: mid,
                 t1: node.t1,
-                piece,
+                view,
             });
         } else {
-            let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
-            for half in piece.halves(dir) {
+            for half in view.halves(surface, cache) {
                 stack.push(Node {
-                    c: node.c.clone(),
+                    segment: Rc::clone(&segment),
                     t0: node.t0,
                     t1: node.t1,
-                    piece: half,
+                    view: half,
                 });
             }
         }
@@ -1179,11 +1304,12 @@ fn trace_leaf(
     surf_b: Option<&Surf>,
     ctx: &mut Ctx,
 ) -> Result<Vec<Arc>, Error> {
+    let (cache_a, cache_b) = (edge_shadow::Cache::new(), edge_shadow::Cache::new());
     let mut found = Vec::new();
     for e in 0..4 {
         let edge = a.edge(e);
         let roots = if edge_needs_search(&edge, surf_b) {
-            curve_surface(&edge, b, ctx)?
+            curve_surface(&edge, b, &cache_b, ctx)?
         } else {
             Vec::new()
         };
@@ -1197,7 +1323,7 @@ fn trace_leaf(
         }
         let edge = b.edge(e);
         let roots = if edge_needs_search(&edge, surf_a) {
-            curve_surface(&edge, a, ctx)?
+            curve_surface(&edge, a, &cache_a, ctx)?
         } else {
             Vec::new()
         };
