@@ -16,13 +16,15 @@
 //!
 //! Where everything stands is worked out when the design or the model changes, not every frame.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_engine::doc::drawing::dimension::Status;
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -110,8 +112,8 @@ struct Worked {
 
 thread_local! {
     /// The annotations as last worked out, for the design and model state they were worked out
-    /// from (by identity).
-    static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
+    /// from (by identity, held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
     /// right-click menu, which has a screen point but no projection.
     static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -127,8 +129,8 @@ thread_local! {
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.param_values().0 };
@@ -330,7 +332,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
 /// be read. A plane seen square on, from either side, shows fully.
 pub(crate) fn edge_on_fade(proj: &Proj, plane: &cad_values::Plane) -> f32 {
     let Some(cos) = solidcraft_kernel::direction_cosine(proj.cam.back().into(), plane.normal().into()) else { return 1.0 };
-    let off_edge_on = cos.abs().min(1.0).asin().to_degrees();
+    let off_edge_on = cos.abs().min(1.0).det_asin().to_degrees();
     ((off_edge_on - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32
 }
 

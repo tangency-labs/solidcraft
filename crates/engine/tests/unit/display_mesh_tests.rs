@@ -1,6 +1,7 @@
 //! What the application draws of a large sheet with small bends and holes, and that what
 //! reads the same mesh (bounds, picks, inside tests) answers as before.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -52,7 +53,7 @@ fn steps_around(m: &Mesh, face: usize, origin: Vec3, axis: Vec3) -> (usize, f64)
         .filter(|(_, f)| **f as usize == face)
         .flat_map(|(t, _)| t.iter())
         .map(|k| m.positions[*k as usize] - origin)
-        .map(|d| d.dot(v).atan2(d.dot(u)))
+        .map(|d| d.dot(v).det_atan2(d.dot(u)))
         .collect();
     a.sort_by(f64::total_cmp);
     a.dedup_by(|x, y| (*x - *y).abs() < 1e-7);
@@ -91,18 +92,22 @@ fn a_large_sheet_shows_its_small_bends_and_holes_round() {
     // The edges the viewport draws: every hole's rim is round, on both sides of the sheet.
     for [x, y] in HOLES {
         for z in [0.0, 2.0] {
-            let on = |p: &Vec3| (p.z - z).abs() < 1e-6 && ((p.x - x).hypot(p.y - y) - 2.0).abs() < 1e-6;
+            let on = |p: &Vec3| (p.z - z).abs() < 1e-6 && ((p.x - x).det_hypot(p.y - y) - 2.0).abs() < 1e-6;
             let rim: Vec<&Vec<Vec3>> = m.edges.iter().filter(|e| e.iter().all(on)).collect();
             let segments: usize = rim.iter().map(|e| e.len() - 1).sum();
             assert!(segments >= (TAU / DISPLAY_ANGLE).ceil() as usize, "{segments} segments around the rim at {x}, {y}, {z}");
-            let widest = rim.iter().flat_map(|e| e.windows(2)).map(|w| 2.0 * (w[0].dist(w[1]) / 4.0).asin()).fold(0.0, f64::max);
+            let widest = rim.iter().flat_map(|e| e.windows(2)).map(|w| 2.0 * (w[0].dist(w[1]) / 4.0).det_asin()).fold(0.0, f64::max);
             assert!(widest <= DISPLAY_ANGLE * 1.001, "a rim segment spans {} degrees", widest.to_degrees());
         }
     }
     // And the scene the renderers take draws those same polylines.
     let scene = crate::view::scene(&s, &crate::view::home_camera(&s).unwrap()).unwrap();
-    let drawn: usize =
-        scene.lines.iter().filter(|l| l.points.iter().all(|p| ((p.x - 30.0).hypot(p.y - 20.0) - 2.0).abs() < 1e-6)).map(|l| l.points.len() - 1).sum();
+    let drawn: usize = scene
+        .lines
+        .iter()
+        .filter(|l| l.points.iter().all(|p| ((p.x - 30.0).det_hypot(p.y - 20.0) - 2.0).abs() < 1e-6))
+        .map(|l| l.points.len() - 1)
+        .sum();
     assert!(drawn >= 2 * (TAU / DISPLAY_ANGLE).ceil() as usize, "{drawn} rim segments in the scene");
 }
 
@@ -273,9 +278,9 @@ fn short_arc_edges_report_exact_arc_length_and_midpoint() {
         let end = pt(&e["end"]);
         let mid = pt(&e["mid"]);
         let chord = start.dist(end);
-        let theta = 2.0 * (chord / (2.0 * r_fillet)).asin();
+        let theta = 2.0 * (chord / (2.0 * r_fillet)).det_asin();
         let exact_len = r_fillet * theta;
-        let exact_sag = r_fillet * (1.0 - (theta * 0.5).cos());
+        let exact_sag = r_fillet * (1.0 - (theta * 0.5).det_cos());
         let len = e["length"].as_f64().unwrap();
         let sag = mid.dist(start.lerp(end, 0.5));
         assert!((len - exact_len).abs() < 1e-6, "length {len} vs exact {exact_len} (chord {chord})");
@@ -288,7 +293,7 @@ fn short_arc_edges_report_exact_arc_length_and_midpoint() {
     let mut s = crate::session();
     let r = 0.2_f64;
     let theta = 10.0_f64.to_radians();
-    let a_start = [10.0 - r * (1.0 - theta.cos()), r * theta.sin()];
+    let a_start = [10.0 - r * (1.0 - theta.det_cos()), r * theta.det_sin()];
     let a_end = [10.0, 0.0];
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
     s.execute("sketch.line", &json!({"points": [[0.0, 0.0], [a_end[0], a_end[1]]]})).unwrap();
@@ -301,7 +306,7 @@ fn short_arc_edges_report_exact_arc_length_and_midpoint() {
     let tiny: Vec<_> = edges["edges"].as_array().unwrap().iter().filter(|e| e["length"].as_f64().unwrap() < 0.2).collect();
     assert_eq!(tiny.len(), 2, "expected 2 short 10-degree arc edges (top + bottom): {tiny:?}");
     let exact_len = r * theta;
-    let exact_sag = r * (1.0 - (theta * 0.5).cos());
+    let exact_sag = r * (1.0 - (theta * 0.5).det_cos());
     for e in tiny {
         let start = pt(&e["start"]);
         let end = pt(&e["end"]);

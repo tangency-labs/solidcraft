@@ -2,6 +2,7 @@
 //! from each other join without any intersection work, their records side by side.
 
 use crate::placement::Rigid;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
@@ -67,9 +68,17 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
 }
 
 /// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
@@ -191,6 +200,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -242,7 +257,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
 }
 
@@ -602,7 +617,7 @@ pub fn transform(body: &Body, translate: Vec3, origin: Vec3, axis: Vec3, angle: 
     }
     // Same motion as a matrix: rotate about the line through `origin`, then translate.
     let ax = if angle.abs() > 1e-12 { axis.normalized().ok_or_else(|| KernelError::Invalid("rotation axis".into()))? } else { Vec3::Z };
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let r = [
         [t * ax.x * ax.x + c, t * ax.x * ax.y + s * ax.z, t * ax.x * ax.z - s * ax.y],

@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "La comprovació de vincles de {name} ha arribat al seu límit. No s'ha trobat cap cicle en els vincles comprovats. Podeu continuar fent servir el disseny.",
   "policy.set_by_organization": "Definit per la vostra organització",
   "prefs.anti_aliasing_amd_dx12": "El suavitzat de vores fa servir 1× perquè la comprovació d'inici no va dibuixar res amb mostreig múltiple i va passar a 1×. Podeu triar un altre ajust a dalt; reinicieu per aplicar-lo si la comprovació passa.",
   "prefs.appearance.colour": "Color",
@@ -34,6 +35,7 @@
   "prefs.context_menu_ring": "Menú contextual · manteniu premut per al menú radial",
   "prefs.cpu": "CPU (programari)",
   "prefs.curved_surfaces": "Superfícies corbes",
+  "prefs.cut_preview_tint_help": "Una vista prèvia dibuixa en vermell les cares que talla una operació, i l'eina d'un tall com un fantasma vermell translúcid. Desactivat, aquestes cares no es dibuixen en vermell i el fantasma és del tot transparent, només se'n dibuixa el contorn.",
   "prefs.dark_parts_shading_help": "Ombreja la vista en llum lineal amb un farciment de cel suau, perquè les cares fosques mantinguin un degradat en lloc de tornar-se negres",
   "prefs.design_reopen_views": "Tornar a obrir les vistes d'un disseny la propera vegada que s'obri",
   "prefs.design_reopen_views_note": "Un disseny s'obre amb les vistes que tenia quan el vau tancar. Desactivat: s'obre només amb la vista Model.",
@@ -259,6 +261,7 @@
   "prefs.zoom_stop_at_model": "Aturar el zoom al model",
   "prefs.zoom_stop_at_model_tip": "El ratolí 3D i el zoom de l'aplicació del dispositiu van cap a la superfície del centre de la vista; el zoom per arrossegament manté el punt on va començar l'arrossegament. Desactivat: el zoom pot travessar el model. La roda i el pessic fan servir el zoom al cursor per separat.",
   "prefs.zoom_toward_cursor": "Zoom cap al cursor",
+  "sketch.tangent_handles_needed": "Per doblegar la spline de dos punts `{spline}`, seleccioneu-la i arrossegueu un tirador de tangent o executeu `sketch.spline.handles`. Després apliqueu Tangent una altra vegada.",
   "ui.axes": "Eixos",
   "ui.colour_vision": "Visió del color",
   "ui.colour_vision_bends": "Plecs",

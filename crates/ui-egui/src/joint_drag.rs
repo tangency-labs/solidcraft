@@ -22,6 +22,7 @@
 //! at least the part's size. The point alone leaves the part free to spin about the line through
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -141,7 +142,7 @@ fn pivot(app: &SolveApp, occurrence: u64, fixed: &[u64]) -> Option<Pivot> {
 
 /// `v` turned by `angle` (radians) about the unit axis `k`.
 fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos))
 }
 
@@ -166,18 +167,10 @@ fn on_the_design(app: &SolveApp) -> bool {
 }
 
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
-/// neither grounded nor fixed to what is). True when the press is on such a part. Parts move only
-/// in Assemble mode (#28099): outside it the press starts no drag and the part stays put (Drive
-/// Joints and the joint's own handles still move it).
+/// neither grounded nor fixed to what is). True when the press is on such a part. This works in and
+/// out of Assemble mode: only loose moves (`occurrence_drag`) wait for the mode (#28099), and a
+/// part its joints hold moves only as far as they allow, so it never leaves its place by accident.
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
-    let began = begin(app, proj, p);
-    if began && !app.session.assembling() {
-        app.viewport.joint_drag = None;
-    }
-    began
-}
-
-fn begin(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
     let Some(path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
@@ -525,6 +518,7 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_engine::Sel;
@@ -535,7 +529,7 @@ mod tests {
     use crate::test_support::play;
 
     fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-        h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+        crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     }
 
     fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -576,18 +570,20 @@ mod tests {
         (h, end, a, b)
     }
 
-    /// Outside Assemble mode (#28099) a drag on the hinged arm moves nothing: no joint drag, no undo
-    /// step, the arm where it was.
+    /// Outside Assemble mode a drag on the hinged arm still turns it about its hinge, in one undo
+    /// step: only loose moves wait for the mode (#28099).
     #[test]
-    fn outside_assemble_mode_a_drag_on_a_jointed_part_moves_nothing() {
+    fn outside_assemble_mode_a_jointed_part_turns_about_its_joint() {
         let (mut h, end, a, b) = hinged_arm();
         run(&mut h, "assemble.finish", json!({}));
+        assert!(!h.app.session.assembling());
         let undo = h.app.session.undo.len();
         press_and_move(&mut h, a, b);
-        assert!(h.app.viewport.joint_drag.is_none(), "no joint drag");
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
         release(&mut h, b);
-        assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
-        assert_eq!(h.app.session.undo.len(), undo);
+        let moved = arm_at(&h, end);
+        assert!(moved.dist(Vec3::new(0.0, 55.0, 10.0)) < 1.0, "{moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
     }
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.
@@ -677,9 +673,9 @@ mod tests {
         assert!(h.app.viewport.joint_drag.is_some());
         release(&mut h, b);
         // Seen from the top, screen y runs along world -Y.
-        let want = (-(b.y - hinge.y) as f64).atan2((b.x - hinge.x) as f64);
+        let want = (-(b.y - hinge.y) as f64).det_atan2((b.x - hinge.x) as f64);
         let got = arm_at(&h, end);
-        assert!((got.y.atan2(got.x) - want).abs() < 0.02, "arm end {got:?}, want angle {want}");
+        assert!((got.y.det_atan2(got.x) - want).abs() < 0.02, "arm end {got:?}, want angle {want}");
     }
 
     /// #15648: a grounded cover over the arm's far end hides that end from above. With nothing
@@ -776,7 +772,7 @@ mod tests {
         play(h);
         let turn = |p: &[Vec3; 3], q: &[Vec3; 3]| {
             let trace: f64 = p.iter().zip(q).map(|(u, v)| u.dot(*v)).sum();
-            ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+            ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos().to_degrees()
         };
         let mut worst = 0.0f64;
         for k in 2..=40 {
@@ -1050,7 +1046,7 @@ mod tests {
                 })
                 .expect("the viewport draws the route")
         };
-        let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+        let (sin, cos) = 20.0_f64.to_radians().det_sin_cos();
         assert!(drawn_end(&h).dist(Vec3::new(end.x * cos, end.x * sin, end.z)) < 1e-4);
         assert!(arm_at(&h, end).dist(end) < 1e-9, "a control preview has not moved the saved arm");
         drive(&mut h, json!({"action": "cancel", "movement": movement}));

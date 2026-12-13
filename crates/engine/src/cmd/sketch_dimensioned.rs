@@ -26,9 +26,9 @@ use crate::{
 pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
     Some(match creator {
         "sketch.line" | "sketch.line.midpoint" => &["length", "angle"],
-        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.three_point" | "sketch.rectangle.rounded" => {
-            &["width", "height"]
-        }
+        // The first edge as drawn by the first two clicks, then the width across from it (#29733).
+        "sketch.rectangle.three_point" => &["length", "angle", "width"],
+        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" => &["width", "height"],
         // A circle is dimensioned by its diameter unless a radius is given.
         "sketch.circle.center" | "sketch.circle.two_point" | "sketch.circle.three_point" => &["diameter", "radius"],
         "sketch.arc.center_point" => &["radius", "diameter", "sweep"],
@@ -183,6 +183,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             // The anchored edge (whole length) and the side running out from it.
             ("sketch.rectangle.edge_center", "length") => (vec![curve(0)?], "length"),
             ("sketch.rectangle.edge_center", "width") => (vec![curve(1)?], "length"),
+            // A 3-Point Rectangle's first edge takes the length and the angle; the width is the
+            // side running out from it (#29733).
+            ("sketch.rectangle.three_point", "length" | "angle") => (vec![curve(0)?], if role == "angle" { "angle" } else { "length" }),
+            ("sketch.rectangle.three_point", "width") => (vec![curve(1)?], "length"),
             (c, "width" | "height") if c.starts_with("sketch.rectangle.") => (vec![curve(usize::from(role == "height"))?], "length"),
             (c, "radius" | "diameter") if c.starts_with("sketch.circle.") => (vec![curve(0)?], role),
             ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "diameter" | "sweep") => (vec![curve(0)?], role),
@@ -236,8 +240,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let located = if locate {
         // The freedom left once the shape and its sizes are in, read from the sketch itself: `added`
-        // is keyed by role, so its last entry is not the last dimension placed.
-        let dof = solve_now(&scratch, &params).map(|solve| solve.dof as u64);
+        // is keyed by role, so its last entry is not the last dimension placed. Counted as
+        // [`dof_of`] reads each placement's reply (the planar sketch's, an infinite line's
+        // sliding points included, #28843), so a dimension that locates something lowers it.
+        let dof = solve_now(&scratch, &params).map(|solve| solve.planar_dof.unwrap_or(solve.dof) as u64);
         place_from_origin(&mut scratch, &out, &params, dof)
     } else {
         Vec::new()

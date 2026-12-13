@@ -1,5 +1,6 @@
 //! Real keyboard input must stay inside the dimensions of the shape being drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -812,14 +813,18 @@ fn rectangle_boxes_sit_beside_it_between_the_panels_too() {
     h.call("ui.view", json!({"view":"top"}));
     h.settle();
     let layout = h.app.viewport.layout.clone().unwrap();
+    let open = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
+    let at_top = |top: f32| egui::Rect::from_two_pos(egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
+    // One rectangle inside `drawable` and one in the open view outside it, wherever the
+    // panels leave those (the Sketch Options column starts below the navigator).
+    let inside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| open(at_top(*top)) && layout.drawable.contains_rect(at_top(*top)));
+    // Well inside the open view, so a box beside it is never pushed back by the view's edge.
+    let roomy = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(90.0))));
+    let outside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| roomy(at_top(*top)) && !layout.drawable.contains_rect(at_top(*top)));
+    let (inside, outside) = (inside.expect("a rectangle inside drawable"), outside.expect("a rectangle in the open view outside drawable"));
     let mut offsets = Vec::new();
-    for top in [250.0f32, 650.0] {
+    for top in [outside, inside] {
         let (a, b) = (egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
-        let rect = egui::Rect::from_two_pos(a, b);
-        // Both are in the open view; only the lower one is inside `drawable`.
-        let open = layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
-        assert!(open, "{rect:?} is in the open view");
-        assert_eq!(layout.drawable.contains_rect(rect), top > 600.0, "{rect:?} against {:?}", layout.drawable);
         h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
         h.step(&json!({"click": [a.x, a.y]})).unwrap();
         h.step(&json!({"move": [b.x, b.y]})).unwrap();
@@ -1505,7 +1510,7 @@ fn a_lines_length_and_angle_boxes_do_not_overlap_in_an_isometric_view() {
     for length in [4.0, 8.0, 15.0] {
         for deg in (0..360).step_by(15) {
             let t = f64::from(deg).to_radians();
-            h.step(&json!({"move":{"sketch":[length * t.cos(), length * t.sin()]}})).unwrap();
+            h.step(&json!({"move":{"sketch":[length * t.det_cos(), length * t.det_sin()]}})).unwrap();
             h.frames(3);
             let boxes: Vec<_> =
                 (0..2usize).map(|i| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).expect("value box shown")).collect();
@@ -1580,6 +1585,43 @@ fn edge_center_rectangle_typed_length_and_width_become_dimensions() {
     let state = h.app.session.world_state().unwrap();
     let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sketch.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 2);
+}
+
+/// #29733: the 3-Point Rectangle shows Length and Angle for its first edge and the Width across
+/// it, and typed values place the edge and the rectangle as the boxes say.
+#[test]
+fn a_three_point_rectangle_shows_its_edge_length_angle_and_width_boxes() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Length", "Angle"]);
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    type_value(&mut h, "0 deg");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    // The typed length and angle place the first edge exactly as a line's would.
+    let t = h.app.tool.as_ref().unwrap();
+    assert_eq!(t.pts.len(), 2);
+    let b = t.pts[1].0;
+    assert!((b.x - 30.0).abs() < 1e-6 && b.y.abs() < 1e-6, "{b:?}");
+    // Once the edge is placed the Width box asks for the width across it.
+    h.step(&json!({"move": {"sketch": [30, 9]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    // The cursor at (30, 9) only picked the side: 30 long, 12 wide, above the edge.
+    let mut corners: Vec<_> = sk.points.iter().map(|p| (p.pos.x.round() as i64, p.pos.y.round() as i64)).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    assert_eq!(corners, [(0, 0), (0, 12), (30, 0), (30, 12)], "{corners:?}");
+    assert_eq!(sk.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 3, "length, angle and width drive it: {:?}", sk.constraints);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
 }
 
 /// #20719: the third point of a typed sweep keeps its height off the chord for a tiny sweep, where

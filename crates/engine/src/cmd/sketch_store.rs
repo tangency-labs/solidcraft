@@ -21,7 +21,7 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
                 let id = n.as_u64().ok_or_else(|| bad(cmd, "`sketch` must be an id or a name"))?;
                 (id.to_string(), s.doc.feature(id))
             }
-            Value::String(x) => (x.clone(), s.doc.find_feature(x)),
+            Value::String(x) => (x.clone(), super::features::sketch_or_feature(s, x, cmd)?),
             _ => return Err(bad(cmd, "`sketch` must be an id or a name")),
         };
         // An annotation plane's sketch is a sketch to every sketch command (RFC 0025): its id

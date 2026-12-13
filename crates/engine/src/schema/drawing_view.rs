@@ -681,6 +681,11 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub border: Option<bool>,
+    /// What it is called wherever the app names it (#24734): one line, printed as its label's name
+    /// line when the label has none of its own; "" for the name the app gives it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "String")]
+    pub name: Option<String>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
@@ -952,6 +957,9 @@ pub struct InspectResult {
     /// Its manual centre lines, in id order; absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub centre_lines: Vec<String>,
+    /// What the person named it, when they have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Its label, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<LabelResult>,
@@ -1114,8 +1122,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1250,8 +1259,9 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1801,9 +1811,26 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
         "required": ["min", "max"],
         "additionalProperties": false
     });
+    // A picture's own clip, as `solidcraft_geom::paper::Clip` is written: a rectangle or a circle.
+    let circle = json!({
+        "type": "object",
+        "properties": {"center": point, "radius": {"type": "number", "exclusiveMinimum": 0}},
+        "required": ["center", "radius"],
+        "additionalProperties": false
+    });
+    let clip = json!({"anyOf": [
+        {"type": "object", "properties": {"rect": rect}, "required": ["rect"], "additionalProperties": false},
+        {"type": "object", "properties": {"circle": circle}, "required": ["circle"], "additionalProperties": false}
+    ]});
     let picture = json!({
         "type": "object",
-        "properties": {"kind": {"const": "picture"}, "source": {"type": "integer", "minimum": 0}, "rect": rect, "opacity": {"type": "number"}},
+        "properties": {
+            "kind": {"const": "picture"},
+            "source": {"type": "integer", "minimum": 0},
+            "rect": rect,
+            "opacity": {"type": "number"},
+            "clip": clip
+        },
         "required": ["kind", "source", "rect", "opacity"],
         "additionalProperties": false
     });

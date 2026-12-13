@@ -44,10 +44,10 @@ thread_local! {
 /// The part of a canvas on a face that the face shows, in image coordinates (`None`: all of it).
 type Cover = Option<Arc<Vec<[[f32; 2]; 3]>>>;
 
-/// A canvas's [`Cover`] with what it was worked out from: the model (kept, so its allocation is
-/// not reused for another) and the canvas's placement.
+/// A canvas's [`Cover`] with what it was worked out from: the model (held weakly: its allocation is
+/// not reused for another, and a closed design's is freed) and the canvas's placement.
 struct CachedCover {
-    state: Arc<solidcraft_engine::doc::ModelState>,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     placed: Canvas,
     cover: Cover,
 }
@@ -110,7 +110,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
     let placed = Canvas { data: Default::default(), ..c.clone() };
     COVER.with(|m| {
         if let Some(cached) = m.borrow().get(&c.id)
-            && Arc::ptr_eq(&cached.state, state)
+            && std::ptr::eq(cached.state.as_ptr(), Arc::as_ptr(state))
             && cached.placed == placed
         {
             return cached.cover.clone();
@@ -119,7 +119,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
         let (vals, _) = doc.param_values();
         let cover =
             doc.canvas_face_cover(&vals, c, state).map(|tris| Arc::new(tris.into_iter().map(|t| t.map(|p| p.map(|x| x as f32))).collect::<Vec<_>>()));
-        m.borrow_mut().insert(c.id, CachedCover { state: state.clone(), placed, cover: cover.clone() });
+        m.borrow_mut().insert(c.id, CachedCover { state: Arc::downgrade(state), placed, cover: cover.clone() });
         cover
     })
 }
@@ -214,8 +214,10 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
-        // edit stays in sight.
-        let shown = if decal { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        // edit stays in sight. So does one whose points are being picked (Calibrate and
+        // Straighten): they can lie outside the face (#30270).
+        let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
+        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -702,6 +704,28 @@ mod codec_tests {
         let images = super::gpu_images(&h.app);
         assert_eq!(images.len(), 1);
         assert!(images[0].region.is_none(), "the decal being edited shows whole");
+    }
+
+    /// A decal reaching past its face shows whole while Calibrate picks its points, and is cut
+    /// to the face again afterwards (#30270).
+    #[test]
+    fn a_decal_shows_whole_while_it_is_calibrated() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 100, "name": "Decal"})).unwrap();
+        let id = h.app.session.doc.canvases[0].id;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face");
+
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        assert!(super::gpu_images(&h.app)[0].region.is_none(), "whole while its points are picked");
+
+        h.app.tree.canvas_panel = None;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face again");
     }
 
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,

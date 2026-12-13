@@ -205,9 +205,8 @@ fn a_grouped_frame_lays_each_group_out_once() {
 fn a_trimmed_member_keeps_its_trimmed_section() {
     let lines = [[[0.0, 0.0], [1000.0, 0.0]], [[500.0, -300.0], [500.0, -50.0]], [[800.0, -300.0], [800.0, -100.0]]];
     let (mut doc, id) = frame(&lines, tube("40"), json!({"body_name": "Rail"}));
-    let name = doc.feature(id).unwrap().name.clone();
-    let trim = json!({"type": "frame_trim", "members": [{"feature": name, "line": "l2"}, {"feature": name, "line": "l3"}],
-        "to": [{"type": "member", "member": {"feature": name, "line": "l1"}}]});
+    let trim = json!({"type": "frame_trim", "members": [{"feature": id, "line": "l2"}, {"feature": id, "line": "l3"}],
+        "to": [{"type": "member", "member": {"feature": id, "line": "l1"}}]});
     doc.add_feature(serde_json::from_value(trim).unwrap(), None).unwrap();
     let st = evaluated(&doc);
     assert!(st.frame_members.iter().any(|m| m.feature == id && m.ends.iter().any(Option::is_some)), "the trim left no record");
