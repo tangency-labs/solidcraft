@@ -6443,6 +6443,31 @@ fn appearance_commands_take_a_face_by_name() {
     }
 }
 
+/// #31540: the named picks share a lookup even with a point between them. A repeated
+/// face stays in the reply in input order but has just one stored appearance.
+#[test]
+fn appearance_named_face_picks_keep_order_and_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "body_name": "Rod"}));
+    let model = run(&mut s, "model.faces", json!({"body": "Rod"}));
+    let faces = model["faces"].as_array().unwrap();
+    let side = faces.iter().find(|f| f["cylinder"].is_object()).unwrap();
+    let top = faces.iter().find(|f| f["point"][2] == 10.0).unwrap();
+    let bottom = faces.iter().find(|f| f["point"][2] == 0.0).unwrap();
+    let picks = json!([side["name"], bottom["point"], top["name"], side["name"]]);
+    let reply = run(&mut s, "appearance.assign", json!({"body": "Rod", "faces": picks, "color": "#2060c0"}));
+    assert_eq!(reply["faces"][0], reply["faces"][3]);
+    assert_eq!(reply["faces"][1]["point"], bottom["point"]);
+    assert_eq!(reply["faces"][2]["point"], top["point"]);
+    assert_eq!(s.doc.appearances.faces.len(), 3);
+    for face in faces {
+        assert!(s.doc.appearances.faces.iter().any(|f| f.name.as_deref() == face["name"].as_str()));
+    }
+    run(&mut s, "appearance.assign", json!({"faces": [top["name"], side["name"]], "color": null}));
+    assert_eq!(s.doc.appearances.faces.len(), 1);
+    assert_eq!(s.doc.appearances.faces[0].name.as_deref(), bottom["name"].as_str());
+}
+
 #[test]
 fn appearances_by_face_body_and_component() {
     let mut s = Session::default();
