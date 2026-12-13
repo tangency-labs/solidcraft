@@ -2513,7 +2513,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             let file = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
             let (doc, report) = solidcraft_io::osd::read(&bytes, file, osd_solid).map_err(|e| bad("doc.open", &e))?;
             let mut fresh = Session::opened_validating(doc, None, s.validation());
-            if osd_solid && fresh.model.results.iter().all(|feature| feature.error.is_none()) {
+            // Both import modes can retain the original stream. This also lets a
+            // large source mesh round-trip without rebuilding its drawing records.
+            if fresh.model.results.iter().all(|feature| feature.error.is_none()) {
                 fresh.imported_osd = Some((bytes.into(), std::sync::Arc::downgrade(&fresh.model.state())));
             }
             let bodies: Vec<_> = fresh.model.state().bodies.iter().map(|b| b.name.clone()).collect();
@@ -6810,6 +6812,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let opened = session.execute("doc.open", &json!({"path":path,"osd_geometry":"mesh"})).unwrap();
         assert_eq!(opened["errors"], 0);
         assert!(session.model.state().bodies[0].body.triangle_mesh().is_some());
+        let copy = dir.path().join("unchanged.osd");
+        session.execute("file.export", &json!({"path":copy})).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
         bytes.pop();
         std::fs::write(&path, bytes).unwrap();
         assert!(session.execute("doc.open", &json!({"path":path})).is_err());
