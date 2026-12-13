@@ -1236,13 +1236,18 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     let (Some(before), Some(after), Some(plug_volume)) = (volume(body)?, volume(&result)?, volume(&tool)?) else {
         return Ok(ConeRun::Not);
     };
-    if ((after - before) - plug_volume).abs() > 1e-4 * plug_volume + 1e-8 * before {
+    let added = after - before;
+    let slack = 1e-6 * plug_volume + 1e-9 * before;
+    if added < plug_volume - slack {
         return Ok(ConeRun::Blocked);
+    }
+    if added > plug_volume + slack {
+        return Ok(ConeRun::Not);
     }
     match checked_locally(body, &result) {
         Ok(None) => {}
         Err(e) if stopped() => return Err(e),
-        Ok(Some(_)) | Err(_) => return Ok(ConeRun::Blocked),
+        Ok(Some(_)) | Err(_) => return Ok(ConeRun::Not),
     }
     // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
     let tool_rec = crate::native::brep_record(&tool)?;
