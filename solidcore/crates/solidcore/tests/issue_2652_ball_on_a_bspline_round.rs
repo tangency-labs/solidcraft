@@ -144,14 +144,22 @@ fn outline() -> Vec<Piece> {
 /// A block's outline whose corner is one B-spline of two arcs: radius 2 about (8, 8) for its
 /// first 45 degrees, then radius 2.5, tangent there, to the back wall (y = 10 + h).
 fn two_radius_outline() -> Vec<Piece> {
+    two_radius_outline_out(0.0)
+}
+
+/// [`two_radius_outline`] offset outwards by `out` on its corner's side: the right wall at
+/// x = 10 + `out`, the corner's arcs of radius 2 + `out` and 2.5 + `out` about the same
+/// centres (still tangent at 45 degrees), the back wall `out` further back.
+fn two_radius_outline_out(out: f64) -> Vec<Piece> {
     let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let q = std::f64::consts::FRAC_PI_4;
-    let at45 = p(8.0 + 2.0 * d, 8.0 + 2.0 * d);
+    let (r1, r2) = (2.0 + out, 2.5 + out);
+    let at45 = p(8.0 + r1 * d, 8.0 + r1 * d);
     let c2 = p(8.0 - 0.5 * d, 8.0 - 0.5 * d);
-    let end = p(c2.x, c2.y + 2.5);
-    let a = arc(p(8.0, 8.0), 2.0, 0.0, q, p(10.0, 8.0), at45);
-    let b = arc(c2, 2.5, q, 2.0 * q, at45, end);
+    let end = p(c2.x, c2.y + r2);
+    let a = arc(p(8.0, 8.0), r1, 0.0, q, p(8.0 + r1, 8.0), at45);
+    let b = arc(c2, r2, q, 2.0 * q, at45, end);
     let mut points = a.points.clone();
     points.extend_from_slice(&b.points[1..]);
     let mut weights = a.weights.clone().unwrap();
@@ -164,12 +172,67 @@ fn two_radius_outline() -> Vec<Piece> {
         mults: vec![3, 2, 3],
     };
     vec![
-        line(p(0.0, 0.0), p(10.0, 0.0)),
-        line(p(10.0, 0.0), p(10.0, 8.0)),
+        line(p(0.0, 0.0), p(8.0 + r1, 0.0)),
+        line(p(8.0 + r1, 0.0), p(8.0 + r1, 8.0)),
         corner,
         line(end, p(0.0, end.y)),
         line(p(0.0, end.y), p(0.0, 0.0)),
     ]
+}
+
+/// The block of [`two_radius_outline`] at its top (z = 0) whose right wall, corner and back
+/// wall lean out by `lean` per unit of depth: its outline at height z is
+/// [`two_radius_outline_out`]`(-lean z)`. Each row of a wall is that outline's piece, so the
+/// corner is two cones' pieces (their rows the arcs scaled about their centres), tangent
+/// along the line through the 45-degree point.
+fn leaning_two_radius_block(k: &mut Kernel, lean: f64) -> Brep {
+    let at = |z: f64| two_radius_outline_out(-lean * z);
+    let mut b =
+        solidcore::topology::brep::p3::new_brep(k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+    let rows: Vec<Vec<Piece>> = ROWS.iter().map(|g| at(-6.0 + 6.0 * g)).collect();
+    for (i, top) in at(0.0).iter().enumerate() {
+        let mut pts = Vec::new();
+        let mut weights = Vec::new();
+        for c in 0..top.points.len() {
+            for (j, row) in rows.iter().enumerate() {
+                let q = row[i].points[c];
+                pts.push(Point3::new(q.x, q.y, -6.0 + 6.0 * ROWS[j]));
+                weights.push(top.weights.as_ref().map_or(1.0, |w| w[c]));
+            }
+        }
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: top.degree,
+                v_degree: 3,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &top.mults,
+                v_multiplicities: &[4, 1, 1, 4],
+                u_knots: &top.knots,
+                v_knots: &[0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: top.weights.as_ref().map(|_| weights.as_slice()),
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        create_face_from_surface(k, &mut b, &surface).unwrap();
+    }
+    for z in [-6.0, 0.0] {
+        let cap: Vec<Curve> = at(z)
+            .iter()
+            .map(|p| curve_of(p, |q| Point3::new(q.x, q.y, z)))
+            .collect();
+        with_face_env(k, &mut b, |k, b, fenv| {
+            let tol = b.tolerance();
+            let region = b.infinite_region();
+            create_planar_faces_with_3d_curves(k, b, region, &cap, tol, fenv).unwrap();
+        });
+    }
+    stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    b.refresh_cached_topology();
+    assert!(is_manifold_solid(&b).unwrap());
+    b
 }
 
 /// The block with its B-spline round wall.
@@ -391,6 +454,59 @@ fn a_ball_as_wide_as_the_bspline_along_part_of_the_edge_is_refused_with_its_fit(
         }
         other => panic!("expected OffsetCollapses, got {:?}", other.map(|(v, _)| v)),
     }
+}
+
+/// #23594: the ball touches a face where the face is wider than the ball, though the face is
+/// narrower than the ball at the edge itself. The two-radius block's right wall, corner and
+/// back wall lean out 0.5 per unit of depth, so the corner is two cones' pieces: across the
+/// top edge its larger radius of curvature toward the ball is the arc's radius over the cosine
+/// of the lean, 2 / cos = 2.236 for 45 degrees, then 2.5 / cos = 2.795, crossing the ball's
+/// 2.5. The ball R2.5 touches the corner 2.5 (1 - sin) = 1.382 below the top (sin = 0.447,
+/// the lean's), where the arcs' radii are 2.691 and 3.191 and those radii of curvature 3.009
+/// and 3.568: wider than the ball, so no offset collapses where the ball rolls. It was refused
+/// as wide as the ball along part of the edge (`OffsetCollapses`, naming 2.236), judged at the
+/// edge, not at the contact. It builds as the round R2 does, which no station refuses (2 is
+/// under 2.236): Level 2 clean, a manifold solid, with the same faces, edges, vertices and
+/// rounds by their definition.
+#[test]
+fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
+    let mut k = kernel();
+    assert_eq!(
+        counts(&leaning_two_radius_block(&mut k, 0.5)),
+        (7, 15, 10, 0)
+    );
+    let mut built = Vec::new();
+    for r in [2.0, 2.5] {
+        let b = leaning_two_radius_block(&mut k, 0.5);
+        let (removed, mut b) = round_top_at(&mut k, b, r).unwrap_or_else(|e| panic!("R{r}: {e:?}"));
+        assert!(removed > 0.0, "R{r} removed {removed}");
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "R{r}: {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap(), "R{r}");
+        built.push(counts(&b));
+    }
+    assert!(built[0].3 >= 5, "{built:?}");
+    assert_eq!(built[1], built[0]);
+}
+
+/// A part's faces, edges and vertices, and its faces that are rounds by their definition.
+fn counts(b: &Brep) -> (usize, usize, usize, usize) {
+    let rounds = b
+        .faces()
+        .ids()
+        .filter(|&f| {
+            let s = b.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        })
+        .count();
+    (
+        b.faces().ids().count(),
+        b.edges().ids().count(),
+        b.vertices().ids().count(),
+        rounds,
+    )
 }
 
 /// The centre of the ball of radius `r` that `s` lies on, if it does: over a 5 x 5 grid
