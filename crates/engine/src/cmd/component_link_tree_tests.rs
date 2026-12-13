@@ -703,6 +703,38 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The placement `occurrence.properties` reports for a part of a flexible occurrence is where its
+/// pose shows it and its totals are measured, as `assembly.mass_properties` frames it: the hinge
+/// driven to 90 degrees turns the arm a quarter turn about +Z to (2, 10, 5) in the hinge, which
+/// stands at z 50. The design's own placement of the arm, (0, 8, 5) unturned, is not where it is.
+#[test]
+fn a_flexible_occurrences_part_reports_the_placement_its_pose_shows() {
+    let dir = scratch("flexible-placement");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
+    let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    let arm = placements(&s, component(&s, "arm"), top)[0];
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let r = run(&mut s, "occurrence.properties", json!({"occurrence": arm, "path": [first, arm]}));
+    let rounded = |v: &Value| -> Vec<i64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e3).round() as i64).collect() };
+    // The arm, 30 x 4 x 4 mm, turned up: x -2..2, y 10..40, z 55..59, its centre at (0, 25, 57).
+    assert_eq!(rounded(&r["total"]["center_of_mass"]), [0, 25000, 57000], "{r}");
+    let (local, world) = (&r["placement"]["in_parent"], &r["placement"]["world"]);
+    assert_eq!((rounded(&local["position"]), rounded(&world["position"])), (vec![2000, 10000, 5000], vec![2000, 10000, 55000]), "{r}");
+    assert_eq!((rounded(&local["axis"]), (local["angle_deg"].as_f64().unwrap() * 1e3).round() as i64), (vec![0, 0, 1000], 90000), "{r}");
+    // The same frame as the mass properties give the arm.
+    let mass = run(&mut s, "assembly.mass_properties", json!({}));
+    let framed = mass["occurrences"].as_array().unwrap().iter().find(|o| o["occurrence"] == arm).unwrap();
+    assert_eq!(rounded(&framed["frame"]["origin"]), rounded(&world["position"]), "{mass}");
+    for (row, k) in [(0, "x"), (1, "y"), (2, "z")] {
+        let column: Vec<i64> = (0..3).map(|i| (world["matrix"][i][row].as_f64().unwrap() * 1e3).round() as i64).collect();
+        assert_eq!(column, rounded(&framed["frame"][k]), "{k} axis: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A joint of this design made to a part of a flexible occurrence is on that occurrence's own
 /// copy of the part: it moves the part by the design's joint, not the whole subassembly.
 #[test]
