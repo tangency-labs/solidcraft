@@ -274,6 +274,10 @@ thread_local! {
 /// it is the sink's business; nothing in the tree writes one). Set once per program: a second
 /// sink is refused.
 ///
+/// A sink only listens: it never marks a feature itself (the feature's build opens the
+/// [`feature_scope`]). [`OpEvent::feature`] is the user's own name for the feature, so a sink
+/// that reports anything off the machine (problem reports, usage statistics) drops it.
+///
 /// # Errors
 /// A sink was set already.
 pub fn set_op_sink(sink: OpSink) -> Result<(), String> {
@@ -469,18 +473,16 @@ mod tests {
     }
 
     /// Once an op sink is set, each counted operation reaches it with the feature whose scope
-    /// is open on its thread (none outside one, the earlier one back when a scope ends); a
-    /// second sink is refused.
+    /// is open on its thread (none outside one, the earlier one back when a scope ends) and the
+    /// router's reason when it gives one; a second sink is refused.
     #[test]
     fn an_op_sink_hears_each_operation_with_its_feature() {
-        let heard: Arc<Mutex<Vec<(Option<String>, Outcome)>>> = Arc::default();
+        type Heard = (Option<String>, Outcome, Option<String>);
+        let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
         let into = heard.clone();
         let sink: OpSink = Box::new(move |e: &OpEvent<'_>| {
             if e.op.starts_with("asked::tests sink") {
-                into.lock().unwrap().push((e.feature.map(str::to_owned), e.outcome));
-                if let Some(reason) = e.reason {
-                    into.lock().unwrap().push((Some(reason.to_owned()), e.outcome));
-                }
+                into.lock().unwrap().push((e.feature.map(str::to_owned), e.outcome, e.reason.map(str::to_owned)));
             }
         });
         // Another test may have set it in this process: then this one's checks still hold.
@@ -499,17 +501,16 @@ mod tests {
             counted_with("asked::tests sink d", "probe", Outcome::Failed, Some("failed (no)"));
         }
         counted("asked::tests sink e", "probe", Outcome::Made);
-        let feature = |f: &str| Some(f.to_owned());
+        let some = |f: &str| Some(f.to_owned());
         let got = heard.lock().unwrap().clone();
         assert_eq!(
             got,
             [
-                (None, Outcome::Made),
-                (feature("Fillet1"), Outcome::Declined),
-                (feature("Shell2"), Outcome::NotHeld),
-                (feature("Fillet1"), Outcome::Failed),
-                (feature("failed (no)"), Outcome::Failed),
-                (None, Outcome::Made)
+                (None, Outcome::Made, None),
+                (some("Fillet1"), Outcome::Declined, None),
+                (some("Shell2"), Outcome::NotHeld, None),
+                (some("Fillet1"), Outcome::Failed, some("failed (no)")),
+                (None, Outcome::Made, None)
             ]
         );
     }
