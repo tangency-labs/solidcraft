@@ -1080,6 +1080,7 @@ fn call_with_copy(
                 None | Some(Some("mitre")) => Turn::Mitre,
                 Some(Some("swept")) => Turn::Swept,
                 Some(Some("auto")) => Turn::Auto,
+                Some(Some("mitre_first")) => Turn::MitreFirst,
                 Some(_) => return Err(bad("turn")),
             };
             let kind = match p["kind"].as_str() {

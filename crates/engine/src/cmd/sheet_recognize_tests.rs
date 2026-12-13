@@ -2,6 +2,7 @@
 //! with no picks, its own thickness and modelled bends measured exactly from its faces; a body of
 //! two thicknesses, and a surface body, are no sheet to recognize.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
@@ -116,6 +117,39 @@ fn a_face_picked_on_a_placed_component_is_read_where_it_is_shown() {
     let made = s.doc.sheet.rules.iter().find(|r| r.name == "From the L").cloned();
     assert!(made.as_ref().is_some_and(|r| r.thickness == "2 mm" && r.bend_radius == "2 mm"), "{made:?}");
     assert_eq!(s.model.state().surface_sheets.len(), 1);
+}
+
+/// The surface point Measure Sheet Metal Body gives is where the body is shown, for every placement
+/// of its component: the L of `a_modelled_l_measures_its_thickness_and_bend_radius` in a component
+/// moved 50 along x and 30 along z (shown x 50 … 110, z 30 … 130), and its mirror image across XY
+/// (z −130 … −30). Each point lies on the outside as shown (its leg y = 0, its leg x = 50, or its
+/// bend's outside, radius 4 about x = 54, y = 4), within the placement's height, and picked again
+/// as `face` it reads the same side and thickness. Which face of the outside it lies on is not
+/// asked: the L's two legs are both the outside. The point was the component's own (x 0 … 60,
+/// z 0 … 100), off the body as shown, and picked again it named no face of it.
+#[test]
+fn the_surface_point_of_a_placed_body_is_where_the_body_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    modelled_l(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 30]}));
+    run(&mut s, "component.mirror", json!({"components": ["Part"], "plane": "XY"}));
+    for (name, z) in [("Section", 30.0..=130.0), ("Section (Part:2)", -130.0..=-30.0)] {
+        let m = run(&mut s, "sheet.measure_body", json!({"body": name}));
+        let point = |m: &Value| -> Vec<f64> { m["surface"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+        let outside = |x: f64, y: f64| {
+            (y.abs() < 1e-9 && (54.0 - 1e-9..=110.0).contains(&x))
+                || ((x - 50.0).abs() < 1e-9 && (4.0 - 1e-9..=40.0).contains(&y))
+                || (x <= 54.0 && y <= 4.0 && ((x - 54.0).det_hypot(y - 4.0) - 4.0).abs() < 1e-9)
+        };
+        let at = point(&m);
+        assert!(matches!(at.as_slice(), [x, y, z_at] if outside(*x, *y) && z.contains(z_at)), "{name}: {m}");
+        let again = run(&mut s, "sheet.measure_body", json!({"body": name, "face": m["surface"].clone()}));
+        let back = point(&again);
+        assert!(matches!(back.as_slice(), [x, y, z_at] if outside(*x, *y) && z.contains(z_at)), "{name}: {m} then {again}");
+        assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{name}: {again}");
+    }
 }
 
 /// A list of faces given as anything but a list is refused, the design left as it was: Convert's
@@ -260,7 +294,7 @@ fn a_slot_through_a_modelled_bend_stays_a_cut_out_when_the_body_is_recognized() 
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 100, "body_name": "Angle"}));
     // The wedge from the bend's axis (4, 4) out past r 8, at 200° and 220°.
-    let at = |deg: f64| [4.0 + 8.0 * deg.to_radians().cos(), 4.0 + 8.0 * deg.to_radians().sin()];
+    let at = |deg: f64| [4.0 + 8.0 * deg.to_radians().det_cos(), 4.0 + 8.0 * deg.to_radians().det_sin()];
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
     run(&mut s, "sketch.line", json!({"points": [[4, 4], at(200.0), at(220.0)], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -736,7 +770,7 @@ fn polyhedron_step(faces: &[([f64; 3], Vec<[f64; 3]>)]) -> String {
         let lp = s.edge_loop(&walk);
         let bound = s.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
         let (a, b) = (ring[0], ring[1]);
-        let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let l = ((b[0] - a[0]).det_powi(2) + (b[1] - a[1]).det_powi(2) + (b[2] - a[2]).det_powi(2)).sqrt();
         let x = [(b[0] - a[0]) / l, (b[1] - a[1]) / l, (b[2] - a[2]) / l];
         let frame = s.frame(a, *normal, x);
         let plane = s.add(format!("PLANE('',#{frame})"));

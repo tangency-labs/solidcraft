@@ -673,6 +673,7 @@ fn opt_ids_out(ids: &[Option<VertexId>]) -> Vec<f64> {
 /// The B-rep after a mutating op (as the shim's `put_digest`): the counts, each vertex's
 /// point and tolerance, then [`topology_digest`].
 pub(crate) fn digest(k: &mut Kernel, b: &Brep, o: &mut Vec<f64>) -> solidcore::Result<()> {
+    crate::soundness::measure_copy(b);
     let fs = bp1::faces(b, None)?;
     let es = bp1::edges(b, None)?;
     let vs = bp1::vertices(b, None)?;
@@ -733,6 +734,7 @@ pub(crate) fn put_tags(o: &mut Vec<f64>, b: &Brep) -> solidcore::Result<()> {
 /// none), tolerance, interval and edge use count; per face its loops, each as its edge
 /// uses' edges (index in the edge list) and orientations. Positions in the lists, not arena
 /// ids, so record numbering never enters the comparison.
+// (no soundness measure here: the digests that call it measured the body already)
 pub(crate) fn topology_digest(k: &mut Kernel, b: &Brep, o: &mut Vec<f64>) -> solidcore::Result<()> {
     #[cfg(test)]
     crate::certify::written(b);

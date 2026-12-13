@@ -52,15 +52,19 @@ mod edge;
 mod face;
 mod loops;
 mod seams;
+pub(crate) use face::assert_test_face34;
 mod shell;
 mod tangent_sections;
 mod vertex;
+
+pub(crate) use edge::edge_ends;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     object_info, validate_pointers_excluding, validate_pointers_traced, Object, PointerCheck,
+    UV_TRIM_SPACE,
 };
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::assert_array::{
@@ -508,6 +512,7 @@ pub fn check_brep_local(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -572,6 +577,7 @@ pub(crate) fn edges_read_in_radial_order(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -662,12 +668,15 @@ fn check_with_keys_counted(
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
-    let salt = check_memo::salt(k, level.code(), scope == ValidityScope::Stitched);
+    let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
+    let may_lack_trims = standing.is_some();
+    let stars = |b: &Brep, salt| {
+        check_memo::Stars::of(b, salt, level.code(), |f| {
+            !may_lack_trims || trims_present(b, f)
+        })
+    };
     if let Some(salt) = salt {
-        check_memo::begin(
-            k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt),
-        );
+        check_memo::begin(k, stars(standing.as_ref().unwrap_or(b), salt));
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
     let ran = match give_face_trims(k, standing.as_mut()) {
@@ -691,7 +700,7 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (true, written.then(|| check_memo::Stars::of(b, salt)))
+            (true, written.then(|| stars(b, salt)))
         }
         _ => (false, None),
     };
@@ -931,6 +940,7 @@ fn assert_valid_with(
         given,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -1045,6 +1055,21 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Per-run upper bounds computed via certified B-spline nets during a validate-only
+/// `AssertValid` run, reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so
+/// exact procedural definitions `S` need not be solved when the net triangle inequality
+/// already bounds the check.
+///
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
+/// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
+/// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
+#[derive(Default)]
+pub(super) struct NetGapCache {
+    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -1055,6 +1080,7 @@ struct Cx<'a> {
     given: &'a BTreeSet<FaceId>,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    net_gaps: NetGapCache,
 }
 
 impl Cx<'_> {
@@ -1076,6 +1102,46 @@ struct Rep<'a> {
 /// identity space and index.
 fn geometry_key(space: u64, index: u32) -> ObjectKey {
     ObjectKey((space << 32) | u64::from(index))
+}
+
+/// Identity given to the UV spline while the validator checks an edge use.
+fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
+    geometry_key(UV_TRIM_SPACE, edge_use.index())
+}
+
+impl BrepCheck {
+    /// Locate a sole tight-but-nonzero UV spline radius refusal in the same B-rep
+    /// this check inspected. Return the edge of that trim, not an arena index
+    /// from the diagnostic text. Other findings are left unnamed.
+    #[must_use]
+    pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
+        if !self.pointers.is_passed() || self.assert_valid.is_none() || self.failure_count() != 1 {
+            return None;
+        }
+        let failure = self.failures().next()?;
+        if failure.test_index != 13
+            || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
+            || failure.name != "Bad CurveCusp"
+            || !failure.value.is_finite()
+            || !failure.tol3d.is_finite()
+            || failure.value <= 0.0
+            || failure.value >= failure.tol3d
+        {
+            return None;
+        }
+        let key = failure.owner?;
+        let mut edges = crate::topology::brep::p2::edgeuses(brep, None)
+            .ok()?
+            .into_iter()
+            .filter(|id| uv_trim_reporter(*id) == key)
+            .filter_map(|id| {
+                let use_ = brep.edgeuse(id).ok()?;
+                use_.uv_trim_curve.as_ref()?;
+                use_.edge
+            });
+        let edge = edges.next()?;
+        edges.next().is_none().then_some(edge)
+    }
 }
 
 /// One report of the release macros: who runs it, about which object, and its
@@ -2032,6 +2098,65 @@ mod tests {
             assert!(found, "tol {t:e}, e24 over [1, 3]");
             let found = face::partially_coincident(&k, &c24, &i24, &c24, &i24, t).unwrap();
             assert!(found, "tol {t:e}, all of e24");
+        }
+    }
+
+    /// The edge of a key the check gives an edge, an edge use, a trim or an edge's curve is read
+    /// back through the encoders' own keys, so a change to the keying fails here.
+    #[test]
+    fn edge_of_report_key_reads_back_every_key_the_check_gives_an_edge() {
+        use crate::topology::brep::validation::{
+            edge_of_report_key, EDGE_CURVE_SPACE, UV_TRIM_SPACE,
+        };
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        let key_of = |object| object_info(&b, object).unwrap().0;
+        let mut trims = 0;
+        for &e in b.edge_list() {
+            assert_eq!(
+                edge_of_report_key(&b, key_of(Object::Topology(EntityRef::Edge(e)))),
+                Some(e)
+            );
+            assert_eq!(
+                edge_of_report_key(&b, geometry_key(EDGE_CURVE_SPACE, e.index())),
+                Some(e)
+            );
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let of_use = key_of(Object::Topology(EntityRef::Edgeuse(eu)));
+                assert_eq!(edge_of_report_key(&b, of_use), Some(e));
+                assert_eq!(edge_of_report_key(&b, uv_trim_reporter(eu)), Some(e));
+                if let Ok((trim, ..)) = object_info(&b, Object::Trim(eu)) {
+                    trims += 1;
+                    assert_eq!(edge_of_report_key(&b, trim), Some(e));
+                    assert_eq!(trim.0 >> 32, UV_TRIM_SPACE);
+                }
+            }
+        }
+        assert!(trims > 0);
+
+        let e = b.edge_list()[0];
+        let edge_key = key_of(Object::Topology(EntityRef::Edge(e)));
+        let face = b.face_list()[0];
+        let vertex = b.vertex_list()[0];
+        let other_keys = [
+            key_of(Object::Topology(EntityRef::Face(face))),
+            key_of(Object::Topology(EntityRef::Vertex(vertex))),
+            key_of(Object::Topology(EntityRef::Brep(BrepId::from_index(0)))),
+            key_of(Object::Surface(face)),
+            ObjectKey(edge_key.0 | (1 << 48)),
+            geometry_key(EDGE_CURVE_SPACE, u32::MAX),
+            ObjectKey(edge_key.0 | u64::from(u32::MAX)),
+        ];
+        for key in other_keys {
+            assert_eq!(edge_of_report_key(&b, key), None, "{key:?}");
         }
     }
 }
