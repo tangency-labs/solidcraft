@@ -4603,11 +4603,11 @@ fn run_shell_offset(
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open))
+        (was_clipped || seams || triangles).then_some((source, open, triangles))
     } else {
         None
     };
-    let Some((mut source, open)) = regularized else {
+    let Some((mut source, open, triangles)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
         executive.use_creator_tangency_tol(kernel);
         return executive.do_solid_offset(
@@ -4617,7 +4617,14 @@ fn run_shell_offset(
             notifications,
         );
     };
-    super::isolated::shell_offset(kernel, &mut source, options, &open, notifications)
+    super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        triangles,
+        notifications,
+    )
 }
 
 fn shell_difference(

@@ -23,6 +23,7 @@ pub(super) fn shell_offset(
     source: &mut Brep,
     options: ShellOptions,
     open: &[FaceId],
+    recharted_shell_triangles: bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
@@ -63,6 +64,7 @@ pub(super) fn shell_offset(
             private.attributes,
         )?;
         let mut executive = configured_shell_executive(source, options, open);
+        executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,

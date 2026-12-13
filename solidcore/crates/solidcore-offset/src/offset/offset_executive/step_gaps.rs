@@ -808,7 +808,7 @@ impl OffsetExecutive {
         b: &mut Brep,
         closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
     ) -> Result<(Vec<FaceId>, BTreeSet<FaceId>)> {
-        if self.inset() && !self.shell_faces().is_empty() {
+        if self.recharted_shell_triangles {
             self.check_closed_rim_edges(kernel, original, b, closed_edges)?;
             return Ok((Vec::new(), BTreeSet::new()));
         }
@@ -1031,8 +1031,8 @@ impl OffsetExecutive {
             original_vertex,
             pinched,
         } = gap;
-        let close_edges = self.operation() == OffsetOperation::LocalOperation
-            || (self.inset() && !self.shell_faces().is_empty());
+        let close_edges =
+            self.operation() == OffsetOperation::LocalOperation || self.recharted_shell_triangles;
         let e = eu::edge(b, u)?.ok_or_else(|| null("edge use without edge"))?;
         let surface = b
             .face(f)?
@@ -1374,7 +1374,7 @@ impl OffsetExecutive {
             Extent1d::from_min_max(ivl.min(), at)
         };
         if keep.length() <= EFF_ZERO * (1.0 + ivl.max_dimension()) {
-            if self.inset() && !self.shell_faces().is_empty() {
+            if self.recharted_shell_triangles {
                 let at_start = edgeuse_vertex(b, other)? == v;
                 if self.squeeze_closed_edge(
                     kernel,
