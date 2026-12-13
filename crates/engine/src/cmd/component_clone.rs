@@ -232,13 +232,22 @@ impl SourceModel<'_> {
         }
     }
 
-    fn created_body_names(&self, id: u64) -> Option<Vec<String>> {
+    /// The bodies feature `id` made: with `kept`, the material a cut that keeps what it removes
+    /// kept (named in its `kept_names`), else the others (named in its `body_names`).
+    fn created_body_names(&self, id: u64, kept: bool) -> Option<Vec<String>> {
         match self {
-            SourceModel::Live(model) => {
-                model.result(id).map(|result| result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect())
-            }
-            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.created_bodies.clone()),
+            SourceModel::Live(model) => model
+                .result(id)
+                .map(|result| result.state.bodies.iter().filter(|b| b.feature == id && b.kept_removed == kept).map(|b| b.name.clone()).collect()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| if kept { r.kept_bodies.clone() } else { r.created_bodies.clone() }),
         }
+    }
+
+    /// Every body feature `id` made, the kept material of a cut included.
+    fn all_created_body_names(&self, id: u64) -> Option<Vec<String>> {
+        let mut names = self.created_body_names(id, false)?;
+        names.extend(self.created_body_names(id, true).unwrap_or_default());
+        Some(names)
     }
 
     fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
@@ -908,8 +917,19 @@ fn build_to(
     let mut outputs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    // The material a cut that keeps what it removes kept, named apart from the bodies it makes.
+    let mut kept: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
-        if let Some(created) = origin.model.created_body_names(f.id) {
+        // Its names as the material has them, and the names stored past them for more pieces.
+        let made = origin.model.created_body_names(f.id, true).unwrap_or_default();
+        let names = f.kept_names_pinned(&made).unwrap_or_else(|| f.kept_names.clone());
+        for name in names.iter().filter(|name| !name.is_empty()) {
+            bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
+        }
+        if !names.is_empty() {
+            kept.insert(f.id, names);
+        }
+        if let Some(created) = origin.model.created_body_names(f.id, false) {
             for name in &created {
                 bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
             }
@@ -1132,7 +1152,7 @@ fn build_to(
         names.insert(f.name.clone(), name);
         new_ids.push(id);
         if origin.model.result_is_active(f.id) {
-            for name in origin.model.created_body_names(f.id).into_iter().flatten() {
+            for name in origin.model.all_created_body_names(f.id).into_iter().flatten() {
                 externally_removed.remove(&name);
                 live_in_scratch.insert(name);
             }
@@ -1266,6 +1286,17 @@ fn build_to(
             *body = Some(BodyName(name));
         }
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        // The copy's kept material takes the names the copied features after it use (#29393).
+        if let Some(names) = kept.get(&old.id) {
+            f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
+        }
+        // The copy asks for its own bodies' names: asking for its source's, it took them from the
+        // source wherever a configuration suppresses the source and not the copy.
+        for name in f.requested_body_names.iter_mut().chain(&mut f.requested_kept_names) {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)

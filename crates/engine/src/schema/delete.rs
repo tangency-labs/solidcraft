@@ -209,6 +209,15 @@ impl JsonSchema for JointList {
     }
 }
 
+/// One occurrence a delete removed (or would remove).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeletedOccurrence {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name (`Bracket:2`).
+    pub name: String,
+}
+
 /// What `selection.delete` returns. With `dry_run` it says what would happen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionDeleteResult {
@@ -219,6 +228,10 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The occurrences that went (or would go): the ones asked for, alone while their component
+    /// has others, and those a deleted component took with it. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_occurrences: Vec<DeletedOccurrence>,
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
