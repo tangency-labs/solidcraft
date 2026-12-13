@@ -855,4 +855,32 @@ mod tests {
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }
+    /// A body a kernel outside the tree holds gives the straight line of each of its edges
+    /// ([`Body::edge_line`], what Select Parallel Edges reads) from the exact curves that kernel
+    /// gives: the same ends and directions as solidcore's box of the same corners, and the probe
+    /// is never asked for a record.
+    #[test]
+    fn a_probe_box_gives_its_edge_lines_with_no_record() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([1.0, 2.0, 3.0], [11.0, 22.0, 33.0]);
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        let lines = |b: &Body| {
+            let mut all: Vec<[[i64; 3]; 3]> = (0..12)
+                .map(|e| {
+                    let line = b.edge_line(e).unwrap_or_else(|| panic!("edge {e} is a straight line"));
+                    let r = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * 1e6).round() as i64);
+                    let (mut ends, axis) = ([r(line.start), r(line.end)], r(line.direction).map(i64::abs));
+                    ends.sort_unstable();
+                    [ends[0], ends[1], axis]
+                })
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(lines(&body), lines(&solid));
+        assert!(body.edge_line(12).is_none(), "no edge past the body's");
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
 }
