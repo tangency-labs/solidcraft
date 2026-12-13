@@ -1862,6 +1862,11 @@ mod tests {
         // Compute All starts again from nothing: it forgets them.
         run(&mut s, "timeline.compute_all", json!({}));
         assert!(s.row_models.is_empty());
+        // So does a rebuild on another kernel: a row built on the kernel before is not taken.
+        run(&mut s, "config.activate", json!({"row": "With"}));
+        assert!(!s.row_models.is_empty());
+        s.rebuild_on_kernel();
+        assert!(s.row_models.is_empty(), "rows built on the kernel before are forgotten");
     }
 
     /// Rows have fixed ids (#14750): `config.table` lists them, and activate, preview and row take
