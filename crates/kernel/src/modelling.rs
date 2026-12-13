@@ -1646,10 +1646,10 @@ mod tests {
     }
 
     /// A body the registered kernel holds is cut at a plane, and by several planes at once, by
-    /// that kernel ([`crate::half_space`], [`crate::behind_planes`]: the intersection with solidcore's box or
-    /// region is the router's boolean): held by it, with solidcore's faces and history,
-    /// renumbered. A plane the body lies wholly on one side of keeps all of it or none. No record
-    /// of the body is made.
+    /// that kernel ([`crate::half_space`], [`crate::behind_planes`]: the intersection with
+    /// solidcore's box or region is the router's boolean): held by it, with solidcore's faces
+    /// and history, renumbered. A plane the body lies wholly on one side of keeps all of it or
+    /// none. No record of the body is made.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_registered_kernel_cuts_the_bodies_it_holds_at_planes() {
@@ -1657,9 +1657,11 @@ mod tests {
         let v = Vec3::new;
         let solid = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
         let held = hold(solid.clone());
-        let across = Plane::from_normal(v(0.0, 0.0, 12.0), v(0.0, 0.0, 1.0)).unwrap();
-        let slanted = Plane::from_normal(v(5.0, 10.0, 0.0), v(1.0, 1.0, 0.0)).unwrap();
-        let past = Plane::from_normal(v(0.0, 0.0, 40.0), v(0.0, 0.0, 1.0)).unwrap();
+        // Normals +z, +z and (1, 1, 0) / sqrt 2 (x cross y).
+        let across = Plane { origin: v(0.0, 0.0, 12.0), ..Plane::XY };
+        let past = Plane { origin: v(0.0, 0.0, 40.0), ..Plane::XY };
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let slanted = Plane { origin: v(5.0, 10.0, 0.0), x: v(-h, h, 0.0), y: v(0.0, 0.0, 1.0) };
         let make = |b: &Body| {
             [
                 ("half above", crate::half_space(b, &across, true).unwrap().0),
