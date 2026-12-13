@@ -416,6 +416,37 @@ fn public_drawing_open_effect_keeps_the_legacy_sheet_view_preference() {
     assert!(h.app.session.open_drawing.is_some());
 }
 
+/// #31548: `drawing.close` takes the drawing's Sheet views with it, so its focused tab cannot
+/// bind the closed drawing open again and leave Drawing's undo refusing the model's steps.
+/// New drawing… still keeps them: its setup page shows in place of the focused Sheet.
+#[test]
+fn public_drawing_close_takes_its_sheet_views_and_leaves_the_models_undo_alone() {
+    use solidcraft_engine::doc::ids;
+    use solidcraft_views::ViewKind;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(3);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let sheet_id = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+    let subject = crate::sheet_views::subject(drawing_id, sheet_id);
+    assert_eq!(h.app.session.open_drawing, Some(drawing_id));
+    assert!(h.app.docs.views.views().iter().any(|view| view.kind == ViewKind::Sheet && view.subject.as_deref() == Some(subject.as_str())));
+
+    let reply = h.app.run("drawing.close", json!({})).unwrap();
+    assert_eq!(reply["closed"].as_str(), Some(ids::encode(drawing_id).as_str()), "the close names the drawing");
+    assert_eq!(h.app.session.open_drawing, None, "the drawing is closed");
+    assert!(!h.app.docs.views.views().iter().any(|view| view.subject.as_deref() == Some(subject.as_str())), "the closed drawing's Sheet view is gone");
+
+    // The model's steps are undoable again, as they are headless and with the tab closed by hand.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap_or_else(|error| panic!("the model's undo must run after the close: {error}"));
+
+    // A second close has no drawing to close: it answers null and keeps the views.
+    assert_eq!(h.app.run("drawing.close", json!({})).unwrap()["closed"], Value::Null);
+}
+
 #[test]
 fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 10.0) }], closed: false, width_mm: 0.25, pattern: None };
