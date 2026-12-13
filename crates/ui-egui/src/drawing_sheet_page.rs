@@ -232,6 +232,8 @@ pub struct Page {
     cam: Camera,
     /// Points per paper millimetre: the zoom, kept as the canvas changes size.
     scale: f64,
+    /// Host zoom used to calibrate the paper on the last sheet frame.
+    host_zoom: f32,
     /// The sheet and the size it was last fitted to: Fit sheet again when either changes.
     fitted: Option<(u64, [u64; 2])>,
     /// The canvas size the sheet was fitted on, while nothing has moved it since: the sheet is
@@ -260,6 +262,7 @@ impl Default for Page {
         Page {
             cam,
             scale: true_size(1.0, 1.0),
+            host_zoom: 1.0,
             fitted: None,
             fitted_on: None,
             sheet: None,
@@ -457,16 +460,28 @@ pub(crate) fn selected_drawing_view(app: &SolveApp) -> Option<u64> {
 
 /// The sheet at true size, about the canvas's centre.
 pub fn actual_size(app: &mut SolveApp, ctx: &egui::Context) {
-    app.drawing_workspace.page.fitted_on = None;
-    app.drawing_workspace.page.scale = true_size_now(app, ctx);
+    set_zoom(app, ctx, 1.0);
 }
 
 /// The sheet at `zoom` (1 is 100 %), about the canvas's centre, within [`ZOOM`].
 pub fn set_zoom(app: &mut SolveApp, ctx: &egui::Context, zoom: f64) {
+    set_zoom_at(app, ctx.zoom_factor(), zoom);
+}
+
+fn set_zoom_at(app: &mut SolveApp, host_zoom: f32, zoom: f64) {
     if zoom.is_finite() {
         app.drawing_workspace.page.fitted_on = None;
-        app.drawing_workspace.page.scale = true_size_now(app, ctx) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        app.drawing_workspace.page.scale = true_size(app.preferences.drawing_calibration, host_zoom) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
     }
+}
+
+pub(crate) fn set_navigation_zoom(app: &mut SolveApp, zoom: f64) {
+    set_zoom_at(app, app.drawing_workspace.page.host_zoom, zoom);
+}
+
+pub(crate) fn navigation_percent(app: &SolveApp) -> f32 {
+    let page = &app.drawing_workspace.page;
+    shown_percent(page.scale / true_size(app.preferences.drawing_calibration, page.host_zoom))
 }
 
 /// The current zoom readout, measured against the calibrated paper scale.
@@ -668,6 +683,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let owns_tools = app.drawing_workspace.page_view == 0 || app.session.view_context.focused() == app.drawing_workspace.page_view;
     let key = (sheet, [size.x.to_bits(), size.y.to_bits()]);
     let page = &mut app.drawing_workspace.page;
+    page.host_zoom = ui.ctx().zoom_factor();
     if page.fitted_on.is_some_and(|size| size != canvas.size()) {
         page.fitted = None;
     }

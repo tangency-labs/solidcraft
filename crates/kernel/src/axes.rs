@@ -80,6 +80,22 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
     }
 }
 
+/// The axis `body` is a whole solid of revolution about, as a point on it and its unit direction:
+/// every face turned about it or a plane square to it, and the shell closed, so a turn about it
+/// leaves the space the body fills as it was. `Ok(None)` for any other body, such as one turned
+/// only part of the way round (a half cylinder) or a sheet.
+///
+/// # Errors
+/// A mesh body, or the kernel's failure to box the body.
+pub fn revolution_axis(body: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.revolution_axis(body),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("revolution_axis: {NO_KERNEL}"))),
+    }
+}
+
 /// How faces `faces` of `body` lie about the line through `on` along `dir`: their least and
 /// greatest distance from it, the widest turn about it they leave empty, and the most their normal
 /// leans along it, sampled on their exact edges and surfaces.
