@@ -464,6 +464,15 @@ impl Body {
         refused("face normal angles")
     }
 
+    /// The angles face `face_index`'s normals make with `direction`, rounds that run a whole
+    /// turn included.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normal_angle_interval_on_rounds(&self, _face_index: usize, _direction: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face normal angles")
+    }
+
     /// Flat face `face`'s outward unit normal.
     ///
     /// # Errors

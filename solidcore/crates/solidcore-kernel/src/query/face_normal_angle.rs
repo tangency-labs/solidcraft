@@ -26,7 +26,8 @@
 //! These bounds also cover full rings whose boxes reach the axis. A ring torus's normals
 //! tilt from its axis by the height of their points over its major circle's plane, which the
 //! face's proved box bounds (`torus_axial_interval`): the round on a cylinder's rim, a whole
-//! turn whose ball reaches the axis, is bounded so. On a cylinder the ball may
+//! turn whose ball reaches the axis, is bounded so, for the caller that asks for it
+//! ([`normal_angle_interval_on_rounds`]). On a cylinder the ball may
 //! give a loose bound or reach the axis. The exact surface net over the proved UV box can
 //! tighten the bound or supply one where the ball could not. Where neither the ball nor a
 //! one-nappe box gives a bound in the face's own sense on a cylinder or cone (a whole turn, a
@@ -136,6 +137,59 @@ pub fn normal_angle_interval_on_arc(
     Ok(intersect_intervals(base, arc))
 }
 
+/// [`normal_angle_interval`] narrowed, for a face on a ring torus, by the heights of its points
+/// over the torus's major circle ([`torus_axial_interval`]): the round on a cylinder's rim, a
+/// whole turn whose ball reaches the axis, is bounded so, where [`normal_angle_interval`]
+/// proves nothing. The torus is a torus surface's own or that of a surface of revolution held
+/// as an exact round about an axis. For a caller that needs it (an overhang report);
+/// [`normal_angle_interval`] itself is left as it was, so what other features read from it (a
+/// weld's footprint, an extrude to the next face) does not change.
+///
+/// # Errors
+///
+/// Those of [`normal_angle_interval`].
+pub fn normal_angle_interval_on_rounds(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let base = normal_angle_interval(k, b, f, fu, direction)?;
+    let round = native_failure(round_interval(k, b, f, fu, direction))?.flatten();
+    Ok(intersect_intervals(base, round))
+}
+
+/// [`torus_axial_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
+/// torus or a surface of revolution; `None` for any other face, a direction with no length or
+/// a use that isn't the face's.
+fn round_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    match surface.kind() {
+        SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) => {
+            torus_axial_interval(k, b, f, fu, surface, d)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// [`cylinder_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
 /// cylinder whose net isn't fitted; `None` for any other face, a direction with no length or a
 /// use that isn't the face's.
@@ -192,9 +246,8 @@ fn interval(
         }
         // a revolution's cone holds its normal lines, not one sense: its generator can turn
         // back inside a ball, so the surface there can be two sheets facing apart, and one
-        // point's outward normal does not decide the sense of the rest. One that is a ring
-        // torus (an exact round about an axis is held so) has one sheet, bounded by its heights
-        SurfaceKind::SurfOfRevolution(_) => torus_axial_interval(k, b, f, fu, surface, d),
+        // point's outward normal does not decide the sense of the rest
+        SurfaceKind::SurfOfRevolution(_) => Ok(None),
         SurfaceKind::Cone(c) => {
             let circle = if surface.net_is_fitted() {
                 None
@@ -216,15 +269,6 @@ fn interval(
                 circle.and_then(|normals| normals.axis_interval(d))
             };
             Ok(intersect_intervals(oriented, other))
-        }
-        // a ring torus's ball reaches its axis where the face runs a whole turn (the round on
-        // a cylinder's rim) and gives no cone; the heights of the face's box still bound how
-        // far its normals tilt from the axis
-        SurfaceKind::Torus(_) => {
-            let ball =
-                native_failure(closed_form_interval(k, b, f, fu, surface, d, None))?.flatten();
-            let axial = native_failure(torus_axial_interval(k, b, f, fu, surface, d))?.flatten();
-            Ok(intersect_intervals(ball, axial))
         }
         _ => closed_form_interval(k, b, f, fu, surface, d, None),
     }
@@ -966,6 +1010,20 @@ mod tests {
     /// the interval, to the normal's own bound, and the interval is within `slack` of the
     /// grid's extremes. The two intervals, by their lower ends.
     fn sheet_intervals(k: &mut Kernel, surface: Surface, d: Vec3, slack: f64) -> [[f64; 2]; 2] {
+        sheet_intervals_of(k, surface, d, slack, normal_angle_interval)
+    }
+
+    /// One of the module's bounds: [`normal_angle_interval`] or a narrowed one.
+    type Bound = fn(&Kernel, &Brep, FaceId, FaceuseId, Vec3) -> Result<Option<[f64; 2]>>;
+
+    /// [`sheet_intervals`] of the bound `query` gives.
+    fn sheet_intervals_of(
+        k: &mut Kernel,
+        surface: Surface,
+        d: Vec3,
+        slack: f64,
+        query: Bound,
+    ) -> [[f64; 2]; 2] {
         let (b, f) = sheet_on(k, surface, 1e-6).unwrap();
         let (one, other) = fp2::faceuses(&b, f).unwrap();
         let bx = fp2::surface(&b, f)
@@ -976,7 +1034,7 @@ mod tests {
         let mut got = Vec::new();
         for fu in [one.unwrap(), other.unwrap()] {
             let sense = b.faceuse(fu).unwrap().orientation;
-            let [lo, hi] = normal_angle_interval(k, &b, f, fu, d)
+            let [lo, hi] = query(k, &b, f, fu, d)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{sense:?}: no interval"));
             let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -1240,7 +1298,13 @@ mod tests {
                     Surface::from(torus)
                 };
                 let surface = torus(&k);
-                let [near, far] = sheet_intervals(&mut k, surface, Vec3::Z, 0.01);
+                let [near, far] = sheet_intervals_of(
+                    &mut k,
+                    surface,
+                    Vec3::Z,
+                    0.01,
+                    normal_angle_interval_on_rounds,
+                );
                 // the outer use faces away from the minor circle, the other back at it
                 let (outer, inner) = if centre < PI * 0.5 {
                     (near, far)
@@ -1259,7 +1323,8 @@ mod tests {
                 }
                 // the grid's 36 degree steps about the axis miss the tilted direction itself
                 let surface = torus(&k);
-                for [lo, hi] in sheet_intervals(&mut k, surface, tilted, 0.05) {
+                let rounds = normal_angle_interval_on_rounds;
+                for [lo, hi] in sheet_intervals_of(&mut k, surface, tilted, 0.05, rounds) {
                     let centre = if lo < PI * 0.25 { PI * 0.25 } else { PI * 0.75 };
                     assert!(
                         (lo - (centre - PI * 0.25 - tilt).max(0.0)).abs() < 1e-5,
@@ -1269,6 +1334,13 @@ mod tests {
                         (hi - (centre + PI * 0.25 + tilt).min(PI)).abs() < 1e-5,
                         "{hi}"
                     );
+                }
+                // the shared bound is as it was: the ball of a whole turn reaches the axis
+                let surface = torus(&k);
+                let (b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+                let (one, other) = fp2::faceuses(&b, f).unwrap();
+                for fu in [one.unwrap(), other.unwrap()] {
+                    assert_eq!(normal_angle_interval(&k, &b, f, fu, Vec3::Z).unwrap(), None);
                 }
             }
         }

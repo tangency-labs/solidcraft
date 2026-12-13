@@ -107,7 +107,7 @@ impl Cut {
 }
 
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
-    let bounds = body.face_normal_angle_interval(face, cut.direction).ok().flatten();
+    let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
     if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + ANGLE_ROUNDOFF) {
         return Ok(None);
     }
@@ -167,7 +167,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
                 Some(line_area)
             })?
         };
-        // A face reaches here only when `face_normal_angle_interval` did not prove it
+        // A face reaches here only when `face_normal_angle_interval_on_rounds` did not prove it
         // overhang-free. Keep a zero quadrature estimate in `unchecked_faces` rather than
         // classifying an unproved face as clean.
         if !(area.is_finite() && area > 0.0) {
