@@ -79,6 +79,15 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// The body's tolerance (mm): the record's, or what the kernel holding it gives.
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        match &self.form {
+            Form::Record { record, .. } => record.tolerance,
+            Form::Held { body, .. } => body.tolerance(),
+        }
+    }
+
     /// How many faces the body has.
     #[must_use]
     pub fn face_count(&self) -> usize {
@@ -344,6 +353,7 @@ mod tests {
         assert!(matches!(got.form, Form::Held { .. }), "asked of the kernel holding it");
         let sag = 1e-3;
         assert_eq!(got.face_count(), want.face_count());
+        assert_eq!(got.tolerance().to_bits(), want.tolerance().to_bits());
         for f in 0..=drilled.face_count() {
             assert_eq!(got.face_loops(f), want.face_loops(f), "face {f}");
         }

@@ -947,12 +947,11 @@ pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], 
             d.w >= -near && d.w <= slab.thickness() + near && (region_holds(region, at) || outline_distance(region, at) <= near)
         })
     };
-    let rec = q.record();
     let mut out = Vec::new();
     for &f in walls {
-        let inside = entry(&rec.faces, f, "face")?.loops.iter().all(|l| match l {
-            Bounds::Edges { edges } => edges.iter().all(|oe| q.edge_points(oe.edge as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
-            Bounds::Vertex { .. } => true,
+        let inside = face_loops(q, f)?.iter().all(|l| match l {
+            TopoLoop::Edges(edges) => edges.iter().all(|oe| q.edge_points(oe.0 as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
+            TopoLoop::Vertex(_) => true,
         });
         if inside {
             out.push(f);
@@ -976,7 +975,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64) -> Result<Vec<Loop2>, S
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
     // point (an edge's bit between a vertex and a touch beside it).
-    let join = r.tol.max(r.q.record().tolerance) * 10.0;
+    let join = r.tol.max(r.q.tolerance()) * 10.0;
     let pieces: Vec<Piece> = pieces.into_iter().filter(|Piece(p, _)| p.first().is_some_and(|p0| p.iter().any(|x| x.dist(*p0) > join))).collect();
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut ends: Vec<[usize; 2]> = Vec::new();
