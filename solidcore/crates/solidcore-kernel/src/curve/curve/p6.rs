@@ -642,6 +642,100 @@ impl Curve {
         })
     }
 
+    /// Axis-aligned bounding box guaranteed to contain every point of `self` over
+    /// `interval`, computed in `O(log n + p)` from the curve's exact endpoints, active
+    /// B-spline control points, or analytic ellipse axes. Returns `None` for curve kinds
+    /// or malformed data without such a box.
+    #[must_use]
+    pub(crate) fn interval_hull_box(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+    ) -> Option<(Point3, Point3)> {
+        use crate::nurbs::math::NOW;
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut add = |e: Point3| {
+            lo = Point3::new(lo.x.min(e.x), lo.y.min(e.y), lo.z.min(e.z));
+            hi = Point3::new(hi.x.max(e.x), hi.y.max(e.y), hi.z.max(e.z));
+        };
+        match self.kind() {
+            CurveKind::Line(_) => {
+                for t in [interval.min(), interval.max()] {
+                    let e = self.evaluate_point(k, t).ok()?;
+                    add(e);
+                }
+            }
+            CurveKind::BSpline(c) => {
+                let nurb = c.nurb.as_ref()?;
+                let (c_lo, c_hi) = nurb.active_cpts_range(interval.min(), interval.max())?;
+                let active = nurb.cpts().get(c_lo..=c_hi)?;
+                if active.is_empty() {
+                    return None;
+                }
+                for cp in active {
+                    if !(cp.w == NOW || (cp.w > 0.0 && cp.w.is_finite())) {
+                        return None;
+                    }
+                    add(cp.to_euclid());
+                }
+            }
+            CurveKind::Ellipse(e) if self.dim() == 3 => {
+                let pos = e.position();
+                let o = pos.origin();
+                let x = pos.x_axis();
+                let y = pos.y_axis();
+                let rx = e.x_radius().abs();
+                let ry = e.y_radius().abs();
+                if ![o.x, o.y, o.z, x.x, x.y, x.z, y.x, y.y, y.z, rx, ry]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return None;
+                }
+                let ex = rx * x.x.abs() + ry * y.x.abs();
+                let ey = rx * x.y.abs() + ry * y.y.abs();
+                let ez = rx * x.z.abs() + ry * y.z.abs();
+                lo = Point3::new(o.x - ex, o.y - ey, o.z - ez);
+                hi = Point3::new(o.x + ex, o.y + ey, o.z + ez);
+            }
+            _ => return None,
+        }
+        if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        Some((lo, hi))
+    }
+}
+
+/// Whether two axis-aligned boxes `[a_lo, a_hi]` and `[b_lo, b_hi]` are separated by
+/// more than `reach` (plus a conservative evaluation-rounding slack) along at least one
+/// coordinate axis. Returns `false` if any input or `reach` is non-finite or negative.
+#[must_use]
+pub(crate) fn boxes_apart(
+    a_lo: Point3,
+    a_hi: Point3,
+    b_lo: Point3,
+    b_hi: Point3,
+    reach: f64,
+) -> bool {
+    if !reach.is_finite() || reach < 0.0 {
+        return false;
+    }
+    let apart = |al: f64, ah: f64, bl: f64, bh: f64| {
+        let scale = al.abs().max(ah.abs()).max(bl.abs()).max(bh.abs());
+        let margin = reach + 1e-6 * (1.0 + (ah - al).max(0.0) + (bh - bl).max(0.0) + scale);
+        ah + margin < bl || bh + margin < al
+    };
+    apart(a_lo.x, a_hi.x, b_lo.x, b_hi.x)
+        || apart(a_lo.y, a_hi.y, b_lo.y, b_hi.y)
+        || apart(a_lo.z, a_hi.z, b_lo.z, b_hi.z)
+}
+
+impl Curve {
     /// `IsPlanar`: [`PseudoBox::is_planar`] of the pseudo box of the curve over its
     /// natural interval (`tol == EFF_ZERO` lets the box pick its scaled zero).
     ///
@@ -3148,5 +3242,34 @@ mod tests {
         assert!((sub_on.distance - 0.375).abs() < 1.0e-12, "{sub_on:?}");
         assert!((sub_on.this_t - 0.25).abs() < 1.0e-12, "{sub_on:?}");
         assert!((sub_on.other_t - 0.25).abs() < 1.0e-12, "{sub_on:?}");
+    }
+
+    #[test]
+    fn interval_hull_box_isolates_joined_polyline_span() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // 8-span degree-1 polyline along X with unit spacing.
+        let pts: Vec<CPoint> = (0..=8)
+            .map(|i| CPoint::new(f64::from(i) * 10.0, f64::from(i % 2), 0.0, NOW))
+            .collect();
+        let mut knots = vec![0.0, 0.0];
+        for i in 1..8 {
+            knots.push(f64::from(i));
+        }
+        knots.extend([8.0, 8.0]);
+        let mut bs = BSplineCurve::new(3);
+        bs.nurb = Some(NurbCurve::new(pts, 1, knots).unwrap());
+        let poly = Curve::from(bs);
+
+        let span2 = Extent1d::from_min_max(2.0, 3.0);
+        let span6 = Extent1d::from_min_max(6.0, 7.0);
+        let (lo2, hi2) = poly.interval_hull_box(&k, &span2).unwrap();
+        let (lo6, hi6) = poly.interval_hull_box(&k, &span6).unwrap();
+        assert!((lo2.x - 20.0).abs() < 1e-12 && (hi2.x - 30.0).abs() < 1e-12);
+        assert!((lo6.x - 60.0).abs() < 1e-12 && (hi6.x - 70.0).abs() < 1e-12);
+        assert!(boxes_apart(lo2, hi2, lo6, hi6, 1e-3));
+        assert!(!boxes_apart(lo2, hi2, lo6, hi6, 35.0));
     }
 }
