@@ -4608,11 +4608,13 @@ fn loft_parabolic_sections_ignore_knot_span() {
             },
         ]
     }
-    for scaled in [false, true] {
+    // Keep the unit/unit and scaled/scaled cases, and vary either section alone.
+    // Affine knot scaling leaves every geometric expectation below unchanged.
+    for (first_scaled, second_scaled) in [(false, false), (true, true), (false, true), (true, false)] {
         let body = loft(
             &[
-                section(20.0, 12.0, 0.0, scaled),
-                section(12.0, 18.0, 25.0, scaled),
+                section(20.0, 12.0, 0.0, first_scaled),
+                section(12.0, 18.0, 25.0, second_scaled),
             ],
             3,
             true,
