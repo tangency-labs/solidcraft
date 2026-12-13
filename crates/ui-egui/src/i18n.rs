@@ -387,18 +387,71 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         return Some(tr!(locale, "diagnostic.save_cache_not_saved", reason = &reason).to_string());
     }
     const PARTIAL: &str = "Model cache saved partially: ";
+    const ERROR_SUFFIX: &str = " has an error and was left out of the cache; opening this design will re-evaluate only that feature.";
+    const MANY_MIDDLE: &str = " features with errors (including ";
+    const LEFT_TAIL: &str = " left without a cached state, which opening this design will evaluate again";
+    // `partial_note` names the bodies that could not be stored, then counts the features
+    // still left without a cached state. A save may append a feature-error clause. The
+    // refusal detail stays verbatim; only the framing is translated. One whole-message
+    // template per form keeps right-to-left reading order correct.
     if let Some(rest) = text.strip_prefix(PARTIAL) {
-        const ERROR_SUFFIX: &str = " has an error and was left out of the cache; opening this design will re-evaluate only that feature.";
         if let Some(feature) = rest.strip_prefix("feature ").and_then(|r| r.strip_suffix(ERROR_SUFFIX)) {
             return Some(tr!(locale, "diagnostic.save_cache_partial", feature = &locale.given_name(feature)).to_string());
         }
-        const MANY_MIDDLE: &str = " features with errors (including ";
         if let Some((count, rest)) = rest.split_once(MANY_MIDDLE)
             && count.bytes().all(|c| c.is_ascii_digit())
             && let Some((feature, after)) = rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
             && after.is_empty()
         {
             return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
+        }
+        if let Some((head, tail)) = rest.split_once(LEFT_TAIL)
+            && let Some((refusals, count_features)) = head.rsplit_once("; ")
+            && !refusals.is_empty()
+            && let Some((count, features)) = count_features.split_once(' ')
+            && !count.is_empty()
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && matches!(features, "feature" | "features")
+        {
+            let plural = features == "features";
+            // `partial_note` ends without a period; the engine appends one. A combined
+            // warning then adds ` feature-error clause`. An unrecognized clause leaves
+            // the whole note untranslated.
+            let (error_count, feature) = if tail.is_empty() || tail == "." {
+                (None, None)
+            } else {
+                let clause = tail.strip_prefix(". ")?;
+                if let Some(feature) = clause.strip_prefix("feature ").and_then(|r| r.strip_suffix(ERROR_SUFFIX)) {
+                    (None, Some(feature))
+                } else if let Some((n, rest)) = clause.split_once(MANY_MIDDLE)
+                    && n.bytes().all(|c| c.is_ascii_digit())
+                    && let Some((feature, after)) =
+                        rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
+                    && after.is_empty()
+                {
+                    (Some(n), Some(feature))
+                } else {
+                    return None;
+                }
+            };
+            let id = match (plural, error_count.is_some(), feature.is_some()) {
+                (false, false, false) => "diagnostic.save_cache_body_refusal_one",
+                (true, false, false) => "diagnostic.save_cache_body_refusal_many",
+                (false, false, true) => "diagnostic.save_cache_body_refusal_error_one",
+                (false, true, true) => "diagnostic.save_cache_body_refusal_error_one_many",
+                (true, false, true) => "diagnostic.save_cache_body_refusal_error_many_one",
+                (true, true, true) => "diagnostic.save_cache_body_refusal_error_many_many",
+                _ => return None,
+            };
+            let feature = feature.map(|name| locale.given_name(name));
+            let mut args = vec![("refusals", refusals), ("count", count)];
+            if let Some(feature) = feature.as_deref() {
+                args.push(("feature", feature));
+            }
+            if let Some(error_count) = error_count {
+                args.push(("error_count", error_count));
+            }
+            return Some(locale.format(id, &args));
         }
     }
     const LIMIT_ON_DISK: &str = " MB, over the ";
@@ -1180,6 +1233,26 @@ mod tests {
         let translated = Locale::for_language("zh").diagnostic(other);
         assert!(translated.contains("native body encoding failed"), "{translated}");
         assert!(translated.starts_with("模型缓存未保存："), "{translated}");
+
+        // A partial cache can also name bodies whose exact state could not be stored, with
+        // or without a following feature-error clause. Keep the refusal detail verbatim.
+        let refusals = [
+            "Model cache saved partially: body 'Boss {1}' in feature 'Pocket {2}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; a body in feature 'Pocket {2}' could not be stored exactly: kernel refused; 2 features left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. feature Pocket {2} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 2 features left without a cached state, which opening this design will evaluate again. 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
+        ];
+        for message in refusals {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: the body-refusal warning must be translated");
+                assert!(!translated.contains("Model cache saved partially"), "{language}: {translated}");
+                assert!(translated.contains("native body encoding failed"), "{language}: refusal detail stays verbatim: {translated}");
+            }
+        }
+        let zh = Locale::for_language("zh").diagnostic(refusals[0]);
+        assert!(zh.contains("模型缓存已部分保存") && zh.contains("重新求值"), "{zh}");
     }
 
     #[test]
