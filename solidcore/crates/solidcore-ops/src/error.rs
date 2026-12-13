@@ -1190,17 +1190,21 @@ impl std::fmt::Display for OffsetRefusal {
             }
             OffsetRefusal::Collapses { distance, radius } => write!(
                 f,
-                "its offset by {distance} collapses (a radius of curvature {radius})"
+                "its offset by {} collapses (a radius of curvature {})",
+                Length(*distance),
+                Length(*radius)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,
                 "the wall reaches half the width between two opposite faces of a boss; the \
-                 largest wall that fits is {largest}"
+                 largest wall that fits is {}",
+                Length(*largest)
             ),
             OffsetRefusal::BossInsetsPart { below, .. } => write!(
                 f,
                 "the wall parts the insets of two bosses whose sides cross, so there is no \
-                 offset where the sides meet; a wall must be thinner than {below}"
+                 offset where the sides meet; a wall must be thinner than {}",
+                Length(*below)
             ),
             OffsetRefusal::LoopsCross { crossing } => write!(
                 f,

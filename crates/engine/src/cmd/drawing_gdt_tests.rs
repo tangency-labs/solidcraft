@@ -283,6 +283,21 @@ fn the_sheet_draws_a_datum_on_a_dimension_with_its_triangle_on_the_dimension_lin
     assert!(on_a_stroke >= 2, "a box beside the dimension line has its triangle on the line's own stroke: {on_a_stroke}");
 }
 
+/// #31808: a datum whose box is close to the edge it names (3 mm here, where the triangle is 2.5 mm
+/// high) is still drawn with its filled triangle, as one further away is.
+#[test]
+fn the_sheet_draws_a_datum_close_to_its_edge_with_its_triangle() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    for (height, what) in [(18, "3 mm from its edge"), (16, "1 mm from its edge"), (30, "15 mm from its edge")] {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, height]}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::DatumFeature).expect("the datum is drawn");
+        assert!(group.items.iter().any(|i| matches!(i, Item::Fill { .. })), "a datum {what} has its filled triangle");
+    }
+}
+
 /// A frame on the sheet writes its tolerance in the drawing's units, as the dimensions beside it
 /// do: 0.127 mm on a drawing in inches draws as 0.005, the same strokes as a 0.005 mm frame on a
 /// drawing in millimetres, not as 0.127.

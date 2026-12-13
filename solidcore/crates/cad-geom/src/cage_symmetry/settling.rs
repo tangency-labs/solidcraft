@@ -1,9 +1,9 @@
 //! Where the paired controls go.
-use super::pairing::Pairing;
 use super::Cage;
-use cad_geom::ring::Ring;
-use cad_geom::symmetry::MirrorPlane;
-use cad_geom::vec_geom::Vec3Geom;
+use super::pairing::Pairing;
+use crate::ring::Ring;
+use crate::symmetry::MirrorPlane;
+use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
 /// Two partners this close to the plane would end in one place.
