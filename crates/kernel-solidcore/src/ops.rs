@@ -68,9 +68,17 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
 }
 
 /// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
