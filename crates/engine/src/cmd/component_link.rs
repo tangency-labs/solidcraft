@@ -4842,8 +4842,8 @@ pub(crate) enum LinkedJointAsk {
 /// subassembly has it from its linked design. `None` for any other joint.
 ///
 /// The way out it names is the one that does what was asked (#31970): a change is made in the
-/// linked design and brought back with Update Links. Making the occurrence rigid takes every
-/// joint of that design out of this assembly, so it is offered only to a delete, and says so.
+/// linked design and brought back with Update Links. Making the occurrence rigid takes that
+/// occurrence's joints out of this assembly, so it is offered only to a delete, and says so.
 pub(crate) fn linked_joint_refusal(s: &Session, joint: u64, ask: LinkedJointAsk) -> Option<String> {
     let (top, _) = s
         .doc
@@ -4860,7 +4860,7 @@ pub(crate) fn linked_joint_refusal(s: &Session, joint: u64, ask: LinkedJointAsk)
         }
         LinkedJointAsk::Delete => format!(
             "joint {name} is the linked subassembly {top}'s own: delete it in that design (Open Linked Design), then use Update Links (component.update_links); \
-             or make the occurrence rigid (component.link_mode), which takes all of that design's joints out of this assembly"
+             or make the occurrence rigid (component.link_mode), which takes that occurrence's joints from the linked design out of this assembly"
         ),
     })
 }
