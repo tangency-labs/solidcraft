@@ -1776,14 +1776,10 @@ mod tests {
         assert!(!b.editing_enabled());
     }
 
-    /// (solidcraft#29698) A hole across a surface's crease: the crease splits the face in
-    /// two, and each half has half the hole in its outline. The splitter read the hole's
-    /// curves, which its loop runs against, from the wrong end, and upstream refused the
-    /// iso segment from the outline to the hole, so no face was made. On a roof
-    /// `z = 0.4 min(u, 1 - u)` over the unit square, each half is
-    /// `(0.45 * 0.9 - 0.2 * 0.4) * sqrt(1 + 0.4^2)`.
-    #[test]
-    fn a_hole_across_a_crease_leaves_half_of_it_in_each_face() {
+    /// The faces `make_faces_with_curves` makes on a roof `z = 0.4 min(u, 1 - u)` over the
+    /// unit square, creased along u = 0.5, from the outline [0.05, 0.95]^2 with `holes`
+    /// ([u0, v0, u1, v1] each) cut from it: their areas and the check's failures.
+    fn roof_faces_with_holes(holes: &[[f64; 4]]) -> (Vec<f64>, Vec<String>) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::CPoint;
         use crate::nurbs::srf_basic::Surface as NlSurface;
@@ -1814,7 +1810,7 @@ mod tests {
                 2,
             ))
         };
-        let rect = |u0: f64, v0: f64, u1: f64, v1: f64| {
+        let rect = |[u0, v0, u1, v1]: [f64; 4]| {
             vec![
                 uv_line([u0, v0], [u1, v0]),
                 uv_line([u1, v0], [u1, v1]),
@@ -1822,19 +1818,21 @@ mod tests {
                 uv_line([u0, v1], [u0, v0]),
             ]
         };
-        let mut uv_curves = rect(0.05, 0.05, 0.95, 0.95);
-        // the hole: the square's curves in reverse order, each run against
-        uv_curves.extend(rect(0.3, 0.3, 0.7, 0.7).into_iter().rev());
+        let mut uv_curves = rect([0.05, 0.05, 0.95, 0.95]);
         let mut orientations = vec![OrientType::Same; 4];
-        orientations.extend([OrientType::Opposite; 4]);
+        for &hole in holes {
+            // a hole: the square's curves in reverse order, each run against
+            uv_curves.extend(rect(hole).into_iter().rev());
+            orientations.extend([OrientType::Opposite; 4]);
+        }
         let input = FaceCurvesInput {
-            loops: vec![4, 4],
+            loops: vec![4; 1 + holes.len()],
             curves_3d: None,
             uv_curves: Some(uv_curves),
             orientations,
             loop_points: Vec::new(),
         };
-        let ((faces, areas, failures), _) = with_brep(|k, b, fenv| {
+        let (made, _) = with_brep(|k, b, fenv| {
             let made = make_faces_with_curves(
                 k,
                 b,
@@ -1855,11 +1853,38 @@ mod tests {
                 .unwrap()
                 .check;
             let failures: Vec<String> = check.failures().map(|f| f.name.to_string()).collect();
-            (made.faces.len(), areas, failures)
+            (areas, failures)
         });
-        assert_eq!(faces, 2, "{areas:?}");
+        made
+    }
+
+    /// (solidcraft#29698) A hole across a surface's crease: the crease splits the face in
+    /// two, and each half has half the hole in its outline. The splitter read the hole's
+    /// curves, which its loop runs against, from the wrong end, and upstream refused the
+    /// iso segment from the outline to the hole, so no face was made. Each half is
+    /// `(0.45 * 0.9 - 0.2 * 0.4) * sqrt(1 + 0.4^2)`.
+    #[test]
+    fn a_hole_across_a_crease_leaves_half_of_it_in_each_face() {
+        let (areas, failures) = roof_faces_with_holes(&[[0.3, 0.3, 0.7, 0.7]]);
+        assert_eq!(areas.len(), 2, "{areas:?}");
         assert!(failures.is_empty(), "{failures:?}");
         let half = (0.45 * 0.9 - 0.2 * 0.4) * 1.16_f64.sqrt();
+        for area in areas {
+            assert!((area - half).abs() < 1e-9 * half, "{area} against {half}");
+        }
+    }
+
+    /// Two holes across the crease, one above the other: along the crease the first
+    /// segment joins the outline to the lower hole, the second joins that loop to the upper
+    /// hole, and the third splits the joined loop in two. Each half is
+    /// `(0.45 * 0.9 - 0.2 * 0.2 - 0.2 * 0.25) * sqrt(1 + 0.4^2)`.
+    #[test]
+    fn two_holes_across_a_crease_leave_half_of_each_in_each_face() {
+        let (areas, failures) =
+            roof_faces_with_holes(&[[0.3, 0.15, 0.7, 0.35], [0.3, 0.6, 0.7, 0.85]]);
+        assert_eq!(areas.len(), 2, "{areas:?}");
+        assert!(failures.is_empty(), "{failures:?}");
+        let half = (0.45 * 0.9 - 0.2 * 0.2 - 0.2 * 0.25) * 1.16_f64.sqrt();
         for area in areas {
             assert!((area - half).abs() < 1e-9 * half, "{area} against {half}");
         }

@@ -3228,15 +3228,19 @@ fn the_top_moves_out() {
 
 /// #29698: a drum r 20 from z = 0 to 60 with a 4.8 mm cube on its top, turned 45 degrees
 /// about z so one corner points out along x, that corner 1e-5 past the rim, on it or 1e-5
-/// inside it (the boolean makes the corner and the rim one vertex). The top moves up 2.4:
-/// the drum to z = 62.4 and the cube's upper half above it. The corner's part outside the
-/// rim is a sliver of at most 2.4 * (1e-5)^2 mm^3, under the bound.
+/// inside it (the boolean makes the corner and the rim one vertex). The top moves by each
+/// of the issue's moves, 2.4, 0.1 and -1: the drum to z = 60 + d and the cube's part above
+/// it, 4.8 - d high (its sides reach down to the new top when it moves in). The corner's
+/// part outside the rim is a sliver of at most 2.4 * (1e-5)^2 mm^3, under the bound.
 #[test]
 #[allow(clippy::disallowed_methods)] // the turn places the test body, not ops geometry
 fn the_top_moves_out_beside_a_square_pads_corner_at_the_rim() {
     all_fixes();
     let (s, c) = det::sin_cos(PI / 4.0);
-    for past in [1e-5, 0.0, -1e-5] {
+    for (past, d) in [1e-5, 0.0, -1e-5]
+        .into_iter()
+        .flat_map(|past| [2.4, 0.1, -1.0].map(|d| (past, d)))
+    {
         // the cube's centre, 2.4 * sqrt(2) inside its corner
         let x = 20.0 + past - 2.4 * 2.0_f64.sqrt();
         let b = turned_cylinder([0.0; 3], 20.0, 60.0);
@@ -3255,12 +3259,12 @@ fn the_top_moves_out_beside_a_square_pads_corner_at_the_rim() {
         let top = face(&b, &o, |bx| {
             (bx.min().z - 60.0).abs() < 1e-9 && (bx.max().z - 60.0).abs() < 1e-9 && bx.min().x < 0.0
         });
-        offset_faces(&b, &o, &[top], 2.4).unwrap_or_else(|e| panic!("{past}: {e}"));
-        assert!(b.is_manifold_solid().unwrap(), "{past}");
-        let want = PI * 400.0 * 62.4 + 4.8 * 4.8 * 2.4;
+        offset_faces(&b, &o, &[top], d).unwrap_or_else(|e| panic!("{past}, {d}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{past}, {d}");
+        let want = PI * 400.0 * (60.0 + d) + 4.8 * 4.8 * (4.8 - d);
         assert!(
             rel(volume(&b), want) < 1e-9,
-            "{past}: {} vs {want}",
+            "{past}, {d}: {} vs {want}",
             volume(&b)
         );
     }
