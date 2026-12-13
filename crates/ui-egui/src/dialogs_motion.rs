@@ -1340,6 +1340,30 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                     )
                 };
                 host.show([body]);
+                // Bodies the check left out are named, so "none" never stands for a pair it never
+                // looked at (#29845).
+                let unchecked: Vec<String> = c
+                    .get("unchecked")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|u| {
+                        let text = |k: &str| u[k].as_str().unwrap_or_default().to_owned();
+                        let (occurrence, body) = (text("occurrence"), text("body"));
+                        match u["code"].as_str().unwrap_or_default() {
+                            "mesh" => tr!("ui.contact_unchecked_mesh", occurrence = &occurrence, body = &body),
+                            "placement" => tr!("ui.contact_unchecked_placement", occurrence = &occurrence, body = &body),
+                            "tessellation" => tr!("ui.contact_unchecked_tessellation", occurrence = &occurrence, body = &body),
+                            "partly" => tr!("ui.contact_unchecked_partly", occurrence = &occurrence, body = &body),
+                            "not_in_component" => tr!("ui.contact_unchecked_not_in_component", body = &body),
+                            _ => tr!("ui.contact_unchecked_other", occurrence = &occurrence, body = &body),
+                        }
+                    })
+                    .collect();
+                if !unchecked.is_empty() {
+                    let text = unchecked.join("\n");
+                    host.show([Field::warning("contact_unchecked", &text)]);
+                }
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
