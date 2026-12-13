@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "cad-mesh",
  "cad-values",
+ "libm",
  "serde",
  "solidcore-numerics",
 ]
