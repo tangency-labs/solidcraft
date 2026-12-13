@@ -8155,6 +8155,198 @@ fn a_boss_to_drafted_wall_round_after_the_floor_round_builds_alike_on_both_sides
     }
 }
 
+/// The cut a round's cylinder makes in the corner between two drafted walls, in the plane z =
+/// `zs`: its area, the sum of its two straight sides and the length of its arc. The walls are
+/// the planes x = t z and y = t z (the part beyond them, their corner edge through the origin
+/// along (t, t, 1)), each moved `off` into the opening; the cylinder, of radius `cyl`, touches
+/// both of them moved so. The cut lies between the two moved walls' lines in the plane and the
+/// cylinder's section there, an arc of an ellipse touching both lines.
+fn drafted_corner_cut(t: f64, cyl: f64, off: f64, zs: f64) -> (f64, f64, f64) {
+    let s = (1.0 + t * t).sqrt();
+    let reach = cyl + off;
+    // the walls' unit normals out of the opening, the cylinder's axis along their corner edge
+    // through `c`, and the frame the section's directions turn in from one normal to the other
+    let (na, nb) = ([1.0 / s, 0.0, -t / s], [0.0, 1.0 / s, -t / s]);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let d = {
+        let n = (1.0 + 2.0 * t * t).sqrt();
+        [t / n, t / n, 1.0 / n]
+    };
+    let c = [-reach * s, -reach * s, 0.0];
+    let cos = dot(na, nb);
+    let m = {
+        let v = [
+            nb[0] - cos * na[0],
+            nb[1] - cos * na[1],
+            nb[2] - cos * na[2],
+        ];
+        let n = dot(v, v).sqrt();
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let turn = cos.acos();
+    let steps = 20_000;
+    let arc: Vec<[f64; 2]> = (0..=steps)
+        .map(|i| {
+            let a = turn * f64::from(i) / f64::from(steps);
+            let w: Vec<f64> = (0..3).map(|j| na[j] * a.cos() + m[j] * a.sin()).collect();
+            let along = (zs - c[2] - cyl * w[2]) / d[2];
+            [
+                c[0] + cyl * w[0] + along * d[0],
+                c[1] + cyl * w[1] + along * d[1],
+            ]
+        })
+        .collect();
+    let corner = [zs * t - off * s, zs * t - off * s];
+    let (first, last) = (arc[0], arc[arc.len() - 1]);
+    let dist = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let outline: Vec<[f64; 2]> = std::iter::once(corner).chain(arc.iter().copied()).collect();
+    let twice_area: f64 = (0..outline.len())
+        .map(|i| {
+            let (p, q) = (outline[i], outline[(i + 1) % outline.len()]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum();
+    let length: f64 = arc.windows(2).map(|w| dist(w[0], w[1])).sum();
+    (
+        twice_area.abs() / 2.0,
+        dist(corner, first) + dist(corner, last),
+        length,
+    )
+}
+
+/// tangency-labs/solidcraft#30937: a 60 x 60 x 10 block with a 30 x 20 pocket 5 deep whose walls
+/// have 1 or 3 degrees of draft; the pocket's floor loop is rounded r 1 and one upright corner
+/// edge R 2 or R 3, in one blend (what a round of that edge after the floor round is: SolidCraft
+/// blends the earlier rounds again with it). The corner of the three rounds is the two-pass
+/// corner of `blend_corner::mixed_saddle`: the upright round first, then the floor round rolled
+/// round its foot. That needed the upright edge square to the floor and every edge of the
+/// corner a line by its curve's kind (a tapered sweep's are straight B-splines), so with draft
+/// the corner was a Setback, whose fill is not one shape: at 1 degree with R 2 the eight
+/// placements (four corners, the pocket 30 x 20 and 20 x 30) added 4.38 to 4.63 mm^3 to the
+/// floor-rounded body, in three different values, where the rolling-ball corner adds 4.1268.
+///
+/// What it adds, from the slices z = const of the opening. The ball of r rolling on the floor
+/// (z = 0 here, the pocket's top at `depth`) has its centre at z = r, in K: the opening's slice
+/// there, its walls moved in by r, its sharp corner cut off by the cylinder of R - r about the
+/// upright round's axis. Up to z = r - sqrt(2) t r the slice of the rounded opening is K grown
+/// by rho = sqrt(r^2 - (r - z)^2) (above, a ball higher up along the leaning corner reaches
+/// further), and the floor-rounded opening's slice is K's sharp-cornered outline grown by rho
+/// square, a mitre. An arc touching two lines keeps its tangent lengths when it is offset, so
+/// the corner the round fills in that slice is, with K's cut of area a0, tangent lengths s1 +
+/// s2 and arc l0 (Steiner),
+///   D(rho) = a0 + rho (s1 + s2 - l0) + rho^2 (1 - pi / 4),
+/// and from z = r up it is the upright round's own cut between the walls, aF in every slice.
+/// With rho = r sin(phi), dz = r sin(phi) dphi:
+///   added = r a0 + r^2 (s1 + s2 - l0) pi / 4 + r^3 (1 - pi / 4) 2 / 3 + aF (depth - r).
+/// In the slab between, sqrt(2) t r thick, the slice lies between K grown by rho and the
+/// opening with the upright round, and the floor round's outline within s - 1 (s = sqrt(1 + t
+/// ^2)) of the walls': the corner filled there differs from D(rho) by at most D(r) - aF and a
+/// strip s - 1 wide along the upright round's two tangent lengths S1 + S2. Square (t = 0) that
+/// slab is empty and the form is the ring torus's (D(rho) = (1 - pi / 4) (R - r + rho)^2).
+#[test]
+fn an_upright_round_after_a_drafted_pocket_s_floor_round_is_the_same_at_every_corner() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    rig_fixes();
+    let (depth, r) = (5.0_f64, 1.0_f64);
+    let rect = |hx: f64, hy: f64, z: f64| -> Vec<Curve> {
+        let p = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], z],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], z],
+            })
+            .collect()
+    };
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    for (draft, big_r) in [(1.0_f64, 2.0_f64), (1.0, 3.0), (3.0, 2.0)] {
+        let t = det::tan(draft.to_radians());
+        let s = (1.0 + t * t).sqrt();
+        let (a0, tangents, l0) = drafted_corner_cut(t, big_r - r, r, r - depth);
+        let (af, upright_tangents, _) = drafted_corner_cut(t, big_r, 0.0, r - depth);
+        let filled = |rho: f64| a0 + rho * (tangents - l0) + rho * rho * (1.0 - PI / 4.0);
+        let want = r * a0
+            + r * r * (tangents - l0) * PI / 4.0
+            + r.powi(3) * (1.0 - PI / 4.0) * 2.0 / 3.0
+            + af * (depth - r);
+        let slab = 2.0_f64.sqrt() * t * r * ((filled(r) - af).abs() + (s - 1.0) * upright_tangents);
+        // each round's face lies within the body's largest edge tolerance (under 1e-4 here) of
+        // its exact surface: the upright round's is no larger than a quarter turn of R along the
+        // pocket's depth, the floor round's round it than a quarter turn of r along a quarter
+        // turn of R
+        let bound = slab + 1e-4 * (PI / 2.0 * big_r * depth + PI / 2.0 * r * PI / 2.0 * big_r);
+        for (hx, hy) in [(15.0_f64, 10.0_f64), (10.0, 15.0)] {
+            let block = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 10.0]).unwrap();
+            let pocket = extrude(
+                &rect(hx, hy, 10.0),
+                [0.0, 0.0, -1.0],
+                depth,
+                draft.to_radians(),
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let base = boolean(block, pocket, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            // the floor loop: the pocket's floor is z = 5, its walls drawn in by depth t
+            let (fx, fy, floor_z) = (hx - depth * t, hy - depth * t, 10.0 - depth);
+            let floor_at = [
+                [fx, 0.0, floor_z],
+                [-fx, 0.0, floor_z],
+                [0.0, fy, floor_z],
+                [0.0, -fy, floor_z],
+            ];
+            let floor_edges =
+                |b: &Body| -> Vec<usize> { floor_at.iter().map(|&p| edge_at(b, p)).collect() };
+            let floored = {
+                let b = base.copy().unwrap();
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &floor_edges(&b),
+                    &[r],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+                .unwrap();
+                b.volume(1e-10).unwrap()
+            };
+            // the upright corner edge, 2 below the pocket's top
+            let (cx, cy, cz) = (hx - 2.0 * t, hy - 2.0 * t, 8.0);
+            for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                let at = format!("{draft} deg, R {big_r}, pocket {hx} x {hy}, corner {sx} {sy}");
+                let b = base.copy().unwrap();
+                let mut edges = floor_edges(&b);
+                edges.push(edge_at(&b, [sx * cx, sy * cy, cz]));
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &edges,
+                    &[r, r, r, r, big_r],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                b.check_solid().unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert!(max_edge_tolerance(&b) < 1e-4, "{at}");
+                let added = b.volume(1e-10).unwrap() - floored;
+                assert!(
+                    (added - want).abs() < bound,
+                    "{at}: added {added} against {want}, within {bound}"
+                );
+            }
+        }
+    }
+}
+
 /// tangency-labs/solidcore#3441: a block 100 x 60 x 80 whose upright edge at x = y = 0 is
 /// chamfered 30, cut by a hole of radius 12 square to the chamfer face (axis (1, 1, 0) through
 /// (6, -16, 50)). The hole's rim crosses the chamfer's edge with the side face y = 0 at
@@ -23228,6 +23420,178 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
             }
             prev_round_vol = Some(vol);
         }
+    }
+    all_fixes();
+}
+
+/// #31044: rounding the lips of a one-turn helical slot cut into a cylinder must succeed
+/// regardless of whether the slot's end caps cross the cylinder's seam (`phase = 0.0` vs
+/// `phase = 0.01`), producing valid solids with matching removed volumes at every radius.
+#[test]
+fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{sweep_placed, Curve, SweepFrame};
+
+    let build_slotted_drum = |phase: f64| {
+        let (radius, pitch, pieces) = (7.0, 0.8, 8);
+        let step = std::f64::consts::TAU / f64::from(pieces);
+        let k = 4.0 / 3.0 * (step / 4.0).tan() * radius;
+        let dz = pitch * step / std::f64::consts::TAU / 3.0;
+        let path: Vec<Curve> = (0..pieces)
+            .map(|i| {
+                let (a0, a1) = (phase + f64::from(i) * step, phase + f64::from(i + 1) * step);
+                let (z0, z1) = (pitch * f64::from(i) / 8.0, pitch * f64::from(i + 1) / 8.0);
+                let p0 = [radius * a0.cos(), radius * a0.sin(), z0];
+                let p3 = [radius * a1.cos(), radius * a1.sin(), z1];
+                let p1 = [p0[0] - a0.sin() * k, p0[1] + a0.cos() * k, z0 + dz];
+                let p2 = [p3[0] + a1.sin() * k, p3[1] - a1.cos() * k, z1 - dz];
+                Curve::Nurbs {
+                    degree: 3,
+                    points: [p0, p1, p2, p3]
+                        .iter()
+                        .map(|p| [p[0], p[1], p[2], 1.0])
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                }
+            })
+            .collect();
+        let n = k.hypot(dz);
+        let tangent = [-phase.sin() * k / n, phase.cos() * k / n, dz / n];
+        let start = [radius * phase.cos(), radius * phase.sin(), 0.0];
+        let section = Curve::Arc {
+            center: start,
+            axis: tangent,
+            reference: [phase.cos(), phase.sin(), 0.0],
+            radius: 0.35,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        };
+        let (slot, _, _) = sweep_placed(&[section], &path, SweepFrame::Follow, true)
+            .expect("helical slot sweep must build");
+        let drum = make_cylinder([0.0, 0.0, -1.0], 7.12, 3.0).expect("drum cylinder must build");
+        let drum = boolean(drum, slot, BooleanOp::Subtract)
+            .expect("drum - slot boolean must succeed")
+            .expect("drum - slot must be non-empty");
+        let order = drum.own_order();
+        let samples = drum
+            .edge_samples(&order, &[0.0, 0.25, 0.5, 0.75, 1.0])
+            .unwrap();
+        let in_cap = |p: &[f64; 3], z: f64| {
+            let d = [p[0] - start[0], p[1] - start[1], p[2] - z];
+            (d[0] * tangent[0] + d[1] * tangent[1] + d[2] * tangent[2]).abs() < 1e-6
+        };
+        let lips: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter().all(|p| (p[0].hypot(p[1]) - 7.12).abs() < 1e-4)
+                    && s.iter()
+                        .any(|p| (p[2] + 1.0).abs() > 1e-6 && (p[2] - 2.0).abs() > 1e-6)
+                    && s.iter()
+                        .any(|p| (p[0] - s[0][0]).hypot(p[1] - s[0][1]) > 1e-6)
+                    && !s.iter().all(|p| in_cap(p, 0.0))
+                    && !s.iter().all(|p| in_cap(p, pitch))
+            })
+            .collect();
+        assert_eq!(lips.len(), 4, "phase={phase}: expected 4 lip edges");
+        (drum, lips)
+    };
+
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+        let (ref_drum, ref_lips) = build_slotted_drum(0.01);
+        let ref_base_vol = ref_drum.volume(1e-9).unwrap();
+        let (seam_drum, seam_lips) = build_slotted_drum(0.0);
+        let seam_base_vol = seam_drum.volume(1e-9).unwrap();
+        assert!(
+            (seam_base_vol - ref_base_vol).abs() < 1e-3,
+            "all_on={all_on}: rotated slotted drums must have equal volume ({seam_base_vol} vs {ref_base_vol})"
+        );
+
+        let mut prev_seam_vol: Option<f64> = None;
+        for r in [0.001, 0.01, 0.02, 0.05] {
+            let ref_body = ref_drum.copy().unwrap();
+            let ref_copy_order = ref_body.own_order();
+            blend_ordered(
+                &ref_body,
+                &ref_copy_order,
+                Blend::Round,
+                &ref_lips,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("phase=0.01 r={r} all_on={all_on} must succeed: {e:?}"));
+            let ref_removed = ref_base_vol - ref_body.volume(1e-9).unwrap();
+
+            let seam_body = seam_drum.copy().unwrap();
+            let seam_copy_order = seam_body.own_order();
+            let res = blend_ordered(
+                &seam_body,
+                &seam_copy_order,
+                Blend::Round,
+                &seam_lips,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "phase=0.0 r={r} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = seam_body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "phase=0.0 r={r} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let seam_vol = seam_body.volume(1e-9).unwrap();
+            let seam_removed = seam_base_vol - seam_vol;
+            assert!(
+                (seam_removed - ref_removed).abs() <= 0.05 * ref_removed.max(1e-6),
+                "phase=0.0 r={r} all_on={all_on}: removed volume {seam_removed:.6e} differs from rotated reference {ref_removed:.6e}"
+            );
+            if let Some(prev) = prev_seam_vol {
+                assert!(
+                    seam_vol < prev,
+                    "phase=0.0 r={r} all_on={all_on}: volume {seam_vol:.6} must decrease from {prev:.6}"
+                );
+            }
+            prev_seam_vol = Some(seam_vol);
+        }
+
+        // Single-face wrapping cylinder case: phase = 0.002 puts the end cap just past
+        // the cylinder seam without splitting the cylinder into two faces, leaving a short
+        // ~0.008 lip piece smaller than r = 0.05 on a full-turn chain.
+        let (near_drum, near_lips) = build_slotted_drum(0.002);
+        let near_order = near_drum.own_order();
+        let near_res = blend_ordered(
+            &near_drum,
+            &near_order,
+            Blend::Round,
+            &near_lips,
+            &[0.05],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            near_res.is_ok(),
+            "phase=0.002 r=0.05 all_on={all_on} must succeed: {near_res:?}"
+        );
+        let near_check = near_drum.check(CheckLevel::All).unwrap();
+        assert!(
+            near_check.is_valid(),
+            "phase=0.002 r=0.05 all_on={all_on} must produce a valid solid: {}",
+            near_check.text
+        );
     }
     all_fixes();
 }
