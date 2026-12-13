@@ -149,8 +149,7 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
 /// direction.
 pub fn section_positions(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
     let chain = crate::bridge::chain(body, edges)?;
-    let leave =
-        leave.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    // solidcore refuses a leave that is not finite or has no length, and makes it a unit vector.
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
