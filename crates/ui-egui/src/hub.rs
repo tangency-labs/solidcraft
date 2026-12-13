@@ -797,7 +797,9 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
     if hub.projects.is_empty() {
         rest.min.y += t.space_12;
         let mut list = ui.new_child(UiBuilder::new().id_salt("no_project").max_rect(rest).layout(egui::Layout::top_down(egui::Align::Min)));
-        ui_kit::empty_box(&mut list, "hub_no_project", tr!("hub.no_project"));
+        ui_kit::empty_box(&mut list, "hub_no_project", tr!("hub.no_project_short"));
+        list.add_space(t.space_6);
+        ui_kit::text(&mut list, tr!("hub.no_project"), ui_kit::Text::Report("hub:no_project", false));
         list.add_space(t.space_8);
         let add = ui_kit::button(&mut list, tr!("hub.add_project"), ui_kit::Button::Primary);
         crate::scenario::publish_target("hub:add_project", add.rect);
