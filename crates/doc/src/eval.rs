@@ -3907,6 +3907,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved sheets made from surfaces predating a cut keeping the left of two equal halves of a
+        // lone panel rebuild once, with the features after them (the chain includes `prev`).
+        "sheet-equal-halves-31750".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.

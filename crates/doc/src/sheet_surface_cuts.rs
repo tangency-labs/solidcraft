@@ -2132,24 +2132,22 @@ fn left(
 /// then the first: what the cut leaves must not turn on the order the pieces come in, or on the
 /// rounding of where the panel lies.
 fn largest(pieces: &[Region2], tol: f64) -> usize {
-    let key = |i: usize| {
-        let at = pieces.get(i).map_or(Vec2::new(0.0, 0.0), |r| loop_box(&r.outer).min);
-        (pieces.get(i).map_or(0.0, Region2::area), at)
-    };
-    let apart = |a: f64, b: f64| (a - b).abs() > tol;
-    (0..pieces.len())
-        .reduce(|best, i| {
-            let ((area_b, at_b), (area_i, at_i)) = (key(best), key(i));
-            let bigger = if (area_i - area_b).abs() > 1e-9 * area_i.max(area_b) {
-                area_i > area_b
-            } else if apart(at_i.x, at_b.x) {
-                at_i.x < at_b.x
-            } else {
-                apart(at_i.y, at_b.y) && at_i.y < at_b.y
-            };
-            if bigger { i } else { best }
-        })
-        .unwrap_or(0)
+    let areas: Vec<f64> = pieces.iter().map(Region2::area).collect();
+    let corners: Vec<Vec2> = pieces.iter().map(|r| loop_box(&r.outer).min).collect();
+    pick_largest(&areas, &corners, tol)
+}
+
+/// [`largest`] of pieces with these areas and lower left corners. Each tie is measured from the
+/// largest area or the lowest edge still left, not from one piece to the next, so near ties in a
+/// row can't carry the choice away from them.
+fn pick_largest(areas: &[f64], corners: &[Vec2], tol: f64) -> usize {
+    let top = areas.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0);
+    let mut left: Vec<(usize, Vec2)> = areas.iter().zip(corners).enumerate().filter(|(_, (a, _))| top - **a <= 1e-9 * top).map(|(i, (_, c))| (i, *c)).collect();
+    for axis in [|c: Vec2| c.x, |c: Vec2| c.y] {
+        let low = left.iter().map(|(_, c)| axis(*c)).min_by(f64::total_cmp).unwrap_or(0.0);
+        left.retain(|(_, c)| axis(*c) - low <= tol);
+    }
+    left.first().map_or(0, |(i, _)| *i)
 }
 
 /// What is left of panel `p` of `sk` without `through` (in the panel's chart): the piece that
@@ -2821,7 +2819,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, holds, left, loop_box_in, ray_crossings, reaches, seg_box};
+    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
@@ -3046,6 +3044,18 @@ mod tests {
         match left(&panel, origins, &[slot], &[], 1e-7) {
             Ok(Left::Kept(kept, _, _)) => loop_box_in(&kept.outer, |p| Vec3::new(p.x, p.y, 0.0)).min.x - dx,
             _ => panic!("the cut left no piece"),
+        }
+    }
+
+    /// Areas each within rounding of the next, the ends not: the largest and the one as large as
+    /// it are tied, the third is not, in any order.
+    #[test]
+    fn near_ties_in_a_row_do_not_carry_the_choice_away_from_the_largest() {
+        let pieces = [(1_000_000.0, 0.0), (1_000_000.000_75, 2000.0), (1_000_000.001_5, 4000.0)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let areas: Vec<f64> = order.iter().map(|&i| pieces[i].0).collect();
+            let corners: Vec<Vec2> = order.iter().map(|&i| Vec2::new(pieces[i].1, 0.0)).collect();
+            assert_eq!(order[pick_largest(&areas, &corners, 1e-7)], 1, "{order:?}");
         }
     }
 
