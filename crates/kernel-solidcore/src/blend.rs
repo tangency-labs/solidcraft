@@ -1339,10 +1339,24 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
-/// tangentially all along it, so a blend of it is refused (there is nothing to round).
+/// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
+/// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
+/// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    smooth_joins(body, &edges)
+    edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
+}
+
+/// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
+/// edge it cannot test is not, so the blend is tried and says why.
+fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    match solidcore_ops::tangent::blend_finds_smooth_ordered(ops, order, &[e]) {
+        Ok(smooth) => Ok(smooth.first() == Some(&true)),
+        Err(e) if stops(&e) => Err(crate::body::ops_failure("deciding which edges are smooth", e)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1523,15 +1537,6 @@ fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<b
     }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
-    let stops = |e: &solidcore_ops::Error| {
-        matches!(
-            e,
-            solidcore_ops::Error::Reentered
-                | solidcore_ops::Error::Cancelled
-                | solidcore_ops::Error::OutOfFuel { .. }
-                | solidcore_ops::Error::Argument
-        )
-    };
     let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
     match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
         Ok(all) => Ok(all),
@@ -1547,6 +1552,15 @@ fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<b
             })
             .collect(),
     }
+}
+
+/// Whether solidcore's failure stops the work (a cancel, a spent budget, a bad argument), rather
+/// than leaving one edge undecided.
+fn stops(e: &solidcore_ops::Error) -> bool {
+    matches!(
+        e,
+        solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } | solidcore_ops::Error::Argument
+    )
 }
 
 /// [`smooth_joins`] of the one edge `e`.
@@ -3208,7 +3222,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false, below: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true, rails_cross: None },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
