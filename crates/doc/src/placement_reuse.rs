@@ -991,6 +991,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             start_angle: _,
             clockwise: _,
             end_cut: _,
+            sizing: _,
             operation,
             targets,
         } => {

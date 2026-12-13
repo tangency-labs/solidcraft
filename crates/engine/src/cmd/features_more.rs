@@ -155,6 +155,9 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => coil_expr(p, "turns", cmd)?,
     };
     let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    // The height as typed and which of the three were given, kept with the feature so an edit
+    // reopens the coil as it was sized (#31021); the overall measure works the height out below.
+    let (typed_height, has_turns, has_pitch) = (height.clone(), turns.is_some(), pitch.is_some());
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -172,6 +175,16 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     check_expr(s, &turns, Kind::Unitless, cmd, "revolutions")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
+    // The Size by mode, the height as typed and the measure, kept with the feature so editing
+    // reopens the coil as it was made (#31021); absent when revolutions and pitch sized it.
+    let size_by = match (typed_height.is_some(), has_turns, has_pitch) {
+        (true, false, true) => Some("height_pitch".to_owned()),
+        (true, true, false) => Some("height_revolutions".to_owned()),
+        _ => None,
+    };
+    let height_measure = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall")).then(|| "overall".to_owned());
+    let sizing =
+        (size_by.is_some() || height_measure.is_some()).then(|| solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
     let section_size = if profile_mode {
         None
     } else {
@@ -221,6 +234,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             start_angle,
             clockwise,
             end_cut,
+            sizing,
             operation,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
         },

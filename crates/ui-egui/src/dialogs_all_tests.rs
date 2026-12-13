@@ -4269,6 +4269,39 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
     assert!(matches!(kind, FeatureKind::Coil { sketch: Some(_), .. }), "{kind:?}");
 }
 
+/// #31021: a coil made by Height reopens in the editor with the Size by mode, the height as typed
+/// and its measure, and OK rebuilds the coil the same way. A coil made by revolutions and pitch
+/// reopens as it always did.
+#[test]
+fn editing_a_height_sized_coil_reopens_as_it_was_made() {
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": "50", "pitch": 5, "section_size": 2, "height_measure": "overall"})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")), "the edit reopens as Height and pitch");
+    assert_eq!(d.extra.get("coil_height"), Some(&json!("50")), "the height as typed, not the worked-out turns");
+    assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    // OK rebuilds the coil the way it was made. The edited feature is the last one, whether the
+    // edit keeps its id or replaces it.
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let kind = &h.app.session.doc.features.last().unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    let sizing = sizing.as_ref().unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("50"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    // A coil made by revolutions and pitch: it reopens as it always did, with no sizing kept.
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "revolutions": 3, "pitch": 5, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    let kind = &h.app.session.doc.feature(feature).unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    assert!(sizing.is_none());
+}
+
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {

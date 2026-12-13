@@ -2868,6 +2868,47 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// #31021: how the coil was sized is kept with it — the Size by mode, the height as typed and what
+/// the height measures — so editing reopens it as it was made. A coil sized by revolutions and
+/// pitch, the original way, keeps none of it.
+#[test]
+fn a_coil_keeps_how_it_was_sized() {
+    let sizing_of = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        let id = s.doc.features.last().unwrap().id;
+        match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+            _ => panic!("not a coil"),
+        }
+    };
+    // Height and pitch: the mode, the height as typed — a parameter keeps its parameter — and the
+    // measure. It survives a save and reopen.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "50 mm"}));
+    let sizing = sizing_of(&mut s, json!({"diameter": 20, "height": "H", "pitch": 7, "section_size": 2, "height_measure": "overall"})).unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("H"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let id = reopened.features.last().unwrap().id;
+    let kept = match &reopened.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing,
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(kept.as_ref(), Some(&sizing));
+    // Height and revolutions: the mode and the height as typed, no measure.
+    let mut s = Session::default();
+    let sizing = sizing_of(&mut s, json!({"diameter": 20, "height": "30", "revolutions": 4, "section_size": 2})).unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_revolutions"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("30"));
+    assert_eq!(sizing.height_measure, None);
+    // Revolutions and pitch: the original way, nothing kept.
+    let mut s = Session::default();
+    assert!(sizing_of(&mut s, json!({"diameter": 20, "revolutions": 4, "pitch": 7, "section_size": 2})).is_none());
+}
+
 /// Square to the wire, a triangle section reaches its height (side × √3/2) across the diameter,
 /// so its centre runs round a circle that much narrower (inside) or wider (outside), and the
 /// pitch angle there sets how far its ends reach along the axis: the coil still spans `height`
