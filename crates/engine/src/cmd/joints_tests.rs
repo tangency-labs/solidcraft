@@ -705,6 +705,29 @@ fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
     assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
 }
 
+/// A trace of a joint whose picked face is gone stood still and said nothing of why, where Drive
+/// Joints and Play give the reason and Sweep refuses with it. Its reply now lists the joint and
+/// why, as Play's `unmoved` does, and Keep Motion Trace names it when it refuses. A trace that
+/// moves lists nothing.
+#[test]
+fn a_trace_of_a_joint_whose_face_is_gone_says_why_the_point_stands_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let p = json!({"occurrence": "B", "point": [30, 10, 0], "joint": "Hinge", "from": 0, "to": 90, "samples": 3});
+    let moving = run(&mut s, "motion.trace", p.clone());
+    assert!(moving.get("unmoved").is_none(), "{moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let traced = run(&mut s, "motion.trace", p.clone());
+    assert_eq!(traced["unmoved"][0]["name"], "Hinge", "{traced}");
+    assert!(traced["unmoved"][0]["reason"].as_str().is_some_and(|r| r.contains("no longer exists")), "{traced}");
+    let refused = s.execute("motion.trace.keep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not move (Hinge: joint origin: the face") && refused.contains("no longer exists"), "{refused}");
+}
+
 #[test]
 fn unground_reports_the_solved_placement_and_moves() {
     let mut s = two_cubes();
