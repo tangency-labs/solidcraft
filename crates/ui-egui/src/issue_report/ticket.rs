@@ -43,6 +43,11 @@ pub struct TicketDraft {
     pub image_refused: Option<String>,
     /// The failed operation's kernel case: built only once its box is ticked, on its own thread.
     pub kernel_case: KernelCaseBuild,
+    /// The tab the report was opened on: the kernel case is built from that design only, while
+    /// its tab is the current one.
+    pub tab: u64,
+    /// That design's name, for the note that asks to switch back to it.
+    pub design: String,
 }
 
 /// The kernel case of the failed operation a report is about ([`solidcraft_engine::kernel_case`]).
@@ -73,6 +78,12 @@ impl Drop for KernelCaseBuild {
 }
 
 impl TicketDraft {
+    /// Whether the kernel case waits for the report's own design to be current again: ticked,
+    /// not built, and another tab shown.
+    pub fn kernel_case_elsewhere(&self, tab: u64) -> bool {
+        self.ticks.kernel_case && matches!(self.kernel_case, KernelCaseBuild::Idle) && tab != self.tab
+    }
+
     /// Whether the ticked kernel case is still being built: Send waits for it.
     pub fn kernel_case_building(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +95,10 @@ impl TicketDraft {
     /// Brings the kernel case in step with its box: a ticked box starts building it (once), an
     /// unticked one stops a build, and a finished build is taken into the evidence. A case that
     /// cannot be built unticks the box. Never waits.
-    pub fn drive_kernel_case(&mut self, session: &solidcraft_engine::Session, ctx: &egui::Context) {
+    ///
+    /// `session` is the current tab's, `tab` its number: a build starts only while it is the tab
+    /// the report was opened on, so a case is never built from another design.
+    pub fn drive_kernel_case(&mut self, session: &solidcraft_engine::Session, tab: u64, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use crate::starting::Poll;
@@ -108,12 +122,12 @@ impl TicketDraft {
                     None => {}
                 }
             }
-            if self.ticks.kernel_case && matches!(self.kernel_case, KernelCaseBuild::Idle) {
+            if self.ticks.kernel_case && matches!(self.kernel_case, KernelCaseBuild::Idle) && tab == self.tab {
                 self.kernel_case = start_kernel_case(session, self.evidence.failing.as_ref(), ctx);
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (session, ctx);
+        let _ = (session, tab, ctx);
     }
 }
 
@@ -710,6 +724,8 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         images: Vec::new(),
         image_refused: None,
         kernel_case: if offers_kernel_case(draft, failing.as_ref()) { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
+        tab: app.docs.active_tab(),
+        design: design_name(app),
     }
 }
 
@@ -770,7 +786,8 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
 /// it holds (the geometry the failing operation took, not the design) and who sees it. Off until
 /// ticked; ticking it starts the build ([`TicketDraft::drive_kernel_case`]).
 fn kernel_case_box(app: &SolveApp, ticket: &mut TicketDraft, ui: &mut Ui) {
-    ticket.drive_kernel_case(&app.session, ui.ctx());
+    let tab = app.docs.current_tab();
+    ticket.drive_kernel_case(&app.session, tab, ui.ctx());
     if matches!(ticket.kernel_case, KernelCaseBuild::NotOffered) {
         return;
     }
@@ -795,8 +812,11 @@ fn kernel_case_box(app: &SolveApp, ticket: &mut TicketDraft, ui: &mut Ui) {
             }
         });
     }
+    if ticket.kernel_case_elsewhere(tab) {
+        note(ui, "report.kernel_case_elsewhere", &tr!("report.kernel_case_elsewhere", name = &ticket.design));
+    }
     // what a click changed starts or stops the build this frame
-    ticket.drive_kernel_case(&app.session, ui.ctx());
+    ticket.drive_kernel_case(&app.session, tab, ui.ctx());
 }
 
 /// The other attachment boxes, each with what it holds. Returns whether to retake the screenshot

@@ -3650,6 +3650,53 @@ mod tests {
 
     /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
     /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
+    /// The kernel case is the design the report was opened on: with another design's tab shown,
+    /// ticking the box builds nothing (the same failing fillet there would trace that design's
+    /// geometry) and the report sends no case; back on the report's tab, it builds.
+    #[test]
+    fn a_kernel_case_is_built_only_from_the_reports_own_design() {
+        fn failing_wall(s: &mut Session) -> (serde_json::Value, solidcraft_engine::EngineError) {
+            for (c, p) in [
+                ("sketch.create", json!({"plane":"XY"})),
+                ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"distance":"10 mm"})),
+            ] {
+                s.execute(c, &p).unwrap();
+            }
+            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+            let e = s.execute("solid.fillet", &params).unwrap_err();
+            (params, e)
+        }
+        let mut s = Session::default();
+        let (params, e) = failing_wall(&mut s);
+        let mut app = SolveApp::new(s, Default::default());
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let reported = app.docs.current_tab();
+        assert_eq!(t.tab, reported);
+
+        // another design, whose same fillet fails too, is shown when the box is ticked
+        let mut other = Session::default();
+        failing_wall(&mut other);
+        crate::documents::open_tab(&mut app, other).unwrap();
+        assert_ne!(app.docs.current_tab(), reported);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle), "nothing built from another design");
+        assert!(t.kernel_case_elsewhere(app.docs.current_tab()) && !t.kernel_case_building());
+        let sent = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
+        assert!(sent.files.iter().all(|f| f.kind != "kernel_case"), "no case sent");
+        assert!(!sent.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+
+        // back on the report's own design, the ticked box builds its case
+        assert!(crate::documents::select_tab(&mut app, reported));
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+    }
+
     /// A kernel case being built stops when its box is unticked, and a report about no failed
     /// operation offers no box (and builds nothing).
     #[test]
@@ -3674,11 +3721,11 @@ mod tests {
         let mut t = ticket::new_ticket(&mut app, &draft, None);
         let ctx = egui::Context::default();
         t.ticks.kernel_case = true;
-        t.drive_kernel_case(&app.session, &ctx);
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         let ticket::KernelCaseBuild::Building { stop, .. } = &t.kernel_case else { panic!("ticking starts the build") };
         let stop = stop.clone();
         t.ticks.kernel_case = false;
-        t.drive_kernel_case(&app.session, &ctx);
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         assert!(stop.is_stopped() || matches!(t.kernel_case, ticket::KernelCaseBuild::Built), "unticked, the build is stopped");
         assert!(!matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
     }
@@ -3705,17 +3752,17 @@ mod tests {
         assert!(!t.ticks.kernel_case, "off until the person ticks it");
         // Drafting builds nothing: the case is built only once its box is ticked.
         let ctx = egui::Context::default();
-        t.drive_kernel_case(&app.session, &ctx);
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle) && t.evidence.kernel_case.is_none(), "nothing built without the tick");
         // Ticked, it is built on its own thread; the window only polls it.
         t.ticks.kernel_case = true;
-        t.drive_kernel_case(&app.session, &ctx);
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }), "built off the window thread");
         assert!(t.kernel_case_building(), "Send waits while the ticked case is built");
         let start = std::time::Instant::now();
         while matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }) && start.elapsed() < std::time::Duration::from_secs(120) {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            t.drive_kernel_case(&app.session, &ctx);
+            t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         }
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built) && !t.kernel_case_building());
         let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
