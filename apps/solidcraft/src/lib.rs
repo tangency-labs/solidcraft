@@ -219,6 +219,12 @@ impl PrefsWriter {
         Self { written: Some(prefs), ..Self::default() }
     }
 
+    /// The settings as read at start, when what they read as (a migration of an older file) is not
+    /// on disk: nothing counts as written, and the first pass writes them.
+    fn read_unwritten(now: std::time::Instant) -> Self {
+        Self { pending_until: Some(now), ..Self::default() }
+    }
+
     /// Whether this frame's settings are worth comparing: input that can change them came in this
     /// frame or the one before, or a waiting change's time has come. Pointer motion alone isn't
     /// such input; eframe's own save still catches anything else.
@@ -2751,7 +2757,11 @@ pub fn run() -> eframe::Result {
             });
         Ok(App {
             // Before `app` moves: the settings as read, already on disk.
-            prefs_writer: PrefsWriter::read(app.prefs()),
+            prefs_writer: if !safe_mode && solidcraft_ui_egui::prefs::migration_unwritten(stored_ui.as_deref()) {
+                PrefsWriter::read_unwritten(std::time::Instant::now())
+            } else {
+                PrefsWriter::read(app.prefs())
+            },
             clear_stored_background: cleared_background,
             settings_input: false,
             solve: app,
@@ -3605,6 +3615,31 @@ mod prefs_writer_tests {
         assert_eq!(next.preferences.navigator_style, NavigatorStyle::Custom);
         assert_eq!(next.preferences.display_quality, "fine");
         assert!(disk.flushed.contains_key(STORAGE_KEY));
+    }
+
+    /// A settings file saved before a migration of its values is written at the first pass, not left
+    /// for the next change, so the migrated value and its marker are on disk from the first start.
+    #[test]
+    fn a_migrated_settings_file_is_written_at_start() {
+        let old = serde_json::json!({"preferences": {"hide_origin": false, "zoom_reverse": true}}).to_string();
+        assert!(solidcraft_ui_egui::prefs::migration_unwritten(Some(&old)));
+        let mut app = new_app();
+        app.load_prefs(&old);
+        assert_eq!(app.preferences.hide_origin, solidcraft_ui_egui::prefs::OriginDisplay::Automatic);
+        let mut disk = Disk::default();
+        let now = Instant::now();
+        let mut writer = PrefsWriter::read_unwritten(now);
+        assert!(writer.due(false, now + Duration::from_millis(16)), "checked without input");
+        assert_eq!(writer.store(&mut disk, app.prefs(), now + Duration::from_millis(16)), None);
+        assert_eq!(disk.flushes, 1, "flushed at once");
+        let stored = solidcraft_ui_egui::prefs::stored(|k| disk.flushed.get(k).cloned()).expect("settings on disk");
+        assert!(!solidcraft_ui_egui::prefs::migration_unwritten(Some(&stored)), "the marker is on disk");
+        let written: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(written["preferences"]["hide_origin"], "automatic");
+        assert_eq!(written["preferences"]["origin_display_migrated"], true);
+        assert_eq!(written["preferences"]["zoom_reverse"], true, "the rest is kept");
+        assert_eq!(writer.store(&mut disk, app.prefs(), now + Duration::from_secs(5)), None);
+        assert_eq!(disk.flushes, 1, "not written twice");
     }
 
     /// A frame without input is checked only right after one with input (whose clicks the UI

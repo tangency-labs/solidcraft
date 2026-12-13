@@ -82,6 +82,11 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// Read with Automatic as the origin's default visibility (`hide_origin`). Missing (false) only
+            /// in preferences saved before that, which carry `false` (Shown) whether it was chosen or not:
+            /// [`migrate`] reads that as Automatic once and sets this, so a Shown chosen later stays.
+            #[serde(default)]
+            origin_display_migrated: bool = true;
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.

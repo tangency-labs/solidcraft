@@ -26,8 +26,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
 /// Whether the stored settings were saved before a one-time migration of [`migrate`] (they lack its
 /// marker): what they read as is not on disk yet, so the host writes it at start instead of waiting
 /// for the next change.
-pub fn migration_unwritten(_stored: Option<&str>) -> bool {
-    false
+pub fn migration_unwritten(stored: Option<&str>) -> bool {
+    let Some(v) = stored.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else { return false };
+    v.get("preferences").and_then(serde_json::Value::as_object).is_some_and(|p| p.get("origin_display_migrated") != Some(&serde_json::Value::Bool(true)))
 }
 
 #[cfg(test)]
@@ -4843,6 +4844,14 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
     }
+    // Every file saved while Shown was the origin's default carries `false`, chosen or not; it reads
+    // as the new default, Automatic, once. Hidden stays, and Shown chosen from then on stays.
+    if !p.origin_display_migrated {
+        if p.hide_origin == OriginDisplay::Shown {
+            p.hide_origin = OriginDisplay::Automatic;
+        }
+        p.origin_display_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5040,6 +5049,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
         // Saved before the key existed, as the strict read takes it.
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("origin_display_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
