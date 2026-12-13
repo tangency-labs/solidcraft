@@ -1772,6 +1772,16 @@ impl SurfaceIntersector<'_> {
         let Some(mut departing) = evaluate(&arriving, departing_sides)? else {
             return Ok(None);
         };
+        // A shared station models a change of parametrization with the same tangent
+        // plane. Even a shallow geometric crease changes the intersection in space.
+        let same_tangent_planes = surfaces.into_iter().all(|s| {
+            let a = arriving.srf_eval_matrix(s)[2][2];
+            let b = departing.srf_eval_matrix(s)[2][2];
+            a.dot(b) > 0.0 && a.cross(b).length() <= EFF_ZERO
+        });
+        if !same_tangent_planes {
+            return Ok(None);
+        }
         let gap = |p: &TsectPnt| {
             p.srf_pos(SrfIndex::First)
                 .distance(p.srf_pos(SrfIndex::Second))
