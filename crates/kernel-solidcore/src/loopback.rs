@@ -1158,6 +1158,15 @@ impl HeldBody for Loopback {
         Some(self.body.classify_points(&points).map_err(BackendError::from))
     }
 
+    fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's normal on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        Some(self.body.face_normal_at(face, at).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
+    }
+
     fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
@@ -1319,7 +1328,8 @@ mod tests {
     /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
     /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
     /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
-    /// first guess is the axis itself). No edge reads the record.
+    /// first guess is the axis itself). A straight edge reads as the same line. No edge reads
+    /// the record.
     #[test]
     fn a_held_edge_projects_as_solidcore_projects_it() {
         let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
@@ -1333,6 +1343,7 @@ mod tests {
             let held = hold(solid.clone());
             for e in 0..=solid.edge_count() {
                 assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                assert_eq!(held.edge_line(e), solid.edge_line(e), "{what}: edge {e}");
                 for plane in &planes {
                     let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
                     assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
@@ -1672,6 +1683,41 @@ mod tests {
             assert_eq!(held.faces_clear_above_plane_in_box(o, up, 2.0, top, column(o, top), 0.5, 1e-6), want, "{o:?}");
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body's face normals are its kernel's ([`HeldBody::face_normal_at`]), the same as
+    /// solidcore's on its own body, a refusal too, with no record made: every face of a drilled
+    /// box and of a ball at points on and off them (a pole, the ball's centre).
+    #[test]
+    fn a_held_bodys_face_normals_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let ball = crate::sphere(Vec3::new(30.0, 0.0, 0.0), 4.0).unwrap();
+        let bits = |n: Option<Vec3>| n.map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]);
+        let (mut normals, mut refused) = (0, 0);
+        for (body, points) in [
+            (&drilled, vec![Vec3::new(0.0, 15.0, 15.0), Vec3::new(8.0, 5.0, 15.0), Vec3::new(5.0, 5.0, 30.0), Vec3::new(4.0, 4.0, 0.0)]),
+            (&ball, vec![Vec3::new(30.0, 0.0, 4.0), Vec3::new(34.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)]),
+        ] {
+            let held = hold(body.clone());
+            for f in 0..body.face_count() {
+                for &p in &points {
+                    match (body.face_normal_at(f, p), held.face_normal_at(f, p)) {
+                        (Ok(want), Ok(got)) => {
+                            normals += usize::from(want.is_some());
+                            assert_eq!(bits(got), bits(want), "face {f} at {p:?}");
+                        }
+                        (Err(want), Err(got)) => {
+                            refused += 1;
+                            assert_eq!(got.to_string(), want.to_string(), "face {f} at {p:?}");
+                        }
+                        (want, got) => panic!("face {f} at {p:?}: solidcore {want:?}, held {got:?}"),
+                    }
+                }
+            }
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+        }
+        assert!(normals > 0, "normals found ({normals}; {refused} refused alike)");
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

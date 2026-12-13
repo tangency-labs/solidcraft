@@ -11565,6 +11565,78 @@ fn a_tapered_spline_extrusion_shells_closed_to_its_offset_family() {
     }
 }
 
+/// The tangent rule adds two triangular walls at each of the four profile corners.
+/// The twelve upper and four lower vertices give the extrusion 14 faces and 28 edges.
+/// Opening the top leaves the outside walls and a rim, and adds a four-sided cavity
+/// with a floor. At 2 mm the cavity adds five faces, twelve edges, and eight vertices.
+/// At both wall thicknesses the distance from the bottom at z = 0 to the cavity floor
+/// is the requested wall.
+#[test]
+fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
+    use crate::fit_projection::fit_beziers;
+    use crate::sweep::{extrude, join_profile_pieces, Curve, DraftCorner};
+    use solidcore_record::Vec2;
+
+    all_fixes();
+    let fit = [
+        Vec2::new(0.0, 20.0),
+        Vec2::new(10.0, 25.0),
+        Vec2::new(20.0, 14.0),
+    ];
+    let pieces: Vec<_> = fit_beziers(&fit, false)
+        .unwrap()
+        .into_iter()
+        .map(|points| Curve::Nurbs {
+            degree: 3,
+            points: points.map(|p| [p.x, p.y, 0.0, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        })
+        .collect();
+    let line = |start, end| Curve::Line { start, end };
+    let profile = [
+        join_profile_pieces(&pieces).unwrap(),
+        line([20.0, 14.0, 0.0], [20.0, 0.0, 0.0]),
+        line([20.0, 0.0, 0.0], [0.0; 3]),
+        line([0.0; 3], [0.0, 20.0, 0.0]),
+    ];
+    for wall in [2.0, 0.5] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            30.0,
+            -3.0 * PI / 180.0,
+            DraftCorner::Tangent,
+            true,
+        )
+        .unwrap();
+        let label = format!("{wall} mm wall");
+        assert_eq!(body.counts().unwrap(), [14, 28, 16], "{label}");
+        let order = body.own_order();
+        let top = face(&body, &order, |bounds| (bounds.min.z - 30.0).abs() < 1e-6);
+        shell(&body, &order, &[top], -wall).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        if wall == 2.0 {
+            assert_eq!(body.counts().unwrap(), [19, 40, 24], "{label}");
+        }
+        let (record, result_order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1, "{label}");
+        assert_offset_plane(
+            &body,
+            &result_order,
+            &record,
+            [10.0, 10.0, wall],
+            [0.0, 0.0, 1.0],
+        );
+        assert_offset_plane(
+            &body,
+            &result_order,
+            &record,
+            [10.0, 10.0, 0.0],
+            [0.0, 0.0, -1.0],
+        );
+        assert!(body.is_manifold_solid().unwrap(), "{label}");
+    }
+}
+
 /// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
 /// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
 /// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
