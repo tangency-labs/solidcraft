@@ -465,11 +465,11 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
     let mut said = Vec::new();
     for sheet in saved.surface_sheets.iter().filter(|sheet| !skip.contains(&sheet.body.as_str())) {
         let Some(now) = rebuilt.surface_sheets.iter().find(|s| s.body == sheet.body) else { continue };
-        for mark in &sheet.hardware {
-            let same_hole = |h: &&solidcraft_doc::sheet::SheetHardware| {
-                h.feature == mark.feature && (h.center.x - mark.center.x).abs() < 1e-6 && (h.center.y - mark.center.y).abs() < 1e-6
-            };
-            let Some(again) = now.hardware.iter().find(same_hole) else { continue };
+        for (i, mark) in sheet.hardware.iter().enumerate() {
+            // The same mark rebuilt: its feature's mark in the same order (the hardware list keeps the
+            // order the feature made them in).
+            let nth = sheet.hardware.iter().take(i).filter(|h| h.feature == mark.feature).count();
+            let Some(again) = now.hardware.iter().filter(|h| h.feature == mark.feature).nth(nth) else { continue };
             let differs = match (mark.length, again.length) {
                 (Some(a), Some(b)) => (a - b).abs() > 1e-9 * a.abs().max(b.abs()).max(1.0),
                 (a, b) => a.is_some() != b.is_some(),
