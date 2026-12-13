@@ -2188,17 +2188,9 @@ pub fn disconnect(app: &mut SolveApp) {
         } else {
             app.agent_chat.disconnect_document(&mut app.session, false);
         }
-        if app.docs.active_dedicated_chat {
-            if let Some(turn) = main_turn.as_ref() {
-                app.chat_jobs.cancel_turn(turn);
-            }
-        } else {
-            app.chat_jobs.cancel_chat();
-        }
-        for slot in app.docs.background_mut() {
-            if !slot.dedicated_chat {
-                slot.jobs.chat_jobs.cancel_chat();
-            } else if let Some(turn) = main_turn.as_ref() {
+        if let Some(turn) = main_turn.as_ref() {
+            app.chat_jobs.cancel_turn(turn);
+            for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_turn(turn);
             }
         }
@@ -2843,11 +2835,74 @@ pub(crate) fn dedicated_working_tab(app: &SolveApp, owner_tab: u64) -> Option<u6
     dedicated_chat_for_owner(app, owner_tab).map(|chat| chat.target_tab().unwrap_or(owner_tab))
 }
 
+/// Whether any conversation (other than `except_turn`) currently has a live turn targeting `tab`,
+/// regardless of which conversation is displayed in the panel.
+pub(crate) fn any_other_turn_busy_on_tab(app: &SolveApp, tab: u64, except_turn: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    let is_other_busy = |chat: &AgentChat, owner_tab: u64| -> bool {
+        if chat.state() != State::Busy && !chat.has_active_turn() {
+            return false;
+        }
+        if let (Some(exc), Some(active)) = (except_turn, chat.active_turn())
+            && Arc::ptr_eq(exc, &active)
+        {
+            return false;
+        }
+        chat.target_tab().unwrap_or(owner_tab) == tab
+    };
+    let active_tab = app.docs.current_tab();
+    if is_other_busy(&app.agent_chat, active_tab) {
+        return true;
+    }
+    if app.docs.shared_agent_chat.as_deref().is_some_and(|c| is_other_busy(c, active_tab)) {
+        return true;
+    }
+    if app.docs.active_tab_dedicated_chat.as_deref().is_some_and(|c| is_other_busy(c, active_tab)) {
+        return true;
+    }
+    app.docs.background_slots().any(|slot| is_other_busy(&slot.agent_chat, slot.tab))
+}
+
 pub(crate) fn set_dedicated_working_tab(app: &mut SolveApp, owner_tab: u64, working_tab: u64) {
-    if let Some(chat) = dedicated_chat_for_owner_mut(app, owner_tab)
-        && let Some(turn) = chat.turn.as_mut()
-    {
+    let Some(old_tab) = dedicated_working_tab(app, owner_tab) else { return };
+    if old_tab == working_tab {
+        if let Some(chat) = dedicated_chat_for_owner_mut(app, owner_tab)
+            && let Some(turn) = chat.turn.as_mut()
+        {
+            turn.target_tab = Some(working_tab);
+        }
+        return;
+    }
+    let active_tab = app.docs.current_tab();
+    let is_active_shown = owner_tab == active_tab && app.docs.active_dedicated_chat && app.docs.viewing_dedicated;
+    let is_active_parked = owner_tab == active_tab && app.docs.active_dedicated_chat && !app.docs.viewing_dedicated;
+    let mut chat = if is_active_shown {
+        std::mem::take(&mut app.agent_chat)
+    } else if is_active_parked {
+        let Some(boxed) = app.docs.active_tab_dedicated_chat.take() else { return };
+        *boxed
+    } else {
+        let Some(slot) = app.docs.slot_for_tab_mut(owner_tab).filter(|s| s.dedicated_chat) else { return };
+        std::mem::take(&mut slot.agent_chat)
+    };
+    if old_tab == active_tab {
+        merge_active_turn_on_session(&mut chat, &mut app.session);
+    } else if let Some(old_slot) = app.docs.slot_for_tab_mut(old_tab) {
+        merge_active_turn_on_session(&mut chat, &mut old_slot.session);
+    }
+    if let Some(turn) = chat.turn.as_mut() {
         turn.target_tab = Some(working_tab);
+        let new_session = if working_tab == active_tab { Some(&app.session) } else { app.docs.slot_for_tab(working_tab).map(|s| &s.session) };
+        if let Some(target_session) = new_session {
+            turn.start = Revision::of(&target_session.doc);
+            turn.start_undo = UndoMark::revision(&target_session.undo);
+        }
+    }
+    if is_active_shown {
+        app.agent_chat = chat;
+    } else if is_active_parked {
+        app.docs.active_tab_dedicated_chat = Some(Box::new(chat));
+    } else if let Some(slot) = app.docs.slot_for_tab_mut(owner_tab) {
+        slot.agent_chat = chat;
     }
 }
 
@@ -3134,24 +3189,48 @@ pub(crate) fn close_dedicated_chat(app: &mut SolveApp) {
     if !app.docs.active_dedicated_chat {
         return;
     }
+    let active_tab = app.docs.current_tab();
     if app.docs.viewing_dedicated {
-        if let Some(turn) = app.agent_chat.active_turn() {
+        let mut dedicated = std::mem::take(&mut app.agent_chat);
+        if let Some(turn) = dedicated.active_turn() {
             app.chat_jobs.cancel_turn(&turn);
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_turn(&turn);
+            }
         }
-        app.agent_chat.disconnect_document(&mut app.session, false);
+        let target_tab = dedicated.target_tab().unwrap_or(active_tab);
+        if target_tab != active_tab
+            && let Some(slot) = app.docs.slot_for_tab_mut(target_tab)
+        {
+            dedicated.disconnect_document(&mut slot.session, false);
+            crate::documents::release_background_forms_for_tab(app, target_tab);
+        } else {
+            dedicated.disconnect_document(&mut app.session, false);
+        }
         if let Some(mut main_chat) = app.docs.shared_agent_chat.take() {
-            std::mem::swap(&mut app.agent_chat, &mut main_chat);
-            app.agent_chat.swap_panel_shell(&mut main_chat);
+            main_chat.swap_panel_shell(&mut dedicated);
+            app.agent_chat = *main_chat;
         } else {
             let mut blank = AgentChat::default();
-            blank.swap_panel_shell(&mut app.agent_chat);
+            blank.swap_panel_shell(&mut dedicated);
             app.agent_chat = blank;
         }
     } else if let Some(mut dedicated) = app.docs.active_tab_dedicated_chat.take() {
         if let Some(turn) = dedicated.active_turn() {
             app.chat_jobs.cancel_turn(&turn);
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_turn(&turn);
+            }
         }
-        dedicated.disconnect_document(&mut app.session, false);
+        let target_tab = dedicated.target_tab().unwrap_or(active_tab);
+        if target_tab != active_tab
+            && let Some(slot) = app.docs.slot_for_tab_mut(target_tab)
+        {
+            dedicated.disconnect_document(&mut slot.session, false);
+            crate::documents::release_background_forms_for_tab(app, target_tab);
+        } else {
+            dedicated.disconnect_document(&mut app.session, false);
+        }
     }
     app.agent_chat.dedicated = false;
     app.agent_chat.opened_tabs.clear();
@@ -5152,36 +5231,93 @@ fn session_design_links(session: &solidcraft_engine::Session) -> Vec<(u64, Strin
         .collect()
 }
 
+/// Resolve a path to a stable set-membership key once per graph build, matching `vfs::same_file`
+/// alias semantics (canonicalizing reachable local paths while never probing refused hosts, and
+/// falling back to `std::path::absolute` / raw text when the file cannot be canonicalized).
+fn path_identity_key(path: &str, context: Option<&str>) -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if solidcraft_engine::io::vfs::design_path_refusal(path, context).is_none()
+            && let Ok(canon) = solidcraft_engine::io::vfs::canonicalize(path)
+        {
+            return canon;
+        }
+        if let Ok(abs) = std::path::absolute(path) {
+            return abs;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = context;
+    std::path::PathBuf::from(path)
+}
+
+struct PathIdentityCache {
+    keys: HashMap<String, std::path::PathBuf>,
+}
+
+impl PathIdentityCache {
+    fn new() -> Self {
+        Self { keys: HashMap::new() }
+    }
+
+    fn key(&mut self, path: &str, context: Option<&str>) -> std::path::PathBuf {
+        if let Some(existing) = self.keys.get(path) {
+            return existing.clone();
+        }
+        let resolved = path_identity_key(path, context);
+        self.keys.insert(path.to_owned(), resolved.clone());
+        resolved
+    }
+}
+
 fn collect_linked_descendants(root_path: Option<&str>, direct_links: &[String], open_tabs: &[OpenTabRef]) -> Vec<String> {
+    let mut cache = PathIdentityCache::new();
+    collect_linked_descendants_with_cache(root_path, direct_links, open_tabs, &mut cache).0
+}
+
+fn collect_linked_descendants_with_cache(
+    root_path: Option<&str>,
+    direct_links: &[String],
+    open_tabs: &[OpenTabRef],
+    cache: &mut PathIdentityCache,
+) -> (Vec<String>, HashSet<std::path::PathBuf>) {
     const MAX_LINK_EDGES: usize = 65_536;
     const MAX_LINK_SCAN_BYTES: u64 = 64 << 20;
 
-    let mut visited: Vec<String> = Vec::new();
-    let mut result: Vec<String> = Vec::new();
-    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let root_key = root_path.map(|r| cache.key(r, root_path));
+    let mut open_tab_by_key: HashMap<std::path::PathBuf, usize> = HashMap::with_capacity(open_tabs.len());
+    for (idx, tab) in open_tabs.iter().enumerate() {
+        if let Some(p) = tab.path.as_deref() {
+            open_tab_by_key.entry(cache.key(p, root_path)).or_insert(idx);
+        }
+    }
 
-    let already_seen = |list: &[String], candidate: &str| list.iter().any(|p| crate::documents::same_path(p, candidate));
-    let matches_root = |candidate: &str| root_path.is_some_and(|r| crate::documents::same_path(r, candidate));
+    let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut result: Vec<String> = Vec::new();
+    let mut queue: std::collections::VecDeque<(String, std::path::PathBuf)> = std::collections::VecDeque::new();
 
     for link in direct_links {
-        if link.is_empty() || matches_root(link) || already_seen(&visited, link) {
+        if link.is_empty() {
             continue;
         }
-        visited.push(link.clone());
+        let key = cache.key(link, root_path);
+        if root_key.as_ref().is_some_and(|rk| *rk == key) || !visited.insert(key.clone()) {
+            continue;
+        }
         result.push(link.clone());
-        queue.push_back(link.clone());
+        queue.push_back((link.clone(), key));
     }
 
     let mut edges = 0usize;
     let mut scan_left = MAX_LINK_SCAN_BYTES;
-    while let Some(current) = queue.pop_front() {
+    while let Some((current, current_key)) = queue.pop_front() {
         edges += 1;
         if edges > MAX_LINK_EDGES {
             break;
         }
         let mut children: Vec<String> = Vec::new();
-        if let Some(open_tab) = open_tabs.iter().find(|t| t.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &current))) {
-            children.extend(open_tab.links.iter().map(|(_, p)| p.clone()));
+        if let Some(&idx) = open_tab_by_key.get(&current_key) {
+            children.extend(open_tabs[idx].links.iter().map(|(_, p)| p.clone()));
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             if solidcraft_engine::io::is_design_path(&current)
@@ -5202,15 +5338,18 @@ fn collect_linked_descendants(root_path: Option<&str>, direct_links: &[String], 
             let _ = &mut scan_left;
         }
         for child in children {
-            if child.is_empty() || matches_root(&child) || already_seen(&visited, &child) {
+            if child.is_empty() {
                 continue;
             }
-            visited.push(child.clone());
+            let key = cache.key(&child, root_path);
+            if root_key.as_ref().is_some_and(|rk| *rk == key) || !visited.insert(key.clone()) {
+                continue;
+            }
             result.push(child.clone());
-            queue.push_back(child);
+            queue.push_back((child, key));
         }
     }
-    result
+    (result, visited)
 }
 
 #[derive(Clone)]
@@ -5218,15 +5357,20 @@ struct DedicatedSubtree {
     owner_tab: u64,
     owner_document_id: String,
     owner_path: Option<String>,
+    owner_key: Option<std::path::PathBuf>,
     owner_name: String,
     descendant_paths: Vec<String>,
+    descendant_keys: HashSet<std::path::PathBuf>,
     member_tabs: Vec<u64>,
 }
 
 impl DedicatedSubtree {
     fn contains_path(&self, path: &str) -> bool {
-        self.owner_path.as_deref().is_some_and(|p| crate::documents::same_path(p, path))
-            || self.descendant_paths.iter().any(|p| crate::documents::same_path(p, path))
+        let key = path_identity_key(path, self.owner_path.as_deref());
+        if self.owner_key.as_ref().is_some_and(|ok| *ok == key) || self.descendant_keys.contains(&key) {
+            return true;
+        }
+        self.owner_path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)) || self.descendant_paths.iter().any(|p| p == path)
     }
 
     fn contains_tab(&self, tab: u64) -> bool {
@@ -5235,10 +5379,12 @@ impl DedicatedSubtree {
 }
 
 fn build_dedicated_subtrees(open_tabs: &[OpenTabRef]) -> Vec<DedicatedSubtree> {
+    let mut cache = PathIdentityCache::new();
     let mut out = Vec::new();
     for owner in open_tabs.iter().filter(|t| t.has_dedicated) {
         let direct: Vec<String> = owner.links.iter().map(|(_, p)| p.clone()).collect();
-        let descendant_paths = collect_linked_descendants(owner.path.as_deref(), &direct, open_tabs);
+        let (descendant_paths, descendant_keys) = collect_linked_descendants_with_cache(owner.path.as_deref(), &direct, open_tabs, &mut cache);
+        let owner_key = owner.path.as_deref().map(|p| cache.key(p, owner.path.as_deref()));
         let mut member_tabs = Vec::new();
         if owner.tab != 0 {
             member_tabs.push(owner.tab);
@@ -5247,19 +5393,21 @@ fn build_dedicated_subtrees(open_tabs: &[OpenTabRef]) -> Vec<DedicatedSubtree> {
             if tab.tab == 0 || tab.tab == owner.tab {
                 continue;
             }
-            if tab.path.as_deref().is_some_and(|p| {
-                owner.path.as_deref().is_some_and(|op| crate::documents::same_path(op, p))
-                    || descendant_paths.iter().any(|dp| crate::documents::same_path(dp, p))
-            }) {
-                member_tabs.push(tab.tab);
+            if let Some(p) = tab.path.as_deref() {
+                let key = cache.key(p, owner.path.as_deref());
+                if owner_key.as_ref().is_some_and(|ok| *ok == key) || descendant_keys.contains(&key) {
+                    member_tabs.push(tab.tab);
+                }
             }
         }
         out.push(DedicatedSubtree {
             owner_tab: owner.tab,
             owner_document_id: owner.document_id.clone(),
             owner_path: owner.path.clone(),
+            owner_key,
             owner_name: owner.name.clone(),
             descendant_paths,
+            descendant_keys,
             member_tabs,
         });
     }

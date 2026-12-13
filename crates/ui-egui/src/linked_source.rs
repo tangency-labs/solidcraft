@@ -307,10 +307,11 @@ pub(crate) fn record(stamps: &mut Vec<(u64, Stamp)>, component: u64, stamp: Stam
 }
 
 /// Mark any open design's cached link stamp matching `saved_path` as stale so parent assemblies
-/// know the linked file updated on disk (#25499).
+/// know the linked file updated on disk (#25499). Uses path-only link resolution so saving one
+/// file never reads or hashes unrelated linked designs on the UI thread.
 pub(crate) fn notify_saved_path(app: &mut SolveApp, saved_path: &str) {
     if !app.session.doc.links.is_empty() {
-        let matches: Vec<u64> = read_files(&mut app.session)
+        let matches: Vec<u64> = linked_design_paths(&app.session)
             .into_iter()
             .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
             .map(|(c, _)| c)
@@ -326,7 +327,7 @@ pub(crate) fn notify_saved_path(app: &mut SolveApp, saved_path: &str) {
         if slot.session.doc.links.is_empty() {
             continue;
         }
-        let matches: Vec<u64> = read_files(&mut slot.session)
+        let matches: Vec<u64> = linked_design_paths(&slot.session)
             .into_iter()
             .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
             .map(|(c, _)| c)
@@ -337,11 +338,16 @@ pub(crate) fn notify_saved_path(app: &mut SolveApp, saved_path: &str) {
     }
 }
 
-/// The shown design's linked components with the files they read, as the engine resolves them
-/// (`component.links` `file`).
-fn read_files(session: &mut solidcraft_engine::Session) -> Vec<(u64, PathBuf)> {
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
+/// Resolve each linked component's target file path without touching disk, following the engine's
+/// link-resolution rules.
+fn linked_design_paths(session: &solidcraft_engine::Session) -> Vec<(u64, PathBuf)> {
+    session
+        .doc
+        .links
+        .iter()
+        .filter(|(_, link)| !link.path.trim().is_empty())
+        .map(|(&comp, link)| (comp, solidcraft_engine::cmd::resolve_design_link_path(session.path.as_deref(), &link.path)))
+        .collect()
 }
 
 /// The links of the shown design it holds no record of yet (it was just opened, a link was just

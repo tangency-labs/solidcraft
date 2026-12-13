@@ -778,16 +778,10 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
             });
             ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
-                let was = app.preferences.agent_shared_session;
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_shared_session"), &mut app.preferences.agent_shared_session)
                     .backing_on_hover_text(tr!("ui.agent_shared_session_note"));
                 solidcraft_ui_registry::publish_target("prefs:agent_shared_session", response.rect);
                 solidcraft_ui_registry::publish_handle("prefs:agent_shared_session", response.rect.center());
-                if !was && app.preferences.agent_shared_session {
-                    crate::documents::disconnect_background_chats(app, false);
-                } else if was && !app.preferences.agent_shared_session {
-                    crate::documents::close_all_dedicated_chats(app);
-                }
             });
             ui_kit::row(ui, "", |ui| {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_follow_opened_tabs"), &mut app.preferences.agent_follow_opened_tabs)
