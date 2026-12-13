@@ -78,8 +78,8 @@ use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
-use crate::nurbs::nurbs_srf::decompose_srf;
-use crate::nurbs::srf_basic::Surface as Nurb;
+use crate::nurbs::nurbs_srf::{decompose_srf, srf_band_bezier};
+use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 
 use super::bernstein::{
     add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3, deriv_v3_bounded,
@@ -780,13 +780,21 @@ fn border_of(ps: &[Vec<Patch>], side: PoleSide) -> Vec<&Patch> {
 
 /// The one point the domain boundary `side` of the net `ps` collapses to: every patch on it
 /// collapses on that side alone ([`detect_pole`]), all at one point to rounding (`gamma(32)`
-/// of the coordinates). `None` where any patch does not, or the boundary has none.
-fn collapsed_pole(ps: &[Vec<Patch>], side: PoleSide) -> Option<Vec3> {
+/// of the coordinates). `None` where any patch does not, or the boundary has none. Polls the
+/// cancel token at each patch (#28777 review).
+///
+/// # Errors
+///
+/// A cancel.
+fn collapsed_pole(k: &Kernel, ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<Vec3>> {
     let mut pole_ref: Option<Vec3> = None;
     for patch in border_of(ps, side) {
-        let (p_side, pole) = detect_pole(patch)?;
+        k.check_cancelled(OP)?;
+        let Some((p_side, pole)) = detect_pole(patch) else {
+            return Ok(None);
+        };
         if p_side != side {
-            return None;
+            return Ok(None);
         }
         match pole_ref {
             None => pole_ref = Some(pole),
@@ -794,13 +802,13 @@ fn collapsed_pole(ps: &[Vec<Patch>], side: PoleSide) -> Option<Vec3> {
                 for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
                     let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
                     if (a - b).abs() > tol {
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
         }
     }
-    pole_ref
+    Ok(pole_ref)
 }
 
 /// If every patch on the domain boundary `side` collapses to one smooth order-1 pole (all
@@ -827,7 +835,7 @@ fn smooth_pole_boundary(
     tol: f64,
 ) -> Result<Option<(Vec3, Vec3)>> {
     let binomials = Binomials::new();
-    let Some(pole) = collapsed_pole(ps, side) else {
+    let Some(pole) = collapsed_pole(k, ps, side)? else {
         return Ok(None);
     };
     let mut tangents: Vec<Vec3> = Vec::new();
@@ -1025,12 +1033,21 @@ fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol
 /// (#28776) The strip of `s` along the side `side` of the parameter box `uv_box` (`[u0, u1,
 /// v0, v1]`), as deep as half the box's first span there, so that no patch of it has a second
 /// collapsed side (a single span holding both poles of a closed profile), as the pole tests
-/// read a net (`[iu][iv]`, one span deep). `None` where the box has no strip.
+/// read a net (`[iu][iv]`, one span deep). The strip lies inside one span across the side, so
+/// it is made a Bezier across it from that span's control rows alone ([`srf_band_bezier`])
+/// before it is decomposed along the side (#28777 review): the work is linear in the side's
+/// spans, not in the net's, and the cancel token is polled between the two. `None` where the
+/// box has no strip.
 ///
 /// # Errors
 ///
-/// Those of the Bezier decomposition.
-fn strip_of(s: &Nurb, uv_box: [f64; 4], side: PoleSide) -> Result<Option<Vec<Vec<Patch>>>> {
+/// A cancel; those of the Bezier decomposition.
+fn strip_of(
+    k: &Kernel,
+    s: &Nurb,
+    uv_box: [f64; 4],
+    side: PoleSide,
+) -> Result<Option<Vec<Vec<Patch>>>> {
     let [u0, u1, v0, v1] = uv_box;
     // half the way from a side of the box to the next knot inside it (or its other side)
     let from_lo = |knots: &[f64], lo: f64, hi: f64| {
@@ -1048,7 +1065,15 @@ fn strip_of(s: &Nurb, uv_box: [f64; 4], side: PoleSide) -> Result<Option<Vec<Vec
     if !(positive(strip[1] - strip[0]) && positive(strip[3] - strip[2])) {
         return Ok(None);
     }
-    let flat = patches_in(s, Some(strip))?;
+    let (lo, hi, dir) = match side {
+        PoleSide::U0 | PoleSide::U1 => (strip[0], strip[1], Direction::U),
+        PoleSide::V0 | PoleSide::V1 => (strip[2], strip[3], Direction::V),
+    };
+    let Some(band) = srf_band_bezier(s, lo, hi, dir) else {
+        return Ok(None);
+    };
+    k.check_cancelled(OP)?;
+    let flat = patches_in(&band, Some(strip))?;
     // the strip as the pole tests read a net: `[iu][iv]`, one span deep
     let ps: Vec<Vec<Patch>> = match side {
         PoleSide::U0 | PoleSide::U1 => vec![flat],
@@ -1063,18 +1088,22 @@ fn strip_of(s: &Nurb, uv_box: [f64; 4], side: PoleSide) -> Result<Option<Vec<Vec
 /// along it vanishes there. That is all the limits of the normal at a collapsed boundary need
 /// (`N = S_u x S_v` vanishes there and its first-order part `N1` gives the normal, turning or
 /// not); whether the offset collapses there too is [`smooth_pole_boundary`]'s question, the
-/// construction's. Work linear in the strip's patches. `None` where the side does not
-/// collapse, or the box has no strip.
+/// construction's. Work linear in the side's spans ([`strip_of`]), the cancel token polled at
+/// each of its patches. `None` where the side does not collapse, or the box has no strip.
 ///
 /// # Errors
 ///
-/// Those of the Bezier decomposition.
+/// A cancel; those of the Bezier decomposition.
 pub(crate) fn collapsed_on_side(
+    k: &Kernel,
     s: &Nurb,
     uv_box: [f64; 4],
     side: PoleSide,
 ) -> Result<Option<Vec3>> {
-    Ok(strip_of(s, uv_box, side)?.and_then(|ps| collapsed_pole(&ps, side)))
+    match strip_of(k, s, uv_box, side)? {
+        Some(ps) => collapsed_pole(k, &ps, side),
+        None => Ok(None),
+    }
 }
 
 /// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
@@ -2683,8 +2712,9 @@ fn judge_patches<T>(
 ///
 /// # Errors
 ///
-/// A cancel, polled once per row of patches (the walk runs after the construction's last
-/// poll): it is no `None`, which leaves the caller to compute the bound itself.
+/// A cancel, polled once per row of patches and once after the last row (the walk runs after
+/// the construction's last poll, and its callers return the net it ends with; #28777 review):
+/// it is no `None`, which leaves the caller to compute the bound itself.
 #[allow(clippy::too_many_arguments)]
 fn record_bound(
     k: &Kernel,
@@ -2708,6 +2738,7 @@ fn record_bound(
         };
         worst = w;
     }
+    k.check_cancelled(OP)?;
     Ok(proofs.next().is_none().then_some(worst))
 }
 
@@ -6958,7 +6989,7 @@ mod tests {
         let turning = fan([(1.0, 0.0, 0.0), (1.0, 0.5 * a, 0.0), (1.0, a, a)]);
         let flat = fan([(1.0, 0.0, 0.0), (1.0, 0.5, 0.0), (1.0, 1.0, 0.0)]);
         let side = |s: &Nurb| {
-            let strip = strip_of(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0)
+            let strip = strip_of(&Kernel::default(), s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0)
                 .unwrap()
                 .expect("a strip");
             smooth_pole_boundary(&Kernel::default(), &strip, PoleSide::V0, 1.0, 1e-9)
@@ -6966,7 +6997,9 @@ mod tests {
         assert!(side(&turning).unwrap().is_none());
         // both collapse to one point: the turning one is a pole of the base, not of the offset
         for s in [&turning, &flat] {
-            let collapsed = collapsed_on_side(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0).unwrap();
+            let collapsed =
+                collapsed_on_side(&Kernel::default(), s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0)
+                    .unwrap();
             assert_eq!(collapsed, Some(Vec3::new(0.0, 0.0, 0.0)));
         }
         let (pole, n) = side(&flat).unwrap().expect("a flat fan's pole is smooth");
@@ -6974,22 +7007,90 @@ mod tests {
         assert!((n.z.abs() - 1.0).abs() < 1e-15, "{n:?}");
     }
 
+    /// #28777 (review): the evaluator's collapse test reads the strip along the side from the
+    /// span's own control rows ([`srf_band_bezier`]), not from the whole net's decomposition: a
+    /// fan of 200 spans along `u` and three across collapses at `v = 0` to its pole, and does not
+    /// at `v = 1`; a cancelled kernel stops the test.
+    #[test]
+    fn a_side_collapses_from_its_strip_alone_and_stops_on_a_cancel() {
+        use crate::kernel::CancelToken;
+        let spans = 200;
+        let pole = Vec3::new(1.0, 2.0, 3.0);
+        let rows = spans + 2;
+        let net: Vec<Vec<CPoint>> = (0..rows)
+            .map(|i| {
+                let t = f64::from(u32::try_from(i).unwrap()) / 7.0;
+                (0..5)
+                    .map(|j| {
+                        if j == 0 {
+                            CPoint::new(pole.x, pole.y, pole.z, NOW)
+                        } else {
+                            let r = f64::from(j);
+                            CPoint::new(
+                                pole.x + r * det::cos(t),
+                                pole.y + r * det::sin(t),
+                                pole.z + r,
+                                NOW,
+                            )
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut u = vec![0.0; 3];
+        u.extend((1..spans).map(|i| f64::from(u32::try_from(i).unwrap())));
+        u.extend([f64::from(u32::try_from(spans).unwrap()); 3]);
+        let v = vec![0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0];
+        let s = Nurb::new(net, 2, 2, u, v).unwrap();
+        let k = Kernel::default();
+        let uv_box = [0.0, f64::from(u32::try_from(spans).unwrap()), 0.0, 1.0];
+        let strip = strip_of(&k, &s, uv_box, PoleSide::V0)
+            .unwrap()
+            .expect("a strip");
+        assert_eq!(strip.len(), spans);
+        assert!(strip.iter().all(|r| r.len() == 1));
+        let found = collapsed_on_side(&k, &s, uv_box, PoleSide::V0)
+            .unwrap()
+            .expect("a pole");
+        assert!(
+            (found - pole).length() <= 1e-15 * pole.length(),
+            "{found:?}"
+        );
+        assert_eq!(
+            collapsed_on_side(&k, &s, uv_box, PoleSide::V1).unwrap(),
+            None
+        );
+        // a box inside the domain, its side at no knot: the strip of its own span, no pole there
+        let inner = [10.5, 20.25, 0.1, 0.9];
+        assert_eq!(
+            collapsed_on_side(&k, &s, inner, PoleSide::V0).unwrap(),
+            None
+        );
+        let mut cancelled = Kernel::default();
+        let token = CancelToken::new();
+        token.cancel();
+        cancelled.set_cancel_token(token);
+        assert!(collapsed_on_side(&cancelled, &s, uv_box, PoleSide::V0).is_err());
+    }
+
     /// #28775 (review): the recognition's tolerance is the shape's own, not its distance from
     /// the world origin's. A quarter ellipse with the axes `10` and `10.01`, extruded along its
     /// axis at `z = 1e8`, was within `1e-9 (1 + 1e8)` of a circle, and its turned net could not
     /// converge (the offset refused, the general net never tried). It is left to the general net;
     /// the circle's quarter, the axes `10` and `10`, is still recognised there and turned.
+    /// #28777 (review): nor is its length along the axis part of its shape: the same ellipse
+    /// extruded from `z = 0` to `1e8` is left to the general net too, the circle still turned.
     #[test]
     fn a_far_ellipse_is_not_taken_for_a_circle() {
         let k = Kernel::default();
         let c = core::f64::consts::FRAC_1_SQRT_2;
         let far = 1e8;
-        let extruded = |[a, b]: [f64; 2]| {
+        let extruded = |[a, b]: [f64; 2], [z0, z1]: [f64; 2]| {
             let net = [(a, 0.0), (a, b), (0.0, b)]
                 .iter()
                 .zip([1.0, c, 1.0])
                 .map(|(&(x, y), w)| {
-                    [far, far + 1.0]
+                    [z0, z1]
                         .iter()
                         .map(|&z| CPoint::new(x * w, y * w, z * w, w))
                         .collect()
@@ -7008,24 +7109,30 @@ mod tests {
             rounds: MAX_ROUNDS,
             spans: MAX_SPANS,
         };
-        let ellipse = extruded([10.0, 10.01]);
-        let taken = revolution::revolution_offset_within(&k, &ellipse, 0.1, 1e-6, budget);
-        assert!(
-            matches!(taken, Ok(None)),
-            "{:?}",
-            taken.map(|m| m.map(|m| m.bound))
-        );
-        let made = certified_offset(&k, &ellipse, 0.1, 1e-6).unwrap();
-        assert!(!made.circle_joints && made.bound <= 1e-6, "{}", made.bound);
-        let circle = extruded([10.0, 10.0]);
-        let turned = revolution::revolution_offset_within(&k, &circle, 0.1, 1e-6, budget)
-            .unwrap()
-            .expect("the far circle's quarter is a turn");
-        assert!(
-            turned.circle_joints && turned.bound <= 1e-6,
-            "{}",
-            turned.bound
-        );
+        for zs in [[far, far + 1.0], [0.0, far]] {
+            let ellipse = extruded([10.0, 10.01], zs);
+            let taken = revolution::revolution_offset_within(&k, &ellipse, 0.1, 1e-6, budget);
+            assert!(
+                matches!(taken, Ok(None)),
+                "{zs:?}: {:?}",
+                taken.map(|m| m.map(|m| m.bound))
+            );
+            let made = certified_offset(&k, &ellipse, 0.1, 1e-6).unwrap();
+            assert!(
+                !made.circle_joints && made.bound <= 1e-6,
+                "{zs:?}: {}",
+                made.bound
+            );
+            let circle = extruded([10.0, 10.0], zs);
+            let turned = revolution::revolution_offset_within(&k, &circle, 0.1, 1e-6, budget)
+                .unwrap()
+                .expect("the circle's quarter is a turn");
+            assert!(
+                turned.circle_joints && turned.bound <= 1e-6,
+                "{zs:?}: {}",
+                turned.bound
+            );
+        }
     }
 
     /// #28775 (review): the span budget counts every span of the turned net, the base's own and

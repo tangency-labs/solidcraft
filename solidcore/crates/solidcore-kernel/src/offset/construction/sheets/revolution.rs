@@ -162,13 +162,19 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
     // shape from the world origin's: `near` grows with `size`, so a quarter ellipse far from
     // the origin (axes 10 and 10.01 at 1e8) was within it of a circle, and its turned net could
     // then not converge (the offset refused, the general construction never tried). The first
-    // term is the relative tolerance at the scale of the shape's extent from its centre; the
-    // second the rounding of coordinates of magnitude `size` and of their subtraction from the
-    // centre, which keeps a genuine circle far from the origin recognised
+    // term is the relative tolerance at the scale of the shape's radial extent, its farthest
+    // point from the axis: the length along the axis is no part of a circle's shape, and with it
+    // the same ellipse extruded from `z = 0` to `1e8` was again within it of a circle (#28777
+    // review). The second term is the rounding of coordinates of magnitude `size` (axial ones
+    // included) and of their subtraction from the centre, which keeps a genuine circle far from
+    // the origin, or long along its axis, recognised
     let extent = net
         .iter()
         .flatten()
-        .map(|(x, _)| (*x - origin).length())
+        .map(|(x, _)| {
+            let from = *x - origin;
+            (from - axis * from.dot(axis)).length()
+        })
         .fold(0.0_f64, f64::max);
     let near_local = RECOGNITION * (1.0 + extent) + 64.0 * f64::EPSILON * size;
     let w0 = at(0, widest)?.1;

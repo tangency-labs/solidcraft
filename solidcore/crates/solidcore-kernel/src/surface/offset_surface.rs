@@ -4268,7 +4268,7 @@ fn collapsed_pole_limit(
         eval_domain.v_min(),
         eval_domain.v_max(),
     ];
-    if ignored(collapsed_on_side(net, uv_box, side))?
+    if ignored(collapsed_on_side(k, net, uv_box, side))?
         .flatten()
         .is_none()
     {
@@ -6731,20 +6731,33 @@ mod tests {
         }
     }
 
-    /// #28777 (review): an offset where the base's tangents are nearly parallel, their cross
-    /// product's enclosure as wide as the product, is either within the tolerance of the exact
-    /// offset or refused typed, never displaced along a direction nothing bounds. The
-    /// parallelogram `S(u, v) = u (1, 1, 1) + v (1, 1 + a, 1 - a)`, `a = 2^-52`, has the normal
-    /// `(-2, 1, 1) / sqrt 6` everywhere (its numerator `a (-2, 1, 1)` is exact in doubles), so
-    /// its offset by `d = 1000` is `S + d (-2, 1, 1) / sqrt 6`.
+    /// #28777 (review): an offset where the base's tangents are nearly parallel, the net's proof
+    /// of the normal (`proved_base_normal`) not bounding its direction to the tolerance, is
+    /// either within the tolerance of the exact offset or refused typed, never displaced along
+    /// the proof's unbounded direction. The parallelogram `S(u, v) = u p + v q`,
+    /// `p = (1/2, 1/2, 1/2)`, `q = (1/2, 1/2 + a, 1/2 - a)`, `a = 2^-40`, has the normal
+    /// `(-2, 1, 1) / sqrt 6` everywhere (`p x q = a (-1, 1/2, 1/2)`), so its offset by `d = 1000`
+    /// is `S + d (-2, 1, 1) / sqrt 6`. Every corner is exact in doubles, the far one
+    /// `p + q = (1, 1 + a, 1 - a)` too (#28777 review: with `p = (1, 1, 1)` it was
+    /// `(2, 2 + a, 2 - a)`, which rounds to `(2, 2, 2 - a)`, and the net was no parallelogram).
+    /// `|p x q| = a sqrt(3/2) ~ 1.1e-12` lies below the evaluator's tolerance, so the proof is
+    /// asked, and its enclosure excludes zero (with `a = 2^-52` it did not, and the proof's guard
+    /// on the direction was never reached); its width `rho ~ 3e-14` turns the direction by up to
+    /// `rho / |p x q| ~ 3e-2`, which the guard (`2 |d| rho <= tol |p x q|`) refuses: without it
+    /// the point at `(1, 1/4)` is `0.019` off. The parameters are dyadic, where the tangents the
+    /// evaluator falls back to are exact.
     #[test]
     fn an_offset_of_nearly_parallel_tangents_is_exact_or_refused_typed() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::{CPoint, NOW};
 
         let k = Kernel::default();
-        let a = det::powi(2.0, -52);
-        let (p, q) = (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 1.0 + a, 1.0 - a));
+        let a = det::powi(2.0, -40);
+        let (p, q) = (Vec3::new(0.5, 0.5, 0.5), Vec3::new(0.5, 0.5 + a, 0.5 - a));
+        // the net is the parallelogram itself: its far corner is `p + q` without rounding
+        assert_eq!(p + q, Vec3::new(1.0, 1.0 + a, 1.0 - a));
+        assert_eq!((p + q) - p, q);
+        assert_eq!((p + q) - q, p);
         let corner = |v: Vec3| CPoint::new(v.x, v.y, v.z, NOW);
         let net = vec![
             vec![corner(Vec3::ZERO), corner(q)],
