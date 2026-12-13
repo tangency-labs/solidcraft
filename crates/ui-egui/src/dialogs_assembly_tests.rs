@@ -6020,25 +6020,45 @@ fn interference_results_copy_as_csv() {
 /// when it moved.
 #[test]
 fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
-    let mut h = crate::scenario::Harness::new();
-    for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
-        h.app.run("solid.box", json!({"corner": corner, "length": 60, "width": 40, "height": 20, "body_name": name, "operation": "new"})).unwrap();
-    }
-    let id = h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, 10]}, "count": 3})).unwrap()["feature"]
-        .as_u64()
-        .unwrap();
-    let saved = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
-        solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, .. } => {
-            axis_ref.clone()
+    for (placing, matrix) in [
+        ("unplaced", None),
+        ("moved", Some(json!({"translate": [40, 15, 5]}))),
+        ("turned", Some(json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+            h.app
+                .run("solid.box", json!({"corner": corner, "length": 60, "width": 40, "height": 20, "body_name": name, "operation": "new"}))
+                .unwrap();
         }
-        other => panic!("{other:?}"),
-    };
-    let before = saved(&h.app);
-    assert!(before.is_some(), "made with a reference to the edge");
-    h.app.edit_feature(id);
-    let d = h.app.dialog.take().unwrap();
-    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
-    assert_eq!(saved(&h.app), before, "the pattern still follows the edge");
+        let id = h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, 10]}, "count": 3})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        if let Some(mut mv) = matrix {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            mv["occurrence"] = json!(occ(&h.app, "Part"));
+            h.app.run("occurrence.move", mv).unwrap();
+            h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        }
+        let saved = |app: &SolveApp| {
+            let axis_ref = match &app.session.doc.feature(id).unwrap().kind {
+                solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, .. } => {
+                    axis_ref.clone()
+                }
+                other => panic!("{other:?}"),
+            };
+            let state = app.session.world_state().unwrap();
+            let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            (axis_ref, bounds)
+        };
+        let before = saved(&h.app);
+        assert!(before.0.is_some(), "{placing}: made with a reference to the edge");
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{placing}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}: {e}"));
+        assert_eq!(saved(&h.app), before, "{placing}: the pattern still follows the edge");
+    }
 }
 
 /// #26225: the window's own button, after a check that found an overlap.
