@@ -15,18 +15,32 @@ use crate::{KernelError, Result};
 ///
 /// # Errors
 /// A solid that names an edge or vertex it does not have, has a coordinate that is not finite, does
-/// not close, is too large for the round trip ([`fits_the_reader`]), or that the STEP import does
-/// not accept as one body.
+/// not close, is too large for the round trip ([`fits_the_reader`]), that the STEP import does
+/// not accept as one body, or that SMLib's check fails beyond its warnings ([`usable`]).
 pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
     let step = crate::guard("building a solid from its faces", || step_text(solid))?;
     fits_the_reader(step.len(), crate::step_max_bytes())?;
     let read = crate::step_in::step_import(&step)?;
     let mut bodies = read.bodies.into_iter();
     match (bodies.next(), bodies.next()) {
-        (Some(one), None) if one.closed => Ok(one.body),
+        (Some(one), None) if one.closed => usable(one.body),
         (Some(_), None) => Err(KernelError::Invalid("the solid's faces do not close: an edge is used by one face only".into())),
         (None, _) => Err(KernelError::Failed(format!("the solid's faces did not make a body: {}", read.warnings.join("; ")))),
         (Some(_), Some(_)) => Err(KernelError::Failed("the solid's faces made several bodies".into())),
+    }
+}
+
+/// `body` when SMLib's check passes it, fails only warning tests of its curves, or does not run
+/// on it. A body that fails any other test (a face whose edges partly coincide, an edge beside a
+/// face's seam) is refused here, naming the tests, with the Standard method as the way round:
+/// every feature after Convert Mesh, and Repair Part, would refuse it anyway (#31225). The import
+/// already ran the check and keeps it with the body, so it is not run again.
+fn usable(body: Body) -> Result<Body> {
+    match crate::validation::failing_check(&body)? {
+        crate::validation::Checked::Failed(failure) if crate::validation::fails_beyond_warnings(&failure) => Err(KernelError::Invalid(format!(
+            "the reconstructed solid fails SMLib's check, so no feature could use it ({failure}): convert the mesh with the Standard method instead"
+        ))),
+        _ => Ok(body),
     }
 }
 

@@ -380,6 +380,15 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
 }
 
+/// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
+/// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
+/// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body
+/// that fails only them is kept; any other failed test (a face's edges coincide, an edge near a
+/// seam) is one every later operation on the body is refused for.
+pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
+    failure.tests.iter().any(|t| !matches_named_test(&t.name, WARNING_TESTS) && !matches_named_test(&t.name, STORAGE_TESTS))
+}
+
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
 /// (`operands`, as [`refuses`] takes them) fails too. A boolean, round or shell that carries
 /// the curves of such a part over untouched makes a result that fails the same tests, which says
@@ -1080,6 +1089,25 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check that fails only warning tests of a curve keeps the body; a face test failed
+    /// beside them, or alone, does not (#31225).
+    #[test]
+    fn only_a_failure_beyond_the_warning_tests_makes_a_body_unusable() {
+        let test = |name: &str| FailedTest { name: name.into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 };
+        let failed = |names: &[&str]| CheckFailure { failures: names.len(), tests: names.iter().map(|n| test(n)).collect() };
+        let kink = "SmBSplineCurve::Test #7 Bad CurveKink: 2D BSplineCurve Warning: Kink at interior knot";
+        let coincident = "SmFace::Test #34 Face has partially Coincident Edges: Face has partially Coincident Edges.";
+        let seam = "SmFace::Test #36 Face Near missing Seam: Face Surface Seam has suspicious Edge near seam";
+        assert!(!fails_beyond_warnings(&failed(&[kink])));
+        assert!(!fails_beyond_warnings(&failed(&[kink, "SmBSplineCurve::Test #15 Bad Repeated CPts"])));
+        assert!(fails_beyond_warnings(&failed(&[kink, coincident])));
+        assert!(fails_beyond_warnings(&failed(&[coincident, kink])));
+        assert!(fails_beyond_warnings(&failed(&[seam])));
+        // a curve test that is not a warning: the curve kinks back on itself
+        assert!(fails_beyond_warnings(&failed(&["SmBSplineCurve::Test #9 ERROR: Curve kinks back on itself"])));
+        assert!(!fails_beyond_warnings(&failed(&[])));
+    }
 
     #[test]
     fn a_step_is_checked_only_under_each_step() {
