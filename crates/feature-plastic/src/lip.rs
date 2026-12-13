@@ -447,8 +447,14 @@ fn wall(p: &Piece, n: Vec3, bottom: &AUse, top: &AUse, up_a: u32, up_b: u32, rig
 pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool) -> Result<Body> {
     let sized = width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite();
     // A kernel holding the body that raises bands itself: its band, the body never taken apart.
+    // Checked as solidcore's band is, before it becomes the lip.
     if sized && let Some(made) = solidcraft_kernel::assemble::held_raise_band(body, at, width, height, outside) {
-        return made;
+        let made = made?;
+        let problems = made.validity();
+        if !problems.is_empty() {
+            return Err(fail(&problems.join("; ")));
+        }
+        return Ok(made);
     }
     body.require_brep("a lip")?;
     if !sized {

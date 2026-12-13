@@ -910,8 +910,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// The band of the planar face of `body` at `at` that runs `width` wide along the face's outer
     /// loop (`outside`) or its inner loop raised by `height` along the face's outward normal (a
     /// plastic part's lip): the band's walls continue the walls below, the rest of the face stays.
-    /// Held by this kernel, with its history over `[body]`. Refusals are [`crate::LipRefusal`]'s
-    /// where they apply. `None`: the band is built from solidcore's form of the body.
+    /// Held by this kernel, with its history over `[body]`, and checked as solidcore's band is (a
+    /// band that is not a valid solid is refused). An error, refusals included, is logged and the
+    /// band is built from solidcore's form of the body, which refuses in its own words; so does
+    /// `None`.
     fn raise_band(
         &self,
         _body: &dyn HeldBody,

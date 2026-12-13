@@ -288,6 +288,9 @@ fn a_kernel_holding_the_body_raises_its_band_itself() {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+        fn counts(&self) -> Option<(usize, usize)> {
+            Some((self.0.face_count(), self.0.edge_count()))
+        }
         // Drawn as solidcore draws the same body: what picking its face asks when solidcore
         // builds the band instead.
         fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
@@ -313,6 +316,7 @@ fn a_kernel_holding_the_body_raises_its_band_itself() {
     #[derive(Debug)]
     enum Answer {
         Band(Box<Body>),
+        Open(Box<Body>),
         Declines,
         Fails,
     }
@@ -336,7 +340,7 @@ fn a_kernel_holding_the_body_raises_its_band_itself() {
             assert_eq!(body.backend(), BackendId("bands"), "asked of its own body");
             self.asked.lock().unwrap().push((at, width, height, outside));
             match &self.answer {
-                Answer::Band(made) => Some(Ok(Arc::new(Held((**made).clone())))),
+                Answer::Band(made) | Answer::Open(made) => Some(Ok(Arc::new(Held((**made).clone())))),
                 Answer::Declines => None,
                 Answer::Fails => Some(Err(BackendError::Invalid("no band".into()))),
             }
@@ -356,4 +360,13 @@ fn a_kernel_holding_the_body_raises_its_band_itself() {
         assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !raises, "the body taken apart only when solidcore builds the band");
         assert_eq!(lip.record(), want.record(), "raises: {raises}");
     }
+    // A band that is not a closed solid (its bottom face taken away) is refused as solidcore
+    // refuses its own, never taken as the lip.
+    let (_, open) = unstitch(&want, &[Vec3::new(0.0, 0.0, 0.0)]).unwrap();
+    let open = open.expect("the faces left");
+    assert!(!open.validity().is_empty(), "an open band");
+    let kernel = Arc::new(Bands { answer: Answer::Open(Box::new(open)), asked: Mutex::new(Vec::new()) });
+    let held = Body::held(Arc::new(Held(sh.clone())));
+    let refused = api::asked::with(kernel, || raise_band(&held, at, 1.0, 1.5, false)).expect_err("an open band is refused");
+    assert!(refused.to_string().contains("raising a band: shell 0 is open"), "{refused}");
 }
