@@ -208,15 +208,22 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     }
 }
 
-/// The scales offered wherever one is chosen ([`Drawing::scale_choices`]), each labelled as the
-/// drawing writes it, with its ratio when that differs: `1/2" = 1'-0" (1:24)`, `HALF SIZE (1:2)`.
-pub(super) fn scale_choices(drawing: Option<&Drawing>) -> Vec<(Scale, String)> {
+/// The scales offered wherever one is chosen ([`Drawing::scale_choices`]: its own first, then its
+/// notation's presets, and with `all` the other notation's too), each labelled as the drawing writes
+/// it, with its ratio when that differs: `1/2" = 1'-0" (1:24)`, `HALF SIZE (1:2)`.
+pub(super) fn scale_choices(drawing: Option<&Drawing>, all: bool) -> Vec<(Scale, String)> {
     let Some(drawing) = drawing else { return Vec::new() };
     let label = |scale: Scale| {
         let (written, ratio) = (drawing.write_scale(scale), scale.to_string());
         if written == ratio { ratio } else { format!("{written} ({ratio})") }
     };
-    drawing.scale_choices().into_iter().map(|scale| (scale, label(scale))).collect()
+    drawing.scale_choices(all).into_iter().map(|scale| (scale, label(scale))).collect()
+}
+
+/// The last entry of a scale list: show the other notation's presets too, or only the drawing's
+/// own notation again. Choosing it changes no scale.
+pub(super) fn more_scales_label(all: bool) -> &'static str {
+    if all { tr!("ui.drawing_panel.scales_fewer") } else { tr!("ui.drawing_panel.scales_all") }
 }
 
 fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
@@ -256,6 +263,8 @@ pub(super) struct ViewEdit {
     bodies: Option<Bodies>,
     /// The view's lists are its parent's, not its own.
     inherited: bool,
+    /// The scale list shows the other notation's presets too.
+    all_scales: bool,
     /// What the view draws, as Shows offers it: all bodies, as shown in the design, or the bodies
     /// chosen in the list ([`ShowsChoice`]).
     shows: ShowsChoice,
@@ -433,7 +442,6 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction);
-    let scale_list = scale_choices(app.session.drawing("drawing.inspect").ok().map(AsRef::as_ref));
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -450,6 +458,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             read,
             bodies: None,
             inherited: false,
+            all_scales: false,
             shows: ShowsChoice::All,
             read_from: None,
         }
@@ -499,14 +508,19 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
         // A preset or one of the drawing's own scales, chosen, is typed in for Apply; "As typed" for any other.
+        let scale_list = scale_choices(app.session.drawing("drawing.inspect").ok().map(AsRef::as_ref), edit.all_scales);
         if !scale_list.is_empty() {
             let typed = edit.scale.trim().parse::<Scale>().ok();
             let current = typed.and_then(|typed| scale_list.iter().position(|(scale, _)| same_scale(*scale, typed))).map_or(0, |at| at + 1);
-            let labels: Vec<&str> =
-                std::iter::once(tr!("ui.drawing_panel.scale_typed")).chain(scale_list.iter().map(|(_, label)| label.as_str())).collect();
+            let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.scale_typed"))
+                .chain(scale_list.iter().map(|(_, label)| label.as_str()))
+                .chain([more_scales_label(edit.all_scales)])
+                .collect();
             let mut chosen = current;
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.scale_preset"), "drawing:edit:scale_preset", &mut chosen, &labels);
-            if chosen != current
+            if chosen == labels.len() - 1 {
+                edit.all_scales = !edit.all_scales;
+            } else if chosen != current
                 && let Some((scale, _)) = chosen.checked_sub(1).and_then(|at| scale_list.get(at))
             {
                 edit.scale = scale.to_string();

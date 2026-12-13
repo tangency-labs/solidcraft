@@ -20,7 +20,7 @@ use solidcraft_doc::drawing::{self, Drawing, SheetComponent, Source, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
-use solidcraft_geom::drawing_view::{ProjectedSide, Scale};
+use solidcraft_geom::drawing_view::{ProjectedSide, Scale, ScaleNotation};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_sketch::PaperFonts;
 
@@ -234,6 +234,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(text_height) = request.text_height {
         d.text_height = text_height;
+    }
+    // A new drawing in inches or feet writes its scales in inches to the foot (1/2" = 1'-0") and
+    // offers those. A template that chose ratios can't be told from the default, so a new inch
+    // drawing starts imperial whatever its template; Drawing settings switch it back.
+    let unit = match &d.units {
+        drawing::Units::Fixed { unit } => unit.as_str(),
+        drawing::Units::FollowModel => s.doc.units.as_str(),
+    };
+    if matches!(unit.trim(), "in" | "inch" | "inches" | "ft" | "foot" | "feet") {
+        d.scale_notation = ScaleNotation::Architectural;
     }
     if let Some(font) = font(cmd, request.font.as_deref())? {
         d.font = font.to_string();

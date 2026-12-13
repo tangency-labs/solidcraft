@@ -138,6 +138,8 @@ pub(super) struct Placement {
     angle: String,
     /// The scale a base view is placed at, paper:model.
     scale: Scale,
+    /// The scale list shows the other notation's presets too.
+    all_scales: bool,
     style: usize,
     parent: Option<u64>,
     /// The occurrence path a base view draws (`None`: the whole design).
@@ -155,6 +157,7 @@ impl Placement {
             orientation: NamedView::Front,
             angle: "0".into(),
             scale: Scale::new(1.0, 1.0).ok()?,
+            all_scales: false,
             style: 0,
             parent: None,
             source: None,
@@ -272,14 +275,17 @@ impl Placement {
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.model"), "base_view_model", &mut chosen, &labels);
             self.source = choices.get(chosen).and_then(|(_, path)| path.clone());
             // The presets of the drawing's notation and its own scales, as the drawing writes them.
-            let mut scales = super::panels::scale_choices(drawing);
+            let mut scales = super::panels::scale_choices(drawing, self.all_scales);
             if !scales.iter().any(|(scale, _)| same_scale(*scale, self.scale)) {
                 scales.insert(0, (self.scale, self.scale.to_string()));
             }
             let mut chosen = scales.iter().position(|(scale, _)| same_scale(*scale, self.scale)).unwrap_or_default();
-            let labels: Vec<&str> = scales.iter().map(|(_, label)| label.as_str()).collect();
+            let labels: Vec<&str> =
+                scales.iter().map(|(_, label)| label.as_str()).chain([super::panels::more_scales_label(self.all_scales)]).collect();
             ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut chosen, &labels);
-            if let Some((scale, _)) = scales.get(chosen) {
+            if chosen == scales.len() {
+                self.all_scales = !self.all_scales;
+            } else if let Some((scale, _)) = scales.get(chosen) {
                 self.scale = *scale;
             }
             let styles = ["ui.drawing_panel.visible", "ui.drawing_panel.hidden"].map(tr_by_id);

@@ -1331,16 +1331,29 @@ impl Drawing {
             .unwrap_or_else(|| scale.written(self.scale_notation))
     }
 
-    /// The scales offered wherever one is chosen, largest first and none twice: the drawing's own and
-    /// the presets of its notation ([`ScaleNotation::presets`](solidcraft_geom::drawing_view::ScaleNotation::presets)).
-    pub fn scale_choices(&self) -> Vec<Scale> {
+    /// The scales offered wherever one is chosen, none twice: the drawing's own first, in their
+    /// order, then the presets of its notation largest first
+    /// ([`ScaleNotation::presets`](solidcraft_geom::drawing_view::ScaleNotation::presets)). With
+    /// `all`, the other notation's presets follow, so a metric scale can be picked on an imperial
+    /// drawing now and then.
+    pub fn scale_choices(&self, all: bool) -> Vec<Scale> {
+        use solidcraft_geom::drawing_view::ScaleNotation;
+        let other = match self.scale_notation {
+            ScaleNotation::Ratio => ScaleNotation::Architectural,
+            ScaleNotation::Architectural => ScaleNotation::Ratio,
+        };
+        let sorted = |notation: ScaleNotation| {
+            let mut presets = notation.presets();
+            presets.sort_by(|a, b| b.factor().total_cmp(&a.factor()));
+            presets
+        };
+        let others = if all { sorted(other) } else { Vec::new() };
         let mut choices: Vec<Scale> = Vec::new();
-        for scale in self.scales.iter().map(|own| own.scale).chain(self.scale_notation.presets()) {
+        for scale in self.scales.iter().map(|own| own.scale).chain(sorted(self.scale_notation)).chain(others) {
             if !choices.iter().any(|seen| same_scale(*seen, scale)) {
                 choices.push(scale);
             }
         }
-        choices.sort_by(|a, b| b.factor().total_cmp(&a.factor()));
         choices
     }
 

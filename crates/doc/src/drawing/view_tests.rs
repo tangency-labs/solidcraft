@@ -1016,13 +1016,19 @@ fn a_drawing_writes_its_scales_in_its_notation_and_its_own_by_name() {
     assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE QUARTER SIZE"));
     assert_eq!(d.write_scale("1:3".parse().unwrap()), "1:3");
     assert_eq!(d.write_scale("2:8".parse().unwrap()), "QUARTER SIZE", "the same ratio, however written");
-    // Offered with the presets, largest first and none twice.
-    let choices: Vec<String> = d.scale_choices().iter().map(ToString::to_string).collect();
-    assert!(choices.contains(&"1:3".to_string()) && choices.iter().filter(|s| *s == "1:4").count() == 1);
-    assert!(d.scale_choices().windows(2).all(|w| w[0].factor() > w[1].factor()));
+    // Offered first, then the presets largest first, none twice.
+    let choices: Vec<String> = d.scale_choices(false).iter().map(ToString::to_string).collect();
+    assert_eq!(choices[..2], ["1:4".to_string(), "1:3".to_string()], "its own come first");
+    assert_eq!(choices.iter().filter(|s| *s == "1:4").count(), 1);
+    assert!(d.scale_choices(false)[2..].windows(2).all(|w| w[0].factor() > w[1].factor()));
+    assert!(!choices.contains(&"1:24".to_string()), "a metric drawing leaves out the inch scales");
     d.scale_notation = ScaleNotation::Architectural;
-    let choices: Vec<String> = d.scale_choices().iter().map(ToString::to_string).collect();
+    let choices: Vec<String> = d.scale_choices(false).iter().map(ToString::to_string).collect();
     assert!(choices.contains(&"1:24".to_string()) && choices.contains(&"1:3".to_string()) && !choices.contains(&"1:5".to_string()));
+    // All: the other notation's presets follow, none twice.
+    let all: Vec<String> = d.scale_choices(true).iter().map(ToString::to_string).collect();
+    assert_eq!(all[..choices.len()], choices[..]);
+    assert!(all.contains(&"1:5".to_string()) && all.iter().filter(|s| *s == "1:2").count() == 1);
     d.validate().unwrap();
     let v = file(&d);
     assert_eq!(v["scale_notation"], "architectural");

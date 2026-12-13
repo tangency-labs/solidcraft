@@ -720,6 +720,21 @@ fn a_drawing_chooses_decimal_or_fractional_inches() {
     assert!(e.contains("needs length_format fractional_inch"), "{e}");
 }
 
+/// A new drawing in inches, its own or its design's, starts writing and offering architectural
+/// scales; one in millimetres writes ratios.
+#[test]
+fn a_new_inch_drawing_starts_with_architectural_scales() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2400, "width": 600, "height": 900, "body_name": "Cabinet"}));
+    run(&mut s, "drawing.create", json!({"name": "In inches", "template": "iso-a3-part", "units": "in"}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["scale_notation"], json!("architectural"));
+    run(&mut s, "drawing.create", json!({"name": "In mm", "template": "iso-a3-part", "units": "mm"}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["scale_notation"], json!("ratio"));
+    s.doc_mut().units = "in".into();
+    run(&mut s, "drawing.create", json!({"name": "Follows the design", "template": "iso-a3-part"}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["scale_notation"], json!("architectural"));
+}
+
 /// A drawing writes its scales as ratios unless told to write them as inches to the foot, and keeps
 /// scales of its own: `drawing.set` sets both in one undo step, refusing a scale it can't read or a
 /// drawing's rule broken with nothing changed, and `drawing.inspect` reads them back with how each is
@@ -729,7 +744,7 @@ fn a_drawing_writes_architectural_scales_and_keeps_its_own() {
     use solidcraft_geom::drawing_view::{ARCHITECTURAL, ScaleNotation};
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 2400, "width": 600, "height": 900, "body_name": "Cabinet"}));
-    run(&mut s, "drawing.create", json!({"name": "Cabinet", "template": "iso-a3-part", "units": "in"}));
+    run(&mut s, "drawing.create", json!({"name": "Cabinet", "template": "iso-a3-part", "units": "mm"}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["scale_notation"], json!("ratio"));
     let steps = s.undo.len();
     let set = json!({"scale_notation": "architectural", "scales": [{"scale": "6\" = 1'-0\"", "name": "HALF SIZE"}, {"scale": "1:3"}]});

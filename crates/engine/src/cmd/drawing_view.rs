@@ -853,7 +853,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         }),
         choices: ChoicesResult {
             visual_style: VisualStyle::ALL.iter().map(|s| snake_name(*s)).collect(),
-            scale: d.scale_choices().iter().map(ToString::to_string).collect(),
+            scale: d.scale_choices(false).iter().map(ToString::to_string).collect(),
         },
         param_warnings: Vec::new(),
     };
