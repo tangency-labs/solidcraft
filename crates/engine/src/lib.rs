@@ -42,6 +42,7 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -1758,6 +1759,10 @@ pub struct Session {
     /// and walking the features for each made that cost grow with sketches times features.
     /// Keyed on the design itself, so an edit of any kind builds the set again.
     consumed_sketches_cache: std::sync::Mutex<Option<view::ConsumedSketches>>,
+    /// The press-in hardware holes a drawing view's callouts can name, with the design, the model
+    /// and the view they were read from ([`drawing_hardware_callout::holes`]): a view's edit
+    /// panel asks on every frame, and a view of the model lays out each sheet with hardware.
+    hardware_holes_cache: std::sync::Mutex<Option<drawing_hardware_callout::HolesAnswer>>,
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
@@ -2701,6 +2706,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
@@ -3190,6 +3196,13 @@ impl Session {
         }
     }
 
+    /// Let the hardware holes' list go before an edit in place: it holds the document weakly too.
+    fn forget_hardware_holes(&self) {
+        if let Ok(mut cache) = self.hardware_holes_cache.lock() {
+            *cache = None;
+        }
+    }
+
     /// The marker an active temporary sketch edit returns to. `Some(None)` means the end of
     /// the timeline; `None` means this sketch was opened without a temporary rollback.
     pub fn sketch_restore_marker(&self) -> Option<Option<usize>> {
@@ -3245,6 +3258,7 @@ impl Session {
             *index = None;
         }
         self.forget_consumed_sketches();
+        self.forget_hardware_holes();
         self.forget_dirty_answer();
         self.model.forget_fingerprints();
         self.refreshed_doc = None;
@@ -3749,6 +3763,38 @@ impl Session {
         if self.model.evaluate_shared(&self.doc) {
             self.evaluations = self.evaluations.saturating_add(1);
         }
+    }
+
+    /// Builds the design again from its first feature, every result made anew and none reused:
+    /// after the kernel the router asks first changed (Preferences' Kernel,
+    /// `solidcraft_kernel::held_kernel::switch`), so its bodies are the new kernel's. A result
+    /// reused by its fingerprint would stay the old kernel's: the fingerprint does not name a
+    /// kernel.
+    pub fn rebuild_on_kernel(&mut self) {
+        // A rebuild beside the window ran on the kernel before: it is started again on this one
+        // once the design is rebuilt, so it never brings that kernel's model back.
+        let rechecking = self.recheck.take().is_some();
+        self.rebuild_from_nothing();
+        if rechecking {
+            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        }
+    }
+
+    /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
+    /// validation, and nothing taken from the configuration rows built before (`config.activate`)
+    /// or the clearance and interference checks.
+    pub(crate) fn rebuild_from_nothing(&mut self) {
+        let validation = self.validation();
+        self.model = Model::new();
+        self.row_models.clear();
+        if let Ok(mut cache) = self.clearance_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        self.set_validation(validation);
+        self.refresh();
     }
 
     pub fn refresh(&mut self) {
@@ -5246,6 +5292,7 @@ impl Session {
                 *index = None;
             }
             self.forget_consumed_sketches();
+            self.forget_hardware_holes();
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches_shared_except(&mut self.doc, &kept);
         }
@@ -6278,6 +6325,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -6518,6 +6566,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),

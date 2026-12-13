@@ -7252,7 +7252,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     let t = Tokens::get();
     if matches!(d.kind, Kind::Appearance(_) | Kind::Material { .. }) {
         t.form_card_width + t.form_label_width + t.space_6
-    } else if matches!(&d.kind, Kind::Motion(k) if k.wide()) {
+    } else if matches!(&d.kind, Kind::Motion(k) if k.shows_table()) {
         t.form_card_width * 3.0
     } else if matches!(d.kind, Kind::Weld(_)) {
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
@@ -9989,6 +9989,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
                 FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::CellGrid { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::Sweep { sketch, profiles: ProfileSel::All, .. }
+                | FeatureKind::SheetBase { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
                 | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
                 _ => None,
@@ -13499,6 +13502,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         // The dialog and command receive world geometry, while the saved pattern is local.
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
+    // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
+    // is in the design's unit. In a design whose unit has changed since the feature was made, every
+    // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
+    // field shows it.
+    if crate::length_input::unit(&s.doc) != "mm" {
+        for (_, value, kind) in f.kind.inputs_mut() {
+            if kind == ValueKind::Length && solidcraft_engine::doc::expr::is_bare_number(value) {
+                *value = format!("{} mm", value.trim()).into();
+            }
+        }
+    }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
     let mut d = match &f.kind {
@@ -13957,6 +13971,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             face_as_drawn: _,
             // Not a dialog option; the edit keeps it (`timeline.redefine`).
             half_turn_flanks: _,
+            // Not a dialog option; the edit keeps it (`timeline.redefine`).
+            drilled_then_sized: _,
             old_surface_start: _,
             mirror_outward: _,
             measure_from: _,

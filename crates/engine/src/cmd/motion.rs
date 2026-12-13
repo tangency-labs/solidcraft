@@ -176,7 +176,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             trace_doc!(),
             " → points: [[x,y,z]…] world positions, samples (taken), stopped_at (the sample where the motion stopped short; the trace \
-         ends there), stopped_by_loop, stopped_by_contact (the design is not changed)"
+         ends there), stopped_by_loop, stopped_by_contact, unmoved?: [{joint, name, reason}] (when the point never moves: the \
+         driven joints that can move nothing, as motion.play lists them) (the design is not changed)"
         )),
     CommandSpec::new("motion.trace.keep", "Keep Motion Trace", crate::checked!("motion.trace.keep", keep_trace))
         .icon("trace")
@@ -1899,6 +1900,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut t = s.scratch();
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
+    let mut unmoved = Vec::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1906,7 +1908,20 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
-        let (r, _) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
+        // `motion.play` names them: their samples stand still, and the reply says why.
+        if k == 0 {
+            let keyed_joints: BTreeSet<u64> = m.keys.iter().map(|key| key.joint).collect();
+            unmoved = keyed_joints
+                .into_iter()
+                .filter_map(|id| {
+                    let (reason, _) = cannot_move(&t, &sol, id)?;
+                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
+                    Some(UnmovedJoint { joint: id, name, reason })
+                })
+                .collect();
+        }
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
             step,
@@ -1952,10 +1967,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
         );
     }
-    typed_reply(cmd, StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, param_warnings: Vec::new() })
+    typed_reply(
+        cmd,
+        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+    )
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
@@ -2013,12 +2031,26 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let n = sample_count(p, default.min(MAX_TRACE), MAX_TRACE, cmd)?;
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
+    let mut unmoved = Vec::new();
     for k in 0..n {
         if s.stop.is_stopped() {
             return Err(EngineError::Other("the motion trace was stopped".into()));
         }
         let want = plan(&mut t, k, n)?;
-        let (r, _) = drive_with_contact(&mut t, &want, &given)?;
+        let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+        // The driven joints that can move nothing (a picked face gone, suppressed), as
+        // `motion.play` names them: said below when the point stands still all the way.
+        if k == 0 {
+            let driven: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
+            unmoved = driven
+                .into_iter()
+                .filter_map(|id| {
+                    let (reason, _) = cannot_move(&t, &sol, id)?;
+                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
+                    Some(UnmovedJoint { joint: id, name, reason })
+                })
+                .collect();
+        }
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
             stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
@@ -2028,7 +2060,11 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let name = s.doc.occurrences.iter().find(|o| Some(&o.id) == path.last()).map_or_else(|| "root".to_string(), |o| o.name.clone());
     let stopped_by_loop = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
-    let run = TraceRun { occurrence: name, samples: points.len(), stopped_at: stop.0, stopped_by_loop, stopped_by_contact };
+    // A point that moves was moved by some joint: the trace says nothing of the others.
+    if points.first().is_some_and(|a| points.iter().any(|b| a.dist(*b) >= 1e-6)) {
+        unmoved.clear();
+    }
+    let run = TraceRun { occurrence: name, samples: points.len(), stopped_at: stop.0, stopped_by_loop, stopped_by_contact, unmoved };
     Ok((points, run))
 }
 
@@ -2121,7 +2157,9 @@ fn keep_trace(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut points, run) = sample_trace(s, p, cmd)?;
     finish_trace(&mut points);
     if points.len() < 2 {
-        return Err(bad(cmd, "the point does not move: there is no trace to keep"));
+        // Why, when a driven joint can move nothing, as Motion Trace says it.
+        let why = run.unmoved.first().map(|u| format!(" ({}: {})", u.name.as_deref().unwrap_or("a joint"), u.reason)).unwrap_or_default();
+        return Err(bad(cmd, format!("the point does not move{why}: there is no trace to keep")));
     }
     keep_sampled_trace(s, p, cmd, points, run, source)
 }
@@ -2427,12 +2465,18 @@ pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec
 }
 
 fn explode_moves_with_limit(s: &Session, v: &ExplodedView, limit: f64) -> Vec<(u64, Mat, Vec3)> {
-    let placed: std::collections::BTreeMap<u64, (Mat, u64)> = s.doc.occurrences.iter().map(|o| (o.id, (o.transform, o.parent))).collect();
+    let placed: std::collections::BTreeMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
     v.moves
         .iter()
         .filter(|(_, t)| t.len() < limit)
         .filter_map(|(o, t)| {
-            let (transform, parent) = *placed.get(o)?;
+            let occurrence = *placed.get(o)?;
+            let parent = occurrence.parent;
+            // Where the world shows it: a part of a flexible occurrence of a linked subassembly
+            // stands in that occurrence's pose, not as the design was saved.
+            let mut path = s.doc.first_path(parent);
+            path.push(occurrence.id);
+            let transform = s.doc.posed_local(&path, occurrence);
             let Some(frame) = (parent != 0).then(|| s.doc.occurrence_of(parent)).flatten() else {
                 return Some((*o, transform, *t));
             };
