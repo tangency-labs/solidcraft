@@ -30,6 +30,7 @@
 //! enclosed.
 
 use crate::math::det;
+use cad_geom::interval::{next_down, next_up};
 use core::cell::{Cell, RefCell};
 use std::collections::{btree_map::Entry, BTreeMap};
 
@@ -5203,7 +5204,7 @@ pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
                 Ivl::from(1.0)
             } else {
                 let fraction = numerator / denominator;
-                Ivl::new(fraction.next_down(), fraction.next_up())
+                Ivl::new(next_down(fraction), next_up(fraction))
             };
             let slot = out.get_mut(i + k)?;
             *slot = *slot + c * xi * yk;

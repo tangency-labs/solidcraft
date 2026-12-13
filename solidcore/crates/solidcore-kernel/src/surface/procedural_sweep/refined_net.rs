@@ -417,7 +417,7 @@ fn net_evaluation_rounding(net: &BSplineSurface) -> Result<f64> {
     let c = net.canonical()?;
     let (u_degree, v_degree) = (c.u_degree, c.v_degree);
     let largest_degree = u_degree.max(v_degree);
-    if !matches!((u_degree, v_degree), (1, 2) | (2, 1) | (1, 3) | (3, 1)) {
+    if !matches!((u_degree, v_degree), (1, 2 | 3) | (2 | 3, 1)) {
         return Err(bad(
             "runtime bound requires a linear profile and a quadratic or cubic angular chart",
         ));
