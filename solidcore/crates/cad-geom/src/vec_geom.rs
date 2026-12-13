@@ -279,22 +279,6 @@ pub fn steps_along(from: [f64; 2], to: [f64; 2], spacing: f64, max: usize) -> Ve
         .collect()
 }
 
-/// How far `p` lies from the segment `a`..`b` (in a plane): from its nearest point, an end when
-/// `p` lies beyond it. A path that leaves out a place it went strays this far from it.
-#[must_use]
-pub fn segment_point_distance(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
-    let ([ax, ay], [bx, by], [px, py]) = (a, b, p);
-    let (dx, dy) = (bx - ax, by - ay);
-    let len2 = dx * dx + dy * dy;
-    let f = if len2 > 0.0 {
-        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (ex, ey) = (ax + dx * f - px, ay + dy * f - py);
-    (ex * ex + ey * ey).sqrt()
-}
-
 /// The part of the segment from `from` to `to` (in a plane) inside the box `min`..`max`, as
 /// (where it enters, where it leaves), in the segment's direction; `None` when it misses the box
 /// or anything is not finite. A brush dragged through a view paints only what lies in it.
@@ -428,13 +412,6 @@ mod tests {
 
     /// A hit along a ray beside the brush's keeps its order with a point just behind it on the
     /// same ray: a plane at z = 10 hides a sample at z = 10.02 on the slanted ray too.
-    #[test]
-    fn a_point_lies_as_far_from_a_segment_as_its_nearest_point() {
-        assert!((segment_point_distance([0.0, 0.0], [10.0, 0.0], [4.0, 3.0]) - 3.0).abs() < 1e-12);
-        assert!((segment_point_distance([0.0, 0.0], [10.0, 0.0], [13.0, 4.0]) - 5.0).abs() < 1e-12);
-        assert!((segment_point_distance([1.0, 1.0], [1.0, 1.0], [4.0, 5.0]) - 5.0).abs() < 1e-12);
-    }
-
     #[test]
     fn a_segment_is_clipped_to_the_part_inside_a_box() {
         let (min, max) = ([0.0, 0.0], [10.0, 10.0]);

@@ -268,21 +268,24 @@ fn a_drag_out_far_beyond_the_view_still_paints_its_whole_path_in_it() {
 }
 
 #[test]
-fn a_long_waiting_stroke_keeps_its_turns_when_its_straight_places_are_let_go() {
+fn a_waiting_stroke_keeps_every_place_it_went_in_order() {
     use egui::Pos2;
-    // Out along a line, to a turn (B) and back to the start: past the limit, places along the
-    // straight parts go, but the turn stays, so the stroke still reaches B when it is painted.
-    let turn = Pos2::new(1_500.0, 500.0);
-    let mut path: Vec<Pos2> = (0..3_000).map(|i| Pos2::new(i as f32, 0.0)).collect();
-    path.push(turn);
-    path.extend((0..3_000).rev().map(|i| Pos2::new(i as f32, 0.0)));
+    // Small turns near the brush's edge, many times over: every place waits, none is let go, so
+    // the stroke is painted exactly as drawn once the index is ready.
+    let path: Vec<Pos2> = (0..10_000).map(|k| Pos2::new((k / 2) as f32, if k % 2 == 0 { 0.0 } else { 6.0 })).collect();
     let mut w = None;
     for (k, at) in path.iter().enumerate() {
-        w = Some(super::Waiting::then(w, None, *at, k > 0, 4.0));
+        w = Some(super::Waiting::then(w, None, *at, k > 0));
     }
     let w = w.unwrap();
-    assert!(w.steps.len() <= super::MAX_WAITING, "{}", w.steps.len());
-    assert!(w.steps.iter().any(|(at, _)| *at == turn), "the turn is kept");
-    assert_eq!(w.steps.first().map(|s| s.0), Some(Pos2::new(0.0, 0.0)));
-    assert_eq!(w.steps.last().map(|s| s.0), Some(Pos2::new(0.0, 0.0)));
+    assert_eq!(w.steps.iter().map(|s| s.0).collect::<Vec<_>>(), path);
+    assert!(!w.steps[0].1 && w.steps[1..].iter().all(|s| s.1), "the first starts the stroke, the rest join it");
+    // At the limit, the places already waiting stay as they are.
+    let mut w = Some(w);
+    for k in 0..super::MAX_WAITING {
+        w = Some(super::Waiting::then(w, None, Pos2::new(k as f32, 1.0), true));
+    }
+    let w = w.unwrap();
+    assert_eq!(w.steps.len(), super::MAX_WAITING);
+    assert_eq!(w.steps[..path.len()].iter().map(|s| s.0).collect::<Vec<_>>(), path);
 }
