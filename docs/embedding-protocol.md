@@ -1,8 +1,40 @@
 # Embedding protocol
 
-**Status:** draft, open for review. Version 2 of the protocol of `craft-embed`, the crate that
-shows one Craft app live inside another app's window. Version 1, the prototype, already has parts
-of it ([Version 1](#version-1-the-prototype)); the rest is not implemented yet.
+**Status:** draft, open for review. This document is version 2 of the protocol of `craft-embed`,
+the crate that shows one Craft app live inside another app's window: the design. The code speaks
+version 1, the prototype, which already has most of version 2;
+[Version 1](#version-1-the-prototype) says which parts, so a reader can tell what is built from
+what is designed. Version 2 replaces version 1 once all of it is built.
+
+## Revisions
+
+The document's own changes, newest first; each commit is on SolidCraft's `embed` branch.
+
+| Date | Commit | Change |
+|---|---|---|
+| 2026-12-13 | `4eae65ceff` | Look: the host's colours by name and `LookTaken`, as built |
+| 2026-12-13 | `fa335d55b7` | What it looks like (screenshots) and Examples (host code, guest code, a session on the wire, checked by a test) |
+| 2026-12-13 | `d060a67899` | Shared view: the grid's `bounds`, and line widths in pixels |
+| 2026-12-13 | `72568a8f9c` | Popups: the part's room, `PopupsShown`, `Surface::Popups`, as built |
+| 2026-12-13 | `cd0bfd238c` | Size: `Resize` carries `clear`, the part of the panel the host's controls leave uncovered |
+| 2026-12-13 | `c5bb73ba49` | Shared view built: `View` and `ViewChanged` in version 1 |
+| 2026-12-13 | `14096bbd1c` | Shared view: one camera, projection, style and grid in both apps |
+| 2026-12-13 | `e1ac48bf3a` | Commands the host owns, by role |
+| 2026-12-13 | `f04e2e57b6` | Tool sets: several shown as one workspace, their tabs in one row |
+| 2026-12-13 | `580e0782a4` | Preferences: the expertise level |
+| 2026-12-13 | `a7adf55247` | Settings: the guest's own settings in the host's settings window |
+| 2026-12-13 | `42b104fb97` | One app to the user: shared look, preferences and notices |
+| 2026-12-13 | `0b3cc2b355` | 3D layer: lock-step with the host's camera |
+| 2026-12-11 | `1765cbf907` | 3D layer: the camera's `clear`, where the guest may annotate |
+| 2026-12-11 | `d14d185d82` | Commands the host owns: the guest leaves out the tools the host provides |
+| 2026-12-11 | `b35e20e757` | Design link and 3D layer built in version 1 |
+| 2026-12-11 | `5a28003622` | Surfaces, tool sets and commands built; FieldCraft's ribbon in SolidCraft's |
+| 2026-12-11 | `e51bc68049` | Surfaces, the 3D layer, document and design |
+| 2026-12-11 | `ae86cd7fae` | Frames name the part of the texture they fill |
+| 2026-12-11 | `a97f5f556e` | First version: transport, handshake, textures, frames, input, ending |
+
+How version 2 differs from version 1 on the wire is under
+[Version 1, the prototype](#version-1-the-prototype).
 
 ## What it is for
 
