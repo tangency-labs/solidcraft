@@ -23595,3 +23595,282 @@ fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
     }
     all_fixes();
 }
+
+/// #31695: chamfering or rounding a cylindrical boss's foot where it runs out over the rim of a
+/// round disc (R = 20, 50, 200, including when the disc's cylinder seam passes through the
+/// run-out) or over a rounded plate corner must build validly, clipped flush at the cylindrical
+/// wall, matching the exact slice-integrated volume.
+#[test]
+fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions, EdgeOverflow};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    const SEAM_ANGLE: f64 = 0.6131;
+
+    let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
+        if d >= r1 + r2 {
+            return 0.0;
+        }
+        if d <= (r1 - r2).abs() {
+            let small = r1.min(r2);
+            return PI * small * small;
+        }
+        let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let a2 = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let t = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+            .max(0.0)
+            .sqrt();
+        r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * t
+    };
+
+    let expected_added_volume = |r_disc: f64, r_boss: f64, offset: f64, size: f64, kind: Blend| {
+        let boss_area = PI * r_boss * r_boss;
+        let n = 128_u32;
+        match kind {
+            Blend::Chamfer => {
+                let dh = size / f64::from(n);
+                let mut sum = 0.0;
+                for i in 0..=n {
+                    let h = f64::from(i) * dh;
+                    let w = size - h;
+                    let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
+                    let wt = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    sum += wt * extra;
+                }
+                sum * dh / 3.0
+            }
+            Blend::Round => {
+                let dt = std::f64::consts::FRAC_PI_2 / f64::from(n);
+                let mut sum = 0.0;
+                for i in 0..=n {
+                    let theta = f64::from(i) * dt;
+                    let c = theta.cos();
+                    let w = size * (1.0 - c);
+                    let extra =
+                        (circle_inter_area(r_disc, r_boss + w, offset) - boss_area) * size * c;
+                    let wt = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    sum += wt * extra;
+                }
+                sum * dt / 3.0
+            }
+            Blend::Curvature | Blend::Chord => unreachable!(),
+        }
+    };
+
+    let make_cyl = |base: [f64; 3], r: f64, h: f64, seam: Option<f64>| -> Body {
+        match seam {
+            Some(angle) => {
+                let circle = Curve::Arc {
+                    center: base,
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: angle,
+                    end: angle + std::f64::consts::TAU,
+                };
+                extrude(
+                    &[circle],
+                    [0.0, 0.0, 1.0],
+                    h,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }
+            None => make_cylinder(base, r, h).unwrap(),
+        }
+    };
+
+    let build_boss_on_disc = |r_disc: f64, r_boss: f64, offset: f64, seam: Option<f64>| -> Body {
+        let disc = make_cyl([0.0, 0.0, 0.0], r_disc, 14.0, seam);
+        let boss = make_cyl([offset, 0.0, 14.0], r_boss, 5.0, seam);
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let foot_edges = |body: &Body, cx: f64, cy: f64, r_boss: f64| -> (Order, Vec<usize>) {
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let foot: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter().all(|p| {
+                        (p[2] - 14.0).abs() < 1e-4
+                            && ((p[0] - cx).hypot(p[1] - cy) - r_boss).abs() < 1e-3
+                    })
+            })
+            .collect();
+        assert!(!foot.is_empty(), "expected boss foot edges");
+        (order, foot)
+    };
+
+    let opts = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+
+        // Primary disc R = 20 (solid.cylinder seam 0.6131) + chamfer & fillet across 0.5, 0.6, 1.0, 2.0.
+        // Also disc R = 50 and R = 200 with the same 0.5 mm rim strip, and primitive seam (0.0)
+        // passing right through the run-out at (20, 0, 14).
+        let disc_cases: &[(&str, f64, f64, f64, Option<f64>, &[f64])] = &[
+            (
+                "disc R=20 seam=0.6131",
+                20.0,
+                9.5,
+                10.0,
+                Some(SEAM_ANGLE),
+                &[0.5, 0.6, 1.0, 2.0],
+            ),
+            (
+                "disc R=50 seam=0.6131",
+                50.0,
+                9.5,
+                40.0,
+                Some(SEAM_ANGLE),
+                &[1.0],
+            ),
+            (
+                "disc R=200 seam=0.6131",
+                200.0,
+                9.5,
+                190.0,
+                Some(SEAM_ANGLE),
+                &[1.0],
+            ),
+            ("disc R=20 seam=0.0", 20.0, 9.5, 10.0, None, &[1.0, 2.0]),
+        ];
+
+        for &(label, r_disc, r_boss, offset, seam, sizes) in disc_cases {
+            let base = build_boss_on_disc(r_disc, r_boss, offset, seam);
+            let base_vol = base.volume(1e-9).unwrap();
+            for kind in [Blend::Chamfer, Blend::Round] {
+                for &sz in sizes {
+                    let body = base.copy().unwrap();
+                    let (order, foot) = foot_edges(&body, offset, 0.0, r_boss);
+                    let res = blend_ordered(
+                        &body,
+                        &order,
+                        kind,
+                        &foot,
+                        &[sz],
+                        &[],
+                        Corners::Filled,
+                        opts,
+                    );
+                    if let Err(e) = res {
+                        failures.push(format!("{label} {kind:?} sz={sz} all_on={all_on}: {e:?}"));
+                        continue;
+                    }
+                    let check = body.check(CheckLevel::All).unwrap();
+                    if !check.is_valid() {
+                        failures.push(format!(
+                            "{label} {kind:?} sz={sz} all_on={all_on}: invalid: {}",
+                            check.text
+                        ));
+                        continue;
+                    }
+                    let added = body.volume(1e-9).unwrap() - base_vol;
+                    let expected = expected_added_volume(r_disc, r_boss, offset, sz, kind);
+                    if (added - expected).abs() > 1e-2 {
+                        failures.push(format!(
+                            "{label} {kind:?} sz={sz} all_on={all_on}: added {added:.6} != expected {expected:.6}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Rounded plate corner from #31695: 40 x 40 plate with 8 mm corner rounds, boss R = 9.5
+        // at (9, 12.5). Chamfers across 0.3, 0.4, 0.8, 1.0, 1.2, 1.4 and fillets at 0.4, 1.0.
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0]).unwrap();
+        let corners: Vec<usize> = [
+            [-20.0, -20.0, 7.0],
+            [20.0, -20.0, 7.0],
+            [20.0, 20.0, 7.0],
+            [-20.0, 20.0, 7.0],
+        ]
+        .iter()
+        .map(|&p| edge_at(&plate, p))
+        .collect();
+        blend(&plate, Blend::Round, &corners, &[8.0], &[], Corners::Filled).unwrap();
+        let boss = make_cyl([9.0, 12.5, 14.0], 9.5, 5.0, Some(SEAM_ANGLE));
+        let rounded_plate = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        for (kind, sizes) in [
+            (Blend::Chamfer, &[0.3_f64, 0.4, 0.8, 1.0, 1.2, 1.4][..]),
+            (Blend::Round, &[0.4_f64, 1.0][..]),
+        ] {
+            let mut prev_vol: Option<f64> = None;
+            for &sz in sizes {
+                let body = rounded_plate.copy().unwrap();
+                let order = body.own_order();
+                let foot = vec![nearest_edge(&body, [9.0, 3.0, 14.0])];
+                let res = blend_ordered(
+                    &body,
+                    &order,
+                    kind,
+                    &foot,
+                    &[sz],
+                    &[],
+                    Corners::Filled,
+                    opts,
+                );
+                if let Err(e) = res {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: {e:?}"
+                    ));
+                    continue;
+                }
+                let check = body.check(CheckLevel::All).unwrap();
+                if !check.is_valid() {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: invalid: {}",
+                        check.text
+                    ));
+                    continue;
+                }
+                let vol = body.volume(1e-9).unwrap();
+                if let Some(prev) = prev_vol {
+                    if vol <= prev {
+                        failures.push(format!(
+                            "rounded plate {kind:?} sz={sz} all_on={all_on}: volume {vol:.6} did not increase from {prev:.6}"
+                        ));
+                    }
+                }
+                prev_vol = Some(vol);
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "issue #31695 failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
