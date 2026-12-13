@@ -2818,6 +2818,19 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
     first_error
 }
 
+/// The design in `bytes` as the model cache another build saved for it has it, nothing evaluated
+/// ([`Session::opened_from_another_build`]). `None` when the file keeps no such model, one saved
+/// while its checks ran, one this build cannot take, or one with a failing feature of its own.
+fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
+    let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    if stale.is_unchecked() {
+        return None;
+    }
+    let mut part = Session::opened_from_another_build(doc, &stale, validation).ok()?;
+    settle_pending_import_checks(&mut part);
+    part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
+}
+
 fn evaluate_parsed_design(
     source: &Source,
     bytes: &[u8],
@@ -2902,6 +2915,7 @@ fn evaluate_parsed_design(
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
+    let as_designed = configuration.is_none();
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
             // Use the same rule, rebuild and style validation as an interactive activation.
@@ -2933,15 +2947,29 @@ fn evaluate_parsed_design(
     if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
         && let Some(e) = failed.error.clone()
     {
-        let reason = FailedDesignReason::FeatureFailed(e);
-        if let Some(key) = failed_key
-            && !has_own_links
-            && !is_cancelled()
-            && !failed.internal
-        {
-            remember_failed_design_read(key, reason.clone());
+        // A design another build saved without a failure, whose rebuild here fails a feature:
+        // linked as that build saved it, as a link inside a saved assembly already has it, and
+        // the failure is said.
+        let as_saved = if as_designed && !has_own_links && !is_cancelled() { saved_by_another_build(bytes, validation) } else { None };
+        match as_saved {
+            Some(saved_part) => {
+                load_warnings.push(format!(
+                    "{design_name}: a feature fails when this version of SolidCraft rebuilds the design ({e}); its bodies are linked as the version that saved it built them"
+                ));
+                part = saved_part;
+            }
+            None => {
+                let reason = FailedDesignReason::FeatureFailed(e);
+                if let Some(key) = failed_key
+                    && !has_own_links
+                    && !is_cancelled()
+                    && !failed.internal
+                {
+                    remember_failed_design_read(key, reason.clone());
+                }
+                return Err(reason.to_error(&shown));
+            }
         }
-        return Err(reason.to_error(&shown));
     }
     // These bodies were refused during this evaluation, not merely mentioned in historical
     // reader warnings. Keep their reasons with recurring source notes even for an unchanged
