@@ -148,6 +148,21 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
     }
 
+    /// The record prepared for hidden lines: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
+        unanswered("Body::outline_prepared", None)
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: a body
+    /// another kernel holds is that kernel's to read, so there is nothing to read here.
+    ///
+    /// # Errors
+    /// None: the stub holds only other kernels' bodies.
+    pub fn reads_back(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
     #[must_use]
     pub fn is_mesh(&self) -> bool {

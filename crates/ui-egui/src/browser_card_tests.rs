@@ -518,6 +518,70 @@ fn a_construction_row_renames_on_a_delayed_second_click() {
     );
 }
 
+/// #30163: a double-click on a construction plane's row opens its editor instead of renaming
+/// it, as its row in the Features folder does: an open sketch finishes first, and a plane of a
+/// placed component is edited with that component active, which is given back afterwards.
+#[test]
+fn a_double_click_on_a_construction_row_edits_it() {
+    let mut h = Harness::new();
+    let feature = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/construction".into());
+    h.settle();
+    let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let close = |h: &mut Harness| {
+        crate::dialogs::cancel(&mut h.app);
+        h.settle();
+        // Long enough that the next click is not a double click.
+        h.frames(40);
+    };
+    let datum = json!({"handle": "row:Datum"});
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert!(h.app.menu.rename.is_none(), "{:?}", h.app.menu.rename.as_ref().map(|r| &r.what));
+    assert_eq!(editing(&h), Some(feature), "the plane's editor opens");
+    close(&mut h);
+
+    h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the open sketch finishes");
+    assert_eq!(editing(&h), Some(feature), "and the plane's editor opens");
+    close(&mut h);
+
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let placement = occurrence_key(&[occurrence]);
+    let peg = h.app.run("construct.plane.offset", json!({"base":"XY","offset":30,"name":"Peg"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.tree.expanded.insert(placement.clone());
+    h.app.tree.expanded.insert(format!("{placement}/construction"));
+    h.settle();
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(editing(&h), Some(peg), "the component's plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+
+    // The component's sketch, opened from its row, finishes, and the plane is still edited
+    // with the component active.
+    h.app.edit_sketch_in(sketch, Some((component, &[occurrence])));
+    h.settle();
+    assert_eq!((h.app.session.active_sketch, h.app.session.active_component), (Some(sketch), component));
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the component's sketch finishes");
+    assert_eq!(editing(&h), Some(peg), "the plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "still with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+}
+
 #[test]
 fn browser_sketch_rename_stays_inline() {
     let mut h = Harness::new();
