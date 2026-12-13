@@ -32,6 +32,7 @@ pub mod surface;
 pub mod surfaces;
 pub mod tool_sets;
 pub mod ui;
+pub mod view;
 
 use std::fmt;
 

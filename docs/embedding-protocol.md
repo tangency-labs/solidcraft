@@ -374,7 +374,7 @@ Feature `view`. Wayland: none.
 
 ```
 host   View { serial: u32, view: ViewState }
-guest  ViewChanged { serial: u32, view: ViewState }
+guest  ViewChanged { serial: u32, view: ViewState }   (serial: the last View the guest took)
 ```
 
 One view of the design, whichever app shows it: going from the host's design to the guest's
@@ -391,15 +391,15 @@ in.
 | `target` | the point the view orbits about, `[x, y, z]` | camera `target` | `Camera::target` (scaled to metres) |
 | `yaw`, `pitch`, `roll` | the orientation, radians: yaw about the up axis from the front, pitch above the ground plane, roll about the line of sight | camera `yaw`, `pitch`, `roll` | the same fields |
 | `distance` | target to eye | camera `distance` | `Camera::distance` (scaled) |
-| `projection` | `Perspective { fov_y }` (radians) or `Orthographic` (the view's height is `2 × distance × tan(fov_y / 2)` of the last perspective, so switching keeps the size) | camera `fov`, perspective on or off | `Camera::fov` (0: orthographic), `UiState::perspective` |
+| `fov` | the vertical field of view, radians; 0: orthographic, the view half as high as 0.4 × `distance` (both apps' cameras size an orthographic view so) | camera `fov`, perspective on or off | `Camera::fov`, `UiState::perspective` |
 | `up` | `Z` or `Y`: which axis is up | the design's up axis | Z (FieldCraft's models are Z up; a `Y` view is turned) |
 | `style` | `ShadedWithEdges`, `Shaded`, `Wireframe`, `ShadedWithHiddenEdges` | `ui.visual_style` | `Style::ShadedEdges`, `Shaded`, `Wireframe`; hidden edges drawn as `ShadedEdges` until FieldCraft has it |
-| `grid` | `{ shown, plane }`: whether the workspace grid shows, and on which plane (`XY`, `YZ`, `ZX`) | `show_grid`, the grid plane | drawn by the same rules (below) |
+| `grid` | `{ shown, plane, follows_view }`: whether the workspace grid shows, the origin plane it was last drawn on (`Ground`, `Xz` facing a Front view, `Yz` facing a Right view), and whether it turns upright when the ground is seen edge-on | `show_grid`, the grid plane, Grid follows the view | drawn by the same rules (below) |
 | `unit` | metres per length unit | 0.001 | converts to metres |
 
 - Spacing, levels, fading and line weights of the grid are not sent: both apps compute them from
-  the view with one set of rules, SolidCraft's (`solidcraft_engine::view::grid_levels`,
-  `grid_lines`, `grid_plane`), so the grid at a given view and zoom is the same grid in both. Its
+  the view with one set of rules, `solidcraft_viewport::grid` (`GridLayout::ground`, its pieces,
+  `grid_plane`), so the grid at a given view and zoom is the same grid in both. Its
   colours come with the [look](#look) (the tokens' grid colours).
 - One view, owned by where the user works. The host sends `View` when the guest's viewport is about
   to show (on the switch to the guest's workspace, before the first frame it shows) and whenever
@@ -407,9 +407,9 @@ in.
   sends `ViewChanged` when the user changes the view in its viewport (orbit, zoom, style, grid),
   at most once a frame; the host takes it as its own view, so the design shows from there when the
   user goes back.
-- `serial` stops echoes: each side numbers what it sends, and a side does not answer a `View` or
-  `ViewChanged` with one of its own; a guest's `ViewChanged` with an older serial than the host's
-  last `View` is dropped (the host moved since).
+- No echoes: a side never answers a `View` or `ViewChanged` with one of its own, and the host does
+  not send back the view it took from the guest. `ViewChanged` names the last `View` the guest
+  took; one naming an older `View` than the host's last is dropped (the host moved since).
 - Each app keeps its own navigation: how a drag orbits is the user's navigation preference
   (`preferences`' `navigation.preset`), the view it produces is shared here.
 - While the host shows only the layer, `View` still comes on changes of style: the guest draws its

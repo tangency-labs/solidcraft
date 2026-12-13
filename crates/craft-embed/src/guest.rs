@@ -45,6 +45,8 @@ pub enum GuestEvent {
     Camera(crate::protocol::Camera),
     /// The host shows the panel, or hides it: a hidden panel is not drawn.
     Shown(bool),
+    /// The host's view (feature `view`): the app's viewport shows it.
+    View(crate::protocol::ViewState),
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -127,6 +129,8 @@ pub struct Guest {
     pub dark_mode: bool,
     /// The serial of the host's newest camera (feature `layer3d`).
     camera: u32,
+    /// The serial of the last host view taken (feature `view`).
+    view: u32,
     /// Whether the host shows the panel.
     panel_shown: bool,
     /// The tool sets the host asked for in `Welcome` (empty: use the embedded default).
@@ -215,6 +219,7 @@ impl Guest {
             parts: Vec::new(),
             dark_mode,
             camera: 0,
+            view: 0,
             panel_shown: true,
             requested_tool_sets: tool_sets,
             closed: false,
@@ -334,6 +339,10 @@ impl Guest {
                 Some(HostToGuest::Camera(camera)) => {
                     self.camera = camera.serial;
                     events.push(GuestEvent::Camera(camera));
+                }
+                Some(HostToGuest::View { serial, view }) => {
+                    self.view = serial;
+                    events.push(GuestEvent::View(view));
                 }
                 Some(HostToGuest::Shown { shown }) => {
                     self.panel_shown = shown;
@@ -510,6 +519,12 @@ impl Guest {
             Err(reason) => GuestToHost::DesignRefused { serial, reason },
         };
         self.send(&message)
+    }
+
+    /// The user changed the view in the app's viewport (feature `view`). It answers the last host
+    /// view taken, so a host that sent a newer one since drops it.
+    pub fn view_changed(&mut self, view: crate::protocol::ViewState) -> Result<()> {
+        self.send(&GuestToHost::ViewChanged { serial: self.view, view })
     }
 
     /// Ask the host for one [`GuestEvent::DrawNext`].

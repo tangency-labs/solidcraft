@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
-use crate::protocol::{AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, LAYER3D, GuestToHost, HostToGuest, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet};
+use crate::protocol::{
+    AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, GuestToHost, HostToGuest, LAYER3D, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet, VIEW,
+    ViewState,
+};
 use crate::surface::{self, ImportSource, SharedTexture};
 
 /// What the host tells a guest at `Welcome`.
@@ -55,6 +58,9 @@ pub enum HostEvent {
         serial: u32,
         result: std::result::Result<serde_json::Value, String>,
     },
+    /// The user changed the view in the guest's viewport (feature `view`): the host takes it as its
+    /// own. One that answered an older [`Host::set_view`] than the last is not reported.
+    View(ViewState),
 }
 
 /// The frame currently on show.
@@ -113,6 +119,9 @@ pub struct Host {
     /// The camera last sent (feature `layer3d`), and its serial.
     camera: Option<Camera>,
     camera_serial: u32,
+    /// The view last sent or taken (feature `view`), and the serial of the last `View` sent.
+    view: Option<ViewState>,
+    view_serial: u32,
     /// Whether the host shows the panel, as last told to the guest.
     shown: bool,
 }
@@ -175,6 +184,8 @@ impl Host {
             design: None,
             camera: None,
             camera_serial: 0,
+            view: None,
+            view_serial: 0,
             shown: true,
         })
     }
@@ -274,6 +285,13 @@ impl Host {
                 GuestToHost::Ran { serial, result } => events.push(HostEvent::Ran { serial, result }),
                 GuestToHost::DesignTaken { serial } => events.push(HostEvent::Design { serial, result: Ok(()) }),
                 GuestToHost::DesignRefused { serial, reason } => events.push(HostEvent::Design { serial, result: Err(reason) }),
+                // A change made after the host's last view: the host's now. One made before it is
+                // overtaken by the host's.
+                GuestToHost::ViewChanged { serial, view } if serial == self.view_serial => {
+                    self.view = Some(view);
+                    events.push(HostEvent::View(view));
+                }
+                GuestToHost::ViewChanged { .. } => {}
             }
         }
         events
@@ -508,6 +526,19 @@ impl Host {
         self.send_quietly(&HostToGuest::Camera(camera));
         self.frame_requested = false;
         Some(self.camera_serial)
+    }
+
+    /// Give the guest the host's view (feature `view`), when it differs from the last one sent or
+    /// taken from the guest. Returns the `View`'s serial; `None` when nothing was sent (the same
+    /// view, or a guest that does not speak [`VIEW`]).
+    pub fn set_view(&mut self, view: ViewState) -> Option<u32> {
+        if self.view == Some(view) || !self.speaks(VIEW) {
+            return None;
+        }
+        self.view_serial = self.view_serial.wrapping_add(1);
+        self.view = Some(view);
+        self.send_quietly(&HostToGuest::View { serial: self.view_serial, view });
+        Some(self.view_serial)
     }
 
     /// Wait up to `timeout` for `surface`'s frame drawn from camera `serial` or a later one, taking

@@ -208,8 +208,8 @@ impl<A: EmbeddableApp> Shell<A> {
                 HostEvent::ToolSetsChanged(enabled) => hosted.enabled = enabled,
                 HostEvent::Warning(message) => log::warn!("{message}"),
                 HostEvent::Exited(reason) => self.status = format!("The embedded app stopped: {reason}"),
-                // This shell never asks its partner to save or run anything.
-                HostEvent::Saved { .. } | HostEvent::Ran { .. } | HostEvent::Design { .. } => {}
+                // This shell never asks its partner to save, run anything or share a view.
+                HostEvent::Saved { .. } | HostEvent::Ran { .. } | HostEvent::Design { .. } | HostEvent::View(_) => {}
             }
         }
     }
