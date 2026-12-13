@@ -9166,6 +9166,22 @@ fn hole_to_object_and_at_sketch_points() {
     assert!(rel(w0 - volume(&mut t), 3.0 * PI * 2.25 * 10.0) < 1e-3, "{r} {}", w0 - volume(&mut t));
 }
 
+/// A Hole given only a sketch that has nothing to drill at (no stand-alone point, no circle or
+/// ellipse centre; a line's ends are not hole sites) says so, rather than that a `points` list
+/// the caller never gave is wrong (#31568). An empty `points` list keeps its own message.
+#[test]
+fn a_hole_at_a_sketch_with_no_hole_sites_says_the_sketch_has_none() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    run(&mut s, "sketch.line", json!({"points": [[-40, 0], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let refused = |s: &mut Session, p: Value| s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} was accepted"));
+    let e = refused(&mut s, json!({"type": "drilled", "depth": "20 mm", "sketch": "Lines", "diameter": "6 mm"}));
+    assert!(e.contains("no stand-alone points or circle centres") && e.contains("line and arc ends") && !e.contains("1…10000"), "{e}");
+    let e = refused(&mut s, json!({"sketch": "Lines", "diameter": "6 mm", "points": []}));
+    assert!(e.contains("`points` must list 1…10000 sketch point ids"), "{e}");
+}
+
 /// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
 fn hole_reference_box() -> Session {
     let mut s = Session::default();
