@@ -277,6 +277,25 @@ fn searched(f: impl FnOnce()) -> usize {
     n.feature_searches + n.body_searches
 }
 
+thread_local! {
+    /// Models digested on this thread for the cache keys of the features that start from them
+    /// ([`super::ModelState::digest`]). Kept apart from [`Counts`]: digesting a model the first
+    /// time a feature starts from it is no work the tests of [`Counts`] weigh.
+    static STATE_DIGESTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one model digested on this thread.
+pub(crate) fn count_state_digest() {
+    STATE_DIGESTS.with(|c| c.set(c.get() + 1));
+}
+
+/// The models `f` digested on this thread.
+fn state_digests_in(f: impl FnOnce()) -> usize {
+    let before = STATE_DIGESTS.with(Cell::get);
+    f();
+    STATE_DIGESTS.with(Cell::get) - before
+}
+
 /// The work `f` does on this thread.
 pub(crate) fn counted(f: impl FnOnce()) -> Counts {
     COUNTS.with(|c| c.set(Counts::default()));
@@ -1897,8 +1916,6 @@ fn pinning_body_names_fingerprints_as_the_full_pass_does() {
 #[test]
 fn an_evaluation_on_another_thread_reuses_the_written_features() {
     let mut doc = Document::new("ahead");
-    // Ids no other test's design uses: the store is shared by the tests running beside this one.
-    doc.next_id = 0x0007_e57a_4ead_0000;
     for i in 0..40 {
         let x = 20.0 * i as f64;
         let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"});
@@ -1918,6 +1935,96 @@ fn an_evaluation_on_another_thread_reuses_the_written_features() {
     .unwrap();
     assert_eq!(work, 0, "features written out again");
     assert_eq!(ahead_fps, fps(&window));
+}
+
+/// A design of `n` boxes along X, `size` mm tall: its features numbered from 1, as every design's.
+fn boxes(name: &str, n: usize, size: f64) -> Document {
+    let mut doc = Document::new(name);
+    for i in 0..n {
+        let x = 20.0 * i as f64;
+        let h = size.to_string();
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": h, "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    }
+    doc
+}
+
+/// The first box of `doc` given another width each `round`.
+fn edit_first_box(doc: &mut Document, round: usize) {
+    let id = doc.features[0].id;
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(id).unwrap().kind {
+        let w = if round.is_multiple_of(2) { "11" } else { "10" };
+        *width = w.into();
+    }
+}
+
+/// Two designs evaluated in turn, their first feature edited before each evaluation: the
+/// texts written out to fingerprint their features. When the texts were kept for every design
+/// together, by id, the two designs (both numbered from 1) took each other's places, and each
+/// evaluation wrote out every feature again; each evaluator keeps its own now, and writes out
+/// only the feature edited. `designs[i]` is evaluated by `models[i]`.
+fn texts_written_in_turn(designs: &mut [Document; 2], models: &mut [Model; 2], rounds: usize) -> Vec<usize> {
+    let mut work = Vec::new();
+    for round in 0..rounds {
+        for (doc, model) in designs.iter_mut().zip(models.iter_mut()) {
+            edit_first_box(doc, round);
+            work.push(written(|| model.evaluate(doc)));
+        }
+    }
+    work
+}
+
+/// Two designs open side by side, evaluated in turn, find the texts of their own features: each
+/// evaluation writes out only the feature edited, and the fingerprints are those of each design
+/// evaluated on its own.
+#[test]
+fn two_designs_evaluated_in_turn_write_out_only_what_changed() {
+    let mut designs = [boxes("a", 30, 10.0), boxes("b", 30, 12.0)];
+    let ids = |doc: &Document| doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    assert_eq!(ids(&designs[0]), ids(&designs[1]), "the same ids in both designs");
+    let mut models = [Model::new(), Model::new()];
+    for (doc, model) in designs.iter().zip(models.iter_mut()) {
+        model.evaluate(doc);
+    }
+    let work = texts_written_in_turn(&mut designs, &mut models, 4);
+    assert_eq!(work, vec![1; 8], "texts written out by each evaluation");
+    let fps = |m: &Model| m.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>();
+    for (doc, model) in designs.iter().zip(models.iter()) {
+        let mut alone = Model::new();
+        alone.evaluate(doc);
+        assert_eq!(fps(model), fps(&alone), "{}", doc.name);
+    }
+}
+
+/// Bench for the texts kept to fingerprint features, in the dev profile (the counts are the same
+/// in every profile; the time is only indicative):
+/// `cargo test -p solidcraft-doc --lib bench_fingerprint_texts_of_two_designs -- --ignored --nocapture`
+/// Two designs of `N` boxes evaluated in turn, the first box of each edited before each
+/// evaluation: the texts written out, and, once both evaluators are dropped, how many of the
+/// last design's texts are still held (found again with no evaluator).
+#[test]
+#[ignore = "bench"]
+fn bench_fingerprint_texts_of_two_designs() {
+    use std::time::Instant;
+    let (n, rounds) = (200usize, 6usize);
+    let mut designs = [boxes("a", n, 10.0), boxes("b", n, 12.0)];
+    let mut models = [Model::new(), Model::new()];
+    for (doc, model) in designs.iter().zip(models.iter_mut()) {
+        model.evaluate(doc);
+    }
+    let start = Instant::now();
+    let work: usize = texts_written_in_turn(&mut designs, &mut models, rounds).iter().sum();
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    drop(models);
+    let steps = ImportDigests::default();
+    let again = written(|| {
+        for f in &designs[1].features {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_feature_json(f, &steps, &mut h);
+        }
+    });
+    let kept = n - again;
+    println!("FINGERPRINT_TEXTS designs=2 features={n} evaluations={} written={work} kept_after_close={kept} ms={ms:.1}", 2 * rounds);
 }
 
 /// A 10 mm square plate per hole along X, 4 mm thick, in component `comp`, with `holes` square
@@ -4098,6 +4205,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4716,6 +4824,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4872,6 +4981,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4988,6 +5098,149 @@ fn a_flange_lays_its_sheet_out_once() {
         assert_eq!(model.result(id).unwrap().error, None, "the flange at {p:?} builds");
         assert_eq!((naming, built), (0, 1), "the flange at {p:?}: flats laid out naming its pick, and building it");
     }
+}
+
+/// `sheets` flat sheets of the default rule, 150 x 100 mm, each flanged on its four rims by one
+/// flange feature and followed by `boxes` boxes apart from it: every feature after the first
+/// sheet starts from a model that holds sheets. The flanges' picks are named on the model as it is.
+fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
+    let mut doc = Document::new("flanged sheets");
+    let mut model = Model::new();
+    for k in 0..sheets {
+        let x = 300.0 * k as f64;
+        flat_sheet(&mut doc, Vec2::new(x, 0.0), 150.0, 100.0);
+        model.evaluate(&doc);
+        let picks = [Vec3::new(x + 75.0, 0.0, 2.5), Vec3::new(x + 75.0, 100.0, 2.5), Vec3::new(x, 50.0, 2.5), Vec3::new(x + 150.0, 50.0, 2.5)];
+        let names = crate::sheet::sheet_edge_names(&model.state(), &picks);
+        let flange = FeatureKind::SheetFlange {
+            edges: picks.iter().map(|p| FlangeEdge::at(*p)).collect(),
+            height: "20 mm".into(),
+            angle: "90 deg".into(),
+            radius: None,
+            position: "inside".into(),
+            flip: false,
+            body: None,
+            corner_relief_shape: None,
+            corner_relief: None,
+            height_from: None,
+            profile: None,
+            bend_relief_shape: None,
+            corners: Vec::new(),
+            offset: None,
+            start_setback: None,
+            end_setback: None,
+            start_extension: None,
+            end_extension: None,
+        };
+        let id = doc.add_feature(flange, None).unwrap();
+        doc.feature_mut(id).unwrap().edge_names = names;
+        for b in 0..boxes {
+            let block = FeatureKind::Box {
+                corner: point_expr(Vec3::new(x + 15.0 * b as f64, 200.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(block, None).unwrap();
+        }
+    }
+    model.evaluate(&doc);
+    for r in &model.results {
+        assert_eq!(r.error, None, "`{}` builds", r.name);
+    }
+    assert_eq!(model.state().surface_sheets.len(), sheets);
+    (doc, model)
+}
+
+/// An evaluation whose features all come from the cache (an edit set back: undo, redo) digests
+/// none of the models they start from again: each state's digest is worked out once, when a
+/// feature first starts from it, and kept with the cache. The digest serialises every sheet of
+/// the model, and every feature after the edit took it again on each evaluation.
+#[test]
+fn an_edit_set_back_digests_no_model_again() {
+    let mut doc = Document::new("sheets set back");
+    for k in 0..2 {
+        let x = 300.0 * k as f64;
+        flat_sheet(&mut doc, Vec2::new(x, 0.0), 150.0, 100.0);
+        for b in 0..2 {
+            let block = FeatureKind::Box {
+                corner: point_expr(Vec3::new(x + 15.0 * b as f64, 200.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(block, None).unwrap();
+        }
+    }
+    let mut model = Model::new();
+    let built = state_digests_in(|| model.evaluate(&doc));
+    assert!(built > 0, "each feature's key digests the model it starts from");
+    // The first box after the first sheet, set to 5 and back: every feature after it comes
+    // from the cache from then on.
+    let first_box = 2;
+    let mut again = Vec::new();
+    for height in [5, 4, 5, 4] {
+        set_box_height(&mut doc, first_box, height);
+        again.push(state_digests_in(|| model.evaluate(&doc)));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "the design builds at {height}");
+    }
+    assert_eq!(model.last_recomputed, 0, "every feature comes from the cache");
+    assert_eq!(again.last(), Some(&0), "models digested by each evaluation after the build ({built}): {again:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(model.state().digest(), fresh.state().digest(), "the same model as an evaluation from scratch");
+}
+
+/// Sets the height of feature `index`, a box, to `height`.
+fn set_box_height(doc: &mut Document, index: usize, height: usize) {
+    let FeatureKind::Box { height: h, .. } = &mut doc.features[index].kind else { panic!("feature {index} is not a box") };
+    *h = height.to_string().into();
+}
+
+/// What an evaluation of a design holding sheet metal costs when every feature after an edit
+/// comes from the cache (the edit set back: undo, redo): each feature's cache key digests the
+/// model it starts from, every sheet serialised, before the cache is searched. The edit is the
+/// first box after the last sheet but one: both versions of the features after it fit in the
+/// cache, which holds 64 MB of models (each holds a copy of the sheets).
+/// `cargo test -p solidcraft-doc --lib -- cost_tests::sheet_state_digest_cost --ignored --nocapture`
+#[test]
+#[ignore]
+fn sheet_state_digest_cost() {
+    let (sheets, boxes) = (40, 7);
+    let (mut doc, mut model) = flanged_sheets_and_boxes(sheets, boxes);
+    let features = model.results.len();
+    let edited = (sheets - 2) * (3 + boxes) + 3;
+    // The models the features from the edit on start from: what a pass from the cache digests.
+    let before: Vec<Arc<ModelState>> = model.results[edited - 1..features - 1].iter().map(|r| r.state.clone()).collect();
+    let json_bytes: usize = before.iter().map(|st| serde_json::to_string(&st.surface_sheets).unwrap().len()).sum();
+    let t = std::time::Instant::now();
+    for st in &before {
+        std::hint::black_box(st.digest());
+    }
+    let digests_ms = t.elapsed().as_secs_f64() * 1e3;
+    drop(before);
+    // 5 high: every feature after it is built again.
+    set_box_height(&mut doc, edited, 5);
+    model.evaluate(&doc);
+    let mut cached_pass_ms = f64::MAX;
+    let mut restored = 0;
+    for run in 0..6 {
+        set_box_height(&mut doc, edited, if run % 2 == 0 { 4 } else { 5 });
+        let t = std::time::Instant::now();
+        model.evaluate(&doc);
+        cached_pass_ms = cached_pass_ms.min(t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(model.last_recomputed, 0, "every feature after the edit comes from the cache");
+        restored = model.last_restored;
+    }
+    println!(
+        "SHEET_STATE_DIGEST sheets={sheets} features={features} restored={restored} pass_sheet_json_bytes={json_bytes} pass_digests_ms={digests_ms:.1} cached_pass_ms={cached_pass_ms:.1}"
+    );
 }
 
 /// A 1.5 mm disc of 50 mm radius with a 3.5 mm through hole at `radius` on X, patterned `count`
@@ -5971,11 +6224,11 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
-        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
+        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach, None).unwrap();
         let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
         let expected = std::f64::consts::PI * 1.5_f64.det_powi(2) * (2.0 + reach.top);
         assert!((volume - expected).abs() < 1e-6, "{volume}");
@@ -10979,6 +11232,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 position_in_component: false,
                 face_as_drawn: false,
                 half_turn_flanks: false,
+                drilled_then_sized: false,
                 far: None,
             },
             Some("ArmHole"),
@@ -12552,6 +12806,93 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
 }
 
+/// [`threaded_copy_plate`] with its thread modelled: cut into the plate, recorded in
+/// `modelled_threads`.
+fn modelled_copy_plate() -> Document {
+    let mut doc = threaded_copy_plate();
+    for f in &mut doc.features {
+        if let FeatureKind::Hole { modeled, .. } = &mut f.kind {
+            *modeled = true;
+        }
+    }
+    doc
+}
+
+/// The modelled threads a feature recorded, in the state.
+fn modelled_of(st: &ModelState, feature: u64) -> Vec<ThreadInfo> {
+    st.modelled_threads.values().flatten().filter(|t| t.feature == feature).cloned().collect()
+}
+
+/// A body mirror's copy of a modelled thread follows the placed part when the mirror's result is
+/// reused for the new pose, past an unrelated feature, as a cosmetic one does.
+#[test]
+fn mirrored_modelled_threads_follow_occurrence_past_unrelated_feature() {
+    let mut doc = modelled_copy_plate();
+    let part = doc.add_component(Some("Source"), 0).unwrap();
+    for f in &mut doc.features {
+        f.component = part;
+    }
+    let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: vec![vec![occurrence]],
+            },
+            None,
+        )
+        .unwrap();
+    block(&mut doc, "Unrelated", Vec3::new(200.0, 0.0, 0.0), [5.0; 3]);
+    let mut model = built(&doc);
+    let before = modelled_of(&model.state(), mirror);
+    assert_eq!(before.len(), 1, "{:?}", model.state().modelled_threads);
+    place(&mut doc, part, rigid(Vec3::new(7.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let after = modelled_of(&model.state(), mirror);
+    let fresh = modelled_of(&eval_fresh_no_cache(&doc).state(), mirror);
+    assert!(after[0].axis_point.dist(before[0].axis_point) > 1e-6, "the mirrored modelled thread didn't move: {before:?}");
+    assert_eq!(after, fresh);
+}
+
+/// Listing a body twice in a combined mirror copies its modelled thread once per site, as it
+/// does a cosmetic one. The plate touches the mirror plane, so each mirror joins its copy.
+#[test]
+fn repeated_combined_mirror_has_no_duplicate_modelled_threads() {
+    let mut doc = Document::new("modelled body copies");
+    block(&mut doc, "Plate", Vec3::ZERO, [30.0, 30.0, 10.0]);
+    let mut hole = m8_hole(Vec3::new(20.0, 10.0, 10.0), true);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    doc.add_feature(hole, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec!["Plate".into(), "Plate".into()],
+            combine: true,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let model = built(&doc);
+    let state = model.state();
+    let all: Vec<&ThreadInfo> = state.modelled_threads.values().flatten().collect();
+    for (k, a) in all.iter().enumerate() {
+        for b in &all[k + 1..] {
+            assert!(!(a.body == b.body && a.axis_point.dist(b.axis_point) < 1e-8), "duplicate modelled thread on {}: {all:?}", a.body);
+        }
+    }
+    assert!(all.iter().any(|t| (t.axis_point.x - 20.0).abs() < 1e-8), "{all:?}");
+    assert!(all.iter().any(|t| (t.axis_point.x + 20.0).abs() < 1e-8), "{all:?}");
+}
+
 #[test]
 fn repeated_combined_mirror_has_no_duplicate_threads() {
     let mut doc = threaded_copy_plate();
@@ -13005,6 +13346,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     position_in_component: false,
                     face_as_drawn: false,
                     half_turn_flanks: false,
+                    drilled_then_sized: false,
                     far: None,
                 },
                 Some("Hole1"),
@@ -17196,6 +17538,72 @@ fn a_walk_writes_the_body_offsets_once_however_many_sketches_read_placements() {
     assert_eq!((once, per_feature), (1, ids.len()));
 }
 
+/// A placed part of `blocks` bodies, each body offset, and `sketches` sketches of the part
+/// projecting a sketch of the design: each sketch's placement digest reads every body offset.
+fn projected_with_offsets(blocks: usize, sketches: usize) -> (Document, Model) {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    let mut doc = Document::new("adopt offsets");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    place(&mut doc, part, rigid(Vec3::new(30.0, -5.0, 2.0), Vec3::ZERO, Vec3::Z, 0.3));
+    blocks_with_cuts(&mut doc, part, blocks, 0);
+    let source = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("Source")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for (k, b) in model.state().bodies.iter().enumerate() {
+        doc.body_offsets.insert(b.name.clone(), rigid(Vec3::new(k as f64, 1.0, 0.0), Vec3::ZERO, Vec3::Z, 0.01 * k as f64));
+    }
+    let curve = doc.sketch(source).unwrap().curves[0].id.clone();
+    let link = LinkSource::SketchCurve { sketch: source, curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &model.state(), &Plane::XY, LinkKind::Project, &link).unwrap();
+    for _ in 0..sketches {
+        let mut sk = Sketch::new();
+        sk.add_link(LinkKind::Project, link.clone(), &resolved.geom).unwrap();
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.feature_mut(id).unwrap().component = part;
+    }
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    (doc, model)
+}
+
+/// The body offsets written adopting the saved model of [`projected_with_offsets`], the
+/// adoption's time and the time writing the offsets that many times takes on its own, in
+/// milliseconds.
+fn adopt_offsets_written(blocks: usize, sketches: usize) -> (usize, f64, f64) {
+    let (doc, model) = projected_with_offsets(blocks, sketches);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let start = std::time::Instant::now();
+    let written = offsets_written(|| {
+        Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    });
+    let adopt_ms = start.elapsed().as_secs_f64() * 1e3;
+    let start = std::time::Instant::now();
+    for _ in 0..written {
+        std::hint::black_box(serde_json::to_string(&doc.body_offsets).unwrap_or_default());
+    }
+    (written, adopt_ms, start.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Adopting a saved model keys each result with the walk's one copy of the body offsets written
+/// out: a key writing them for each sketch that read placements cost the offsets times those
+/// sketches, as an evaluation did before (#28850).
+#[test]
+fn adopting_a_saved_model_writes_the_body_offsets_once_however_many_sketches_read_placements() {
+    let (few, many) = (adopt_offsets_written(6, 2).0, adopt_offsets_written(6, 12).0);
+    assert!(few >= 1, "no sketch read the body offsets");
+    assert_eq!(few, many, "the offsets were written {few} times for 2 sketches, {many} for 12");
+}
+
+/// `cargo test -p solidcraft-doc --lib adopt_cost_ -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn adopt_cost_offsets() {
+    for (blocks, sketches) in [(100, 100), (300, 300)] {
+        let (written, adopt_ms, write_ms) = adopt_offsets_written(blocks, sketches);
+        println!("ADOPT_COST_OFFSETS blocks={blocks} sketches={sketches} offsets_written={written} adopt_ms={adopt_ms:.2} write_ms={write_ms:.2}");
+    }
+}
+
 /// #29636: an Import feature's warning names every refused solid first and never cuts one off;
 /// the other warnings follow, three of them and how many more.
 #[test]
@@ -17249,6 +17657,122 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
+}
+
+/// A 20 mm flange at 90 degrees on the free edge of a sheet at `p`.
+fn sheet_flange(p: Vec3) -> FeatureKind {
+    FeatureKind::SheetFlange {
+        edges: vec![FlangeEdge::at(p)],
+        height: "20 mm".into(),
+        angle: "90 deg".into(),
+        radius: None,
+        position: "inside".into(),
+        flip: false,
+        body: None,
+        corner_relief_shape: None,
+        corner_relief: None,
+        height_from: None,
+        profile: None,
+        bend_relief_shape: None,
+        corners: Vec::new(),
+        offset: None,
+        start_setback: None,
+        end_setback: None,
+        start_extension: None,
+        end_extension: None,
+    }
+}
+
+/// `sheets` sheet metal bodies side by side, each a 150 x 100 flat sheet with a flange on each of
+/// its four edges, then `boxes` small boxes apart from them, evaluated. Every feature builds.
+fn flanged_sheets_then_boxes(sheets: usize, boxes: usize) -> Model {
+    let mut doc = Document::new("flanged sheets");
+    for i in 0..sheets {
+        let x = 200.0 * i as f64;
+        flat_sheet(&mut doc, Vec2::new(x, 0.0), 150.0, 100.0);
+        for p in [Vec3::new(x + 75.0, 0.0, 2.5), Vec3::new(x + 75.0, 100.0, 2.5), Vec3::new(x, 50.0, 2.5), Vec3::new(x + 150.0, 50.0, 2.5)] {
+            doc.add_feature(sheet_flange(p), None).unwrap();
+        }
+    }
+    for k in 0..boxes {
+        let corner = Vec3::new(20.0 * k as f64, 300.0, 0.0);
+        let block = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(block, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for r in &model.results {
+        assert_eq!(r.error, None, "{} builds", r.name);
+    }
+    assert_eq!(model.state().surface_sheets.len(), sheets);
+    model
+}
+
+/// A feature that leaves a sheet metal body as it was keeps the very sheet the state before it
+/// holds: every state the timeline keeps held a deep copy of every sheet of the design, so a
+/// design of many sheets and many features kept the sheets once per feature.
+#[test]
+fn a_feature_that_leaves_a_sheet_as_it_was_shares_it() {
+    let model = flanged_sheets_then_boxes(2, 2);
+    let (mut unchanged, mut shared) = (0, 0);
+    for pair in model.results.windows(2) {
+        let [before, after] = pair else { continue };
+        for sheet in after.state.surface_sheets.iter() {
+            let Some(old) = before.state.surface_sheets.iter().find(|s| s.body == sheet.body) else { continue };
+            if old == sheet {
+                unchanged += 1;
+                shared += usize::from(std::ptr::eq(old, sheet));
+            }
+        }
+    }
+    // The first sheet through the second one's six features (its sketch, base and four flanges)
+    // and both boxes, the second through the boxes: each kept, not copied.
+    assert_eq!((unchanged, shared), (10, 10));
+}
+
+/// Measures what the states of a timeline of flanged sheets and boxes hold of the sheets: each
+/// sheet held as a copy of its own (a state's sheet at an address no earlier state's sheet has),
+/// the JSON size of those copies, and a clone of the last state.
+#[test]
+#[ignore = "measurement: cargo test -p solidcraft-doc --lib -- sheets_held_by_the_timeline_cost --ignored --nocapture"]
+fn sheets_held_by_the_timeline_cost() {
+    let (sheets, boxes) = (10, 100);
+    let start = std::time::Instant::now();
+    let model = flanged_sheets_then_boxes(sheets, boxes);
+    let eval_ms = start.elapsed().as_secs_f64() * 1e3;
+    let mut seen = std::collections::HashSet::new();
+    let (mut refs, mut copies, mut bytes) = (0usize, 0usize, 0usize);
+    for r in &model.results {
+        for sheet in r.state.surface_sheets.iter() {
+            refs += 1;
+            if seen.insert(std::ptr::from_ref(sheet)) {
+                copies += 1;
+                bytes += serde_json::to_vec(sheet).map_or(0, |v| v.len());
+            }
+        }
+    }
+    let state = model.state();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&state.surface_sheets).unwrap_or_default().hash(&mut h);
+    let rounds = 200;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box((*state).clone());
+    }
+    let clone_us = start.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+    println!(
+        "SHEETS_HELD sheets={sheets} features={} sheet_refs={refs} sheet_copies={copies} copy_json_bytes={bytes} sheets_digest={:016x} state_clone_us={clone_us:.1} eval_ms={eval_ms:.0}",
+        model.results.len(),
+        h.finish()
+    );
 }
 
 /// A stack of parts on face-to-face joints, each part's sketch projecting a plane of the part

@@ -795,7 +795,13 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
     }
     if strict && !rep.keeps_orientation() {
         if rep.folded.is_empty() && rep.oversized.is_none() && !rep.failing.is_empty() {
-            let had: Vec<String> = rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect();
+            // The solve names the constraints it gave up on, which may leave out ones the conflict
+            // needs and take in ones it does not: the edit's own new constraints, probed against
+            // the sketch's, name the set they conflict with, as a constraint command does.
+            let new: Vec<String> = sk.constraints.iter().filter(|c| !pre.contains(&c.id)).map(|c| c.id.clone()).collect();
+            let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
+            let had: Vec<String> =
+                if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
             if had.is_empty() {
                 return Err(EngineError::Other(
                     "that would over-constrain the sketch (it conflicts with what the other constraints already determine)".into(),
@@ -2977,12 +2983,31 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 /// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
 /// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
 /// expressions in mm.
+/// For a length kept in a parameter [`drawn_unit`] makes (a radius, a slot's width, an offset, a
+/// fillet): a bare area or volume follows the design's length too, as that parameter reads it
+/// (`sqrt(w*w + 1)` adds 1 in², not 1 mm²). Any other value is read as [`rebuilt_value`] reads it.
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
-    if paper || solidcraft_doc::expr::references(e).is_empty() {
-        doc.eval(e, kind)
-    } else {
-        solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
+    use solidcraft_doc::expr;
+    if paper || kind != Kind::Length || expr::references(e).is_empty() {
+        return rebuilt_value(doc, e, kind, paper);
     }
+    let scale = expr::unit_info(doc.units.trim()).map_or(1.0, |(_, scale)| scale);
+    let defaults = expr::Defaults::for_unit(&drawn_unit(doc, e), scale);
+    let (values, _) = doc.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults)
+}
+
+/// What `e` comes to as the rebuild reads a value kept on the sketch itself rather than in a
+/// parameter (a text's position, height, angle and spacing, read again by the document's
+/// `apply_text_values`): a bare number beside a parameter is in the design's units, and a bare
+/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
+/// drawing sheet (`paper`) reads its own expressions in mm.
+pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    if paper || solidcraft_doc::expr::references(e).is_empty() {
+        return doc.eval(e, kind);
+    }
+    solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
 }
 
 /// The unit of the parameter that holds a typed radius or offset: the design's, when the
@@ -4025,7 +4050,7 @@ const CONFLICT_PROBE_MAX: usize = 64;
 /// failure does not need is not named). A solve that collapses or flings the sketch is not a
 /// solution. Empty when the sketch is too large to probe, already solves, or fails whatever
 /// the sketch's own constraints — the new one asks the impossible of the geometry itself.
-fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
+pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     let is_new = |c: &solidcraft_sketch::Constraint| new.contains(&c.id);
     let holds = |s: &Sketch| {
         let mut t = s.clone();

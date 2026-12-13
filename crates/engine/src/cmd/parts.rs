@@ -61,7 +61,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers); length? (mm, inch parts too; screws, bolts, set screws, pins; default a standard length near 2.5 d); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
-         shank into the hole, whichever way the face points) or on a flat face (seated at that point, head out of the face), or a list of \
+         shank into the hole, whichever way the face points; a countersunk screw picked anywhere on a countersink, its rim or its cone, \
+         seats on the hole's axis with its head in the countersink) or on a flat face (seated at that point, head out of the face), or a list of \
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
@@ -2238,8 +2239,14 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let picks = hole_picks(p, cmd)?;
         let scene = if picks.is_empty() { None } else { hole_scene(s) };
+        let countersunk = matches!(sh, Shape::Screw { head: Head::Countersunk { .. }, .. });
         for (i, a) in picks.into_iter().enumerate() {
-            let (wall, host, flat) = match hole_wall_in(scene.as_ref(), a)? {
+            let in_countersink = if countersunk { countersink_wall_in(scene.as_ref(), a)? } else { None };
+            let found = match in_countersink {
+                Some(found) => Some(found),
+                None => hole_wall_in(scene.as_ref(), a)?,
+            };
+            let (wall, host, flat) = match found {
                 Some((wall, path)) => (wall, path, None),
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
@@ -2794,24 +2801,7 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
         }
     }
     if !direct_hits.is_empty() {
-        let min_dist = direct_hits.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
-        let tie_tol = 1e-6;
-        let mut tied: Vec<(HoleWall, Vec<u64>)> = Vec::new();
-        for (dist, wall, path) in direct_hits {
-            if dist <= min_dist + tie_tol {
-                if let Some((prior, _)) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
-                    if !prior.open && wall.open {
-                        *prior = wall;
-                    }
-                } else {
-                    tied.push((wall, path));
-                }
-            }
-        }
-        if tied.len() > 1 {
-            return Err(bad("parts.insert (Insert Fastener)", "ambiguous `at` pick: equidistant from multiple holes (select the hole face or edge)"));
-        }
-        return Ok(tied.into_iter().next());
+        return nearest_hole(direct_hits);
     }
     for step in steps {
         for (b, _, path) in &bodies {
@@ -2829,6 +2819,59 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
         }
     }
     Ok(None)
+}
+
+/// The hole of the nearest hits `(distance, wall, path)`, one hole counted once (its open end
+/// kept over a blind floor); several distinct holes at that distance are refused.
+fn nearest_hole(hits: Vec<(f64, HoleWall, Vec<u64>)>) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    let min_dist = hits.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
+    let tie_tol = 1e-6;
+    let mut tied: Vec<(HoleWall, Vec<u64>)> = Vec::new();
+    for (dist, wall, path) in hits {
+        if dist <= min_dist + tie_tol {
+            if let Some((prior, _)) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
+                if !prior.open && wall.open {
+                    *prior = wall;
+                }
+            } else {
+                tied.push((wall, path));
+            }
+        }
+    }
+    if tied.len() > 1 {
+        return Err(bad("parts.insert (Insert Fastener)", "ambiguous `at` pick: equidistant from multiple holes (select the hole face or edge)"));
+    }
+    Ok(tied.into_iter().next())
+}
+
+/// For a countersunk head: the bore under the countersink whose cone or outer rim `a` lies on,
+/// as [`picked_wall`] reads a structured pick there, so the head's cone goes into the countersink
+/// instead of onto the face at the pick or onto the countersink's outer rim. `None` when `a` is on
+/// no countersink (or the world could not be read).
+fn countersink_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    let Some((world, body_paths)) = scene else {
+        return Ok(None);
+    };
+    let mut hits = Vec::new();
+    for b in world.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let tol = b.display_tol().max(1e-3);
+        if b.body.exact_bounds().is_ok_and(|bb| !bb.inflated(tol + 2.0 * b.body.tolerance()).contains(a)) {
+            continue;
+        }
+        let Ok(near_faces) = b.body.faces_within(a, tol) else { continue };
+        for (face, dist) in near_faces {
+            let Some((_, bore, _)) = countersink_bore(&b.body, face) else { continue };
+            // A point on the bore's wall just below the countersink: its circle is the seat.
+            let q = cad_geom::cylinder::wall_point(a.into(), bore.axis_point.into(), Vec3::from(bore.axis).into(), bore.radius, bore.start, bore.end);
+            if let Some(q) = q.map(Vec3::from) {
+                hits.push((dist, wall_from_cylinder(&b.body, bore, q), body_paths.get(&b.name).cloned().unwrap_or_default()));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    nearest_hole(hits)
 }
 
 /// Keep the first pick's position in the batch. Prefer an open end over a blind floor.
