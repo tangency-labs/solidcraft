@@ -1532,6 +1532,92 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Claude Code's own read and search tools (`Read`, `Find`/`Glob`, `grep`) may also read files and
+/// folders inside any folder the user explicitly listed under Preferences → Assistant → Allowed
+/// Folders (`agent_allowed_paths`), without attaching them to each chat. Reads outside those
+/// folders, path-traversal steps, symlinks escaping the folder, and all writes remain declined.
+#[test]
+fn claude_code_reads_files_in_allowed_folders() {
+    let d = attachable("allowed_folders");
+    let (library, sub, outside) = (d.join("library"), d.join("library").join("bearings"), d.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let part_note = sub.join("bk25.txt");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&part_note, b"bk25").unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::All);
+    app.preferences.agent_allowed_paths.push(library.to_string_lossy().into_owned());
+
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+
+    // Read a file inside an allowed folder (not attached in the chat).
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, question(1, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "file inside allowed folder");
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once without chat noise");
+
+    // Find/Glob on the allowed folder and a nested subfolder.
+    on_permission(&mut app, question(2, format!("Find `{}` `*`", sub.display()), Some("search"), opts(), Some(&sub)));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "nested subfolder inside allowed folder");
+    on_permission(&mut app, question(3, format!("Find `{}` `*`", library.display()), Some("search"), opts(), Some(&library)));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "allowed folder itself");
+
+    // Reads outside allowed folders and path traversal remain declined.
+    agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
+    on_permission(&mut app, question(4, "Read secret.txt".into(), Some("read"), opts(), Some(&secret)));
+    assert!(declined(4), "outside allowed folders");
+    on_permission(&mut app, question(5, "Read secret.txt".into(), Some("read"), opts(), Some(&library.join("../outside/secret.txt"))));
+    assert!(declined(5), "stepping out of allowed folder");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, sub.join("escape.txt")).unwrap();
+        on_permission(&mut app, question(6, "Read escape.txt".into(), Some("read"), opts(), Some(&sub.join("escape.txt"))));
+        assert!(declined(6), "symlink escaping allowed folder");
+    }
+
+    // Writes inside an allowed folder remain strictly declined (read-only confinement).
+    let write_q = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(sub.join("new.txt")),
+        ..question(7, format!("Write {}", sub.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write_q);
+    assert!(declined(7), "writes remain blocked even inside allowed folders");
+
+    // Allowed folders persist across New chat, are ignored while organization policy locks
+    // `ai_permissions`, and removing the folder immediately revokes access.
+    new_chat(&mut app);
+    on_permission(&mut app, question(8, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(8).as_deref(), Some("permission: 8 Some(\"allow\")"), "allowed folder persists after New chat");
+    for mode in ["ask", "all"] {
+        app.policy = crate::policy::Policy::from_json(&format!(r#"{{"AiPermissions": "{mode}"}}"#));
+        crate::policy::enforce(&mut app);
+        let key = if mode == "ask" { 9 } else { 10 };
+        on_permission(&mut app, question(key, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+        assert!(declined(key), "allowed folder ignored when AiPermissions policy locks ai_permissions ({mode})");
+    }
+    app.policy = crate::policy::Policy::default();
+    app.preferences.agent_allowed_paths.clear();
+    on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert!(declined(11), "removing folder from Preferences revokes read access");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Claude Code's adapter started by a command that doesn't name it (a wrapper script, `node
 /// …/dist/index.js`) reads nothing unsent either, under Allow everything: a question the adapter
 /// names as one of its read tools is declined, while the same question from an agent that names
@@ -3635,6 +3721,136 @@ fn preferences_custom_instructions_sync_on_commit_and_ignore_cancel() {
             acp::system_note("Updated live rule."),
         ]
     );
+    disconnect(&mut h.app);
+}
+
+/// A window's event loop on a simulated clock: it keeps the soonest repaint asked of `ctx`, from a
+/// frame or from another thread, and runs each frame when it falls due.
+#[cfg(not(target_arch = "wasm32"))]
+struct SimulatedWindow {
+    ctx: egui::Context,
+    now: Arc<std::sync::Mutex<f64>>,
+    due: Arc<std::sync::Mutex<Option<f64>>>,
+    frames: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SimulatedWindow {
+    /// The window paints its first frame at once, as one does when it opens: egui calls the
+    /// callback only for a repaint sooner than the one it holds until a frame runs, and what was
+    /// asked of `ctx` before the window had no callback to reach.
+    fn new(ctx: &egui::Context) -> Self {
+        let now = Arc::new(std::sync::Mutex::new(0.0));
+        let due = Arc::new(std::sync::Mutex::new(Some(0.0)));
+        let (clock, next) = (now.clone(), due.clone());
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT {
+                let when = *clock.lock().unwrap() + info.delay.as_secs_f64();
+                let mut next = next.lock().unwrap();
+                *next = Some(next.map_or(when, |due| due.min(when)));
+            }
+        });
+        SimulatedWindow { ctx: ctx.clone(), now, due, frames: 0 }
+    }
+
+    /// Moves the clock on to `t`, running on the way each frame that falls due.
+    fn run_until(&mut self, t: f64, frame: &mut dyn FnMut(&egui::Context)) {
+        loop {
+            let next = self.due.lock().unwrap().take_if(|due| *due <= t);
+            let Some(due) = next else { break };
+            let at = due.max(*self.now.lock().unwrap());
+            *self.now.lock().unwrap() = at;
+            let mut output = self.ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |ui| frame(ui.ctx()));
+            output.textures_delta.clear();
+            self.frames += 1;
+            assert!(self.frames < 100_000, "the window never stops repainting");
+        }
+        let mut now = self.now.lock().unwrap();
+        *now = now.max(t);
+    }
+}
+
+/// A streamed answer repaints the window a few times a second, not once per chunk. Ten seconds of
+/// chunks every 20 ms on a simulated clock: each chunk used to wake the window at once, so each
+/// one painted its own frames. The whole answer still shows within a tenth of a second of its
+/// last chunk.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_streamed_answer_keeps_to_its_repaint_budget() {
+    use backend::{HttpRequest, HttpStreamFn, HttpStreamResponse};
+    const CHUNKS: usize = 500;
+    const EVERY: f64 = 0.02;
+    // The stream gives the agent each line the test hands it, and says when the agent has it.
+    let (line_tx, line_rx) = channel::<Option<String>>();
+    let (taken_tx, taken_rx) = channel::<()>();
+    let lines = std::sync::Mutex::new((line_rx, taken_tx));
+    let http: backend::HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+    let http_stream: HttpStreamFn = Arc::new(move |_: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+        let lines = lines.lock().unwrap();
+        while let Ok(Some(line)) = lines.0.recv() {
+            on_line(&line);
+            let _ = lines.1.send(());
+        }
+        Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+    });
+    let give = |line: String| {
+        line_tx.send(Some(line)).unwrap();
+        taken_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the agent takes the line");
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.services.agent_http = Some(http);
+    h.app.services.agent_http_stream = Some(http_stream);
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "api-1".into(),
+        kind: agents::Kind::Api,
+        base_url: "http://localhost:11434/v1".into(),
+        model: "m".into(),
+        ..Default::default()
+    });
+    h.app.agent_chat.agent_id = Some("api-1".into());
+    let ctx = crate::fonts::test_context();
+    let until = |app: &mut SolveApp, done: &dyn Fn(&SolveApp) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(app) {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "timed out");
+            poll(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    connect(&mut h.app, &ctx);
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
+
+    let mut window = SimulatedWindow::new(&ctx);
+    send(&mut h.app, &ctx, "go".into());
+    let mut expected = String::new();
+    let (frames, last) = {
+        let mut frame = |ctx: &egui::Context| poll(&mut h.app, ctx);
+        // What connecting and sending asked for settles first.
+        window.run_until(1.0, &mut frame);
+        let before = window.frames;
+        let mut last = 1.0;
+        for k in 0..CHUNKS {
+            last = 1.0 + k as f64 * EVERY;
+            window.run_until(last, &mut frame);
+            let word = format!("w{k}.");
+            give(format!(r#"data: {{"choices":[{{"delta":{{"content":"{word}"}}}}]}}"#));
+            give(String::new());
+            expected.push_str(&word);
+        }
+        window.run_until(last + 0.1, &mut frame);
+        (window.frames - before, last)
+    };
+    eprintln!("streamed answer: {frames} frames for {CHUNKS} chunks in {:.0} s", last - 1.0 + EVERY);
+    let shown = match h.app.agent_chat.items.last() {
+        Some(Item::Agent { thought: false, text }) => text.clone(),
+        other => panic!("the answer is the last item: {other:?}"),
+    };
+    assert_eq!(shown, expected, "the whole answer shows within a tenth of a second of its last chunk");
+    assert!(frames <= 150, "a streamed answer repaints the window at most 15 times a second: {frames} frames for {CHUNKS} chunks");
+    line_tx.send(None).unwrap();
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
     disconnect(&mut h.app);
 }
 
@@ -11898,4 +12114,25 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[test]
+fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_tooltip() {
+    let uncapped = backend::Usage { input_tokens: Some(570_000), output_tokens: None, context_window: Some(1_000_000), compact_window: None };
+    let (short, tip) = panel::format_usage(uncapped);
+    assert_eq!(short, "570k / 1M (57%)");
+    assert!(tip.contains("Context window: 1000000"), "{tip}");
+
+    let capped = backend::Usage { compact_window: Some(600_000), ..uncapped };
+    let (short, tip) = panel::format_usage(capped);
+    assert_eq!(short, "570k / 600k (95%)");
+    assert!(tip.contains("Auto-compact window: 600000"), "{tip}");
+    assert!(tip.contains("Model context window: 1000000"), "{tip}");
+
+    // A compact window larger than or equal to the model's context window is ignored.
+    let smaller_model =
+        backend::Usage { input_tokens: Some(100_000), output_tokens: None, context_window: Some(200_000), compact_window: Some(600_000) };
+    let (short, tip) = panel::format_usage(smaller_model);
+    assert_eq!(short, "100k / 200k (50%)");
+    assert!(tip.contains("Context window: 200000"), "{tip}");
 }
