@@ -13949,6 +13949,14 @@ fn obsolete_sheet_face_attachment_reopens_only_on_its_unique_exact_plane() {
     assert!(again.model.results.iter().all(|r| r.error.is_none()));
     assert_eq!(again.model.state().sketch(id).unwrap().plane, plane);
 
+    // A pick on the stock must not recover a saved plane displaced from that face.
+    let mut displaced = saved.clone();
+    let sketch = displaced["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["plane"]["origin"] = json!([plane.origin.x, plane.origin.y, plane.origin.z + 1.0]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&displaced.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+
     let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
     sketch["plane"]["at"] = json!([300, 200, 2.5]);
     let rejected = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
