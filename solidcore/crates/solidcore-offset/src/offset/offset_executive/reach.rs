@@ -4757,6 +4757,33 @@ mod tests {
     use crate::topology::EdgeId;
 
     #[test]
+    fn a_translated_rail_encloses_the_inserted_knot() {
+        // The middle knot is inserted halfway between the two inner controls.
+        let bump = 2.0_f64.powi(-33);
+        let expected = 0.375 + 0.5 * bump;
+        let interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+        for height in [0.0, 1e6] {
+            let curve = NlCurve::new(
+                [0.0, 0.25, 0.5 + bump, 1.0]
+                    .map(|z| CPoint::new(1.0, 0.0, height + z, 1.0))
+                    .to_vec(),
+                2,
+                vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let pieces = curve_pieces(&curve, interval, Vec3::new(1.0, 0.0, height))
+                .unwrap()
+                .unwrap();
+            assert_eq!(pieces.len(), 2);
+            for (piece, knot) in [(&pieces[0], 2), (&pieces[1], 0)] {
+                assert_eq!(piece.cp.len(), 3);
+                let gap = (piece.cp[knot][2] - expected).abs();
+                assert!(gap <= piece.err, "at {height}, {gap:e} > {:e}", piece.err);
+            }
+        }
+    }
+
+    #[test]
     fn cancellation_stops_the_edge_hull_diagnostic() {
         use crate::kernel::CancelToken;
 
