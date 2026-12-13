@@ -4145,6 +4145,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// #11615 review: a classification made with "Certify geometry" off may keep sampled trims
+    /// in the kept classifier's copy, so a change of the mode makes the classifier again, and a
+    /// second call in the same mode reuses it. Counted by the builds: on the old code the mode
+    /// change reused the classifier (one build for three calls instead of two).
+    #[test]
+    fn a_change_of_certify_geometry_makes_the_kept_classifier_again() {
+        use crate::body::LOCATE_BUILDS;
+        all_fixes();
+        let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+        let p = [0.5, 1.0, 1.5];
+        LOCATE_BUILDS.with(|c| c.set(0));
+        let off = session::certifying(false, || b.classify_point(p)).unwrap();
+        let on = session::certifying(true, || b.classify_point(p)).unwrap();
+        let again = session::certifying(true, || b.classify_point(p)).unwrap();
+        assert_eq!(
+            (off, on, again),
+            (PointClass::Inside, PointClass::Inside, PointClass::Inside)
+        );
+        let builds = LOCATE_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(
+            builds, 2,
+            "one build per mode, the same-mode call reuses it"
+        );
+    }
+
     /// #11615: a body keeps the classifier its classifications build, so classifying point
     /// after point on the same B-rep makes the copy and its search trees once, not once a
     /// call (on a block with modelled threads each made them again, 5 to 9 ms a call, nine
