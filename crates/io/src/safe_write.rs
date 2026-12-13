@@ -16,10 +16,24 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Most bytes of a file's name that its temporary files repeat: with the dot, the tag, the process
+/// id, the time and `.tmp` around them, a temporary name stays under the 255 bytes a file system
+/// allows, however long the file's own name is.
+const TEMP_STEM_BYTES: usize = 200;
+
+/// The start of `name` that its temporary files repeat, cut between characters.
+fn temp_stem(name: &str) -> &str {
+    let mut cut = name.len().min(TEMP_STEM_BYTES);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    name.get(..cut).unwrap_or_default()
+}
+
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
+    path.with_file_name(format!(".{}.{tag}.{}.{nanos}.tmp", temp_stem(&name), std::process::id()))
 }
 
 /// Bytes written between checks for Cancel and reports of how far the write is.
@@ -946,7 +960,7 @@ pub fn stale_temps(path: &Path) -> Vec<PathBuf> {
 fn temps_beside(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let prefix = format!(".{name}.");
+    let prefix = format!(".{}.", temp_stem(&name));
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1747,6 +1761,29 @@ mod tests {
         write_atomic(&p, b"three", false).unwrap();
         assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
         assert!(stale_temps(&p).is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A file name the file system allows (up to 251 bytes, leaving room for `.bak`) saves and
+    /// saves again: its temporary files repeat only the start of the name, so their names stay
+    /// within the 255 bytes too, and a leftover one is still found.
+    #[test]
+    fn a_file_with_a_very_long_name_saves_again_and_again() {
+        let d = dir("long-name");
+        for stem in ["a".repeat(240), "b".repeat(246)] {
+            let p = d.join(format!("{stem}.sc"));
+            let len = p.file_name().map_or(0, |n| n.len());
+            write_atomic(&p, b"one", true).unwrap_or_else(|e| panic!("first save of a {len}-byte name: {e}"));
+            write_atomic(&p, b"two", true).unwrap_or_else(|e| panic!("second save of a {len}-byte name: {e}"));
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one");
+            assert!(stale_temps(&p).is_empty());
+            // A temporary file a crashed save left is found by the same stem.
+            let left = temp_beside(&p, "new");
+            fs::write(&left, b"half").unwrap();
+            assert_eq!(stale_temps(&p), [left.clone()]);
+            fs::remove_file(left).unwrap();
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
