@@ -634,15 +634,18 @@ mod desktop {
     pub(super) fn layer(app: &mut SolveApp, ui: &egui::Ui) {
         let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite()) else { return };
         let aspect = f64::from(rect.width()) / f64::from(rect.height()).max(1.0);
-        let (near, far) = app.cam.clip(crate::viewport::scene_radius(app));
+        // The camera the view is drawn with: its angle is the perspective preference's, which the
+        // stored camera's need not be.
+        let cam = crate::viewport::drawn_camera(app);
+        let (near, far) = cam.clip(crate::viewport::scene_radius(app));
         // Where the app may put its legend: the view less SolidCraft's floating cards and controls.
         let free = crate::viewport_layout::free_rect(rect, &crate::shell::covered_rects(app)).shrink(8.0);
         let clear = (free.is_positive() && rect.contains_rect(free)).then(|| [free.left() - rect.left(), free.top() - rect.top(), free.width(), free.height()]);
         let camera = craft_embed::protocol::Camera {
             // The host numbers each camera it sends (`Host::set_camera`).
             serial: 0,
-            view: app.cam.view().to_f32(),
-            projection: app.cam.proj(aspect, near, far).to_f32(),
+            view: cam.view().to_f32(),
+            projection: cam.proj(aspect, near, far).to_f32(),
             reversed_z: false,
             clear,
         };

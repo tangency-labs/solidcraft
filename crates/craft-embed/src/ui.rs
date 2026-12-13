@@ -413,7 +413,8 @@ impl GuestPanel {
     /// its frame. A host that waits for the frame drawn from its camera
     /// ([`Host::wait_for_frame`]) does so between this and [`GuestPanel::paint_layer`].
     pub fn place_layer(&mut self, ui: &egui::Ui, host: &mut Host, rect: egui::Rect) {
-        self.track_size(ui.ctx(), host, rect);
+        // A layer takes no input, so it opens no menu: it needs no room around it.
+        self.track_size(ui.ctx(), host, rect, false);
         host.begin_frame();
     }
 
@@ -432,7 +433,7 @@ impl GuestPanel {
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let pixels_per_point = ui.ctx().pixels_per_point();
 
-        self.track_size(ui.ctx(), host, rect);
+        self.track_size(ui.ctx(), host, rect, true);
         // A minimized or covered window is not painted (eframe still runs the app's passes, as
         // fast as they are asked for), so the guest has nothing to draw for.
         if ui.ctx().input(|input| input.viewport().visible()) != Some(false) {
@@ -478,16 +479,17 @@ impl GuestPanel {
     /// Tell the guest the surface's size as soon as it changes (a part's first size places it). A
     /// resize inside the guest's textures costs the guest nothing but the redraw, so there is no
     /// reason to wait.
-    /// A part's room is the host's window: its menus and tooltips may go anywhere in it.
-    fn track_size(&self, ctx: &egui::Context, host: &mut Host, rect: egui::Rect) {
+    /// A part that takes input gets the host's window as its `room`: its menus and tooltips may go
+    /// anywhere in it.
+    fn track_size(&self, ctx: &egui::Context, host: &mut Host, rect: egui::Rect, room: bool) {
         let pixels_per_point = ctx.pixels_per_point();
         let wanted = (((rect.width() * pixels_per_point).round() as u32).max(1), ((rect.height() * pixels_per_point).round() as u32).max(1));
         match self.surface {
             Surface::Panel => host.resize(wanted.0, wanted.1, pixels_per_point),
             Surface::Part(role) => {
                 let window = ctx.content_rect();
-                let room = [window.left() - rect.left(), window.top() - rect.top(), window.width(), window.height()];
-                host.place_part_in(role, wanted.0, wanted.1, pixels_per_point, Some(room));
+                let room = room.then(|| [window.left() - rect.left(), window.top() - rect.top(), window.width(), window.height()]);
+                host.place_part_in(role, wanted.0, wanted.1, pixels_per_point, room);
             }
             Surface::Popups(_) => {}
         }
