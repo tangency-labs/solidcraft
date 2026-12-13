@@ -291,6 +291,25 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         if !(least * least * f64::EPSILON).is_normal() {
             return Ok(false);
         }
+        // Every coefficient's rounding is set at the scale of the heavy end of a patch, while
+        // at its light end the coefficient is `W^d F`, `d` the residual's degree in the
+        // weights (2 for a sweep, 4 for a turn's quartic): with weights 1e-20 and 1 the strip
+        // of the test below, 4 off the section at its light end, read `1e-40 x 4` against a
+        // radius of 1e-31 and passed (#30695 review). What the check accepts at the light end
+        // is the heavy end's rounding times `(wmax / least)^d`. That factor is capped at 2^13,
+        // and a net past it is not certified: a conservative refusal, which keeps the
+        // check's allowance within a fixed multiple of the rounding it computes. It is not a
+        // bound on distance (the check bounds the residual, as for any weights). A sweep's
+        // net then takes weights up to 2^6.5 apart, and a turn's up to 2^3.25.
+        let heaviest = nurb.rows().flatten().map(weight_of).fold(0.0_f64, f64::max);
+        let degree = match *c {
+            ConicSection::Sweep { .. } => 2,
+            ConicSection::Turn { .. } => 4,
+        };
+        let amplification = det::powi(heaviest / least, degree);
+        if amplification.is_nan() || amplification > pow2(13) {
+            return Ok(false);
+        }
         // A bound on the work (#30695 review): a conic section swept along a line is of
         // degrees (2, 1) and one turned about an axis (2, 2); up to two degree elevations
         // each way are taken, and a higher degree is not certified here. A clamped
@@ -6163,6 +6182,10 @@ mod tests {
         for (j, z) in [(0, 0.0), (1, 1.0)] {
             let c = nurb.cpt_mut(0, j).unwrap();
             [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+            // the other end at weight 1, marked rational too: a net mixing weights with
+            // the non-rational marker is refused before the check runs
+            let c = nurb.cpt_mut(1, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
         }
         let strip = BSplineSurface::from_nurb(nurb, false);
         let section = ConicSection::Sweep {
@@ -6176,6 +6199,169 @@ mod tests {
             weight: std::f64::consts::FRAC_1_SQRT_2,
         };
         assert!(!lies_on_conic(&strip, &section).unwrap());
+    }
+
+    /// #30695 review: the strip of [`a_net_with_one_end_of_underflowing_weight_is_refused`]
+    /// with a light end of weight 1e-20, and of 1e-5, normal doubles whose squares the
+    /// least-weight guard lets through. Its coefficients' rounding is set at the heavy end
+    /// (about 1e-31 for d = 1e-20), while at the light end the coefficient is `d^2 F` =
+    /// 4e-40: the strip, 4 off the section there, passed. A sweep's net whose weights differ
+    /// by more than 2^6.5 (their square past 2^13) is now refused.
+    #[test]
+    fn a_net_whose_weights_differ_by_a_large_ratio_is_refused() {
+        for d in [1e-20, 1e-5] {
+            let mut nurb = bilinear([
+                [0.0, 2.0, 0.0],
+                [0.0, 2.0, 1.0],
+                [0.4, 0.4, 0.0],
+                [0.4, 0.4, 1.0],
+            ])
+            .gw_nurb()
+            .unwrap()
+            .clone();
+            for (j, z) in [(0, 0.0), (1, 1.0)] {
+                let c = nurb.cpt_mut(0, j).unwrap();
+                [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+                // the other end at weight 1, marked rational too: a net mixing weights with
+                // the non-rational marker is refused before the check runs
+                let c = nurb.cpt_mut(1, j).unwrap();
+                [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
+            }
+            let strip = BSplineSurface::from_nurb(nurb, false);
+            let section = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [1.0, 0.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            assert!(!lies_on_conic(&strip, &section).unwrap(), "light end {d:e}");
+        }
+    }
+
+    /// #30695 review: both sides of the weight-ratio cap, on nets that lie on their section.
+    /// The weights `(1, w, 1)` of a conic row become `(1/t, w, t)` under a rational
+    /// reparametrisation (the same points, the same surface).
+    /// - Swept: at t = 8 the ratio is 64 (amplification 4096) and the net is still
+    ///   certified; at t = 16 it is 256 (65536) and is refused, though on the section.
+    /// - Turned (the sphere's octant, the section reparametrised): at t = 2 the net's
+    ///   ratio is 5.7 (amplification about 1024) and it is certified; at t = 4 it is 22.6
+    ///   and is refused.
+    /// - Below the cap, an off-section net is still refused by the residual itself: the strip
+    ///   of [`a_net_whose_weights_differ_by_a_large_ratio_is_refused`] with a light end of
+    ///   1/64.
+    #[test]
+    fn the_weight_ratio_cap_keeps_reparametrised_conics_and_refuses_past_it() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net = |points: &[Point3], weights: &[f64], (p, q): (usize, usize)| {
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: p,
+                v_degree: q,
+                control_points: points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[p + 1, p + 1],
+                v_multiplicities: &[q + 1, q + 1],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                uv_domain: None,
+            })
+            .unwrap()
+        };
+        // the unit quarter x, 1 - x - y, y swept 1 along z, its row weights (1/t, w, t)
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let swept = |t: f64| {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([x, y], ws) in &[([1.0, 0.0], 1.0 / t), ([0.0, 0.0], w), ([0.0, 1.0], t)] {
+                for z in [0.0, 1.0] {
+                    points.push(Point3::new(x, y, z));
+                    weights.push(ws);
+                }
+            }
+            net(&points, &weights, (2, 1))
+        };
+        assert!(lies_on_conic(&swept(1.0), &sweep).unwrap(), "swept, t = 1");
+        assert!(lies_on_conic(&swept(8.0), &sweep).unwrap(), "swept, t = 8");
+        assert!(
+            !lies_on_conic(&swept(16.0), &sweep).unwrap(),
+            "swept, t = 16"
+        );
+        // the unit sphere's octant, its section reparametrised
+        let sphere = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 0.0, 1.0]],
+            weight: w,
+        };
+        let octant = |t: f64| {
+            let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+            let section = [([1.0, 0.0], 1.0 / t), ([1.0, 1.0], w), ([0.0, 1.0], t)];
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([rho, z], ws) in &section {
+                for &([cx, cy], wc) in &quarter {
+                    points.push(Point3::new(rho * cx, rho * cy, z));
+                    weights.push(ws * wc);
+                }
+            }
+            net(&points, &weights, (2, 2))
+        };
+        assert!(
+            lies_on_conic(&octant(2.0), &sphere).unwrap(),
+            "octant, t = 2"
+        );
+        assert!(
+            !lies_on_conic(&octant(4.0), &sphere).unwrap(),
+            "octant, t = 4"
+        );
+        // below the cap, off the section: refused by the residual
+        let d = 1.0 / 64.0;
+        let mut nurb = bilinear([
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 1.0],
+            [0.4, 0.4, 0.0],
+            [0.4, 0.4, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (j, z) in [(0, 0.0), (1, 1.0)] {
+            let c = nurb.cpt_mut(0, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.0, 2.0 * d, z * d, d];
+            // the other end at weight 1, marked rational too: a net mixing weights with
+            // the non-rational marker is refused before the check runs
+            let c = nurb.cpt_mut(1, j).unwrap();
+            [c.x, c.y, c.z, c.w] = [0.4, 0.4, z, 1.0];
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: w,
+        };
+        assert!(
+            !lies_on_conic(&strip, &section).unwrap(),
+            "off, light end 1/64"
+        );
     }
 
     /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
