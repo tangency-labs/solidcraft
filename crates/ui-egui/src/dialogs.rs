@@ -13212,6 +13212,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         // The dialog and command receive world geometry, while the saved pattern is local.
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
+    // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
+    // is in the design's unit. In a design whose unit has changed since the feature was made, every
+    // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
+    // field shows it.
+    if crate::length_input::unit(&s.doc) != "mm" {
+        for (_, value, kind) in f.kind.inputs_mut() {
+            if kind == ValueKind::Length && solidcraft_engine::doc::expr::is_bare_number(value) {
+                *value = format!("{} mm", value.trim()).into();
+            }
+        }
+    }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
     let mut d = match &f.kind {
@@ -13642,6 +13653,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             face_as_drawn: _,
             // Not a dialog option; the edit keeps it (`timeline.redefine`).
             half_turn_flanks: _,
+            // Not a dialog option; the edit keeps it (`timeline.redefine`).
+            drilled_then_sized: _,
             old_surface_start: _,
             mirror_outward: _,
             measure_from: _,
