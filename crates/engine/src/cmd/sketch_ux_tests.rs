@@ -1617,6 +1617,31 @@ fn three_d_curves_need_the_option_and_move_joined() {
     assert!(sketch(&s).wire_index(&curve_ids(&sp)[0]).is_none());
 }
 
+/// Refs #5878: a pipe must use the sketch frame for both position and direction.
+#[test]
+fn pipe_follows_a_line_on_a_translated_rotated_sketch_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12, 23, 34], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [40, 60]], "ids": ["l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l4"], "diameter": 10, "wall": 2}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    // World endpoints (12,33,54), (12,63,94): length 50, radii 5 and 3.
+    let expected = 800.0 * std::f64::consts::PI;
+    assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
+    // Axis midpoint, and radius-5 cross sections perpendicular to (0,3,4).
+    for (field, expected) in [("center_of_mass", [12.0, 48.0, 74.0]), ("min", [7.0, 29.0, 51.0]), ("max", [17.0, 67.0, 97.0])] {
+        let values = if field == "center_of_mass" { &body[field] } else { &body["bbox"][field] };
+        for (i, coordinate) in expected.into_iter().enumerate() {
+            assert!((values[i].as_f64().unwrap() - coordinate).abs() < 1e-5, "{body}");
+        }
+    }
+}
+
 #[test]
 fn pipe_and_sweep_follow_3d_sketch_curves() {
     let mut s = Session::default();
@@ -2795,6 +2820,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert!(s.active_sketch.is_some(), "undo goes back into the sketch");
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
 }
 
 #[test]
