@@ -1439,7 +1439,8 @@ fn create_copy_on_component_with_expression_uses_solid_move() {
 
 /// #22710: a sub-assembly whose part is defined in another component owns no bodies, but its
 /// placement shows that part. Its menu offers this placement's Isolate, and Zoom to Selection and
-/// Export are on, all aimed at the placement; a placement that shows nothing keeps them off.
+/// Export are on, all aimed at the placement. A placement that shows nothing keeps Zoom to
+/// Selection and Export off, but offers Isolate (#31979).
 #[test]
 fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     let mut h = Harness::new();
@@ -1480,13 +1481,37 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
     assert!(h.app.session.visibility.before_isolate.is_some(), "isolated");
 
-    // An empty sub-assembly still offers neither.
+    // A part with no bodies yet offers Isolate as well (#31979): a new part is built inside it with
+    // the rest of the assembly out of the way. Zoom to Selection still has nothing to frame.
     h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
-    let empty = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    let empty = h.app.run("component.create", json!({"name":"Empty","grounded":false})).unwrap();
+    let empty_occurrence = empty["occurrence"].as_u64().unwrap();
+    let empty_component = empty["component"].as_u64().unwrap();
     h.app.run("component.activate", json!({"component": 0})).unwrap();
-    let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![empty] });
-    assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
-    assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
+    let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![empty_occurrence] });
+    let find =
+        |id: &str| items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("no {id} in {:?}", items.iter().map(|i| &i.id).collect::<Vec<_>>()));
+    let isolate = find("ui.isolateOccurrence");
+    assert!(isolate.enabled, "a part with no bodies offers Isolate");
+    assert_eq!(isolate.params.as_ref().unwrap()["path"], json!([empty_occurrence]));
+    assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled), "and still nothing to zoom to");
+
+    // Isolating it hides the rest of the assembly and keeps the empty part, so it can be built in.
+    context_menu::run_item(&mut h.app, isolate, egui::Pos2::ZERO);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "the empty part is isolated");
+    assert!(h.app.session.occurrence_hidden(&path), "the rest of the assembly is hidden");
+
+    // The component's own menu isolates it by its placements, as the row does.
+    let items = context_menu::items(&h.app, &Target::Component { id: empty_component });
+    let isolate = items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("the component offers Isolate");
+    assert_eq!(isolate.params.as_ref().unwrap()["paths"], json!([[empty_occurrence]]));
+
+    // Isolate on the selection, as Ctrl+I does, keeps it too.
+    h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty_occurrence] }];
+    h.app.run("browser.isolate", json!({})).unwrap();
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate keeps the selected empty part");
+    assert!(h.app.session.occurrence_hidden(&path));
 }
 
 /// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off
