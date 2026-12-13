@@ -2115,3 +2115,243 @@ fn invalid_multi_band_loop_layouts_are_refused() {
         check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
     }
 }
+
+/// How far back along its line each edge of [`far_held_box`] is held: 1 km, as a producer that
+/// measures a line's parameter from any point on it (OCCT, so FreeCAD) can hold a short edge.
+const FAR: f64 = 1.0e6;
+
+/// The 10 x 20 x 30 mm box, every edge on a line held from a point [`FAR`] back along it, at
+/// parameters `[FAR, FAR + length]` with a unit direction: the line's `start` 1 km off the box
+/// and its `end` 1 mm on from there. Assembled with [`Assembly::anchoring_lines`] (as the file
+/// readers assemble) when `anchoring`, else as given.
+fn far_held_box(anchoring: bool) -> R<Solid> {
+    let tol = 1e-6;
+    let mut asm = if anchoring { Assembly::new(tol, None).anchoring_lines() } else { Assembly::new(tol, None) };
+    let mut vertices = Vec::new();
+    for c in 0..8 {
+        vertices.push(asm.add_vertex(corner(c))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut faces = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in FACES.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..4 {
+            let (i, j) = (corners[k], corners[(k + 1) % 4]);
+            let key = (i.min(j), i.max(j));
+            let e = match edges.get(&key) {
+                Some(e) => *e,
+                None => {
+                    let (p, q) = (corner(key.0), corner(key.1));
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let unit = d.map(|x| x / length);
+                    let start = [p[0] - FAR * unit[0], p[1] - FAR * unit[1], p[2] - FAR * unit[2]];
+                    let end = [start[0] + unit[0], start[1] + unit[1], start[2] + unit[2]];
+                    let (e, along) = asm.add_edge(
+                        key.0 as u64 * 8 + key.1 as u64,
+                        BCurve::Line { start, end },
+                        [FAR, FAR + length],
+                        [vertices[key.0], vertices[key.1]],
+                    )?;
+                    assert!(along, "the far-held line runs from the edge's first vertex");
+                    edges.insert(key, e);
+                    e
+                }
+            };
+            uses.push((e, i == key.0));
+        }
+        let plane = BSurface::Plane { origin: corner(corners[0]), u_axis, v_axis };
+        faces.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "far".into(), vec![faces], Kind::Solid)
+}
+
+/// The rigid motion `p ↦ R p + t` of a turn by `angle` about the unit `axis` (Rodrigues).
+fn turn(axis: [f64; 3], angle: f64, t: [f64; 3]) -> impl Fn([f64; 3]) -> [f64; 3] + Copy {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let [x, y, z] = axis.map(|a| a / n);
+    let (s, c) = det::sin_cos(angle);
+    let k = 1.0 - c;
+    let r = [
+        [c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+        [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+        [z * x * k - y * s, z * y * k + x * s, c + z * z * k],
+    ];
+    move |p: [f64; 3]| {
+        let q = r.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2]);
+        [q[0] + t[0], q[1] + t[1], q[2] + t[2]]
+    }
+}
+
+/// `brep` moved by `point` (a rigid motion) as a placement moves a record: every point and
+/// control point moved, every axis turned, every parameter, pcurve and tolerance kept. Only the
+/// geometry a box of planes and lines has is moved; anything else fails the test.
+fn moved(brep: &solidcore_record::brep::Brep, point: impl Fn([f64; 3]) -> [f64; 3] + Copy) -> solidcore_record::brep::Brep {
+    let origin = point([0.0; 3]);
+    let axis = |a: [f64; 3]| {
+        let p = point(a);
+        [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]
+    };
+    let curve = |c: &BCurve| match c {
+        BCurve::Line { start, end } => BCurve::Line { start: point(*start), end: point(*end) },
+        BCurve::Spline { knots, points } => BCurve::Spline { knots: knots.clone(), points: points.iter().map(|p| point(*p)).collect() },
+        other => panic!("a box edge on {other:?}"),
+    };
+    let surface = |s: &BSurface| match s {
+        BSurface::Plane { origin, u_axis, v_axis } => BSurface::Plane { origin: point(*origin), u_axis: axis(*u_axis), v_axis: axis(*v_axis) },
+        BSurface::Spline { u_knots, v_knots, points } => BSurface::Spline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            points: points.iter().map(|row| row.iter().map(|p| point(*p)).collect()).collect(),
+        },
+        other => panic!("a box face on {other:?}"),
+    };
+    let mut out = brep.clone();
+    for v in &mut out.vertices {
+        v.point = point(v.point);
+    }
+    for e in &mut out.edges {
+        e.curve = curve(&e.curve);
+        e.nurbs = e.nurbs.as_ref().map(curve);
+    }
+    for f in &mut out.faces {
+        f.surface = surface(&f.surface);
+        f.nurbs = f.nurbs.as_ref().map(surface);
+    }
+    out
+}
+
+/// A small turn and a move, as a part of an assembly is placed: half a degree about (1, 2, 3),
+/// which mixes every coordinate, and a move of the size a placement in a printer has.
+fn placed(brep: &solidcore_record::brep::Brep) -> solidcore_record::brep::Brep {
+    moved(brep, turn([1.0, 2.0, 3.0], 0.5f64.to_radians(), [148.881340961796, -122.572491537812, 169.47097972195]))
+}
+
+/// Regression (a FreeCAD motor of a Voron V0 dropped from its assembly on reopen): a box whose
+/// edges lie on lines held from 1 km away, imported and then placed by a small turn, is still a
+/// record its own check takes. Held from that far, each of the line's two points rounds by up to
+/// ε · 1 km whenever the record is moved, and the parameter (10⁶) carries that rounding into the
+/// edge: placed as assembled before the fix, the record's edges miss their vertices by about
+/// 10⁻⁴ mm, a hundred times the 10⁻⁶ mm the record holds them to, and the reader refuses it.
+/// Re-held from each edge's own start as it is added, the same placement keeps them within it.
+#[test]
+fn a_box_on_lines_held_from_1_km_still_agrees_with_itself_once_placed() {
+    // As given (no anchoring), the defect: the record agrees with itself where it was made...
+    let given = far_held_box(false).unwrap();
+    solidcore_ops::record_check::validate(&given.brep).unwrap();
+    solidcore_ops::record_check::agreement(&given.brep).unwrap();
+    // ...and a small turn throws its edges off their vertices.
+    solidcore_ops::record_check::agreement(&placed(&given.brep)).expect_err("placed, the far-held box's record disagrees");
+
+    // As the readers assemble it, every edge is held from its own start...
+    let read = far_held_box(true).unwrap();
+    assert_eq!((read.brep.faces.len(), read.brep.edges.len(), read.brep.vertices.len()), (6, 12, 8));
+    for e in &read.brep.edges {
+        let BCurve::Line { start, .. } = e.curve else { panic!("{:?}", e.curve) };
+        let at = read.brep.vertices[e.vertices[0] as usize].point;
+        assert!(
+            (0..3).map(|i| (start[i] - at[i]) * (start[i] - at[i])).sum::<f64>().sqrt() < 1e-9,
+            "the line starts at the edge's first vertex: {start:?} {at:?}"
+        );
+        assert_eq!(e.interval[0], 0.0, "{:?}", e.interval);
+        assert!([10.0, 20.0, 30.0].iter().any(|l| (e.interval[1] - l).abs() < 1e-9), "the edge's length is its interval: {:?}", e.interval);
+    }
+    solidcore_ops::record_check::validate(&read.brep).unwrap();
+    solidcore_ops::record_check::agreement(&read.brep).unwrap();
+    // ...the box is the one given, corner for corner...
+    for (a, b) in read.brep.vertices.iter().zip(&given.brep.vertices) {
+        assert_eq!(a.point, b.point);
+    }
+    // ...and placed by the same turn its record still agrees with itself.
+    let placed_read = placed(&read.brep);
+    solidcore_ops::record_check::validate(&placed_read).unwrap();
+    if let Err(e) = solidcore_ops::record_check::agreement(&placed_read) {
+        panic!("placed, the re-held box's record disagrees: {e}");
+    }
+}
+
+/// [`anchored_line`] re-holds only a line held so far off that a move would round it into the
+/// edge: one held from its own start, one a few metres off, and any other curve stay as given.
+#[test]
+fn only_a_line_held_from_far_off_is_held_again() {
+    let tol = 1e-6;
+    let line = |s: [f64; 3], e: [f64; 3]| BCurve::Line { start: s, end: e };
+    // Held from its start, and from 1 m back: as given.
+    assert!(anchored_line(&line([0.0; 3], [1.0, 0.0, 0.0]), [0.0, 10.0], tol).is_none());
+    assert!(anchored_line(&line([-1000.0, 0.0, 0.0], [-999.0, 0.0, 0.0]), [1000.0, 1010.0], tol).is_none());
+    // Not a line, or not a finite forward interval: as given.
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 };
+    assert!(anchored_line(&circle, [FAR, FAR + 1.0], tol).is_none());
+    assert!(anchored_line(&line([-FAR, 0.0, 0.0], [-FAR + 1.0, 0.0, 0.0]), [FAR, f64::INFINITY], tol).is_none());
+    assert!(anchored_line(&line([-FAR, 0.0, 0.0], [-FAR + 1.0, 0.0, 0.0]), [FAR + 1.0, FAR], tol).is_none());
+    // Held from 1 km back with a 2 mm direction (so t runs over half the length): held from the
+    // point at t0, the same direction, over [0, t1 - t0].
+    let (curve, interval) = anchored_line(&line([-2.0 * FAR, 5.0, 0.0], [-2.0 * FAR + 2.0, 5.0, 0.0]), [FAR, FAR + 5.0], tol).expect("held again");
+    assert_eq!(interval, [0.0, 5.0]);
+    assert_eq!(curve, line([0.0, 5.0, 0.0], [2.0, 5.0, 0.0]));
+}
+
+/// Held again, a line is the edge it was: on an oblique line at a negative parameter (as the
+/// motor's edge was held, 705 m off) every point of the edge stays where the given line put it
+/// and the direction is the given one. Where holding it again would itself round the edge past
+/// the share it is for, it is kept as given: a parameter so large its direction rounds away, and
+/// a direction so small against its points that its rounding grows across a long interval.
+#[test]
+fn a_line_held_again_keeps_its_points_or_is_kept_as_given() {
+    let tol = 1e-6;
+    let line = |s: [f64; 3], e: [f64; 3]| BCurve::Line { start: s, end: e };
+    let at = |s: [f64; 3], d: [f64; 3], t: f64| -> [f64; 3] { [s[0] + d[0] * t, s[1] + d[1] * t, s[2] + d[2] * t] };
+    let gap = |p: [f64; 3], q: [f64; 3]| ((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])).sqrt();
+    let (s, d) = ([148.881340961796, -122.572491537812, 169.47097972195], [0.36, -0.48, 0.8]);
+    let e = at(s, d, 1.0);
+    let (t0, t1) = (-705703.881332668, -705703.881332668 + 0.14);
+    let (curve, interval) = anchored_line(&line(s, e), [t0, t1], tol).expect("held again");
+    let BCurve::Line { start: from, end: to } = curve else { panic!("{curve:?}") };
+    let held = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    // The direction is the given one up to the rounding of `from + direction` at `from`'s size.
+    let reach = gap(from, [0.0; 3]);
+    assert!(gap(held, [e[0] - s[0], e[1] - s[1], e[2] - s[2]]) <= 4.0 * f64::EPSILON * reach, "its direction: {held:?}");
+    assert!((interval[1] - (t1 - t0)).abs() < 1e-12 && interval[0] == 0.0, "{interval:?}");
+    for k in 0..=4 {
+        let u = interval[1] * f64::from(k) / 4.0;
+        assert!(gap(at(from, held, u), at(s, [e[0] - s[0], e[1] - s[1], e[2] - s[2]], t0 + u)) <= 0.01 * tol, "at {u}");
+    }
+    // A 2 mm edge at t = 1e16 with a unit direction: from + direction rounds back onto from.
+    assert!(anchored_line(&line([0.0; 3], [1.0, 0.0, 0.0]), [1e16, 1e16 + 2.0], tol).is_none());
+    // A 1e-12 mm direction on points 1 km out over t up to 1.1e14: held again, its end would move
+    // 0.05 mm.
+    assert!(anchored_line(&line([0.0, 1e6, 0.0], [1e-12, 1e6, 0.0]), [1e14, 1.1e14], tol).is_none());
+    // Held at t ≈ −1e9, the rounded ends agree exactly with the given line's, yet the lines'
+    // stored ends differ by 1.2e-8 and 1.4e-8 mm in exact arithmetic, past the 1e-8 share: the
+    // bound, which counts every rounding of holding it anew, keeps it as given.
+    let (s, e) = ([148.881340961796, 0.0, 0.0], [149.24134096179603, 0.0, 0.0]);
+    assert!(anchored_line(&line(s, e), [-1e9, -999999999.86], tol).is_none());
+    // The same line over the motor's interval is still held anew.
+    assert!(anchored_line(&line(s, e), [t0, t1], tol).is_some());
+}
+
+/// A caller that gives pcurves on an edge's own parameters cannot give them on an edge whose
+/// line was held again: those parameters are gone. The readers that hold lines again make every
+/// pcurve after the edges are added; a caller giving pcurves is refused rather than misread.
+#[test]
+fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
+    let mut asm = Assembly::new(1e-6, None).anchoring_lines();
+    let v: Vec<u32> =
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]].into_iter().map(|p| asm.add_vertex(p).unwrap()).collect();
+    let mut uses = Vec::new();
+    let mut pcurves = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (k, (k + 1) % 4);
+        let (p, q) = ([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][a], [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][b]);
+        let d = [(q[0] - p[0]) / 10.0, (q[1] - p[1]) / 10.0];
+        let start = [p[0] - FAR * d[0], p[1] - FAR * d[1], 0.0];
+        let curve = BCurve::Line { start, end: [start[0] + d[0], start[1] + d[1], 0.0] };
+        let (e, along) = asm.add_edge(k as u64, curve, [FAR, FAR + 10.0], [v[a], v[b]]).unwrap();
+        uses.push((e, along));
+        pcurves.push(Some(Curve2::Spline { knots: vec![FAR, FAR, FAR + 10.0, FAR + 10.0], points: vec![p, q] }));
+    }
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let refused =
+        asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
+    assert!(refused.contains("held from its own start"), "{refused}");
+}

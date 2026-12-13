@@ -45,12 +45,18 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, toleran
     ]);
     *dashed = edges == 1;
     *zero_origin = zero == 1;
-    let projection = app.tr_label(if app.cam.fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" });
+    let projection = app.tr_label(if export_camera(app).fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" });
     let mut fields = vec![Field::hint("projection", projection), Field::hint("tolerance_help", app.tr_label("dxf.tolerance_help"))];
     if !crate::viewport::section_planes(app).is_empty() {
         fields.push(Field::hint("sectioned", tr!(app, "dxf.sectioned")));
     }
     host.show(fields);
+}
+
+/// The camera as the window draws it (#30975): `app.cam.fov` is only the stored angle, so the
+/// Perspective view switch decides whether the drawing is perspective or orthographic.
+fn export_camera(app: &SolveApp) -> solidcraft_viewport::Camera {
+    crate::control::drawn(app)
 }
 
 pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) -> Result<(), String> {
@@ -72,7 +78,7 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) 
     if !app.policy.locks("view_dxf_zero") {
         app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
     }
-    let camera = app.cam;
+    let camera = export_camera(app);
     // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
     let section: Vec<_> = crate::viewport::section_planes(app)
         .iter()
@@ -150,6 +156,18 @@ mod tests {
         let text = std::fs::read_to_string(h.dir.join("view.dxf")).unwrap();
         assert!(!text.contains("LWPOLYLINE") && !text.contains("HIDDEN"));
         assert!(!h.app.preferences.view_dxf_dashed);
+    }
+
+    #[test]
+    fn view_dxf_follows_the_perspective_view_switch_not_the_stored_angle() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.ui.auto_ortho_faces = false;
+        h.app.cam.fov = 0.0;
+        h.app.ui.perspective = true;
+        assert!(export_camera(&h.app).fov > 0.0, "a perspective view exports in perspective");
+        h.app.cam.fov = 0.6;
+        h.app.ui.perspective = false;
+        assert_eq!(export_camera(&h.app).fov, 0.0, "a parallel view exports orthographic");
     }
 
     #[test]
