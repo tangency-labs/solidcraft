@@ -218,6 +218,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
+    fn union_all(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::union_all(&own))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -990,6 +995,27 @@ impl HeldBody for Loopback {
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
+    fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        // solidcore's exact test on its own body; ids are its record's indices.
+        let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(crate::blend::edges_within(&self.body, &edges, angle).map_err(BackendError::from))
+    }
+
+    fn edge_chain(&self, seeds: &[u64], passed_over: &[u64], angles: solidcraft_kernel_api::ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
+        // solidcore's walk on its own body; ids are its record's indices.
+        let index = |ids: &[u64]| ids.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>();
+        let (Some(seeds), Some(passed_over)) = (index(seeds), index(passed_over)) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(
+            crate::blend::chain_walk(&self.body, &seeds, &passed_over, angles)
+                .map(|c| c.into_iter().map(|e| e as u64).collect())
+                .map_err(BackendError::from),
+        )
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1099,6 +1125,39 @@ mod tests {
         assert!(!held.is_surface());
         let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
         assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Which edges of a held body join smoothly is the loopback's exact answer
+    /// ([`HeldBody::edges_within`]), the same as solidcore's on its own body: a rounded box's
+    /// round meets its faces smoothly, its other edges are creases.
+    #[test]
+    fn a_held_bodys_smooth_joins_are_its_kernels() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let edges: Vec<usize> = (0..rounded.edge_count()).collect();
+        let want = crate::blend::smooth_joins(&rounded, &edges).unwrap();
+        assert!(want.iter().any(|s| *s) && want.iter().any(|s| !*s), "{want:?}");
+        assert_eq!(held.held_edges_within(&edges, crate::smooth_edges::ANGLE).map(|g| g.len()), Some(edges.len()), "the loopback answers");
+        assert_eq!(crate::blend::smooth_joins(&held, &edges).unwrap(), want);
+    }
+
+    /// A held body's tangent chain is the loopback's walk ([`HeldBody::edge_chain`]), the
+    /// same chain, points and closing as solidcore's on its own body, and no record of it is
+    /// made: a box with its four vertical edges rounded, its top outline picked at one edge.
+    #[test]
+    fn a_held_bodys_tangent_chain_is_its_kernels_with_no_record() {
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 30.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+        let rounded = crate::fillet(&block, &corners, 5.0).unwrap();
+        let pick = [Vec3::new(20.0, 30.0, 20.0)];
+        let (want_edges, want_points) =
+            (crate::blend::tangent_chain_edges(&rounded, &pick).unwrap(), crate::blend::tangent_chain(&rounded, &pick).unwrap());
+        assert_eq!(want_edges.len(), 8, "the top outline: {want_edges:?}");
+        let held = hold(rounded.clone());
+        assert_eq!(crate::blend::tangent_chain_edges(&held, &pick).unwrap(), want_edges);
+        assert_eq!(crate::blend::tangent_chain(&held, &pick).unwrap(), want_points);
+        assert!(crate::blend::tangent_chain_closes(&held, pick[0]).unwrap());
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
