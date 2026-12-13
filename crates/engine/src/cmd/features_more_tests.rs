@@ -1074,6 +1074,25 @@ fn body_names_are_kept_as_body_rename_keeps_them_by_the_commands_and_by_edit() {
     assert_eq!(names(&s)[0], "Plate", "a refused edit leaves the name");
 }
 
+/// A script that makes `" Lid "` and names it so again built before the name was trimmed: a given
+/// name that no body has as written is looked up without its spaces, and the feature stores that.
+#[test]
+fn a_script_that_names_a_body_with_the_spaces_it_made_it_with_still_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": " Lid "}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "operation": "new", "body_name": " Pin "}));
+    run(&mut s, "solid.move", json!({"bodies": [" Lid "], "translate": [0, 1, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": " Pin ", "translate": [0, 1, 0]}));
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"bodies": [" Lid "]}}));
+    run(&mut s, "solid.combine", json!({"target": " Lid ", "tools": [" Pin "], "operation": "join"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    run(&mut s, "body.rename", json!({"body": " Lid ", "name": "Cap"}));
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Cap"]);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let e = s.execute("solid.move", &json!({"bodies": [" Gone "], "translate": [0, 1, 0]})).unwrap_err().to_string();
+    assert!(e.contains(" Gone "), "a name no body has is quoted as given: {e}");
+}
+
 /// #26155: a 0.001 mm projected emboss or deboss on a planar face is shallower than geometric face
 /// matching's tolerance (`size * 1e-4`), so without kernel lineage the letter caps steal the base
 /// face's stem (`F1:+z`) and share its appearance. Keeping lineage names the surviving base face
