@@ -2922,6 +2922,28 @@ fn assembly_placement_items_in_any_order() {
     }
 }
 
+/// HOOPS Exchange as Onshape runs it lists one identity placement in every representation, so
+/// the part's origin is listed in the assembly too and says nothing about the order. Written
+/// either way round, the part lands where the usual order puts it.
+#[test]
+fn assembly_placement_items_with_an_origin_both_representations_list() {
+    let usual = two_instance_assembly();
+    let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
+    let shared = usual.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+    assert_ne!(shared, usual);
+    for items in ["#84,#65", "#65,#84"] {
+        let t = shared.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
+        let imp = step_import(&t).unwrap();
+        assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
+        let got = imp.tree[0].children[1].transform;
+        for (a, b) in got.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-9, "{items}: {got:?} instead of {expected:?}");
+        }
+        let m = measure(&imp.bodies[1].body).unwrap();
+        assert!(m.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{items}: {:?}", m.bbox);
+    }
+}
+
 /// The cube part (in cm) placed `n` times in a millimetre assembly, each instance moved along X
 /// and turned about Z.
 fn instanced_assembly(n: u64) -> String {
@@ -3406,6 +3428,53 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
+/// A product named by a bare number (Onshape names every product `'0'` and writes the part's
+/// own name on its shape representation) takes its shape representation's name, written as a
+/// simple or a complex instance. A product's own name stays, another placeholder such as
+/// `(unnamed)` too, and so does a number when the representation has no name.
+#[test]
+fn a_placeholder_product_takes_its_shape_representations_name() {
+    let usual = two_instance_assembly();
+    let product_named = |name: &str| {
+        let t = usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{name}','{name}'"));
+        assert_ne!(t, usual);
+        t
+    };
+    let named_shape = |t: String| {
+        let named = t.replace("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',", "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('Hinge leaf',");
+        assert_ne!(named, t);
+        named
+    };
+    // The same representation as a complex instance: its name is in the REPRESENTATION record.
+    let complex_named_shape = |t: String| {
+        let complex = t.replace(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);",
+            "#60=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION('Hinge leaf',(#101,#65),#20)SHAPE_REPRESENTATION());",
+        );
+        assert_ne!(complex, t);
+        complex
+    };
+    for (text, expected) in [
+        (named_shape(product_named("0")), "Hinge leaf"),
+        (complex_named_shape(product_named("0")), "Hinge leaf"),
+        (named_shape(product_named("(unnamed)")), "(unnamed)"),
+        (named_shape(usual.clone()), "Block"),
+        (product_named("0"), "0"),
+        (product_named("31082"), "31082"),
+    ] {
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{expected}: {:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.name, "Assembly");
+        assert_eq!(root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [expected, expected]);
+        assert!(
+            imp.bodies.iter().all(|b| b.path == ["Assembly", expected]),
+            "{expected}: {:?}",
+            imp.bodies.iter().map(|b| &b.path).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
@@ -3441,6 +3510,24 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(!imp.bodies[0].body.same(&imp.bodies[1].body));
     // The two instances sit at their own placements, so the second conversion was not skipped.
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
+}
+
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
+    }
 }
 
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
@@ -12329,7 +12416,7 @@ fn index_counts_the_solid_items_in_its_walk() {
     let mut rd = Reader::new(ex.clone(), 1);
     rd.index();
     assert_eq!(rd.solid_items, expected);
-    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
     assert_eq!(reading.rd.solid_items, expected);
 }
 
@@ -12422,7 +12509,7 @@ fn benchmark_structure_read() {
     let mut best = f64::INFINITY;
     for run in 0..5 {
         let mark = solidcraft_profile::mark();
-        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
         let report = mark.report();
         assert!(!reading.tree.is_empty());
         drop(reading);

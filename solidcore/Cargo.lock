@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "cad-mesh",
  "cad-values",
+ "libm",
  "serde",
  "solidcore-numerics",
 ]
@@ -538,6 +539,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "cad-values",
  "rayon",
  "serde",
  "serde_json",
@@ -572,6 +574,8 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
 ]
 

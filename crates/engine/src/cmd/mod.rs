@@ -305,6 +305,8 @@ mod notes;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -350,6 +352,8 @@ pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
+#[cfg(test)]
+mod save_refresh_tests;
 #[cfg(test)]
 mod script_tests;
 mod sheet;

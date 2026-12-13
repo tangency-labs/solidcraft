@@ -10,7 +10,7 @@ use std::f64::consts::{FRAC_PI_3, PI};
 
 use solidcore_record::brep;
 use solidcore_record::{Seg2, Vec2, Vec3};
-use solidcraft_kernel::hlr::{Line, Options, Placement, Source, View, Visibility, hidden_lines, prepare};
+use solidcraft_kernel::hlr::{Line, Options, Placement, Source, Visibility, hidden_lines, prepare, view};
 use solidcraft_kernel::*;
 
 const TOLERANCE: f64 = 1e-3;
@@ -26,7 +26,7 @@ fn draw(body: &Body, d: Vec3, up: Vec3) -> (Vec<Line>, brep::Brep) {
     let o = Options::default();
     let def = prepare(&record, &o).unwrap();
     let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
-    let view = View::new(d, up).unwrap();
+    let view = view(d, up).unwrap();
     let drawing = hidden_lines(std::slice::from_ref(&def), &[placed], &view, &o, &|| false).unwrap();
     (drawing.lines, record)
 }
@@ -141,8 +141,9 @@ fn a_holes_far_rim_shows_only_through_its_near_rim() {
     let body = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
     let (d, up) = (Vec3::new(0., 0.25, -1.), Vec3::new(0., 1., 0.));
     let (lines, record) = draw(&body, d, up);
-    let view = View::new(d, up).unwrap();
-    let screen = |p: Vec3| view.screen(p);
+    let view = view(d, up).unwrap();
+    // `p` on the screen: its coordinates along the view's x and y.
+    let screen = |p: Vec3| [p.x * view.x.x + p.y * view.x.y + p.z * view.x.z, p.x * view.y.x + p.y * view.y.y + p.z * view.y.z];
     let (ax, by) = (screen(Vec3::new(5., 0., 0.)), screen(Vec3::new(0., 5., 0.)));
     // Radius in the rim's own circle, of a screen point against that rim's centre.
     let radial = |p: Vec2, z: f64| {
@@ -194,7 +195,7 @@ fn silhouettes_are_deterministic_across_thread_counts() {
     let record = brep_record(&body).unwrap();
     let def = prepare(&record, &Options::default()).unwrap();
     let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
-    let view = View::new(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let view = view(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
     let run = |threads: usize| {
         let opts = Options { threads, ..Options::default() };
         format!("{:?}", silhouettes(&def, &placed, &view, &opts).unwrap())
