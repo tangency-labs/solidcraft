@@ -21,13 +21,13 @@
     "ui.drawing_revision_tag.shows": "{revision} berrikuspena erakusten du",
     "ui.drawing_revision_tag.text_hint": "Utzi hutsik berrikuspena erakusteko.",
     "ui.drawing_ribbon.model_dimensions_added": "Ereduaren kotak: {added} gehitu dira, {skipped} utzi dira kanpoan.",
-    "ui.drawing_ribbon.select_view_first": "Hautatu lehenengo orriko ikuspegi bat.",
+    "ui.drawing_ribbon.select_view_first": "Hautatu lehenik orriko ikuspegi bat.",
     "ui.drawing_title_cell.logo": "Logotipoa…",
     "ui.drawing_title_cell.remove_logo": "Kendu logotipoa",
     "ui.drawing_view_to_sheet.copied": "{sheet} orrira kopiatu da.",
     "ui.drawing_view_to_sheet.here": "Ikuspegia orri honetan dago.",
     "ui.drawing_view_to_sheet.moved": "{sheet} orrira mugitu da.",
     "ui.drawing_view_to_sheet.outside": "{sheet} orriko marrazki-eremutik kanpoko ikuspegiak: {count}.",
-    "ui.drawing_view_to_sheet.select_view": "Hautatu lehenengo orriko ikuspegi bat."
+    "ui.drawing_view_to_sheet.select_view": "Hautatu lehenik orriko ikuspegi bat."
   }
 }
