@@ -541,6 +541,42 @@ fn configuration_inventory_keeps_library_rules_preview_and_inline_row_lifecycle(
 }
 
 #[test]
+fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until_it_builds() {
+    // #28994: the switch goes ahead; the configuration names what failed, and keeps saying so
+    // after another is activated, until it builds (Rebuild All, or switching to it again).
+    let mut h = fixture();
+    h.app.run("parameters.change", json!({"name":"radius","expression":"10 mm"})).unwrap();
+    h.app.run("solid.sphere", json!({"radius":"radius","name":"Ball","center":[30,0,0]})).unwrap();
+    h.app.run("config.configure", json!({"params":["radius"]})).unwrap();
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"-1 mm"}})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    let warning = crate::tr!("config.fails_to_rebuild", features = "Ball");
+    assert!(h.widget(&warning).is_none());
+    h.step(&json!({"click":{"handle":"config:activate:Inside out"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Inside out"));
+    assert!(h.widget(&warning).is_some(), "the configuration names the feature it fails on: {warning}");
+    assert!(scenario::rect_of("dialog:report:config_error").is_none(), "a switch that went ahead is not an error");
+    // Under its Activate button.
+    let (button, line) = (scenario::handle_at("config:activate:Default").unwrap(), scenario::rect_of("config:problem:Inside out:failures").unwrap());
+    assert!(line.top() > button.y, "the line is under the Inside out row");
+    // Remembered after leaving it.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
+    assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_some());
+    h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_none(), "it builds now");
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
+}
+
+#[test]
 fn configuration_rows_rename_by_double_click_and_move_with_the_arrows() {
     // #17287: a Configuration is renamed by double-clicking its name, and moved up or down the
     // table with the arrows, without deleting and recreating it.
