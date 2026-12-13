@@ -70,6 +70,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
 
 ## Verify
 - **Each stage:** read the batch's `report` (`report: true`): which bodies each step added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the stage's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
+- **Fit:** you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or `save`, run the full `inspect.interference {}`. Between steps, `{"bodies": [...], "against": "*"}` checks the bodies a step added or moved against the rest (a call made with `delta: true` names them in its `hint`), but never two other bodies against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them another way or say which were not checked. Fix or declare every overlap: `intent: "unintended"` is a mistake to fix (move, resize or combine the bodies); an overlap that is meant to be there is declared with its reason, `exclude_pairs: [["Bush", "Housing", "press fit"]]`, and is then `intended` for the rest of the session.
 - **Timeline health:** `inspect_design {"measure":false,"sketches":false}` shows each feature's `error` and `warning`.
 - **Parameter test:** run `set_parameter`. Expect `errors: []`, then `measure` again; the COM and bbox should move by the amounts you computed. To try values without keeping them, `check_parameters {"set": {"L": "140 mm"}}` reports the errors and cylinder axes and puts the design back.
 - **Compare proposals:** call `inspect.parameter_variants` through `execute` with named sets of values when several parameters change together. Compare the baseline and each result's regressions (and mass, against a weight budget) before applying a choice. Every variant starts from the open design and leaves it unchanged.
@@ -81,6 +82,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
     - Features that are not round, such as a square hole or a rectangular boss, have no cylinder entry. Check them with the top-view screenshot.
   - The full `body_topology` is a last resort: it costs 25-45 KB and splits cylinders into half faces.
 - **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides.
+  - For a design with several bodies, add `"labels":"bodies"` to match their names to the picture. The reply also lists visible bodies without a callout and bodies the camera cannot see.
   - `width` and `height` apply only to model renders.
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
 

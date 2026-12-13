@@ -750,8 +750,7 @@ impl Encoded {
             slices.push(json!([data.len(), bytes.len()]));
             data.extend_from_slice(bytes);
         }
-        let kernel =
-            solidcraft_kernel::persistent_cache_backend().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
+        let kernel = solidcraft_kernel::persistent_cache_kernel().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
         let manifest = serde_json::to_vec(&Manifest {
             app: env!("CARGO_PKG_VERSION"),
             bodies: table,
@@ -766,7 +765,7 @@ impl Encoded {
                 evaluation()
             },
             format: FORMAT,
-            kernel,
+            kernel: &kernel,
             model: records,
             payload: digest(&data),
             producer: PRODUCER,
@@ -825,9 +824,9 @@ pub enum CacheStanding {
 /// that wrote it are not asked: another version of the same evaluation source computed the
 /// same model.
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
-    let kernel = solidcraft_kernel::persistent_cache_backend()?;
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", kernel) && is("document", &digest(document))) {
+    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
     let ours =
@@ -847,7 +846,7 @@ thread_local! {
 /// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
 pub(super) fn import_store_identity() -> Option<String> {
-    let kernel = solidcraft_kernel::persistent_cache_backend()?;
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
