@@ -3366,10 +3366,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             crate::agent_chat::set_dedicated_working_tab(app, owner_tab, target_tab_id);
             app.home.open = false;
             let s = open_sessions(app)[at];
+            let background = at != app.docs.active;
             return reply(serde_json::to_value(DocumentActivateResult {
                 document_id: s.document_id.clone(),
                 name: tab_name(app, s),
                 path: s.path.clone(),
+                background,
+                note: background.then(|| ACTIVATED_IN_BACKGROUND.into()),
                 param_warnings: Vec::new(),
             }));
         }
