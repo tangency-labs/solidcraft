@@ -1,0 +1,83 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b121": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b121"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b123"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b123"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b124"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b124"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b125"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 6
+            }
+          ]
+        },
+        "thickness": -5.0
+      }
+    }
+  ],
+  "case": "26766-shell-cabin-block-with-two-rear-rounds-5-mm-wall",
+  "expected": {
+    "body_count": 1,
+    "edges": 66,
+    "faces": 25,
+    "method": "No closed form for the volume is derived: only the outcome, the validity and the counts are graded. The shell exists: the same block builds at walls of 1, 2, 4, 6 and 10 mm, thinner and thicker than this one, and its smallest round has radius 40. The result is one closed solid. The block has 13 faces, 33 edges and 22 vertices; the wall keeps the 12 faces that are not open and adds their 12 offsets and the rim (25), and every edge and vertex has one image (66 and 44)",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#26766"
+    ],
+    "valid_after_reimport": true,
+    "vertices": 44,
+    "what": "a cabin block 1472 x 2220 x 470: a side profile (a floor, a slanted front, a roof arc R9000, a slanted rear, the roof and the rear joined by an R220 arc) extruded along x, cut to a plan whose sides are tapered 21.8 degrees and whose rear corners are cones; the two edges where the slanted rear face meets the corner cones rounded R40 without their tangent chain; shelled 5 mm inward with the floor removed. Each R40 round ends on the R220 face at a vertex (+-503.683, 1556.101, 333.099), where the rear face, the R220 face and the round have one tangent plane, and the cavity's edge between the offsets of the round and the R220 face ends at that vertex's image (-503.683, 1551.774, 330.594), where three branches of the two offsets' intersection meet. The trace of that edge took three steps at the junction, each a singular point, the last two 1e-5 apart with the end of the branch found before between them, 2e-6 beside their line: no span from a point that the found end is less than the tolerance (2.5e-6) ahead of ends there, the points stayed, and the edge ended with a span of 2.3e-5 that bends with a radius of curvature of 2.1e-5, refused as a cusp (\"Bad CurveCusp\", 2.08e-5 against 9.92e-5 on the 3D curve, 1.85e-5 on a UV trim). The 1, 2, 4, 6 and 10 mm walls of the same block build"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "26766-shell-cabin-block-with-two-rear-rounds-5-mm-wall.bodies.json.gz",
+  "result": [
+    {
+      "made": "b125"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#26766"
+  ],
+  "ungraded": [],
+  "what": "a cabin block 1472 x 2220 x 470: a side profile (a floor, a slanted front, a roof arc R9000, a slanted rear, the roof and the rear joined by an R220 arc) extruded along x, cut to a plan whose sides are tapered 21.8 degrees and whose rear corners are cones; the two edges where the slanted rear face meets the corner cones rounded R40 without their tangent chain; shelled 5 mm inward with the floor removed. Each R40 round ends on the R220 face at a vertex (+-503.683, 1556.101, 333.099), where the rear face, the R220 face and the round have one tangent plane, and the cavity's edge between the offsets of the round and the R220 face ends at that vertex's image (-503.683, 1551.774, 330.594), where three branches of the two offsets' intersection meet. The trace of that edge took three steps at the junction, each a singular point, the last two 1e-5 apart with the end of the branch found before between them, 2e-6 beside their line: no span from a point that the found end is less than the tolerance (2.5e-6) ahead of ends there, the points stayed, and the edge ended with a span of 2.3e-5 that bends with a radius of curvature of 2.1e-5, refused as a cusp (\"Bad CurveCusp\", 2.08e-5 against 9.92e-5 on the 3D curve, 1.85e-5 on a UV trim). The 1, 2, 4, 6 and 10 mm walls of the same block build",
+  "why_not": []
+}

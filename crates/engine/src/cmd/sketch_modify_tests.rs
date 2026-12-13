@@ -2628,6 +2628,40 @@ fn rotation_turns_a_rounded_square_whole() {
     }
 }
 
+/// A horizontal dimension to the edge of a circle, from a point or from another circle, turns
+/// with what it measures: vertical after a quarter turn, horizontal after a half turn, gone at
+/// any other angle, and nothing moves from where the turn puts it. The circles have radii 5 and 3
+/// and centres 20 apart along x; the point is 30 right of the first centre.
+#[test]
+fn move_rotation_turns_horizontal_dimensions_to_circles() {
+    use solidcraft_sketch::LinearAxis;
+    for (angle, turned) in [(90.0, Some(LinearAxis::Vertical)), (180.0, Some(LinearAxis::Horizontal)), (30.0, None)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 12], "radius": 3}));
+        run(&mut s, "sketch.point", json!({"point": [30, 8], "id": "pt"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "far": ["c1"], "type": "horizontal"}));
+        let out = run(&mut s, "sketch.move", json!({"entities": ["c1", "c2", "pt"], "angle": angle, "center": [0, 0]}));
+        assert_eq!(out["sketch"]["solved"], true, "{angle}: {out}");
+        let after = sketch(&s);
+        let (sin, cos) = f64::to_radians(angle).det_sin_cos();
+        for (id, x, y) in [("c1.center", 0.0, 0.0), ("c2.center", 20.0, 12.0), ("pt", 30.0, 8.0)] {
+            let at = after.resolve_point(id).and_then(|p| after.point(p)).unwrap();
+            assert!(at.dist(Vec2::new(x * cos - y * sin, x * sin + y * cos)) < 1e-6, "{angle}: {id} at {at:?}");
+        }
+        let axes: Vec<LinearAxis> = after
+            .constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                ConstraintKind::CircleCircleDistance { axis, .. } | ConstraintKind::PointCircleDistance { axis, far: true, .. } => Some(axis),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(axes, turned.map_or(vec![], |axis| vec![axis; 2]), "{angle}");
+    }
+}
+
 /// #4645: rotating a constrained 40 × 10 rectangle turns it at its size. Horizontal and vertical
 /// relations and dimensions swap at odd quarter turns, stay at half turns and go at other angles;
 /// lengths stay. A rotated copy is unconstrained and leaves the original as it was.
@@ -4148,6 +4182,17 @@ fn fillet_a_corner_a_construction_diagonal_ends_in() {
     run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 20]]}));
     let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 2})).unwrap_err().to_string();
     assert!(e.contains("exactly two lines") && e.contains("`a` and `b`"), "{e}");
+}
+
+/// A refusal names the curves it left out of the corner (#31467).
+#[test]
+fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [50, 30]], "construction": true, "ids": ["c1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 30]], "construction": true, "ids": ["c2"]}));
+    let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 3})).unwrap_err().to_string();
+    assert!(e.contains("exactly two lines") && e.contains("`c1`") && e.contains("`c2`") && e.contains("construction"), "{e}");
 }
 
 #[test]
@@ -10014,4 +10059,71 @@ fn bench_offset_leaves_out_corner_tests() {
         let (_, before, after) = measure(sk, picks, id, use_chain);
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
+}
+
+/// #9015: a sketch command reads a bare number beside a parameter as the rebuild does. In an
+/// inch design with `w` at 0.2 in, `1 - w` is 0.8 in (20.32 mm), not 1 mm less 5.08 mm.
+#[test]
+fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let drawn = |setup: &[(&str, Value)], command: &str, params: Value| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        for (id, p) in setup {
+            run(&mut s, id, p.clone());
+        }
+        run(&mut s, command, params);
+        s
+    };
+    let square = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}))];
+    // Each was refused: "radius must be positive", "`width` must be positive", "`height` ...".
+    drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "1 - w"}));
+    // A bare area beside one is in square inches, as the radius's parameter reads it:
+    // sqrt(0.04 in² + 1 in²) - 0.5 in is 13.2 mm, where 1 mm² gave -7.5 mm and a refusal.
+    let s = drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "sqrt(w*w + 1) - 0.5"}));
+    let radius = (1.04f64.sqrt() - 0.5) * 25.4;
+    let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+    let state = s.model.state();
+    let curves = &state.sketch(id).expect("evaluated").sketch.curves;
+    assert!(
+        curves.iter().any(|c| matches!(c.kind, CurveKind::Circle { r, .. } if (r - radius).abs() < 1e-6)),
+        "{:?}",
+        curves.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()
+    );
+    drawn(&[], "sketch.slot.center_point", json!({"center": [0, 0], "end": [90, 0], "width": "1 - w"}));
+    drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "height": "1 - w"}));
+    // A text's numbers are kept on the text and read again by the rebuild: each is drawn at the
+    // value the rebuild reads (its x and angle as created, then rebuilt from their expressions
+    // with `w` moved and back).
+    let text_read = |mut s: Session| {
+        let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+        let text =
+            |sk: &Sketch| sk.links.iter().find_map(|l| if let LinkSource::Text { at, angle, .. } = &l.source { Some((at.x, *angle)) } else { None });
+        let created = text(s.doc.sketch(id).expect("stored")).expect("a text");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.3"}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.2"}));
+        let state = s.model.state();
+        let rebuilt = text(&state.sketch(id).expect("evaluated").sketch).expect("a text");
+        (created, rebuilt)
+    };
+    // An angle beside a parameter.
+    let ((_, created), (_, rebuilt)) = text_read(drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "angle": "atan(w / (1 - w))"})));
+    assert!(created.abs() > 1e-6 && (created - rebuilt).abs() < 1e-12, "created {created}, rebuilt {rebuilt}");
+    // A bare area beside one: the text's x is not a radius's parameter, so 1 stays 1 mm² there.
+    let ((created, _), (rebuilt, _)) = text_read(drawn(&[], "sketch.text", json!({"text": "I", "at": ["sqrt(w*w + 1)", 0]})));
+    assert!(created.abs() > 1e-6 && (created - rebuilt).abs() < 1e-9, "created {created}, rebuilt {rebuilt}");
+    drawn(&[], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": "1 - w"}));
+    drawn(&square, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 - w"}));
+    // The offset went 4.08 mm outward; it is 20.32 mm inward.
+    let s = drawn(&square, "sketch.offset", json!({"curves": ["l1"], "distance": "1 - w", "chain": true}));
+    let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+    let state = s.model.state();
+    let points = &state.sketch(id).expect("evaluated").sketch.points;
+    assert!(
+        points.iter().any(|p| (p.pos.x - 20.32).abs() < 1e-6 && (p.pos.y - 20.32).abs() < 1e-6),
+        "{:?}",
+        points.iter().map(|p| p.pos).collect::<Vec<_>>()
+    );
 }

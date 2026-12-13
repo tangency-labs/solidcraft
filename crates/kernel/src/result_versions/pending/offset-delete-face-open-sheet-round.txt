@@ -1,0 +1,1 @@
+offset: Delete Face on a round or bevel between two sheets runs them back to a sharp edge, where it was refused or gave triangles (#26563)

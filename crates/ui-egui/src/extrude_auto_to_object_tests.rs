@@ -611,8 +611,9 @@ fn targets_chip(h: &Harness) -> Option<&'static str> {
     crate::dialogs::empty_field_prompt(d, d.inputs.iter().find(|i| i.label == "Target Bodies").expect("Target Bodies"))
 }
 
-/// Target Bodies shows what OK stores as soon as it is known: the body the profile was sketched
-/// on, for Join, Cut and Intersect alike, and for a Join To Object the body it runs to (#6424).
+/// Target Bodies shows what OK stores as soon as it is known: for a Join, the body the profile
+/// was sketched on and, To Object, the body it runs to (#6424). A Cut or Intersect starts at All,
+/// every body it meets, wherever it is sketched ([T-6296](https://tickets.solidcraft.io/t/6296)).
 #[test]
 fn target_bodies_follow_the_default_as_the_picks_change() {
     let mut h = join_to_scene();
@@ -625,8 +626,10 @@ fn target_bodies_follow_the_default_as_the_picks_change() {
     assert_eq!(params["participants"], json!([]), "Target Bodies alone say which bodies take part");
     for op in [2, 3] {
         set_operation(&mut h, op);
-        assert_eq!(target_bodies(dialog(&h)), ["Base"], "operation {op}: the profile's body, not the To body");
-        assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+        assert!(target_bodies(dialog(&h)).is_empty(), "operation {op}: All, not the profile's body (T-6296)");
+        let params = extrude_params(&h);
+        assert!(params.get("targets").is_none(), "{params}");
+        assert_eq!(params["all_bodies_touched"], json!(true));
     }
     set_operation(&mut h, 1);
     assert_eq!(target_bodies(dialog(&h)), ["Base", "Target"]);
@@ -801,7 +804,7 @@ fn target_bodies_take_the_body_the_second_side_runs_to() {
     pick_to(&mut h, Vec3::new(20.0, 20.0, 40.0));
     assert_eq!(target_bodies(dialog(&h)), ["Base", "Target", "Under"], "each side's To body, the first side's first");
     set_operation(&mut h, 2);
-    assert_eq!(target_bodies(dialog(&h)), ["Base"], "a Cut takes neither");
+    assert!(target_bodies(dialog(&h)).is_empty(), "a Cut takes neither To body, nor the profile's body: All (T-6296)");
     set_operation(&mut h, 1);
     remove_target(&mut h, "Under");
     set_operation(&mut h, 2);

@@ -45,6 +45,7 @@ static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
 static HEBREW: Catalog = Catalog::numbered("he", "עברית", reading_json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")));
+static HINDI: Catalog = Catalog::numbered("hi", "हिन्दी", json!("hi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hi.tbl.z")));
 static CROATIAN: Catalog = Catalog::numbered("hr", "Hrvatski", json!("hr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hr.tbl.z")));
 static HUNGARIAN: Catalog = Catalog::numbered("hu", "Magyar", json!("hu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hu.tbl.z")));
 static INDONESIAN: Catalog = Catalog::numbered("id", "Bahasa Indonesia", json!("id"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/id.tbl.z")));
@@ -94,6 +95,7 @@ pub const LOCALES: &[&Catalog] = &[
     &FRENCH,
     &GALICIAN,
     &HEBREW,
+    &HINDI,
     &CROATIAN,
     &HUNGARIAN,
     &INDONESIAN,
@@ -242,6 +244,19 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     None
 }
 
+/// The catalog ids of a Delete Face's note of the faces it deleted beyond its pick, the one-face
+/// form of each before the other.
+const DELETE_FACE_GREW: &[&str] = &[
+    "diagnostic.delete_face_grew_enclosed_one",
+    "diagnostic.delete_face_grew_enclosed",
+    "diagnostic.delete_face_grew_emptied_one",
+    "diagnostic.delete_face_grew_emptied",
+    "diagnostic.delete_face_grew_stranded_one",
+    "diagnostic.delete_face_grew_stranded",
+    "diagnostic.delete_face_grew_lump_one",
+    "diagnostic.delete_face_grew_lump",
+];
+
 /// The `no longer on it` / `new` clauses of a profile fallback note, in the interface language.
 fn profile_fallback_changes(locale: Locale, changes: &str) -> String {
     changes
@@ -293,7 +308,7 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
         let after_start = from.strip_prefix(START).unwrap_or_default();
         let count = after_start.split(' ').next().filter(|n| n.parse::<usize>().is_ok()).unwrap_or_default();
         let args = [("count", count)];
-        let note = ["diagnostic.delete_face_grew_enclosed_one", "diagnostic.delete_face_grew_enclosed"].into_iter().find_map(|id| {
+        let note = DELETE_FACE_GREW.iter().find_map(|id| {
             let english = Locale::new(&ENGLISH).format(id, &args);
             Some((from.strip_prefix(english.as_str())?, locale.format(id, &args)))
         });
@@ -419,6 +434,7 @@ impl LocaleNames for Locale {
                     solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
                         tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
                     }
+                    solidcraft_engine::doc::ProfileFallbackKind::Gone => tr!(self, "diagnostic.profile_gone", sketch = &sketch, curves = curves),
                 };
                 out.push_str(note.before);
                 out.push_str(&message);
@@ -1093,22 +1109,24 @@ mod tests {
     #[test]
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
-        let note = |faces: Vec<usize>| {
-            solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth: solidcraft_engine::kernel::Growth::Enclosed }.notice()
-        };
-        let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
-        let message = format!("deleted; a plane; {one} {three}");
-        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
-        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
-            let translated = Locale::for_language(language).diagnostic(&message);
-            let locale = Locale::for_language(language);
-            let expected = format!(
-                "deleted; a plane; {} {}",
-                locale.format("diagnostic.delete_face_grew_enclosed_one", &[("count", "1")]),
-                locale.format("diagnostic.delete_face_grew_enclosed", &[("count", "3")])
-            );
-            assert_eq!(translated, expected, "{language}");
-            assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+        use solidcraft_engine::kernel::Growth;
+        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
+        for (growth, key) in growths {
+            let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
+            let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
+            let message = format!("deleted; a plane; {one} {three}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                let locale = Locale::for_language(language);
+                let expected = format!(
+                    "deleted; a plane; {} {}",
+                    locale.format(&format!("diagnostic.delete_face_grew_{key}_one"), &[("count", "1")]),
+                    locale.format(&format!("diagnostic.delete_face_grew_{key}"), &[("count", "3")])
+                );
+                assert_eq!(translated, expected, "{language} {key}");
+                assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
         }
     }
 
@@ -1247,6 +1265,31 @@ mod tests {
             "using the profile with the rest of its curves",
         );
         assert_eq!(Locale::for_language("en").diagnostic(single), single);
+    }
+
+    #[test]
+    fn a_left_out_loop_note_translates_keeping_its_curves_and_sketch() {
+        install();
+        let gone = concat!(
+            "no profile of Holes is bounded by exactly `c1`, `c2` any more ",
+            "(each of those curves deleted or made construction); leaving it out of the feature",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(gone), gone);
+        for language in ["ar", "ca", "de", "es", "eu", "he", "it", "ja", "ko", "lv", "pl", "tr", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(gone);
+            assert_ne!(translated, gone, "{language}");
+            for part in ["`c1`", "`c2`", "Holes"] {
+                assert!(translated.contains(part), "{language} misses {part}: {translated}");
+            }
+        }
+        // Joined after another note, both are translated.
+        let joined = format!(
+            "{}; {gone}",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves"
+        );
+        let translated = Locale::for_language("zh").diagnostic(&joined);
+        assert!(translated.contains("已不在其上") && translated.contains("`c2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
     }
 
     #[test]
@@ -1541,7 +1584,7 @@ mod tests {
             ("nb", "Flens", "Zebraanalyse", "Bevegelsesanalyse"),
             ("zh", "法兰", "斑马纹分析", "运动研究"),
             ("ja", "フランジ", "ゼブラ解析", "モーション スタディ"),
-            ("de", "Flansch", "Zebra-Analyse", "Bewegungsuntersuchung"),
+            ("de", "Flansch", "Zebrastreifen", "Bewegungsuntersuchung"),
             ("ko", "플랜지", "얼룩말줄무늬 분석", "운동 연구"),
             ("pl", "Kołnierz", "Analiza zebry", "Badanie ruchu"),
             ("ru", "Фланец", "Зебра-анализ", "Исследование движения"),
@@ -3629,6 +3672,21 @@ mod tests {
         let lo = Locale::for_language("lo");
         assert_eq!(lo.name(), "ພາສາລາວ");
         assert!(is_supported("lo"));
+    }
+
+    #[test]
+    fn hindi_catalog_is_registered_and_translates_keys() {
+        install();
+        let hi = Locale::for_language("hi");
+        assert_eq!(hi.name(), "हिन्दी");
+        assert!(is_supported("hi"));
+        assert_eq!(solidcraft_ui_text::match_system_tags(&["hi-IN".to_string()]), "hi");
+        assert_eq!(hi.text("ui.preferences"), "प्राथमिकताएँ");
+        assert_eq!(hi.label("Extrude"), "एक्सट्रूड");
+        assert_eq!(hi.command("cmd.file_export", "Export"), "निर्यात");
+        assert_eq!(tr!(hi, "document.save_changes", name = "My {design}"), "क्या My {design} में बदलाव सहेजें?");
+        assert_eq!(hi.dynamic("Sketch1"), "स्केच1");
+        assert_eq!(hi.dynamic("Body2"), "बॉडी2");
     }
 
     #[test]

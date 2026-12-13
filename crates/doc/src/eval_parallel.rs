@@ -23,8 +23,8 @@ use solidcraft_kernel as kernel;
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
     IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs,
-    param_names, track_altered_sheets, with_named_face_points,
+    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
+    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -271,7 +271,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -567,6 +567,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
@@ -623,6 +624,8 @@ fn eval_component_chain(
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
+            // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+            .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
         };
         #[cfg(test)]
         let (r, counts) = cost_tests::measure(run_step);

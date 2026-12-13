@@ -1,0 +1,1 @@
+offset: Surface Extend keeps a B-spline face's continued surface a B-spline, where a sampled recogniser could read it as a plane or other analytic and drop a bump between its samples (follow-up to #31256)
