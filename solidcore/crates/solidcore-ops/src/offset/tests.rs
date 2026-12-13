@@ -13836,7 +13836,9 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 /// floors the cavity over the join cylinder's wall: 34. Past it the
 /// inset of the face y = 0 is in two (the box's front and the join cylinder's end), and the
 /// join cylinder's inset is made on each side of the open plane, so it has one face more:
-/// 36.
+/// 36. The same holds up to 5/8, where the two insets stop meeting: from 0.375 the side above
+/// the open plane was refused at the cut cylinder's seam until its seam was turned clear of
+/// the cut's rim.
 #[test]
 fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
     all_fixes();
@@ -13847,6 +13849,9 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         (0.126, [36, 93, 61]),
         (0.2, [36, 93, 61]),
         (0.3, [36, 93, 61]),
+        (0.375, [36, 93, 61]),
+        (0.5, [36, 93, 61]),
+        (0.62, [36, 93, 61]),
     ] {
         let (body, o, bottom) = crossed_cut_and_join_cylinders();
         let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));
