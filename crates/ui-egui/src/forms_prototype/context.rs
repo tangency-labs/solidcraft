@@ -375,7 +375,7 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
         };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
-        solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
+        solidcraft_kernel::form_maths::occludes(origin, depth, hit)
     })
 }
 

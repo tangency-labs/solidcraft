@@ -26,8 +26,9 @@
 //! the sketch's profile detection splits them where they cross, and the faces inside the wall
 //! are merged into regions. Walls that cross or meet come out as one region where they touch.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb2, regions_apart};
+use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 
@@ -254,7 +255,7 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
         let vertex = first.1;
         let Some(bisector) = (efirst + esecond).normalized() else { continue };
         let half = 0.5 * (if gap < PI { gap } else { TAU - gap });
-        let along_bisector = vertex + bisector * (thickness / half.sin().max(1e-9));
+        let along_bisector = vertex + bisector * (thickness / half.det_sin().max(1e-9));
         // The walls' inner sides: left of `first`'s direction, right of `second`'s.
         let inner = |band: &Band, at_start: bool, left_of_direction: bool| -> Option<Shape> {
             let to_left_of_seg = at_start == left_of_direction;
@@ -530,12 +531,13 @@ fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
             run.iter().filter_map(|(e, rev)| segs.get(*e).map(|(_, s)| if *rev { s.reversed() } else { *s })).collect()
         };
         let path = oriented(&run);
-        let (Some(first), Some(last)) = (path.first(), path.last()) else { continue };
+        let Some(first) = path.first() else { continue };
         let length: f64 = path.iter().map(Seg2::length).sum();
-        let mut area: f64 = path.iter().map(Seg2::area_term).sum();
-        if !closed {
-            area += 0.5 * last.end().cross(first.start());
-        }
+        // Summed about the chain's first point, not the sketch origin: far from the origin each
+        // term about it is the distance squared, whose rounding swamps a straight chain's zero
+        // area and gave it a side. About that point an open chain's closing term is zero.
+        let o = first.start();
+        let area: f64 = path.iter().map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term()).sum();
         let backwards = if area.abs() > 1e-9 * length * length {
             area < 0.0
         } else {

@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
-use solidcore_record::brep::{Brep, Curve, Loop, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop, Surface};
 
 use super::*;
 use crate::RefusedKind;

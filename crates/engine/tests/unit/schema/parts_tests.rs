@@ -75,7 +75,7 @@ fn the_insert_keeps_its_messages_in_strict() {
         json!({"family": "washer", "size": "M6", "at": many}),
     ] {
         for id in ["parts.insert", "parts.fastener"] {
-            let off = message(&mut Session::default(), id, &p);
+            let off = message(&mut crate::session(), id, &p);
             assert!(off.as_ref().is_some_and(Option::is_some), "{id} {p} should fail today");
             let strict = message(&mut crate::schema::tests::session_at(ParamCheck::Strict), id, &p);
             assert_eq!(strict, off, "{id} {p}");

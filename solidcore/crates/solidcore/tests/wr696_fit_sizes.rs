@@ -19,7 +19,7 @@
     clippy::indexing_slicing
 )]
 
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_executive::{FitKind, NoRoomReason};
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -255,20 +255,19 @@ fn two_rounds_on_a_narrow_end_fit_where_their_bands_meet() {
     );
 }
 
-/// `fillet_edges` carries the fit on its refusal: the bridged block's round r9 (part 2's
-/// `BandCutsThePart`), fit 7.8184271464117412 as the fork's build gives it. The bound behind
-/// that number: the band takes all of the bridge where `d(r) = r - sqrt(2 r - 1) = 4`, that
-/// is `r = 5 + 2 sqrt 2`, less a thousand edge tolerances of 1e-5. That is the bound
-/// `wr696_band_cuts.rs` derives for the same body, edge and size, graded to the same 1e-8.
+/// `fillet_edges` carries the fit on its refusal: the bridged block's chamfer 6 (part 2's
+/// `BandCutsThePart`), fit 4.9900000000036382 as the fork's build gives it. The bound behind
+/// that number: the plane takes all of the bridge at setback 5, where it reaches the
+/// bridge's underside, less a thousand edge tolerances of 1e-5 (`wr696_band_cuts.rs`'s
+/// chamfer through the bridge). The round r9 this test used keeps the bridge since #30466.
 #[test]
 fn fillet_edges_returns_the_fit_on_the_refusal() {
     let mut k = kernel();
-    // the round on the continued top, trimmed at its crease
     let block = create_box(&mut k, Point3::ZERO, 20.0, 4.0, 10.0).unwrap();
     let slot = create_box(&mut k, Point3::new(8.0, -1.0, -1.0), 4.0, 6.0, 10.0).unwrap();
     let mut b = boolean_difference(&mut k, block, slot).unwrap();
     let e = pick(&k, &b, Point3::new(2.0, 0.0, 10.0));
-    let err = fillet_edges(&mut k, &mut b, &[e], 9.0, 1, 2, 0.0).expect_err("refused");
+    let err = fillet_edges(&mut k, &mut b, &[e], 6.0, 0, 2, 0.0).expect_err("refused");
     // the refusal's status is unchanged: SM_ERR
     assert_eq!(err.sm_status(), Some(1001));
     let SolidError::FilletRefused { reason, fit, .. } = err else {
@@ -277,14 +276,14 @@ fn fillet_edges_returns_the_fit_on_the_refusal() {
     assert_eq!(reason, Some(NoRoomReason::CutsThePart));
     assert_eq!(fit.kind, FitKind::Radius);
     assert_eq!(fit.edge, Some(e));
-    let closed = 5.0 + 2.0 * 2.0_f64.sqrt() - 0.01;
+    let closed = 5.0 - 0.01;
     assert!(
-        (fit.size - closed).abs() <= 1e-8 * closed,
+        (fit.size - closed).abs() <= 1e-9 * 5.0,
         "{} vs closed form {closed}",
         fit.size
     );
     assert!(
-        (fit.size - 7.8184271464117412).abs() <= 1e-12 * fit.size,
+        (fit.size - 4.9900000000036382).abs() <= 1e-12 * fit.size,
         "{}",
         fit.size
     );
@@ -392,5 +391,30 @@ fn a_round_onto_a_tangent_round_fits_where_its_rail_stays_on_the_top() {
     assert!(
         (v - want).abs() <= 1e-6 * want,
         "volume {v:.12}, want {want:.12}"
+    );
+}
+
+/// Rolling past (how fillets saved before #30466 build), `fillet_edges_rolling_past` carries the
+/// fit on its refusal: the bridged block's round r9 (`BandCutsThePart`), fit 7.8184271464117412
+/// as the fork's build gives it, the bound `r = 5 + 2 sqrt 2` less a thousand edge tolerances.
+#[test]
+fn rolling_past_fillet_edges_returns_the_fit_on_the_refusal() {
+    let mut k = kernel();
+    let block = create_box(&mut k, Point3::ZERO, 20.0, 4.0, 10.0).unwrap();
+    let slot = create_box(&mut k, Point3::new(8.0, -1.0, -1.0), 4.0, 6.0, 10.0).unwrap();
+    let mut b = boolean_difference(&mut k, block, slot).unwrap();
+    let e = pick(&k, &b, Point3::new(2.0, 0.0, 10.0));
+    let err = fillet_edges_rolling_past(&mut k, &mut b, &[e], 9.0, 1, 2, 0.0).expect_err("refused");
+    assert_eq!(err.sm_status(), Some(1001));
+    let SolidError::FilletRefused { reason, fit, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(reason, Some(NoRoomReason::CutsThePart));
+    assert_eq!(fit.kind, FitKind::Radius);
+    assert_eq!(fit.edge, Some(e));
+    assert!(
+        (fit.size - 7.8184271464117412).abs() <= 1e-12 * fit.size,
+        "{}",
+        fit.size
     );
 }

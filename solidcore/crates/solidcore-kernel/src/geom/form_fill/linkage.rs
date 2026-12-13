@@ -1,13 +1,17 @@
 //! Geometric continuity of order `n` (G0 … G4) between two surfaces that share a curve, in the
-//! linkage-curve formulation (moved to [`cad_nurbs::form_fill::linkage`], which documents it).
+//! linkage-curve formulation (moved to [`solidcore_nurbs::form_fill::linkage`], which documents it).
 //! The kernel keeps [`surface_jet`], which reads a surface through its evaluator, and
 //! [`from_partials`] in its vectors.
 
-use crate::eval::plan::partials::{Partials, MAX_PARTIAL_ORDER};
 use crate::eval::SurfaceEval;
+use solidcore_nurbs::plan::partials::MAX_PARTIAL_ORDER;
+
 use crate::Vec3;
 
-pub use cad_nurbs::form_fill::linkage::{Jet, Target, MAX_CONTINUITY};
+/// A surface's partial derivatives on the kernel's vector, as [`SurfaceEval::partials`] gives them.
+type Partials = [[Vec3; MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
+
+pub use solidcore_nurbs::form_fill::linkage::{Jet, Target, MAX_CONTINUITY};
 
 const _: () = assert!(MAX_CONTINUITY == MAX_PARTIAL_ORDER);
 
@@ -23,9 +27,9 @@ pub fn surface_jet(s: &SurfaceEval, uv: [f64; 2], n: Vec3, w: Vec3, order: usize
 }
 
 /// Height jet from the source surface's exact partial derivative data
-/// ([`cad_nurbs::form_fill::linkage::from_partials`]).
+/// ([`solidcore_nurbs::form_fill::linkage::from_partials`]).
 pub fn from_partials(d: &Partials, n: Vec3, w: Vec3, order: usize) -> Option<Jet> {
-    cad_nurbs::form_fill::linkage::from_partials(
+    solidcore_nurbs::form_fill::linkage::from_partials(
         &d.map(|row| row.map(Vec3::to_array)),
         n.to_array(),
         w.to_array(),
@@ -237,8 +241,8 @@ mod tests {
     /// verbatim as the oracle the moved one is pinned to (the jet's forms only: the jet's
     /// methods moved unchanged and read no vectors).
     mod oracle {
+        use super::super::Partials;
         use super::super::{Jet, MAX_CONTINUITY};
-        use crate::eval::plan::partials::Partials;
         use crate::eval::vec::VecExt;
         use crate::Vec3;
         /// `k!` as a float (small k).

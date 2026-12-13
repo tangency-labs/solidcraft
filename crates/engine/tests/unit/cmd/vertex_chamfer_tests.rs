@@ -41,7 +41,7 @@ impl Drop for TempFolder {
 const BLOCK: f64 = 40.0 * 30.0 * 10.0;
 
 fn block() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     s
 }
@@ -119,7 +119,7 @@ fn undo_takes_the_cut_away_and_a_saved_design_keeps_it() {
     let dir = TempFolder::new("solidcraft-vertex-chamfer");
     let path = dir.0.join("corners.sc");
     run(&mut s, "file.save_as", json!({"path": path}));
-    let mut back = Session::default();
+    let mut back = crate::session();
     run(&mut back, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut back), cut) < 1e-9);
     let kinds = |s: &Session| s.doc.features.iter().map(|f| f.kind.clone()).collect::<Vec<_>>();

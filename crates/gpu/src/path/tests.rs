@@ -2076,7 +2076,7 @@ fn gpu_camera_inside_volume_fails_without_publishing_fake_radiance() {
 fn engine_preflight_keeps_cpu_alpha_and_routes_physical_glass_to_the_native_host() {
     use serde_json::json;
     let Some(executor) = executor() else { return };
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Glass"})).unwrap();
     s.execute("appearance.assign", &json!({"bodies":["Glass"],"color":"#c0e0ff","opacity":0.2})).unwrap();
@@ -6455,7 +6455,7 @@ fn engine_exports_raw_master_from_the_exact_completed_job_without_png_conversion
         return;
     };
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.register_render_job_host(host.clone()).unwrap();
     s.execute("solid.box", &json!({"length":2,"width":2,"height":1,"body_name":"Original output fixture"})).unwrap();
     let before = s.doc.to_json();
@@ -6678,11 +6678,10 @@ fn actual_gpu_dispatch_visits_workgroup_tails_and_only_the_current_tile() {
 
 #[test]
 fn real_device_loss_retires_the_executor_and_the_sessions_cached_availability() {
-    use solidcraft_engine::Session;
     let Some(executor) = executor() else { return };
     let context = executor.context.clone();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.register_render_job_host(host.clone()).unwrap();
     assert!(matches!(host.descriptor().unwrap().availability, Availability::Available));
     context.device.destroy();
@@ -6811,7 +6810,7 @@ fn gpu_ui_box_coat_and_color_map_keep_every_raw_sample_finite() {
     };
     use solidcraft_viewport::{clear_coat::ClearCoat, surface::srgb8_to_linear};
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
     let captured = solidcraft_engine::product_scene::extract(&session).unwrap();
     assert_eq!(captured.meshes.len(), 1);

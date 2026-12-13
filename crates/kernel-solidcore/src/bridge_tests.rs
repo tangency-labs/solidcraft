@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{box_solid, cylinder};
+use cad_geom::det::DetMath;
 
 #[test]
 fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {
@@ -55,7 +56,7 @@ fn section_end_at(body: &Body, u: f64) -> (Vec3, Vec3, Vec3, Vec3) {
 
 /// The angle between two vectors, in degrees.
 fn angle_deg(a: Vec3, b: Vec3) -> f64 {
-    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).acos().to_degrees()
+    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).det_acos().to_degrees()
 }
 
 /// Two planes 10 mm apart: the lower one leaves along +y, the upper one has no curvature, and the
@@ -126,8 +127,8 @@ fn a_double_curvature_panel_corner_keeps_its_g3_frame() {
     let leave = Vec3::new(1.0, -1.0, 0.0).normalized().unwrap();
     let frames = frames(&panel, 0, &boundary, leave, 5).unwrap();
     let corner = frames.iter().find(|f| f.p.len() < 1e-8).unwrap();
-    let expected_bend = 60.0 * (leave.x / 600.0).powi(2) + 18.0 * (leave.y / 150.0).powi(2);
-    let expected_change = 36.0 * (leave.y / 150.0).powi(3);
+    let expected_bend = 60.0 * (leave.x / 600.0).det_powi(2) + 18.0 * (leave.y / 150.0).det_powi(2);
+    let expected_change = 36.0 * (leave.y / 150.0).det_powi(3);
     assert!((corner.bend.z - expected_bend).abs() < 1e-10, "{corner:?}");
     assert!((corner.bend_change.z - expected_change).abs() < 1e-11, "{corner:?}");
 }
@@ -276,7 +277,7 @@ fn open_tube(z0: f64, turn: f64, open_at: f64) -> Body {
 
 /// Points round a radius-10 rim at height `z`.
 fn rim_at(z: f64) -> Vec<Vec3> {
-    (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1).map(|a| Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), z)).collect()
+    (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1).map(|a| Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), z)).collect()
 }
 
 /// How far a blend between two coaxial rims turns round the axis: the most, over its stations,
@@ -298,7 +299,7 @@ fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
     let rim = ChainLine::of(&tube, &chain(&tube, &rim_at(30.0)).unwrap()).unwrap();
     let (a, b) = (rim.samples[0].p, rim.samples[1].p);
     let mid = (a + b) * 0.5;
-    let expected = 10.0 - mid.x.hypot(mid.y);
+    let expected = 10.0 - mid.x.det_hypot(mid.y);
     assert!(expected > 1e-5);
     let row = |dz: f64| -> Vec<Frame> {
         (0..5)
@@ -360,7 +361,7 @@ fn a_blend_between_offset_strips_is_the_cubic_hermite_strip() {
     let chord = 125f64.sqrt();
     let control = [(10.0, 10.0), (10.0 + chord / 9.0, 10.0), (20.0 - chord / 9.0, 15.0), (20.0, 15.0)];
     let bezier = |t: f64| {
-        let w = [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+        let w = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
         control.iter().zip(w).fold((0.0, 0.0), |(y, z), ((cy, cz), w)| (y + cy * w, z + cz * w))
     };
     let across = 11;
@@ -428,7 +429,7 @@ fn a_blend_leaves_each_face_square_to_its_rim() {
     assert!(square < 1e-6, "each side leaves square to its rim: {square}° off");
     let chord = Vec3::new(3.0, 10.0, 5.0);
     let along = off_square(Some([Vec3::new(20.0, 10.0, 10.0) + chord, Vec3::new(23.0, 20.0, 15.0) - chord]));
-    let asked = (3f64 / 10.0).atan().to_degrees();
+    let asked = (3f64 / 10.0).det_atan().to_degrees();
     assert!((along - asked).abs() < 1e-6, "`align` sets the direction: {along}° off square, {asked}° asked");
 }
 

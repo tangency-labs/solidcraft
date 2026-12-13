@@ -20,7 +20,7 @@ impl Element {
 }
 pub(super) fn visible_hit(app: &SolveApp, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex, o: Vec3, d: Vec3) -> Option<(f64, Option<u32>)> {
     let (span, _) = crate::view_pick::section_ray(&app.forms_prototype.section, o, d)?;
-    let ray = solidcraft_kernel::services::forms_view_queries::SectionRay::new(o, d, span)?;
+    let ray = solidcraft_kernel::form_maths::SectionRay::new(o, d, span)?;
     let (t, face) = index.face_hit(mesh, ray.origin(), d)?;
     ray.depth(t).map(|depth| (depth, face))
 }
@@ -36,7 +36,7 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     // A subpixel depth bias must not hide every surface point or curved boundary.
     let fit = controls::tolerance(app).unwrap_or(0.01);
     let (near, _) = proj.ray(p + egui::vec2(2.0, 0.0));
-    let Some(visibility) = solidcraft_kernel::services::forms_view_queries::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
+    let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
     let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
@@ -68,8 +68,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
                 let p = control_position(app, i, p)?;
                 let q = proj.to_screen(p)?;
                 let distance = q.distance_sq(pos);
-                (distance < 100.0 && visible(app, proj, p))
-                    .then(|| (distance, solidcraft_kernel::services::forms_view_queries::distance2(p, proj.cam.eye()), i))
+                (distance < 100.0 && visible(app, proj, p)).then(|| (distance, solidcraft_kernel::form_maths::distance2(p, proj.cam.eye()), i))
             })
             .collect();
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -88,8 +87,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
             for (i, (edge, initial)) in form.surface.boundaries.iter().enumerate() {
                 let curve = boundary_curve(app, i, initial);
                 for segment in curve.windows(2) {
-                    let Some((distance2, point)) =
-                        solidcraft_kernel::services::forms_view_queries::segment_hit(projection, [pos.x, pos.y], [segment[0], segment[1]])
+                    let Some((distance2, point)) = solidcraft_kernel::form_maths::segment_hit(projection, [pos.x, pos.y], [segment[0], segment[1]])
                     else {
                         continue;
                     };
