@@ -3200,8 +3200,8 @@ fn rail_piece_crossing(
         })
         .reduce(|[a, b, c], [d, e, f]| [a.hull(d), b.hull(e), c.hull(f)])?;
     // The implicit cone equation also contains the opposite nappe.
-    let world = [p.x, p.y, p.z];
-    let bounds = std::array::from_fn(|i| bounds[i] + Ivl::from(world[i]));
+    let [x, y, z] = bounds;
+    let bounds = [x + Ivl::from(p.x), y + Ivl::from(p.y), z + Ivl::from(p.z)];
     if !quadric::on_nappe(support, bounds) {
         return None;
     }
