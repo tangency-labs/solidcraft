@@ -7968,7 +7968,12 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
             if reads.all {
                 return false;
             }
-            reads.bodies.into_iter().collect()
+            let mut reads: Vec<String> = reads.bodies.into_iter().collect();
+            // A Thicken's slab is built from its sheets, which a pose-only feature can move too.
+            if let FeatureKind::Thicken { bodies, .. } = kind {
+                reads.extend(bodies.iter().map(|b| b.0.clone()));
+            }
+            reads
         }
         _ => return false,
     };
