@@ -4805,13 +4805,13 @@ pub(crate) fn linked_coupling_refusal(s: &Session, a: u64, b: u64) -> Option<Str
     ))
 }
 
-/// Why component `component` can't go to a design file of its own: a flexible occurrence of a
-/// linked subassembly is inside it, whose joints and pose would not go with it. `None` otherwise.
-pub(super) fn flexible_inside_refusal(s: &Session, component: u64) -> Option<String> {
+/// Why the components in `subtree` can't go to a design file of their own: a flexible occurrence
+/// of a linked subassembly is inside them, whose joints and pose would not go along. `None`
+/// otherwise.
+pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::BTreeSet<u64>) -> Option<String> {
     let flexible: std::collections::BTreeSet<u64> =
         s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.flexible.keys().copied()).collect();
-    let inside =
-        s.doc.occurrences.iter().find(|o| flexible.contains(&o.id) && (o.parent == component || s.doc.component_within(o.parent, component)))?;
+    let inside = s.doc.occurrences.iter().find(|o| flexible.contains(&o.id) && subtree.contains(&o.parent))?;
     Some(format!(
         "{} is a flexible occurrence of a linked subassembly: make it rigid (component.link_mode) first, since its joints and its pose stay in this design",
         inside.name

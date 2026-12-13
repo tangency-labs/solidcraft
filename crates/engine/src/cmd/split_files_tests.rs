@@ -85,3 +85,65 @@ fn a_part_placed_only_inside_once_its_other_placement_is_deleted_goes_along() {
     assert_eq!(part.world_state().unwrap().bodies.len(), world.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A subassembly made at the root that holds a flexible occurrence of a linked design and is
+/// placed only inside `Holder` is adopted into `Holder`'s extracted subtree, so
+/// `component.save_part` must refuse it with the flexible-occurrence error and leave the document
+/// unchanged.
+#[test]
+fn a_root_subassembly_with_a_flexible_occurrence_placed_only_inside_is_refused() {
+    let dir = folder("adopted-flexible");
+    let linked_path = dir.join("hinge.sc");
+    {
+        let mut linked = Session::default();
+        run(&mut linked, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut linked, "solid.box", json!({"length": 30, "width": 16, "height": 5, "body_name": "BaseBody"}));
+        run(&mut linked, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut linked, "solid.box", json!({"length": 20, "width": 4, "height": 4, "corner": [0, 6, 5], "body_name": "ArmBody"}));
+        run(
+            &mut linked,
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "limits": [[-90, 90]],
+                "a": {"occurrence": "Base", "point": [0, 8, 7], "z": [0, 0, 1]},
+                "b": {"occurrence": "Arm", "point": [0, 8, 7], "z": [0, 0, 1]},
+            }),
+        );
+        run(&mut linked, "file.save", json!({"path": linked_path}));
+    }
+
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "parent": 0}));
+    let (sub_comp, sub_occ) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    let sub_copy = run(&mut s, "occurrence.copy", json!({"component": sub_comp, "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let holder = run(&mut s, "component.create", json!({"name": "Holder", "parent": 0}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 2, "corner": [-5, -5, -30], "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": sub_occ, "parent": holder}));
+    run(&mut s, "selection.delete", json!({"occurrences": [sub_copy]}));
+    assert_eq!(s.doc.components.iter().find(|c| c.id == sub_comp).map(|c| c.parent), Some(0), "Sub stays defined at the root");
+    assert!(!s.doc.component_within(sub_comp, holder));
+
+    let inserted = run(&mut s, "component.insert_design", json!({"path": linked_path, "name": "Mechanism", "parent": sub_comp, "flexible": true}));
+    let linked_comp = inserted["component"].as_u64().unwrap();
+    let linked_occ = inserted["occurrence"].as_u64().unwrap();
+    let linked_occ_name = s.doc.occurrences.iter().find(|o| o.id == linked_occ).unwrap().name.clone();
+    assert!(
+        s.doc.links.get(&linked_comp).and_then(|l| l.tree.as_ref()).is_some_and(|t| t.flexible.contains_key(&linked_occ)),
+        "inserted occurrence must be flexible"
+    );
+
+    run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+    let file = dir.join("Holder.scprt");
+    let before = serde_json::to_value(&*s.doc).unwrap();
+    let err = s.execute("component.save_part", &json!({"component": holder, "path": file})).unwrap_err().to_string();
+    let expected = format!(
+        "{linked_occ_name} is a flexible occurrence of a linked subassembly: make it rigid (component.link_mode) first, since its joints and its pose stay in this design"
+    );
+    assert!(err.contains(&expected), "{err}");
+    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
