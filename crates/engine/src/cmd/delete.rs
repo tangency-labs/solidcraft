@@ -1270,6 +1270,7 @@ mod tests {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         };
         d.add_views([Arc::new(on_other)]);
         s.doc_mut().put_drawing(Arc::new(d));
@@ -1366,6 +1367,7 @@ mod tests {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         };
         d.add_views([Arc::new(cut)]);
         s.doc_mut().put_drawing(Arc::new(d));
