@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_feature_drawing::drawing_centre_mark;
+use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
@@ -20,8 +20,9 @@ use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
-// Paper millimetres, independent of view scale.
-const AUTO_OVERSHOOT_MM: f64 = 2.0;
+/// How far a centre mark reaches beyond its circle, on paper (millimetres, independent of view
+/// scale): automatic marks' and the Center Mark tool's.
+pub const CENTRE_MARK_OVERSHOOT_MM: f64 = 2.0;
 
 fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
     drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
@@ -182,7 +183,7 @@ pub(super) fn groups(
                 .filter(|(_, dropped)| !**dropped)
                 .map(|(mark, _)| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM, view.line_group.value, iso);
+                    let result = group(*id, centre, mark.radius * frame.scale().factor(), CENTRE_MARK_OVERSHOOT_MM, view.line_group.value, iso);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect();
@@ -203,7 +204,7 @@ pub(super) fn groups(
             // its rims is excluded.
             for line in lines.iter().filter(|line| !is_excluded(&line.sources)) {
                 let [a, b] = line.ends.map(|end| frame.to_paper(end) + *at);
-                let drawn = drawing_centre_mark::centre_line(a, b, AUTO_OVERSHOOT_MM).map(|segment| Group {
+                let drawn = drawing_centre_mark::centre_line(a, b, CENTRE_MARK_OVERSHOOT_MM).map(|segment| Group {
                     object: *id,
                     kind: ObjectKind::CentreMark,
                     items: vec![stroke(segment, view.line_group.value, iso)],
@@ -265,7 +266,7 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
     let (Some(group), Some(window)) = (mark.group.as_ref(), windows.get(&mark.view)) else {
         return;
     };
-    match solidcraft_geom::paper::clip::clipped(group, &solidcraft_geom::paper::Clip::from(*window)) {
+    match solidcraft_geom::paper::clip::clipped(group, &detail_window::to_clip(*window)) {
         Ok(cut) if cut.items.is_empty() => mark.group = None,
         Ok(cut) => mark.group = Some(cut),
         Err(e) => {

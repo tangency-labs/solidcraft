@@ -11,7 +11,7 @@ use crate::Refused;
 use crate::ops::plate_contact::PlateBody as _;
 
 use cad_values::Vec3;
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// What the guard and the messages name.

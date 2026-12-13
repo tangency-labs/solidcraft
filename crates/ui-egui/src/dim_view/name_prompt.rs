@@ -11,6 +11,7 @@ use serde_json::json;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::sketch::ConstraintKind;
 use solidcraft_theme::Tokens;
+use std::cell::RefCell;
 
 const FIELD: &str = "sc_dim_name";
 
@@ -36,6 +37,65 @@ impl Naming {
     pub(super) fn new(app: &SolveApp, constraint: String, selection: Option<egui::text::CCursorRange>, at: Pos2) -> Self {
         Self { name: suggestion(app, &constraint), constraint, error: None, selection, fresh: FRESH, at }
     }
+}
+
+thread_local! {
+    /// The prompt opened from a driven dimension's right-click menu (#28554), with the design tab
+    /// and the sketch it was opened in. No value is being typed, so the name goes in nowhere.
+    static ALONE: RefCell<Option<((usize, u64), Naming)>> = const { RefCell::new(None) };
+}
+
+/// The prompt opened from a driven dimension's menu is open.
+pub(super) fn alone() -> bool {
+    ALONE.with(|a| a.try_borrow().ok().is_some_and(|a| a.is_some()))
+}
+
+/// Close the prompt opened from a driven dimension's menu, naming nothing.
+pub(super) fn close_alone() {
+    ALONE.with(|a| *a.borrow_mut() = None);
+}
+
+/// Ask for the name of the driven dimension `constraint` of the sketch being edited, beside the
+/// dimension's text. Nothing opens while a value is being typed: that box has its own prompt.
+pub(super) fn open_alone(app: &SolveApp, constraint: &str) {
+    let Some(sketch) = app.session.active_sketch else { return };
+    if super::editing() {
+        return;
+    }
+    let drawable = app.viewport.layout.as_ref().map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive());
+    let at = super::text_at(constraint).or(drawable.map(|r| r.center())).unwrap_or(Pos2::ZERO);
+    let naming = Naming::new(app, constraint.to_string(), None, at);
+    ALONE.with(|a| *a.borrow_mut() = Some(((app.docs.active, sketch), naming)));
+}
+
+/// Show the prompt opened from a driven dimension's menu. Leaving the sketch closes it.
+pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
+    // Another design painting (its own window) leaves the prompt as it is: it belongs to the
+    // design it was opened in, and goes only when that design leaves the sketch.
+    let Some(tab) = ALONE.with(|a| a.borrow().as_ref().map(|(owner, _)| owner.0)) else { return };
+    if tab != app.docs.active {
+        return;
+    }
+    let Some((owner, mut naming)) = ALONE.with(|a| a.borrow_mut().take()) else { return };
+    if app.session.active_sketch != Some(owner.1) {
+        return;
+    }
+    match draw(app, ctx, &mut naming, None) {
+        Some(true) => {
+            let name = naming.name.trim().to_string();
+            if name.is_empty() {
+                naming.error = Some(tr!("dialog.dimension_name_driven_empty").to_string());
+            } else {
+                match app.run("sketch.toggle_driven", json!({"constraint": naming.constraint, "driven": true, "name": name})) {
+                    Ok(_) => return,
+                    Err(err) => naming.error = Some(shown_error("sketch.toggle_driven", &err)),
+                }
+            }
+        }
+        Some(false) => return,
+        None => {}
+    }
+    ALONE.with(|a| *a.borrow_mut() = Some((owner, naming)));
 }
 
 /// A readable name for the driven dimension `constraint` of the sketch being edited: the sketch's
@@ -96,6 +156,16 @@ fn identifier(text: &str) -> String {
 pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
     let param = e.param.clone();
     let Some(naming) = e.naming.as_mut() else { return };
+    match draw(app, ctx, naming, Some(&param)) {
+        Some(true) => accept(app, ctx, e),
+        Some(false) => back(e),
+        None => {}
+    }
+}
+
+/// Draw the prompt and give its answer: `true` for OK or Enter, `false` for Cancel or Esc.
+/// `param` is the value the name goes into, named in the note; `None` when it goes in nowhere.
+fn draw(app: &SolveApp, ctx: &egui::Context, naming: &mut Naming, param: Option<&str>) -> Option<bool> {
     let t = Tokens::get();
     let id = egui::Id::unique(FIELD);
     let area = egui::Id::unique("sc_dim_name_area");
@@ -129,11 +199,13 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
                 if let Some(error) = &naming.error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_name_error", true));
                 }
-                crate::ui_kit::text(
-                    ui,
-                    &tr!("dialog.dimension_name_driven_note", param = &param),
-                    crate::ui_kit::Text::Note("dimension_name_driven_note"),
-                );
+                if let Some(param) = param {
+                    crate::ui_kit::text(
+                        ui,
+                        &tr!("dialog.dimension_name_driven_note", param = param),
+                        crate::ui_kit::Text::Note("dimension_name_driven_note"),
+                    );
+                }
                 ui.horizontal(|ui| {
                     let ok = crate::ui_kit::button(ui, tr!("ui.heading_ok"), crate::ui_kit::Button::Primary);
                     crate::scenario::publish_target("dimname:ok", ok.rect);
@@ -156,11 +228,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
             });
         });
     });
-    match answer {
-        Some(true) => accept(app, ctx, e),
-        Some(false) => back(e),
-        None => {}
-    }
+    answer
 }
 
 /// Name the dimension as typed and insert the name; a refused name stays in the prompt with why.
