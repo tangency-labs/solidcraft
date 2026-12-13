@@ -464,8 +464,12 @@ impl CurveMemoKey {
     pub(crate) fn write_debug(&self, k: &Kernel, d: &mut crate::geom::content::Digest) {
         use std::fmt::Write;
         let mut last = k.memo_key_text.0.borrow_mut();
-        if !last.as_ref().is_some_and(|(key, _)| key.same_bits(self)) {
-            *last = Some((*self, format!("{self:?}")));
+        let same = last.as_ref().is_some_and(|(key, _)| {
+            key.downcast_ref::<Self>()
+                .is_some_and(|key| key.same_bits(self))
+        });
+        if !same {
+            *last = Some((Box::new(*self), format!("{self:?}")));
         }
         if let Some((_, text)) = last.as_ref() {
             let _ = d.write_str(text);

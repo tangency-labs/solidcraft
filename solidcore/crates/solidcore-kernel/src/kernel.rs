@@ -2100,9 +2100,10 @@ impl CancelToken {
 }
 
 /// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
-/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it.
+/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it;
+/// the key is held as `Any`, so this base layer names no curve type.
 #[derive(Debug, Default)]
-pub struct MemoKeyText(pub(crate) RefCell<Option<(crate::curve::curve::p5::CurveMemoKey, String)>>);
+pub struct MemoKeyText(pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>);
 
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
