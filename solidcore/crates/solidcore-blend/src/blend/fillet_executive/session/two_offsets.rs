@@ -15,7 +15,7 @@
 //! ball of radius the distance (#2793's rig cases). No recursion.
 
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
-use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
+use crate::blend::blend_refusal::{chains_and_links_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{narrowest_wedge_station, widest_wedge_bound};
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
@@ -27,7 +27,7 @@ use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, EdgeId, EdgeuseId};
+use crate::topology::{edge, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
 /// The operation path of [`FilletSession::prepare_per_edge_two_offsets`]'s errors.
@@ -93,7 +93,7 @@ const RADIAL_OF_BLENDABLE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Along {
     Support { second: bool },
-    Face(crate::topology::FaceId),
+    Face(FaceId),
 }
 
 /// The tangency of a solver these prepare, radians: 10 degrees.
@@ -397,6 +397,65 @@ fn planar_anchor_within_tolerance(
         }
     }
     Ok(anchor.map(|(w, _)| w))
+}
+
+/// Whether an unanchored chamfer chain crosses more than one unordered pair of faces.
+///
+/// Edges that all bound the same two faces are pieces of a single face-pair intersection
+/// split only by seams or vertices; they keep constant offsets so solver selection does
+/// not depend on where a seam splits the curve.
+fn unanchored_chain_spans_distinct_face_pairs(
+    face_pairs: &[Option<[FaceId; 2]>],
+    on_chain: &[usize],
+) -> bool {
+    let mut first: Option<[FaceId; 2]> = None;
+    let mut distinct = false;
+    for &other in on_chain {
+        let Some(pair) = face_pairs.get(other).copied().flatten() else {
+            return false;
+        };
+        match first {
+            None => first = Some(pair),
+            Some(f) if f != pair => distinct = true,
+            Some(_) => {}
+        }
+    }
+    distinct
+}
+
+/// Whether every end vertex of every edge in `on_chain` continues tangentially into another
+/// edge of `on_chain` at that vertex.
+///
+/// Distinguishes a smooth closed loop from a teardrop loop whose two ends meet at a sharp
+/// corner (such as the tangent-pinch vertex of two crossed pipes touching on one side).
+fn chain_is_tangent_closed(
+    edge_ends: &[[Option<VertexId>; 2]],
+    tangent_links: &[Vec<(VertexId, usize)>],
+    on_chain: &[usize],
+) -> bool {
+    if on_chain.len() < 2 {
+        return false;
+    }
+    for &i in on_chain {
+        let Some([Some(start), Some(end)]) = edge_ends.get(i).copied() else {
+            return false;
+        };
+        if start == end {
+            return false;
+        }
+        let Some(links) = tangent_links.get(i) else {
+            return false;
+        };
+        for v in [start, end] {
+            let linked = links
+                .iter()
+                .any(|&(lv, j)| lv == v && j != i && on_chain.contains(&j));
+            if !linked {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether the measured wedges of an unanchored chamfer chain require equal-setback offsets
@@ -798,7 +857,7 @@ impl FilletSession<'_> {
         k: &Kernel,
         edges: &[EdgeId],
         sizes: &[ChamferSize],
-        along: &[crate::topology::FaceId],
+        along: &[FaceId],
     ) -> Result<(Vec<EdgeId>, Vec<ChamferSize>, Vec<Along>)> {
         let run_ons = super::runs_on_across_seams(
             k,
@@ -848,7 +907,7 @@ impl FilletSession<'_> {
         k: &Kernel,
         edges: &[EdgeId],
         sizes: &[ChamferSize],
-        along: &[crate::topology::FaceId],
+        along: &[FaceId],
     ) -> Result<Vec<[f64; 2]>> {
         self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Linear)
     }
@@ -862,7 +921,7 @@ impl FilletSession<'_> {
         k: &Kernel,
         edges: &[EdgeId],
         sizes: &[ChamferSize],
-        along: &[crate::topology::FaceId],
+        along: &[FaceId],
     ) -> Result<()> {
         self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Conic)
             .map(|_| ())
@@ -873,7 +932,7 @@ impl FilletSession<'_> {
         k: &Kernel,
         edges: &[EdgeId],
         sizes: &[ChamferSize],
-        along: &[crate::topology::FaceId],
+        along: &[FaceId],
         generator: FilletSurfaceGenerator,
     ) -> Result<Vec<[f64; 2]>> {
         let conic = generator == FilletSurfaceGenerator::Conic;
@@ -901,12 +960,21 @@ impl FilletSession<'_> {
         let mut wedges = Vec::new();
         let mut between_planes = Vec::new();
         let mut knife = Vec::new();
+        let mut face_pairs: Vec<Option<[FaceId; 2]>> = Vec::new();
+        let mut edge_ends: Vec<[Option<VertexId>; 2]> = Vec::new();
         let knife_tol = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
         for &id in edges {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &mut crate::Brep = &mut *self.objects.target;
             let u1 =
                 eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let pair = match (eu1::face(target, u0)?, eu1::face(target, u1)?) {
+                (Some(a), Some(b)) => Some(if a <= b { [a, b] } else { [b, a] }),
+                _ => None,
+            };
+            face_pairs.push(pair);
+            let (start, end) = edge::start_end_vertices(target, id)?;
+            edge_ends.push([start, end]);
             // a knife edge has no wedge: none to measure, and none its chain could take
             let is_knife = is_knife_edge(k, target, id, knife_tol)?;
             knife.push(is_knife);
@@ -929,7 +997,9 @@ impl FilletSession<'_> {
             between_planes.push(on_plane(target, u0)? && on_plane(target, u1)?);
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
-        let chains = chains_among(k, target, edges, TANGENCY)?;
+        let chain_info = chains_and_links_among(k, target, edges, TANGENCY)?;
+        let chains = chain_info.chains;
+        let tangent_links = chain_info.links;
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -937,7 +1007,7 @@ impl FilletSession<'_> {
         for index in 0..edges.len() {
             let size = value(OP_ALONG, sizes, index)?;
             let mut anchored = false;
-            let mut ends: Vec<Option<crate::topology::VertexId>> = Vec::new();
+            let mut ends: Vec<Option<VertexId>> = Vec::new();
             for other in 0..edges.len() {
                 if chains.get(index) != chains.get(other)
                     || knife.get(other).copied().unwrap_or(false)
@@ -946,11 +1016,10 @@ impl FilletSession<'_> {
                     continue;
                 }
                 anchored |= between_planes.get(other).copied().unwrap_or(false);
-                let id = edges
+                let [start, end] = edge_ends
                     .get(other)
                     .copied()
                     .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
-                let (start, end) = edge::start_end_vertices(target, id)?;
                 ends.extend([start, end]);
             }
             // closed: every end of the chain's edges is another's (or the same edge's) start
@@ -1061,6 +1130,8 @@ impl FilletSession<'_> {
                 && equal_chamfer
                 && !varying_chain
                 && closed_unanchored.get(index).copied().unwrap_or(false)
+                && unanchored_chain_spans_distinct_face_pairs(&face_pairs, &on_chain)
+                && chain_is_tangent_closed(&edge_ends, &tangent_links, &on_chain)
                 && unanchored_chain_offsets_vary(
                     &wedges,
                     &on_chain,
@@ -1090,7 +1161,7 @@ impl FilletSession<'_> {
             let on_second = match value(OP_ALONG, along, index)? {
                 Along::Support { second } => second,
                 Along::Face(face) => {
-                    let face_of = |u| -> Result<Option<crate::topology::FaceId>> {
+                    let face_of = |u| -> Result<Option<FaceId>> {
                         Ok(match eu1::faceuse(target, u)? {
                             Some(fu) => target.faceuse(fu)?.face,
                             None => None,
@@ -1668,6 +1739,36 @@ mod tests {
         // far past tolerance and triggers station-wise equal-setback solving (#30528).
         let rim = [right, right, 31.79_f64.to_radians()];
         assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
+
+        // A seam-split loop between one pair of faces stays constant-offset (seam-invariant).
+        let f = FaceId::from_index;
+        let v = VertexId::from_index;
+        let same_faces = [Some([f(1), f(2)]), Some([f(1), f(2)]), Some([f(1), f(2)])];
+        assert!(!unanchored_chain_spans_distinct_face_pairs(
+            &same_faces,
+            &[0, 1, 2]
+        ));
+        let distinct_faces = [Some([f(1), f(2)]), Some([f(1), f(3)]), Some([f(1), f(4)])];
+        assert!(unanchored_chain_spans_distinct_face_pairs(
+            &distinct_faces,
+            &[0, 1, 2]
+        ));
+
+        // A teardrop loop whose two ends meet at a sharp corner (v0) without a tangent link is
+        // not tangent-closed, unlike a smooth 3-edge loop linked at every vertex.
+        let ends = [
+            [Some(v(0)), Some(v(1))],
+            [Some(v(1)), Some(v(2))],
+            [Some(v(2)), Some(v(0))],
+        ];
+        let teardrop_links = vec![vec![(v(1), 1)], vec![(v(1), 0), (v(2), 2)], vec![(v(2), 1)]];
+        assert!(!chain_is_tangent_closed(&ends, &teardrop_links, &[0, 1, 2]));
+        let smooth_links = vec![
+            vec![(v(1), 1), (v(0), 2)],
+            vec![(v(1), 0), (v(2), 2)],
+            vec![(v(2), 1), (v(0), 0)],
+        ];
+        assert!(chain_is_tangent_closed(&ends, &smooth_links, &[0, 1, 2]));
     }
 
     /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
