@@ -2655,8 +2655,7 @@ fn resolve_insert_pick(
     let planar_faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
         BorePickKind::Edge => {
-            let mut faces: Vec<usize> =
-                body.body.record().edges.get(pick.index).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default();
+            let mut faces: Vec<usize> = body.body.topology().edge_faces(pick.index);
             faces.sort_unstable();
             faces.dedup();
             faces
@@ -2906,15 +2905,15 @@ fn wall_from_cylinder(body: &solidcraft_kernel::Body, c: solidcraft_kernel::Cyli
 /// A blind drill tip meets the bore only at its wide rim.
 fn countersink_bore(body: &solidcraft_kernel::Body, face: usize) -> Option<(usize, solidcraft_kernel::CylinderFace, Vec3)> {
     let (cone, _) = solidcraft_kernel::cone_face(body, face).filter(|(cone, _)| cone.internal)?;
-    let record = body.record();
+    let topology = body.topology();
     for index in solidcraft_kernel::face_edge_indices(body, face) {
-        let edge = record.edges.get(index)?;
+        let edge_tolerance = body.edge_tolerance(index)?;
         let Some(rim) = solidcraft_kernel::edge_circle(body, index) else { continue };
-        let tolerance = edge.tolerance.max(record.tolerance);
+        let tolerance = edge_tolerance.max(body.tolerance());
         if rim.radius + tolerance >= cone.radius {
             continue;
         }
-        for u in &edge.uses {
+        for u in topology.edge_uses(index)? {
             let neighbour = u.face as usize;
             if neighbour != face
                 && let Some(bore) = solidcraft_kernel::cylinder_between_rims(body, neighbour)
@@ -2939,7 +2938,7 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_intern
             if v.dot(rim.axis).abs() > tol || (v.len() - rim.radius).abs() > tol {
                 return None;
             }
-            body.body.record().edges.get(pick.index)?.uses.iter().map(|u| u.face as usize).collect()
+            body.body.topology().edge_uses(pick.index)?.map(|u| u.face as usize).collect()
         }
     };
     let on_face = |face| body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten();
