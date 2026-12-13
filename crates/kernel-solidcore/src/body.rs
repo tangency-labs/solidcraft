@@ -4563,6 +4563,10 @@ impl Body {
                 .and_then(|t| solidcore_ops::point_along_line(through_a, unit, t))
                 .map(|p| Vec3::new(p[0], p[1], p[2])));
         }
+        // A body another kernel holds: its kernel's meeting, so no record of it is made.
+        if let Some(hit) = self.held_face_answer("line meets face", face_index, None, |b, id| b.face_line_hit(id, through_a, direction_a)) {
+            return Ok(hit.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         if face_index >= self.face_count() {
             return Ok(None);
         }
@@ -4588,12 +4592,17 @@ impl Body {
     /// exact, no mesh. `None` for a face that is not, a mesh body, an index out of range or a
     /// direction or origin that is not usable; `Err` for the kernel's failure.
     pub fn face_square_level(&self, face_index: usize, direction: Vec3, origin: Vec3) -> Result<Option<solidcraft_kernel_api::SquareFaceLevel>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let (d, o) = ([direction.x, direction.y, direction.z], [origin.x, origin.y, origin.z]);
+        if let Some(found) = self.held_face_answer("face square level", face_index, None, |b, id| b.face_square_level(id, d, o)) {
+            return Ok(found);
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
             return Ok(None);
         }
-        match body.face_square_level(order, face_index, [direction.x, direction.y, direction.z], [origin.x, origin.y, origin.z]) {
+        match body.face_square_level(order, face_index, d, o) {
             Ok(found) => Ok(found.map(|f| solidcraft_kernel_api::SquareFaceLevel { level: f.level, tolerance: f.tolerance })),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face square level: {e}"))),
