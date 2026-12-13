@@ -18,6 +18,7 @@ use crate::{Body, Result};
 /// # Errors
 /// The kernel's refusal (records it cannot put side by side).
 pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Boolean);
     if let Some(made) = held_join(&pieces, false) {
         return made.map(Some);
     }
@@ -32,6 +33,7 @@ pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
 /// # Errors
 /// The kernel's refusal (bounds it cannot measure, records it cannot put side by side).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Boolean);
     solidcraft_kernel_solidcore::ops::union_apart_with(bodies, |bodies| match held_join(bodies, true) {
         Some(made) => made.map(Some),
         None => crate::held_kernel::reran(JOIN, || solidcraft_kernel_solidcore::join_apart(bodies)),
@@ -46,6 +48,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// # Errors
 /// The kernel's refusal (records it cannot put side by side).
 pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Boolean);
     if bodies.len() > 10_000 {
         return Ok(None);
     }

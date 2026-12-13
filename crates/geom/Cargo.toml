@@ -17,9 +17,10 @@ cad-mesh = { workspace = true }
 cad-geom = { workspace = true }
 solidcore-nurbs = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 thiserror = { workspace = true }
 unicode-general-category = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# revision_tests' `Vec2`.
+solidcore-record = { workspace = true }
