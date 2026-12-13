@@ -954,3 +954,123 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
         assert!(state.focus_dimension.is_none(), "{letter} was consumed by its field");
     }
 }
+
+/// The second half's face and height (#24180 W23): a pro option under Advanced, fillets only,
+/// shown once the "Different shape per half" switch is on.
+#[test]
+fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            self.0.extend(fields.into_iter().map(|field| field.id.to_string()));
+        }
+    }
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["different_halves", "h1", "face2_profile", "h2"].into_iter().filter(|id| host.0.iter().any(|f| f == id)).collect::<Vec<_>>()
+    };
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    assert!(shown(&mut state).is_empty(), "Advanced closed");
+    state.advanced_open = true;
+    assert_eq!(shown(&mut state), ["different_halves"]);
+    state.different_halves = true;
+    assert_eq!(shown(&mut state), ["different_halves", "h1", "face2_profile", "h2"]);
+    state.pick_type(WeldType::Butt);
+    assert!(shown(&mut state).is_empty(), "a butt weld has one face");
+}
+
+/// Each half's height starts at 0.5 mm when "Different shape per half" turns on (#29353), shown in
+/// its field; a height typed for a half is kept through the switch going off and on.
+#[test]
+fn each_half_s_height_starts_at_half_a_millimetre_and_keeps_one_typed() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element};
+    #[derive(Default)]
+    struct Host(Vec<(String, String, String)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                if let Element::Accessory(Accessory::Dimension { value, placeholder, .. }) = field.element {
+                    self.0.push((field.id.to_string(), value.clone(), placeholder.to_string()));
+                }
+            }
+        }
+    }
+    let heights = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["h1", "h2"].map(|id| host.0.iter().find(|(f, ..)| f == id).map(|(_, v, p)| (v.clone(), p.clone())))
+    };
+    let shown = |state: &WeldPanelState| [state.first_height().to_owned(), state.second_height().to_owned()];
+    crate::i18n::install();
+    let mut state = WeldPanelState { advanced_open: true, face: Face::Convex, ..WeldPanelState::default() };
+    state.different_halves = true;
+    let half = Some((String::new(), "0.5".to_owned()));
+    assert_eq!(heights(&mut state), [half.clone(), half]);
+    assert_eq!(shown(&state), ["0.5", "0.5"]);
+    state.size.h2 = "0.8".into();
+    state.different_halves = false;
+    assert_eq!(heights(&mut state), [None, None]);
+    state.different_halves = true;
+    assert_eq!(heights(&mut state)[1], Some(("0.8".to_owned(), "0.5".to_owned())));
+    assert_eq!(shown(&state), ["0.5", "0.8"]);
+}
+
+/// A flat half has no height: its height field is greyed out while that half's face is flat.
+#[test]
+fn a_flat_half_s_height_is_greyed_out() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    #[derive(Default)]
+    struct Host(Vec<(String, bool)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            self.0.extend(fields.into_iter().map(|field| (field.id.to_string(), field.enabled)));
+        }
+    }
+    let enabled = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["h1", "h2"].map(|id| host.0.iter().find(|(f, _)| f == id).map(|&(_, on)| on))
+    };
+    crate::i18n::install();
+    let mut state =
+        WeldPanelState { advanced_open: true, different_halves: true, face: Face::Convex, face2: Face::Flat, ..WeldPanelState::default() };
+    assert_eq!(enabled(&mut state), [Some(true), Some(false)]);
+    (state.face, state.face2) = (Face::Flat, Face::Concave);
+    assert_eq!(enabled(&mut state), [Some(false), Some(true)]);
+}
+
+/// Switching "Different shape per half" on starts the second half as the first, so the symbol
+/// keeps its contour until the second half is set.
+#[test]
+fn the_second_half_starts_as_the_first_when_switched_on() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Element;
+    struct SwitchOn;
+    impl ToolBody for SwitchOn {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                if let ("different_halves", Element::Toggle(_, on)) = (field.id, field.element) {
+                    *on = true;
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState { advanced_open: true, face: Face::Concave, face2: Face::Flat, ..WeldPanelState::default() };
+    show_body(&mut SwitchOn, &mut state);
+    assert!(state.different_halves);
+    assert_eq!(state.face2, Face::Concave);
+    assert!(symbol::record(&state).unwrap().arrow_side.unwrap().contour.is_some(), "equal halves keep the contour");
+    state.face2 = Face::Flat;
+    show_body(&mut SwitchOn, &mut state);
+    assert_eq!(state.face2, Face::Flat, "set while on: kept");
+}

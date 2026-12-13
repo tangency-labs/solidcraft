@@ -797,9 +797,19 @@ pub struct Entry {
     /// Whether this entry appears in the Model tab's default Plugins group. None follows slot placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<bool>,
+    /// `Some(false)`: the entry has no item in the Model tab's Plugins group or the Plugins menu, and
+    /// declares no slots. It stays a `<plugin>.<entry>` command for MCP, scripts and panels. None
+    /// and `Some(true)` follow slot placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ui: Option<bool>,
 }
 
 impl Entry {
+    /// An optional label for the Run button of a command entry.
+    pub fn submit_label(&self) -> Option<&str> {
+        self.input_schema.get("x-solidcraft-submit-label").and_then(Value::as_str).map(str::trim)
+    }
+
     /// Whether the entry's dialog may preview it: false when the root input schema says
     /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
     /// a file or a setting), so a preview has nothing to show.
@@ -861,6 +871,8 @@ struct DeclaredEntry {
     job: bool,
     #[serde(default)]
     model_group: Option<bool>,
+    #[serde(default)]
+    host_ui: Option<bool>,
 }
 impl From<EntryDeclaration> for Entry {
     fn from(value: EntryDeclaration) -> Self {
@@ -880,6 +892,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: Vec::new(),
                 job: false,
                 model_group: None,
+                host_ui: None,
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
@@ -908,6 +921,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: value.slots,
                 job: value.job,
                 model_group: value.model_group,
+                host_ui: value.host_ui,
             },
         }
     }
@@ -1036,7 +1050,19 @@ pub struct RibbonGroup {
     /// A package-relative SVG path, checked and loaded by the host like an entry icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Entry names in menu order. A [`RibbonGroup::SEPARATOR`] between two names draws a line
+    /// between their rows.
     pub entries: Vec<String>,
+}
+
+impl RibbonGroup {
+    /// The `entries` item that stands for a separator line. No entry can have this name.
+    pub const SEPARATOR: &'static str = "-";
+
+    /// The entries this group lists, without its separators.
+    pub fn entry_names(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().filter(|name| *name != Self::SEPARATOR)
+    }
 }
 
 /// The package-relative SVG paths a host may read for plugin icons.
@@ -1120,6 +1146,17 @@ impl RuntimeManifest {
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
             }
+            if let Some(label) = entry.input_schema.get("x-solidcraft-submit-label")
+                && (entry.kind != EntryKind::Command
+                    || !label
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 60 && !text.chars().any(char::is_control)))
+            {
+                return Err(invalid(
+                    format!("{field}.x-solidcraft-submit-label"),
+                    "must be single-line text of 1 to 60 characters on a command entry",
+                ));
+            }
             if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
                 return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
             }
@@ -1135,6 +1172,12 @@ impl RuntimeManifest {
                 })
             {
                 return Err(invalid("runtime.entries.slots", "requires at most 16 named menu or ribbon slots"));
+            }
+            if entry.host_ui == Some(false) && !entry.slots.is_empty() {
+                return Err(invalid(
+                    format!("runtime.entries.{}.host_ui", entry.name),
+                    "an entry with \"host_ui\": false has no menu or ribbon item, so it declares no slots",
+                ));
             }
         }
         self.validate_ribbon_groups()?;
@@ -1209,12 +1252,30 @@ impl RuntimeManifest {
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
                 return Err(invalid(format!("{field}.icon"), "must be a relative .svg path inside the package, at most 128 characters"));
             }
-            if group.entries.is_empty() || group.entries.len() > 32 {
+            let names = group.entry_names().count();
+            if names == 0 || names > 32 {
                 return Err(invalid(format!("{field}.entries"), "requires 1..32 distinct entry names"));
             }
-            for name in &group.entries {
+            // A separator sits between two entries, so there are fewer of them than names.
+            let separator = |name: Option<&String>| name.is_some_and(|name| name == RibbonGroup::SEPARATOR);
+            if separator(group.entries.first())
+                || separator(group.entries.last())
+                || group.entries.windows(2).any(|pair| separator(pair.first()) && separator(pair.last()))
+            {
+                return Err(invalid(
+                    format!("{field}.entries"),
+                    "a separator `-` goes between two entry names: not first, not last, and not next to another",
+                ));
+            }
+            for name in group.entry_names() {
                 if !self.entries.iter().any(|entry| entry.name == *name) {
                     return Err(invalid(format!("{field}.entries"), format!("unknown entry `{name}`; name an entry from runtime.entries")));
+                }
+                if self.entries.iter().any(|entry| entry.name == *name && entry.host_ui == Some(false)) {
+                    return Err(invalid(
+                        format!("{field}.entries"),
+                        format!("entry `{name}` has \"host_ui\": false, so it cannot be in a ribbon group"),
+                    ));
                 }
                 if !grouped.insert(name) {
                     return Err(invalid(
