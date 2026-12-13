@@ -186,7 +186,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     // A bare height means the design's units as it was typed, so it is stored with that unit
     // written in: an edit's field reads a bare number as millimetres otherwise, and would
     // re-derive the turns from a height ten times too small in a cm design.
-    let typed_height = typed_height.map(|h| s.doc.with_design_unit(&h.to_string(), Kind::Length).into());
+    let typed_height = typed_height.map(|h| s.doc.with_design_unit(h.as_ref(), Kind::Length).into());
     let sizing =
         (size_by.is_some() || height_measure.is_some()).then_some(solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
     let section_size = if profile_mode {
