@@ -11,7 +11,8 @@
 //! bounds are its `interval`, a face's its `domain` and loops.
 use serde::{Deserialize, Serialize};
 
-pub mod blend;
+/// A blend face's definition: plain data in `cad-values`, under the record's path.
+pub use cad_values::blend;
 mod curve2;
 pub mod envelope;
 mod footprint;
