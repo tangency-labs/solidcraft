@@ -474,7 +474,7 @@ fn extend_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn extend_mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
+        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
         "type": "string",
         "enum": ["natural", "tangent", "curvature", "law"]
     })

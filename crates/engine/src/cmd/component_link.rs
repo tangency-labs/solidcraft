@@ -13229,6 +13229,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-legacy-digest-buffer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // The real path: the digest cache is keyed by it, and macOS's temporary folder is a link.
+        let dir = dir.canonicalize().unwrap();
 
         let part = dir.join("part.sc");
         let asm = dir.join("asm.sc");
