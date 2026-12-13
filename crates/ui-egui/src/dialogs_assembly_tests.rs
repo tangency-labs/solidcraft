@@ -5900,6 +5900,32 @@ fn interference_results_copy_as_csv() {
     assert!(interference_csv(&json!({"overlaps": [], "near": [], "unchecked": []})).is_none());
 }
 
+/// Edit Feature of a circular pattern about a straight edge keeps the reference to that edge: OK
+/// on an unchanged form sent the edge as a fixed line, so the pattern no longer followed the edge
+/// when it moved.
+#[test]
+fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
+    let mut h = crate::scenario::Harness::new();
+    for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+        h.app.run("solid.box", json!({"corner": corner, "length": 60, "width": 40, "height": 20, "body_name": name, "operation": "new"})).unwrap();
+    }
+    let id = h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, 10]}, "count": 3})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let saved = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, .. } => {
+            axis_ref.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let before = saved(&h.app);
+    assert!(before.is_some(), "made with a reference to the edge");
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert_eq!(saved(&h.app), before, "the pattern still follows the edge");
+}
+
 /// #26225: the window's own button, after a check that found an overlap.
 #[test]
 fn interference_window_copies_its_results() {
