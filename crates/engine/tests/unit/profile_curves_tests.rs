@@ -780,3 +780,22 @@ fn an_extrude_of_every_profile_is_quiet_about_a_loop_that_only_touches_itself() 
         assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{points}");
     }
 }
+
+/// Refs #12767: the corner region of a rectangle bounded by a conic must extrude.
+/// At rho=1/2 the conic is the quadratic Bezier (10,0), (20,0), (20,10).
+/// Its area against the two rectangle sides is 10*10/6 mm²; height 10 gives 500/3 mm³.
+#[test]
+fn a_rectangle_corner_bounded_by_a_parabolic_conic_extrudes() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "end": [20, 10], "apex": [20, 0], "rho": 0.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": 1, "profiles": [1], "exact_regions": true, "distance": "10 mm", "operation": "new"}));
+    assert_eq!(last_error(&s), None);
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
+    let measured = solidcraft_kernel::measure(&bodies[0].body).unwrap();
+    assert!((measured.volume - 500.0 / 3.0).abs() < 1e-6, "{}", measured.volume);
+}
