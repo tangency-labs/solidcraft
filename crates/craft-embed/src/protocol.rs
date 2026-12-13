@@ -293,6 +293,13 @@ pub enum HostToGuest {
         width: u32,
         height: u32,
         pixels_per_point: f32,
+        /// The part of the panel the host's own controls leave uncovered, `[x, y, width, height]`
+        /// in the panel's points: the host lays its controls over the panel (a floating ribbon), so
+        /// the guest's view fills the whole panel, as the host's own view fills its area, and the
+        /// guest keeps what it draws over its view (cards, bars, a legend) inside this part. The
+        /// whole panel when absent. A host sends `Resize` again when only this changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear: Option<[f32; 4]>,
     },
     /// The host no longer shows this texture; the guest may draw into it again.
     FrameRelease {
@@ -373,3 +380,4 @@ pub enum HostToGuest {
         view: ViewState,
     },
 }
+

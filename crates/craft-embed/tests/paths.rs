@@ -643,6 +643,45 @@ fn the_view_travels_both_ways() {
     close(&mut host);
 }
 
+/// The part of its panel the host leaves uncovered, which [`ClearApp`] paints its panel to report.
+const CLEAR: [f32; 4] = [0.0, 16.0, 64.0, 48.0];
+
+/// Paints its panel BASE while the host covers none of it, BLUE_SET while the host leaves `CLEAR`
+/// uncovered, and CLICKED for any other part.
+struct ClearApp;
+
+impl eframe::App for ClearApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let [x, y, w, h] = CLEAR;
+        let colour = match craft_embed::surfaces::clear(ui.ctx()) {
+            None => BASE,
+            Some(clear) if clear == egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)) => BLUE_SET,
+            Some(_) => CLICKED,
+        };
+        ui.painter().rect_filled(ui.max_rect(), 0.0, colour);
+    }
+}
+
+/// The host says which part of the panel its own controls leave uncovered, with no change of
+/// size, and takes it back.
+#[test]
+fn the_uncovered_part_reaches_the_guest() {
+    if craft_embed::is_embedded() {
+        craft_embed::eframe_guest::run("ClearApp", Vec::new(), craft_embed::eframe_guest::Options::default(), Box::new(|_| Ok(Box::new(ClearApp))))
+            .expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_uncovered_part_reaches_the_guest", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the whole panel uncovered");
+    host.set_clear(Some(CLEAR));
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part");
+    host.set_clear(None);
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the whole panel again");
+    close(&mut host);
+}
+
 /// A guest that does not list `document` is never sent `Save`: the host refuses the save itself.
 #[test]
 fn save_is_refused_to_a_guest_that_cannot() {
