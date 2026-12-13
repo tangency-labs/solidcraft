@@ -1,0 +1,1 @@
+exchange: STEP edges reconstructed from two faces retain smooth spline knot stations in the traced curve (tangency-labs/solidcore#3691)
