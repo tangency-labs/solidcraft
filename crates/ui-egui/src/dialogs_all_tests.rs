@@ -317,13 +317,20 @@ fn axis_through_two_points_takes_the_picked_origin_as_the_origin() {
     let corner = Vec3::new(-30.0, 30.0, 30.0);
     let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
     assert_eq!(construct_ref(&h.app, &origin).unwrap(), json!({"type": "origin"}));
-    // A snap woken at the origin (a line's middle there) keeps its own reference, which follows
-    // the line; the origin is only the pick nothing else was woken at.
+    // A snap woken at the origin keeps its own reference, which follows what it was woken on:
+    // the middle of a sketch line from (-10, 0) to (10, 0) on XY is the line's middle, not the
+    // origin. The origin is only the pick that nothing was woken at.
     {
         use solidcraft_engine::snap::{SnapKind, SnapPoint};
-        let edge = Sel::Edge { body: body.clone(), index: 0, point: Vec3::new(0.0, -30.0, -30.0) };
-        h.app.viewport.snapped = vec![(edge, SnapPoint { at: Vec3::ZERO, kind: SnapKind::Middle, body: body.clone() })];
-        assert_eq!(construct_ref(&h.app, &origin).unwrap()["type"], "snap");
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let line = Sel::ExternalSketchCurve { sketch, id: "l".into() };
+        h.app.viewport.snapped = vec![(line, SnapPoint { at: Vec3::ZERO, kind: SnapKind::Middle, body: String::new() })];
+        let woken = construct_ref(&h.app, &origin).unwrap();
+        assert_eq!(woken["type"], "snap", "{woken}");
+        assert_eq!(woken["kind"], "middle", "{woken}");
+        assert_eq!(woken["of"], json!({"type": "sketch_curve", "sketch": sketch, "curve": "l"}), "{woken}");
         h.app.viewport.snapped.clear();
     }
     h.app.session.selection = vec![origin, Sel::Vertex { body, point: corner }];
