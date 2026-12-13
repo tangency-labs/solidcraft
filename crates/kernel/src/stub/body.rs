@@ -1452,6 +1452,34 @@ mod tests {
         assert_eq!(caught, Err(KernelError::Internal("lip: boom".into())));
     }
 
+    /// The queries the app makes of a body in this build: those that need geometry refuse in the
+    /// stub's words (never a made-up answer), Split Face lines are kept as given (none when
+    /// empty), and two bodies share a shape key only when they share the held body. Face ids are
+    /// offset past 1000 so no answer can lean on a first face.
+    #[test]
+    fn body_queries_refuse_keep_split_lines_and_key_the_held_body() {
+        let body = Body::held(Arc::new(Held));
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let words = |e: KernelError| e.to_string();
+        let failed = |what: &str| format!("the operation failed: {what}: this build has no geometry kernel");
+        assert_eq!(body.fire_ray(o, z).map(|_| ()).map_err(words), Err(failed("a ray's first hit")));
+        assert_eq!(body.region_contacts().map(|_| ()).map_err(words), Err(failed("how a body's lumps meet")));
+        assert_eq!(body.parts(&[]).map(|_| ()).map_err(words), Err(failed("a body's parts")));
+        assert_eq!(body.face_principal_curvatures_at(1001, o).map_err(words), Err(failed("face curvature")));
+        assert_eq!(body.face_straying(1002, [0.0, 0.0, 1.0]).map_err(words), Err(failed("face straying")));
+        let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+        assert_eq!(body.outline_cuts(&[1003, 1004], &line, [0.0, 1.0], o, z).map_err(words), Err(failed("outline cuts")));
+
+        assert!(body.clone().with_split_lines(Some(Arc::new(vec![]))).split_lines().is_none());
+        let one = vec![vec![o, Vec3::new(1.0, 0.0, 0.0)]];
+        let split = body.clone().with_split_lines(Some(Arc::new(one.clone())));
+        assert_eq!(split.split_lines().map(|l| l.as_ref().clone()), Some(one));
+
+        assert_eq!(body.shape_keys(), body.clone().shape_keys());
+        let other = Body::held(Arc::new(Held));
+        assert_ne!(body.shape_keys().0, other.shape_keys().0);
+    }
+
     /// A triangle another kernel holds, in its own ids listed out of order.
     #[derive(Debug)]
     struct Triangle;
