@@ -8178,6 +8178,69 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
     }
 }
 
+/// solidcraft#29889: a torus about Z (R 20000, r 12000.00002) less a cylinder r 40000, 40000
+/// high, standing on the origin along (0.6, 0, 0.8). Its base, the plane 0.6x + 0.8z = 0, passes
+/// 0.6 * 20000 = 12000 from the centre of the torus's seam meridian (the circle about (20000,
+/// 0, 0) in y = 0), 2e-5 inside the tube, so the seam crosses it twice: at (12800, 0, -9600) +-
+/// 0.69282 (0.8, 0, -0.6) (half-chord sqrt(2 * 12000.00002 * 2e-5 - 4e-10)), 1.38564 apart and
+/// at 5.8e-5 rad. The curve/surface solve found both crossings, then called them one solution
+/// (they agree within 1e-4 of each parameter's interval: 1.75e-5 of the seam's [0, 1], 1.39 of
+/// the plane's 1.7e5) and kept one. The intersection curve through the other was traced without
+/// it and left open 0.005 beside it, and the difference was refused ("the merge put a face in
+/// the wrong sector").
+///
+/// The cylinder holds all of the torus on the side 0.6x + 0.8z > 0 (no point of the torus is
+/// farther than R + r = 32000.00002 from the origin), and the plane passes through the torus's
+/// centre, where p -> -p maps the torus onto itself and each side of the plane onto the other:
+/// what is left is half the torus, V = pi^2 R r^2 = 360000001200000001/125000 pi^2 =
+/// 28424460769885.555.
+#[test]
+fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
+    all_fixes();
+    let torus = solidcore_ops::make_torus([0.0; 3], 20000.0, 12000.00002).unwrap();
+    let tool = solidcore_ops::make_cylinder([0.0; 3], 40000.0, 40000.0).unwrap();
+    // Z onto the axis (0.6, 0, 0.8): a turn about Y with sine 0.6 and cosine 0.8
+    tool.transform(&[
+        [0.8, 0.0, -0.6, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.6, 0.0, 0.8, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let d = boolean(torus, tool, BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap();
+    let want = 28_424_460_769_885.555;
+    assert!(
+        (volume(&d) - want).abs() <= 1e-9 * want,
+        "{} {want}",
+        volume(&d)
+    );
+    assert!(d.is_manifold_solid().unwrap());
+    assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0);
+    // a vertex at each crossing of the seam: (12800, 0, -9600) -+ h (0.8, 0, -0.6), h =
+    // sqrt(12000.00002^2 - 12000^2) = sqrt(0.4800000004) = 0.69282032331622605
+    let (_, brep) = common::kernel_copy(&d);
+    for p in [
+        [12_799.445_743_741_347, 0.0, -9_599.584_307_806_01],
+        [12_800.554_256_258_653, 0.0, -9_600.415_692_193_99],
+    ] {
+        let nearest_sq = brep
+            .vertices()
+            .ids()
+            .map(|v| {
+                let q = brep.vertex(v).unwrap().point;
+                let (dx, dy, dz) = (q.x - p[0], q.y - p[1], q.z - p[2]);
+                dx * dx + dy * dy + dz * dz
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            nearest_sq <= 1e-10,
+            "{p:?}: nearest vertex, squared {nearest_sq}"
+        );
+    }
+}
+
 /// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
 /// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
 /// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
