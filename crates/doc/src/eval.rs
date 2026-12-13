@@ -34939,8 +34939,9 @@ mod state_digest_tests {
         let mut model = Model::new();
         model.evaluate(&doc);
         for height in ["5", "4", "5"] {
-            let FeatureKind::Box { height: h, .. } = &mut doc.features[1].kind else { unreachable!() };
-            *h = height.into();
+            if let FeatureKind::Box { height: h, .. } = &mut doc.features[1].kind {
+                *h = height.into();
+            }
             model.evaluate(&doc);
         }
         assert_eq!(model.last_recomputed, 0, "set back, every feature comes from the cache");

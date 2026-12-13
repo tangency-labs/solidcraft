@@ -5095,15 +5095,15 @@ fn an_edit_set_back_digests_no_model_again() {
 
 /// Sets the height of feature `index`, a box, to `height`.
 fn set_box_height(doc: &mut Document, index: usize, height: usize) {
-    match &mut doc.features[index].kind {
-        FeatureKind::Box { height: h, .. } => *h = height.to_string().into(),
-        _ => unreachable!("feature {index} is a box"),
-    }
+    let FeatureKind::Box { height: h, .. } = &mut doc.features[index].kind else { panic!("feature {index} is not a box") };
+    *h = height.to_string().into();
 }
 
-/// What an evaluation of a design holding sheet metal costs when every feature comes from the
-/// cache (an edit set back: undo, redo): each feature's cache key digests the model it starts
-/// from, sheets included, before the cache is searched.
+/// What an evaluation of a design holding sheet metal costs when every feature after an edit
+/// comes from the cache (the edit set back: undo, redo): each feature's cache key digests the
+/// model it starts from, every sheet serialised, before the cache is searched. The edit is the
+/// first box after the last sheet but one: both versions of the features after it fit in the
+/// cache, which holds 64 MB of models (each holds a copy of the sheets).
 /// `cargo test -p solidcraft-doc --lib -- cost_tests::sheet_state_digest_cost --ignored --nocapture`
 #[test]
 #[ignore]
@@ -5111,8 +5111,9 @@ fn sheet_state_digest_cost() {
     let (sheets, boxes) = (40, 7);
     let (mut doc, mut model) = flanged_sheets_and_boxes(sheets, boxes);
     let features = model.results.len();
-    let empty = Arc::new(ModelState::default());
-    let before: Vec<Arc<ModelState>> = std::iter::once(empty).chain(model.results.iter().map(|r| r.state.clone())).take(features).collect();
+    let edited = (sheets - 2) * (3 + boxes) + 3;
+    // The models the features from the edit on start from: what a pass from the cache digests.
+    let before: Vec<Arc<ModelState>> = model.results[edited - 1..features - 1].iter().map(|r| r.state.clone()).collect();
     let json_bytes: usize = before.iter().map(|st| serde_json::to_string(&st.surface_sheets).unwrap().len()).sum();
     let t = std::time::Instant::now();
     for st in &before {
@@ -5120,22 +5121,21 @@ fn sheet_state_digest_cost() {
     }
     let digests_ms = t.elapsed().as_secs_f64() * 1e3;
     drop(before);
-    // The first sheet's first box, 5 high: every feature after it is built again.
-    let first_box = 3;
-    set_box_height(&mut doc, first_box, 5);
+    // 5 high: every feature after it is built again.
+    set_box_height(&mut doc, edited, 5);
     model.evaluate(&doc);
     let mut cached_pass_ms = f64::MAX;
     let mut restored = 0;
-    for run in 0..4 {
-        set_box_height(&mut doc, first_box, if run % 2 == 0 { 4 } else { 5 });
+    for run in 0..6 {
+        set_box_height(&mut doc, edited, if run % 2 == 0 { 4 } else { 5 });
         let t = std::time::Instant::now();
         model.evaluate(&doc);
         cached_pass_ms = cached_pass_ms.min(t.elapsed().as_secs_f64() * 1e3);
-        assert_eq!(model.last_recomputed, 0, "every feature comes from the cache");
+        assert_eq!(model.last_recomputed, 0, "every feature after the edit comes from the cache");
         restored = model.last_restored;
     }
     println!(
-        "SHEET_STATE_DIGEST sheets={sheets} features={features} restored={restored} sheet_json_bytes={json_bytes} all_digests_ms={digests_ms:.1} cached_pass_ms={cached_pass_ms:.1}"
+        "SHEET_STATE_DIGEST sheets={sheets} features={features} restored={restored} pass_sheet_json_bytes={json_bytes} pass_digests_ms={digests_ms:.1} cached_pass_ms={cached_pass_ms:.1}"
     );
 }
 
