@@ -13183,6 +13183,96 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
                 }
             }
         }
+
+        // Also test a cone standing on a cylinder (pointed pin, #31718): cylinder R=5 H=10
+        // below cone R=5 H=25 (apex at z=35), notched from x=0 above z=20.
+        let pin_profile = [
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [5.0, 0.0, 10.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 10.0],
+                end: [0.0, 0.0, 35.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 35.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let pin = revolve(&pin_profile, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], TAU, true).unwrap();
+        let pin_rect = [
+            Curve::Line {
+                start: [0.0, -15.0, 20.0],
+                end: [20.0, -15.0, 20.0],
+            },
+            Curve::Line {
+                start: [20.0, -15.0, 20.0],
+                end: [20.0, 15.0, 20.0],
+            },
+            Curve::Line {
+                start: [20.0, 15.0, 20.0],
+                end: [0.0, 15.0, 20.0],
+            },
+            Curve::Line {
+                start: [0.0, 15.0, 20.0],
+                end: [0.0, -15.0, 20.0],
+            },
+        ];
+        let pin_notch = extrude(
+            &pin_rect,
+            [0.0, 0.0, 1.0],
+            30.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        let v_pin = PI * 25.0 * 10.0 + PI * 25.0 * 25.0 / 3.0;
+        let v_pin_box = 20.0 * 30.0 * 30.0;
+        let v_pin_inter = PI * 9.0 * 15.0 / 6.0;
+        for (op_label, op, want_vol) in [
+            ("pin - box", BooleanOp::Subtract, v_pin - v_pin_inter),
+            ("pin & box", BooleanOp::Intersect, v_pin_inter),
+            (
+                "pin | box",
+                BooleanOp::Union,
+                v_pin + v_pin_box - v_pin_inter,
+            ),
+        ] {
+            match boolean(pin.copy().unwrap(), pin_notch.copy().unwrap(), op) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!(
+                            "pointed pin [{op_label}] all_on={all_on}: invalid: {}",
+                            chk.text
+                        ));
+                    } else if res.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "pointed pin [{op_label}] all_on={all_on}: expected 1 solid"
+                        ));
+                    } else {
+                        let vol = res.volume(1e-7).unwrap();
+                        if (vol - want_vol).abs() > 1e-4 {
+                            failures.push(format!(
+                                "pointed pin [{op_label}] all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => failures.push(format!(
+                    "pointed pin [{op_label}] all_on={all_on}: unexpectedly empty"
+                )),
+                Err(e) => failures.push(format!(
+                    "pointed pin [{op_label}] all_on={all_on}: err={e:?}"
+                )),
+            }
+        }
     }
     all_fixes();
     assert!(
