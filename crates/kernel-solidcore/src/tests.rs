@@ -5444,3 +5444,23 @@ fn fillet_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
         }
     }
 }
+
+/// #7961: the whole-edge table asks whether two faces lie on one surface at every end of every
+/// piece, and for two free-form faces each answer compared their surfaces and recognised a
+/// revolution in each (1.6 s of a ball screw's first hover). Each pair is now compared once: on
+/// a slotted ball (pieces of one sphere joining across seams) the table asks more often than it
+/// compares, and its answers are still [`whole_edge`]'s.
+#[test]
+fn the_running_on_table_compares_each_pair_of_faces_once() {
+    for walls_x in [true, false] {
+        let b = slotted_ball(walls_x);
+        crate::topo::SAME_COUNTS.with(|c| c.set((0, 0)));
+        let table = RunningOn::of(&b);
+        let (asked, compared) = crate::topo::SAME_COUNTS.with(std::cell::Cell::get);
+        assert!(compared > 0, "walls_x {walls_x}: the table compared faces");
+        assert!(asked > compared, "walls_x {walls_x}: {asked} asks, {compared} comparisons");
+        for e in 0..b.record().edges.len() {
+            assert_eq!(table.whole_edge(e), whole_edge(&b, e), "walls_x {walls_x}: edge {e}");
+        }
+    }
+}

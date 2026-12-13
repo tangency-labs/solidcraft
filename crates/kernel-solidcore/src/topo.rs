@@ -86,6 +86,12 @@ impl Held<'_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// [`Faces::same`]'s asks and the surface comparisons they made, on this thread (a test's).
+    pub(crate) static SAME_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The faces of a body with their surfaces, for telling which lie on one surface. Each face's
 /// surface is read the first time it is asked for.
 struct Faces<'a> {
@@ -97,12 +103,16 @@ struct Faces<'a> {
     /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
     /// first time one is; `None` where the query failed, which leaves the faces incomplete.
     closings: OnceCell<Option<Vec<usize>>>,
+    /// [`Faces::same`]'s answer for each pair of faces asked: the walks of a whole edge ask it
+    /// again at every end, and for two free-form faces each answer compares their surfaces
+    /// and recognises a revolution in each (#7961: 1.6 s of a ball screw's first hover).
+    same: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
 }
 
 impl<'a> Faces<'a> {
     fn new(body: &'a Body, record: &'a Brep, tol: f64) -> Faces<'a> {
         let surfs = (0..record.faces.len()).map(|_| OnceCell::new()).collect();
-        Faces { shape: Shape::Record(record), surfs, tol, body, closings: OnceCell::new() }
+        Faces { shape: Shape::Record(record), surfs, tol, body, closings: OnceCell::new(), same: Default::default() }
     }
 
     /// Body `b`'s faces: its record's for a body solidcore holds (or another kernel's that gives
@@ -124,7 +134,14 @@ impl<'a> Faces<'a> {
                     points: (0..topology.vertices).map(|_| OnceCell::new()).collect(),
                     missing: std::cell::Cell::new(false),
                 };
-                Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol, body: b, closings: OnceCell::new() }
+                Faces {
+                    shape: Shape::Held(held),
+                    surfs: cells(topology.faces.len()),
+                    tol,
+                    body: b,
+                    closings: OnceCell::new(),
+                    same: Default::default(),
+                }
             }
         }
     }
@@ -272,7 +289,21 @@ impl<'a> Faces<'a> {
 
     /// Do faces `a` and `b` lie on one surface: the same analytic surface, the same surface of
     /// revolution, or the very same free-form surface record (pieces cut from one surface)?
+    /// Worked out once per pair ([`Faces::same_uncached`]).
     fn same(&self, a: usize, b: usize) -> bool {
+        #[cfg(test)]
+        SAME_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        if let Some(&kept) = self.same.borrow().get(&(a, b)) {
+            return kept;
+        }
+        let answer = self.same_uncached(a, b);
+        self.same.borrow_mut().insert((a, b), answer);
+        answer
+    }
+
+    fn same_uncached(&self, a: usize, b: usize) -> bool {
+        #[cfg(test)]
+        SAME_COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
         match (self.surf(a), self.surf(b)) {
             (Some(x), Some(y)) => x.same(y, self.tol),
             (None, None) => match &self.shape {

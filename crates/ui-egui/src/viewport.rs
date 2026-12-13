@@ -9153,27 +9153,91 @@ fn seen_edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, nor
 /// ones found at the segment's ends; zero where none is found), so its highlight can be lifted
 /// over a face seen at a grazing angle (`GpuScene::lifted_line`). One pass over the mesh's
 /// vertices: the tessellation shares the edge's points with the faces on either side.
+///
+/// The lookup over all the mesh's edges is built once per drawn mesh ([`edge_normals_of`]) and
+/// kept, so an edge costs its own points: built per call, a thread edge of many pieces paid one
+/// pass over the whole mesh per piece, 7.6 s on the ball screw of #7961.
 fn edge_normals(m: &solidcraft_engine::geom::Mesh, e: &[Vec3]) -> Vec<[[f32; 3]; 2]> {
-    edge_normal_lookup(m, [e])(e)
+    EDGE_NORMALS.with(|kept| {
+        if let Some((_, index)) = kept.borrow().iter().find(|(mesh, _)| std::ptr::eq(mesh.as_ref(), m)) {
+            return index.normals(e);
+        }
+        EdgeNormalIndex::new(m, [e]).normals(e)
+    })
+}
+
+/// Keep the lookup of [`edge_normals`] over every edge of `m`, built in one pass over its vertices
+/// the first time `m` is drawn with a lit edge. The kept `Arc` holds `m`, so no other mesh can sit
+/// at its address while its lookup is kept: a lookup is only ever found for its own mesh.
+fn edge_normals_of(m: &std::sync::Arc<solidcraft_engine::geom::Mesh>) {
+    EDGE_NORMALS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some(i) = kept.iter().position(|(mesh, _)| std::sync::Arc::ptr_eq(mesh, m)) {
+            let hit = kept.remove(i);
+            kept.insert(0, hit);
+            return;
+        }
+        let index = EdgeNormalIndex::new(m, m.edges.iter().map(Vec::as_slice));
+        kept.insert(0, (std::sync::Arc::clone(m), index));
+        kept.truncate(EDGE_NORMALS_KEPT);
+    });
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The passes [`EdgeNormalIndex::new`] made over a mesh's vertices on this thread (a test's).
+    pub(crate) static MESH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many meshes [`edge_normals_of`] keeps a lookup for: the bodies lit at once in a hover and a
+/// selection, without holding every mesh ever drawn.
+const EDGE_NORMALS_KEPT: usize = 8;
+
+thread_local! {
+    /// [`edge_normals_of`]'s lookups, the most recently drawn mesh first.
+    static EDGE_NORMALS: std::cell::RefCell<Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, EdgeNormalIndex)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn edge_normal_lookup<'a>(m: &solidcraft_engine::geom::Mesh, edges: impl IntoIterator<Item = &'a [Vec3]>) -> impl Fn(&[Vec3]) -> Vec<[[f32; 3]; 2]> {
-    let tol = m.bounds().diagonal().max(1.0) * 1e-7;
-    let key = move |p: Vec3| ((p.x / tol).round() as i64, (p.y / tol).round() as i64, (p.z / tol).round() as i64);
-    let mut at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>> = edges.into_iter().flatten().map(|p| (key(*p), Vec::new())).collect();
-    for (p, n) in m.positions.iter().zip(&m.normals) {
-        if let Some(list) = at.get_mut(&key(*p))
-            && list.len() < 8
-        {
-            list.push(*n);
+    let index = EdgeNormalIndex::new(m, edges);
+    move |edge| index.normals(edge)
+}
+
+/// The normals at each point of some edges of a mesh: the first 8 the mesh's vertices at that
+/// position carry, in the mesh's order (so the same for a point whichever edges asked for it).
+struct EdgeNormalIndex {
+    tol: f64,
+    at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>>,
+}
+
+impl EdgeNormalIndex {
+    fn new<'a>(m: &solidcraft_engine::geom::Mesh, edges: impl IntoIterator<Item = &'a [Vec3]>) -> Self {
+        #[cfg(test)]
+        MESH_PASSES.with(|c| c.set(c.get() + 1));
+        let tol = m.bounds().diagonal().max(1.0) * 1e-7;
+        let mut at: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>> =
+            edges.into_iter().flatten().map(|p| (Self::key_at(tol, *p), Vec::new())).collect();
+        for (p, n) in m.positions.iter().zip(&m.normals) {
+            if let Some(list) = at.get_mut(&Self::key_at(tol, *p))
+                && list.len() < 8
+            {
+                list.push(*n);
+            }
         }
+        Self { tol, at }
     }
-    move |edge| {
+
+    fn key_at(tol: f64, p: Vec3) -> (i64, i64, i64) {
+        ((p.x / tol).round() as i64, (p.y / tol).round() as i64, (p.z / tol).round() as i64)
+    }
+
+    fn normals(&self, edge: &[Vec3]) -> Vec<[[f32; 3]; 2]> {
         edge.windows(2)
             .map(|w| {
                 let mut found: Vec<Vec3> = Vec::new();
                 for p in w {
-                    found.extend(at.get(&key(*p)).into_iter().flatten().copied());
+                    found.extend(self.at.get(&Self::key_at(self.tol, *p)).into_iter().flatten().copied());
                 }
                 let Some(first) = found.first().copied() else { return [[0.0; 3]; 2] };
                 let other = found.iter().copied().min_by(|a, b| a.dot(first).total_cmp(&b.dot(first))).unwrap_or(first);
@@ -10726,6 +10790,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && !moving(body)
                 {
                     let m = drawn(b);
+                    edge_normals_of(&m);
                     let point = if carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
@@ -10821,6 +10886,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Sel::Edge { body, index, point } => {
                 if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
                     let m = drawn(b);
+                    edge_normals_of(&m);
                     if let Some(e) = edge_of(&m, *index, *point) {
                         let cols = EdgeColours::new(&mut feedback, *colour, *colour);
                         edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
@@ -11030,6 +11096,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             && let Some(b) = st.body(body)
         {
             let m = drawn(b);
+            edge_normals_of(&m);
             for i in edge_pieces(b, &m, *index) {
                 let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
                 if !picked && let Some(e) = m.edges.get(i) {
@@ -11123,6 +11190,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
                 };
                 let m = drawn(b);
+                edge_normals_of(&m);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
                 for i in pieces {

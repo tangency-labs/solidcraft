@@ -2596,6 +2596,7 @@ crates/ui-egui/src/view_window_drag.rs:morph distance=2
 crates/ui-egui/src/view_windows.rs:bar_grip components=1
 crates/ui-egui/src/view_windows.rs:window_bar components=2
 crates/ui-egui/src/viewport.rs:BodyDraw::build triangles=2
+crates/ui-egui/src/viewport.rs:EdgeNormalIndex::normals dot=2
 crates/ui-egui/src/viewport.rs:Instances::new triangles=1
 crates/ui-egui/src/viewport.rs:Instances::place_looks triangles=2
 crates/ui-egui/src/viewport.rs:Proj::ray dot=1
@@ -2609,7 +2610,6 @@ crates/ui-egui/src/viewport.rs:build_block triangles=1
 crates/ui-egui/src/viewport.rs:build_shared_tris triangles=1
 crates/ui-egui/src/viewport.rs:build_sketch_scene cross=2,dot=5
 crates/ui-egui/src/viewport.rs:current_face dot=2
-crates/ui-egui/src/viewport.rs:edge_normal_lookup dot=2
 crates/ui-egui/src/viewport.rs:feature_parts triangles=1
 crates/ui-egui/src/viewport.rs:first_triangle_point triangles=1
 crates/ui-egui/src/viewport.rs:framed_in_paint components=2
