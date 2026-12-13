@@ -840,7 +840,8 @@ fn move_copy_triad_arrow_gives_the_box_the_keyboard_for_its_distance() {
             _ => {
                 let [x, y] = h.at(&json!({"gizmo":"y"})).unwrap();
                 let pos = egui::pos2(x as f32, y as f32);
-                let button = |pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let button =
+                    |pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
                 h.frame_with(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
             }
         }
