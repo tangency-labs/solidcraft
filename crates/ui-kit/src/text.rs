@@ -122,41 +122,8 @@ pub fn paint_anchored(
     rect
 }
 
-/// The y at which to paint `galley` so its actual ink, not the font's metrics box, is vertically
-/// centred on `centre_y`. When a CJK system face leads the sans families (a Chinese session), even
-/// Latin runs such as the brand name and the File label can ride high in a metrics-box-centred row
-/// while the neighbouring icons sit level. Centring the measured ink keeps the bar aligned in every
-/// language. An empty galley has no ink, so fall back to metrics-box centring.
-pub(crate) fn ink_centred_y(galley: &egui::Galley, centre_y: f32) -> f32 {
-    let bounds = galley.mesh_bounds;
-    if bounds.is_positive() && bounds.is_finite() { centre_y - bounds.center().y } else { centre_y - galley.size().y / 2.0 }
-}
-
 /// Where to paint `galley` so its capitals read centred on `centre` (#23381): egui's geometric
 /// centre of the row box, lifted by [`egui::galley_cap_ink_rise`].
 pub(crate) fn centred_in(painter: &egui::Painter, galley: &egui::Galley, centre: egui::Pos2) -> egui::Pos2 {
     centre - galley.size() / 2.0 - egui::vec2(0.0, egui::galley_cap_ink_rise(painter, galley))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// On a Chinese session a CJK face leads even the Latin runs in the top bar, and its ink rides
-    /// high inside egui's metrics box: centring the box leaves "SolidCraft" and "文件" above the
-    /// icons. The ellipsis stands in for that face — its ink sits far from the box centre — so this
-    /// fails with the old metrics-box formula on every machine.
-    #[test]
-    fn ink_centred_y_centres_glyph_ink_not_the_metrics_box() {
-        let ctx = crate::test_support::context();
-        let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-            ui.painter().text(egui::pos2(0.0, 0.0), egui::Align2::LEFT_TOP, "…", egui::FontId::proportional(14.0), egui::Color32::WHITE);
-        });
-        let galley = &crate::test_support::text_shapes(&output).next().expect("the glyph is painted").galley;
-        let drift = galley.mesh_bounds.center().y - galley.rect.height() / 2.0;
-        assert!(drift.abs() > 1.0, "the test glyph needs ink drift, got {drift:.2} px");
-        let centre_y = 100.0;
-        let y = ink_centred_y(galley, centre_y);
-        assert!((y + galley.mesh_bounds.center().y - centre_y).abs() < 0.05, "the ink centre did not land on {centre_y}");
-    }
 }

@@ -653,7 +653,7 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                 }
                 let galley = p.layout_no_wrap(label.to_string(), FontId::proportional(t.font_button), t.app_bar_text);
                 p.galley(
-                    pos2(rect.left() + 8.0, crate::text::ink_centred_y(&galley, rect.center().y)),
+                    crate::text::centred_in(p, &galley, pos2(rect.left() + 8.0, rect.center().y)),
                     galley,
                     if enabled { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.35) },
                 );
@@ -1040,7 +1040,7 @@ fn paint_brand_name(painter: &Painter, at: Pos2, name: &str) -> f32 {
     let galley = painter.layout_no_wrap(name.to_owned(), font, t.app_bar_text);
     let left = at.x;
     let right = left + galley.size().x;
-    let pos = pos2(left, crate::text::ink_centred_y(&galley, at.y));
+    let pos = crate::text::centred_in(painter, &galley, pos2(left, at.y));
     painter.galley(pos, galley, t.app_bar_text);
     right
 }
