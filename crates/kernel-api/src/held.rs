@@ -596,6 +596,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Whether this body and `other` (both this kernel's) share no interior volume, certified:
+    /// `Some(true)` apart or touching flush with no overlap, `Some(false)` an overlap proved,
+    /// `None` undecided. What an interference or clearance check asks of each pair of parts.
+    /// `None` (the outer one): the router decides on the records, as for a body of another kernel.
+    fn interiors_disjoint(&self, _other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        None
+    }
+
     /// The tangent chain of `seeds` (its [`HeldTopology`] edge ids, each once): the seeds first,
     /// in order, then every other edge that continues one of them tangentially at a shared
     /// vertex (within `angles.join`), until no more do. An edge only one face uses ends a chain,

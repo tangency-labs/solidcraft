@@ -578,6 +578,17 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
+    if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+        && ha.backend() == hb.backend()
+        && let Some(given) = crate::guard("interiors disjoint", || ha.interiors_disjoint(hb).transpose().map_err(crate::KernelError::from))
+            .unwrap_or_else(|e| {
+                log::warn!("the bodies {} holds give no interference answer ({e}); their records answer", ha.backend());
+                None
+            })
+    {
+        return given;
+    }
     let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };

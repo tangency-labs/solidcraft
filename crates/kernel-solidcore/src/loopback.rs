@@ -1022,6 +1022,12 @@ impl HeldBody for Loopback {
         Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
     }
 
+    fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        // solidcore's certified test on the two bodies it holds.
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1284,6 +1290,24 @@ mod tests {
             assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
             assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
             assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether two held bodies overlap is their kernel's certified answer
+    /// ([`HeldBody::interiors_disjoint`]), the same as solidcore's on its own bodies, with no
+    /// record made: a box against a block overlapping it, one touching it flush, and one apart.
+    #[test]
+    fn held_bodies_overlap_as_their_kernel_says_with_no_record() {
+        let block = |x: f64| crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+        let solid = boxed();
+        let held = hold(solid.clone());
+        for (what, other) in [("overlapping", block(8.0)), ("flush", block(10.0)), ("apart", block(20.0))] {
+            let want = crate::distance::interiors_disjoint(&solid, &other);
+            assert!(want.is_some(), "{what}: solidcore decides");
+            let held_other = hold(other);
+            assert_eq!(crate::distance::interiors_disjoint(&held, &held_other), want, "{what}");
+            assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
