@@ -309,3 +309,35 @@ pub fn import_trims() -> &'static NoTrims {
 pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> String {
     super::unanswered("iges_native_system_bytes", String::new())
 }
+
+/// The largest STEP text a read takes: the stub reads none, so there is no parser to tell.
+pub fn set_step_max_bytes(bytes: usize) {}
+
+/// The largest IGES text a read takes: the stub reads none, so there is no parser to tell.
+pub fn set_iges_max_bytes(bytes: usize) {}
+
+/// Whether reading a `len`-byte STEP text may need more memory than the machine can spare: the
+/// stub reads none, so it needs none.
+///
+/// # Errors
+/// Never, in the stub build.
+pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kernel_api::record::step::p21::Error> {
+    Ok(())
+}
+
+/// Keep this process's converted imports in `store`: the stub converts none, so none are kept or
+/// found.
+pub fn set_import_store(store: Option<Arc<dyn solidcraft_kernel_api::import::ImportStore>>) {}
+
+/// Run `f` with `store` as this thread's import store: the stub converts no import, so `f` runs
+/// as it would without one.
+#[doc(hidden)]
+pub fn with_import_store<R>(store: Arc<dyn solidcraft_kernel_api::import::ImportStore>, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Wait until every import read so far is kept: the stub reads none, so there is nothing to wait for.
+pub fn wait_for_kept_imports() {}
+
+/// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
+pub fn finish_kept_imports() {}

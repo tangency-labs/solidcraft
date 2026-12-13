@@ -1462,6 +1462,22 @@ pub fn mesh_body_with_fan_diagonals(
     refused("mesh body")
 }
 
+/// `body` in the native encoding the model cache keeps.
+///
+/// # Errors
+/// Always, in the stub build: it holds no body to encode.
+pub fn encode_native_body(_body: &Body) -> Result<Vec<u8>> {
+    refused("encoding a body")
+}
+
+/// A coarse mesh of `body` (finer with `detail`, 1-8) charged to `remaining` triangles.
+///
+/// # Errors
+/// Always, in the stub build: it meshes no body, and charges nothing to `remaining`.
+pub fn native_preview_mesh(_body: &Body, _detail: usize, _remaining: &mut usize) -> Result<Mesh> {
+    refused("a preview mesh of the body")
+}
+
 /// `m` placed by the rigid matrix `t`: in the stub build, nothing, as for a matrix that is not a
 /// rotation and translation (the stub reads no placement).
 #[must_use]

@@ -51,11 +51,21 @@ pub fn step_brep_with_forms(record: &Brep, name: &str, use_form: fn(&Surface) ->
 /// written, and one a registered kernel stored by that kernel again
 /// ([`crate::held_kernel`]). A body of a kernel this run does not ask misses (the design replays).
 ///
+/// The stub build reads no stored body back: every one misses, and the design replays.
+///
 /// # Errors
-/// Bytes that are not a stored body, or a body no kernel here reads back.
-#[cfg(feature = "solidcore")]
+/// Bytes that are not a stored body, or a body no kernel here reads back (in the stub build,
+/// every body).
 pub fn decode_native_body(bytes: &[u8]) -> crate::Result<crate::Body> {
-    solidcraft_kernel_solidcore::decode_native_body_with(bytes, &crate::held_kernel::restore)
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::decode_native_body_with(bytes, &crate::held_kernel::restore)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = bytes;
+        Err(crate::KernelError::Failed(format!("reading a stored body: {NO_KERNEL}")))
+    }
 }
 
 /// The stub build has no kernel to write STEP.
@@ -77,6 +87,30 @@ mod stub_tests {
         };
         let refused = step_brep_with_forms(&empty, "part", |_| false);
         assert!(refused.is_err_and(|e| e.0.contains(NO_KERNEL)));
+    }
+
+    /// The stub reads no stored body back, and keeps no converted import: the model cache misses,
+    /// the limits have no parser to tell, and an import store's run is the plain run.
+    #[test]
+    fn the_stub_reads_no_stored_body_and_keeps_no_import() {
+        assert!(decode_native_body(b"anything").is_err_and(|e| e.to_string().contains(NO_KERNEL)));
+        crate::set_step_max_bytes(1);
+        crate::set_iges_max_bytes(1);
+        assert!(crate::step_check_memory(usize::MAX).is_ok());
+        struct Nothing;
+        impl crate::ImportStore for Nothing {
+            fn identity(&self) -> &str {
+                "nothing"
+            }
+            fn read(&self, _key: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn write(&self, _key: &str, _bytes: &[u8]) {}
+        }
+        assert_eq!(crate::with_import_store(std::sync::Arc::new(Nothing), || 7), 7);
+        crate::set_import_store(None);
+        crate::wait_for_kept_imports();
+        crate::finish_kept_imports();
     }
 }
 
