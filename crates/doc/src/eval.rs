@@ -17852,7 +17852,7 @@ fn hole_feature_tools(
         let hole = &hole_kind_shifted(vals, hole, shift)?;
         let prefix = spot.point.map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
-        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside)?;
+        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, bore)?;
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
         // face: judged on the hole itself (its radius), never on the size of the bodies about it.
         if depth.is_some() && reach.bottom.abs() <= shallow {
@@ -18241,7 +18241,9 @@ impl HoleReach {
 /// may stay inside the part (a sketch on a plane through it, #11538), which then starts there.
 /// `from_position` (`Some`) when the tools start at `position` itself, with no run-on above it:
 /// a through hole then reaches past the bodies it names, the given ones. `starts_inside` when a
-/// free start stays inside a body: its tools start there too, with no run-on above it.
+/// free start stays inside a body: its tools start there too, with no run-on above it. `bore`: the
+/// radius the bore is cut to when it is not the drill's ([`tapped_bore`]); the run-on above the
+/// entry and past the exit then clears the wider of the two, so it never cuts material beside it.
 #[allow(clippy::too_many_arguments)]
 fn hole_reach(
     vals: &BTreeMap<String, Value>,
@@ -18256,11 +18258,15 @@ fn hole_reach(
     mesh_scope: &[String],
     from_position: Option<&[String]>,
     starts_inside: bool,
+    bore: Option<f64>,
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
         return Err(DocError::Invalid("hole diameter must be positive".into()));
     }
+    // The bore's radius, where it is cut wider than the drill (#28931): material within it is
+    // the bore's to cut, so the run-on keeps clear of it there too.
+    let r = bore.map_or(r, |rb| r.max(rb));
     let size = hole_axis_size(st, position, dir);
     let mut top = (size * 0.01).max(0.1);
     // A hole whose spot stays inside the part (`kept_inside`: a sketch on a plane through it,
@@ -26677,7 +26683,7 @@ fn replay_planned(
                     let shifted = hole_kind_shifted(vals, hole, shift)?;
                     let hole = &shifted;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, bore)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);

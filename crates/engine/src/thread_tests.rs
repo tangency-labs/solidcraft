@@ -682,6 +682,42 @@ fn tapped_holes_whose_axes_cross_are_all_threaded() {
     assert!((tapped - want).abs() <= 1e-7 * want, "{tapped} mm3, not {want} ({at_minor} less three hole bottoms)");
 }
 
+/// A modelled M6 6H hole is cut at its minor diameter, 5.035 mm, wider than its 5.0 mm drill. Its
+/// run-on above the entry face, and past the exit face of a hole as deep as the wall, must keep
+/// clear of that wider bore, not only of the drill. A cap sitting flush on the entry face and a
+/// base flush under the exit face, each with its own 5.0 mm holes, keep all their material. The
+/// hole and its pattern copy are both checked.
+#[test]
+fn a_tapped_hole_wider_than_its_drill_leaves_the_bodies_at_its_faces_alone() {
+    let mut s = Session::default();
+    for (name, z) in [("Cap", 20), ("Base", -10)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, z], "body_name": name, "operation": "new"}));
+        for x in [15, 25] {
+            run(&mut s, "solid.hole", json!({"position": [x, 15, z + 10], "direction": [0, 0, -1], "diameter": 5, "targets": [name]}));
+        }
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block", "operation": "new"}));
+    let (cap, base) = (exact_volume(&s, "Cap"), exact_volume(&s, "Base"));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 20], "direction": [0, 0, -1], "diameter": 5, "thread": "M6", "thread_class": "6H", "depth": 20,
+            "modeled": true, "name": "Tapped"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tapped"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+    let problems: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect();
+    assert!(problems.is_empty(), "{problems:?}");
+    let state = s.model.state();
+    let threaded: Vec<usize> = state.modelled_threads.values().map(Vec::len).collect();
+    assert!(threaded.len() == 2 && threaded.iter().all(|&n| n > 0), "{threaded:?}");
+    drop(state);
+    let (cap_after, base_after) = (exact_volume(&s, "Cap"), exact_volume(&s, "Base"));
+    assert!(
+        (cap_after - cap).abs() <= 1e-9 * cap && (base_after - base).abs() <= 1e-9 * base,
+        "the cap had {cap} mm3 and has {cap_after} mm3; the base had {base} mm3 and has {base_after} mm3"
+    );
+}
+
 /// A modelled tapped hole of a design saved before such holes were drilled at their thread's size
 /// is marked `drilled_then_sized` by the format note: it is drilled at its tap drill and its wall
 /// then set to size, as it was made, and an edit keeps the mark. An M6 drilled 12 mm deep and
