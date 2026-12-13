@@ -791,7 +791,7 @@ struct Ring {
 impl Ring {
     fn new(pts: Vec<P>, side: f64) -> Ring {
         let n = pts.len();
-        let runs = (0..n / RUN + usize::from(n % RUN != 0))
+        let runs = (0..n / RUN + usize::from(!n.is_multiple_of(RUN)))
             .map(|k| {
                 (k * RUN..=((k + 1) * RUN).min(n)).fold(Box2::EMPTY, |b, i| {
                     pts.get(i % n.max(1)).map_or(b, |p| b.with(*p))
