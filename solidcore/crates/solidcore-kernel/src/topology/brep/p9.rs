@@ -1253,8 +1253,15 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        let mut near_start = parameter < interval.min() + scaled_zero;
-        let mut near_end = parameter > interval.max() - scaled_zero;
+        // A split strictly inside the interval (beyond `EFF_ZERO` rounding) may lie within
+        // `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances away in 3D on a
+        // large edge parameterised on `[0, 1]` (e.g. a 1e-4 split on an R = 10_000 sphere
+        // seam is at `t = 3.5e-9`). Check 3D arc length against the end vertex's tolerance
+        // before collapsing onto the end vertex; keep the parameter-zero snap when the end
+        // vertex carries no positive tolerance.
+        let min_param_gap = crate::math::EFF_ZERO * (1.0 + parameter.abs());
+        let mut near_start = parameter < interval.min() + min_param_gap;
+        let mut near_end = parameter > interval.max() - min_param_gap;
         if !near_start && !near_end {
             let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
             let end_ivl = Extent1d::from_min_max(parameter, interval.max());
@@ -1271,20 +1278,24 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             )?;
             let start_tol = b.vertex(start)?.tolerance;
             let end_tol = b.vertex(end)?.tolerance;
-            if dist_to_start < start_tol
-                && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol
+            let param_near_start = parameter < interval.min() + scaled_zero;
+            let param_near_end = parameter > interval.max() - scaled_zero;
+            if (start_tol <= crate::math::EFF_ZERO && param_near_start)
+                || (dist_to_start < start_tol
+                    && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
             {
                 near_start = true;
             }
-            if dist_to_end < end_tol
-                && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol
+            if (end_tol <= crate::math::EFF_ZERO && param_near_end)
+                || (dist_to_end < end_tol
+                    && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
             {
                 near_end = true;
             }
-            if near_start {
+            if near_start && !param_near_start {
                 vertex::set_exact(b, start, false)?;
             }
-            if near_end {
+            if near_end && !param_near_end {
                 vertex::set_exact(b, end, false)?;
             }
         }
@@ -1592,7 +1603,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         new,
                         point,
                         parameter: split_parameter,
-                        scaled_zero,
+                        scaled_zero: min_param_gap,
                         orientation,
                         for_tessellation,
                     },

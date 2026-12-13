@@ -3581,7 +3581,7 @@ pub fn fix_uv_trim_curves_notified(
     let vertex_point = b.vertex(vertex)?.point;
     let curr_face =
         eu1::face(b, eu_current)?.ok_or_else(|| null("FixUVTrimCurves: edge use without face"))?;
-    let _ = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
+    let nat_domain = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
 
     let curr_edge = edge_deref(b, eu_current)?;
     let prev_edge = edge_deref(b, eu_previous)?;
@@ -3614,7 +3614,56 @@ pub fn fix_uv_trim_curves_notified(
     // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
     // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
     // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
-    let uv_vertex = uv_domain.clamp_point(uv_vertex);
+    let mut uv_vertex = uv_domain.clamp_point(uv_vertex);
+
+    // If either incident trim is an iso-curve lying strictly on a periodic seam boundary,
+    // keep the target UV point on that seam boundary whenever the 3D shift is within
+    // tolerance: a vertex drop near a singular pole carries parameter noise along the
+    // collapsing periodic direction, and pulling a long seam trim off its boundary tilts
+    // the trim across the face's fast interior (e.g. a sphere's equator).
+    {
+        let surf = surface_deref(b, curr_face)?;
+        let closed_u = surf
+            .is_closed(k, &nat_domain, SurfParamType::U, None, false)?
+            .0;
+        let closed_v = surf
+            .is_closed(k, &nat_domain, SurfParamType::V, None, false)?
+            .0;
+        if closed_u || closed_v {
+            let curr_c = held_curve(b, curr_holder)?;
+            let prev_c = held_curve(b, prev_holder)?;
+            let mut candidate = uv_vertex;
+            if closed_u {
+                for bound in [nat_domain.min().x, nat_domain.max().x] {
+                    if (trim_lies_on_iso(k, curr_c, true, bound)?
+                        || trim_lies_on_iso(k, prev_c, true, bound)?)
+                        && (uv_vertex.x - bound).abs() <= min_domain_size / 20.0
+                    {
+                        candidate.x = bound;
+                        break;
+                    }
+                }
+            }
+            if closed_v {
+                for bound in [nat_domain.min().y, nat_domain.max().y] {
+                    if (trim_lies_on_iso(k, curr_c, false, bound)?
+                        || trim_lies_on_iso(k, prev_c, false, bound)?)
+                        && (uv_vertex.y - bound).abs() <= min_domain_size / 20.0
+                    {
+                        candidate.y = bound;
+                        break;
+                    }
+                }
+            }
+            if candidate != uv_vertex {
+                let before_3d = surf.evaluate_point(k, uv_vertex)?;
+                let snapped_3d = surf.evaluate_point(k, candidate)?;
+                if snapped_3d.distance(before_3d) <= 1e-2 * tol_3d {
+                    uv_vertex = candidate;
+                }
+            }
+        }
+    }
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -3693,6 +3742,35 @@ pub fn fix_uv_trim_curves_notified(
 
     // all done
     Ok(true)
+}
+
+/// Whether every control point (or both ends of a line) of UV trim `curve` lies on the
+/// iso-parameter line `u == bound` (`iso_u`) or `v == bound` (`!iso_u`) within scaled
+/// `EFF_ZERO`.
+fn trim_lies_on_iso(k: &Kernel, curve: &Curve, iso_u: bool, bound: f64) -> Result<bool> {
+    use crate::nurbs::math::NOW;
+    let zero = EFF_ZERO * (1.0 + bound.abs());
+    let coord = |x: f64, y: f64| if iso_u { x } else { y };
+    match curve.kind() {
+        CurveKind::BSpline(c) => {
+            let Some(nurb) = c.gw_nurb() else {
+                return Ok(false);
+            };
+            let cpts = nurb.cpts();
+            Ok(!cpts.is_empty()
+                && cpts.iter().all(|p| {
+                    let w = if p.w == NOW { 1.0 } else { p.w };
+                    w != 0.0 && (coord(p.x / w, p.y / w) - bound).abs() <= zero
+                }))
+        }
+        CurveKind::Line(_) => {
+            let ivl = curve.natural_interval();
+            let a = curve.evaluate_point(k, ivl.min())?;
+            let b = curve.evaluate_point(k, ivl.max())?;
+            Ok((coord(a.x, a.y) - bound).abs() <= zero && (coord(b.x, b.y) - bound).abs() <= zero)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Not upstream (#18162): the UV trim held at `holder` for `eu`, copied for evaluation, the

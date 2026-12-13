@@ -13456,6 +13456,7 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
 /// over `x in [g, x_*]` via `x = g + (x_* - g) sin^2(t)` plus the spherical cap over
 /// `[x_*, R]`, where `d = r + g` and `x_* = (R^2 - r^2 + d^2) / (2 d)`.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form and pole-distance check, not ops computing geometry
 fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
     fn sphere_minus_cyl_volume(r_sph: f64, r_cyl: f64, g: f64) -> f64 {
         let d = r_cyl + g;
@@ -13628,7 +13629,7 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
                                 }
                             }
                             Err(e) => {
-                                failures.push(format!("{label} all_on={all_on}: volume err={e:?}"))
+                                failures.push(format!("{label} all_on={all_on}: volume err={e:?}"));
                             }
                         }
                     }

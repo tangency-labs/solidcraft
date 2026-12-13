@@ -512,7 +512,7 @@ fn vertex_big_gap_tolerance<O: Copy>(
 /// Not upstream: whether `vertex` is a pole of `face`, the face around it on every side
 /// ([`crate::topology::vertex::inside_face`]); `false` where the adapter resolves either
 /// to no topology or the two lie in different B-reps.
-fn pole_of_face<O: ClassObject>(
+pub(super) fn pole_of_face<O: ClassObject>(
     geometry: &impl ClassGeometry<O>,
     vertex: O,
     face: Option<O>,
@@ -937,13 +937,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 k.work_counters.add_seam_test();
                 pole_of_face(geometry, vertex, self.face())?
             };
+            let point = geometry
+                .classification_vertex_point(vertex)
+                .ok_or_else(|| {
+                    SolidError::invalid_input(OP, "unresolved classification vertex point")
+                })?;
             let tolerance = if pole {
                 let working = match &wrapped {
                     Some(lifted) => lifted,
                     None => self.curve_geometry(geometry)?,
                 };
-                let reach = self.source_reach_in(k, geometry, working)?;
-                self.set_source_reach(reach);
+                let curve_reach = self.source_reach_in(k, geometry, working)?;
+                self.set_source_reach(curve_reach);
+                let reach = self.source_reach_at_point(k, geometry, working, point)?;
                 regional = reach.has_region();
                 reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
             } else {
@@ -965,11 +971,6 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             };
             let tolerance = contact_bound.map_or(tolerance, |bound| tolerance.min(bound));
-            let point = geometry
-                .classification_vertex_point(vertex)
-                .ok_or_else(|| {
-                    SolidError::invalid_input(OP, "unresolved classification vertex point")
-                })?;
             let big_tolerance = vertex_big_gap_tolerance(
                 k,
                 geometry,
@@ -2044,15 +2045,34 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let source = classification.curve_geometry(geometry)?;
 
         // (GetXSectTol3d(src, vtx) at the start, (vtx, src) at the end: the same sum)
-        let cc_vtx_xsect_tol = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
+        let summed = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
 
         // check the EdgeEnd/Vertex distance (EvaluatePoint's status is ignored)
         let edge_end_pt = ignored(edge_curve.evaluate_point(k, param))?.unwrap_or(Point3::UNDEF);
         let vertex_point = super::p3::vertex_point(geometry, vtx)?;
         let dist = edge_end_pt.distance(vertex_point);
 
+        // A pole vertex bounds no material: its tolerance adds nothing, so snap to it
+        // only within the curve's own local reach there (matching `intersect_vertices_in`).
+        let pole = dist < summed
+            && !classification.face_known_seam_free()
+            && pole_of_face(geometry, vtx, classification.face())?;
+        let cc_vtx_xsect_tol = if pole {
+            let reach = classification.source_reach_at_point(k, geometry, source, vertex_point)?;
+            reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+        } else {
+            summed
+        };
+        let snap_dist = if pole {
+            let src_pt =
+                ignored(source.evaluate_point(k, sol.start.param(0)?))?.unwrap_or(Point3::UNDEF);
+            dist.max(src_pt.distance(vertex_point))
+        } else {
+            dist
+        };
+
         // if EdgeEnd/Vertex distance < XSectTol3d(Vtx,ClassCurve) - snap to vertex
-        if dist < cc_vtx_xsect_tol {
+        if snap_dist < cc_vtx_xsect_tol {
             if classification.native_material_contacts() {
                 if let Some(marker) = periodic_trim_witness(k, geometry, vtx)? {
                     if NativeSupport::curve(source, &classification.interval()).is_some_and(
