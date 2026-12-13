@@ -7,7 +7,9 @@
 //!   which keeps a plane, a cylinder or any conic section on itself);
 //! - tangent: continued flat, tangent to the surface across the edge (G1): each line of the
 //!   surface across the edge goes on straight along its tangent there (solidcore's Ruled
-//!   continuation), so a bent surface runs off straight instead of curling back;
+//!   continuation), so a bent surface runs off straight instead of curling back. An edge
+//!   trimmed within a curved surface (whose trim would grow along the bending surface) runs off
+//!   as the law strip at 0° instead: flat, tangent to the surface, square to the edge;
 //! - curvature: continued keeping the surface's curvature across the edge too (G2).
 //!
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
@@ -207,7 +209,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
         return crate::surfaces::extend(body, at, d).map(alone);
     }
     let picked = picked_edges(&record, body.size(), at)?;
-    match opts.limit {
+    let out = match opts.limit {
         ExtendLimit::Bounds => {
             let faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();
             back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
@@ -215,7 +217,70 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
         ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode).map(|(out, _)| (out, Vec::new())),
         ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode).map(alone),
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, opts.mode),
+    };
+    // Tangent off an edge trimmed within a curved surface. Where the surface is straight across
+    // the picked edges (a cylinder's arc moved along its rulings), the trim grown along it is the
+    // flat run-off itself: one face, as natural grows it. Where it bends across them, the flat
+    // run-off is built from the edges themselves, the law strip at 0° (tangent to the surface,
+    // square to the edge), sewn on.
+    match out {
+        Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
+            let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
+            let reach = match opts.limit {
+                ExtendLimit::Distance(d) => d,
+                _ => body.size().max(1e-6) * REACH,
+            };
+            if straight_across(&record, &picked, reach, far_tolerance(body.size(), reach))? {
+                return match opts.limit {
+                    ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural).map(|(out, _)| (out, Vec::new())),
+                    ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, ExtendMode::Natural).map(alone),
+                    _ => Err(KernelError::Invalid(m)),
+                };
+            }
+            match opts.limit {
+                ExtendLimit::Distance(d) => law(body, at, edges.len(), 0.0, d).map(alone),
+                ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, 0.0, tool).map(alone),
+                _ => Err(KernelError::Invalid(m)),
+            }
+        }
+        out => out,
     }
+}
+
+/// Stations along each picked edge where [`straight_across`] reads the surface's bending.
+const STRAIGHT_SAMPLES: usize = 16;
+
+/// Whether each picked edge's face is straight square to the edge, as far as `reach`: at every
+/// one of [`STRAIGHT_SAMPLES`] + 1 stations along the edge, the normal curvature `κ` of the face's
+/// surface along the direction square to the edge in its tangent plane (its exact derivatives,
+/// [`solidcore_ops::eval_surface::normal_section`]) bends a straight run of `reach` by
+/// `κ reach² / 2`, at most `tol`. Sampled, as the law strip's far edge is ([`far_tolerance`]); a
+/// station that cannot be read is taken as bending.
+fn straight_across(r: &brep::Brep, picked: &[(usize, usize)], reach: f64, tol: f64) -> Result<bool> {
+    use solidcore_ops::eval_surface::{ExactSurface, normal_section};
+    for &(e, f) in picked {
+        let edge = record_edge(r, e)?;
+        let face = r.faces.get(f).ok_or_else(|| failed("topology", format!("no face {f}")))?;
+        let Ok(curve) = ExactCurve::read(edge.parameters()) else { return Ok(false) };
+        let Ok(surface) = ExactSurface::new(face.parameters()) else { return Ok(false) };
+        for i in 0..=STRAIGHT_SAMPLES {
+            let fraction = i as f64 / STRAIGHT_SAMPLES as f64;
+            let bend = (|| {
+                let (p, along) = curve.at(edge.interval, fraction)?;
+                let [u, v] = surface.project(p, None, tol.max(1e-9) * 1e3)?;
+                let (_, su, sv) = surface.derivs(u, v)?;
+                let n = su.cross(sv).normalized()?;
+                let t = (along - n * along.dot(n)).normalized()?;
+                let square = n.cross(t).normalized()?;
+                let jet = normal_section(&surface.partials(u, v)?, n, square)?;
+                Some(jet.curvature.abs() * reach * reach / 2.0)
+            })();
+            if !bend.is_some_and(|b| b <= tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// An extension that extended no face of a target body.

@@ -4532,6 +4532,31 @@ mod tests {
         assert!((area(&s, "Half") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Half")); // (measured on meshes)
     }
 
+    /// Tangent off a straight side of a face trimmed within its cylinder runs off flat (a face
+    /// offset from a solid and trimmed, as an offset of an imported part's face is): the half of
+    /// the cylinder r 5.75, 10.5 high, on x < 0 (its surface the whole closed cylinder), each side
+    /// at x = 0 extended 10 leaves along +x as a plane, out to x = 10: π · 5.75 · 10.5 + 10 · 10.5
+    /// = 294.673656. Before, the trim grew round the cylinder whatever the mode, and on one side
+    /// was refused.
+    #[test]
+    fn extend_tangent_off_a_side_trimmed_within_its_cylinder_runs_off_flat() {
+        let want = std::f64::consts::PI * 5.75 * 10.5 + 105.0;
+        for side in [[0.0, 5.75, 5.0], [0.0, -5.75, 5.0]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 5.75, "height": 10.5, "body_name": "Can"}));
+            run(&mut s, "surface.offset", json!({"faces": [[5.75, 0, 5]], "chain": true, "distance": 0, "body": "Can", "body_name": "Sleeve"}));
+            run(&mut s, "surface.trim", json!({"body": "Sleeve", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}, "keep": [-3, 0, 5]}));
+            run(&mut s, "surface.extend", json!({"body": "Sleeve", "edges": [side], "distance": 10, "mode": "tangent"}));
+            let a = area(&s, "Sleeve");
+            assert!((a - want).abs() < want * 1e-6, "{side:?}: {a} vs {want}");
+            let bb = bbox(&s, "Sleeve");
+            assert!((bb.max.x - 10.0).abs() < 1e-6, "{side:?}: flat out to x = 10: {bb:?}");
+            assert!((bb.max.y.abs().max(bb.min.y.abs()) - 5.75).abs() < 1e-6, "{side:?}: the run-off stays on its side's tangent plane: {bb:?}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Sleeve") - a).abs() < 1e-9, "{side:?}");
+        }
+    }
+
     /// #30989: a trimmed edge of a curved sheet extends, the issue's script. The half cylinder
     /// r 10, 20 high, cut flat at z = 15 and its top extended 5: the wall continues up its
     /// cylinder to 20 high, π · 10 · 20 = 200π. Cut by the plane through (0, 0, 15) with normal
@@ -4539,9 +4564,13 @@ mod tests {
     /// z = 15 − 5 sin(s/10), the new top its parallel curve 5 above, carried on along its end
     /// tangents (slope ∓1/2) from s = √5 and 10π − √5 to the sides, so the area is
     /// 150π − 100 + 5L − 25 atan(1/2) + 12.5 = 538.6268884 (L = 33.2958361, the old top's
-    /// length; solidcore's `trim_extend::curved` test derives it). In every mode the surface is
-    /// left only along its rulings, where the cylinder is itself, so each is the same; still one
-    /// face. Areas integrated on the exact surface; the design reopens to the same.
+    /// length; solidcore's `trim_extend::curved` test derives it). Natural and curvature leave the
+    /// surface only along its rulings, where the cylinder is itself, so each is the same; still
+    /// one face. Tangent is the same on the flat cut, where the cylinder is straight across the
+    /// top (along its rulings). Across the slanted top it bends, so tangent runs off flat: the
+    /// law strip at 0° (tangent to the cylinder, square to the edge) sewn on, a second face, the
+    /// same body as `mode: law` at 0 deg builds. Areas integrated on the exact surface; the
+    /// design reopens to the same.
     #[test]
     fn extend_a_trimmed_edge_of_a_half_cylinder() {
         let pi = std::f64::consts::PI;
@@ -4559,6 +4588,15 @@ mod tests {
                 run(&mut s, "surface.trim", json!({"body": "Half", "plane": {"origin": [0, 0, 15], "normal": normal}, "keep": [0, 10, 1]}));
                 run(&mut s, "surface.extend", json!({"body": "Half", "edges": [pick], "distance": 5, "mode": mode}));
                 let a = area(&s, "Half");
+                if mode == "tangent" && normal[1] != 0.0 {
+                    run(&mut s, "edit.undo", json!({}));
+                    run(&mut s, "surface.extend", json!({"body": "Half", "edges": [pick], "distance": 5, "mode": "law", "angle": "0 deg"}));
+                    let law = area(&s, "Half");
+                    assert!((a - law).abs() < law * 1e-9, "{normal:?} tangent is the flat strip: {a} vs {law}");
+                    assert!((a - want).abs() > 1.0, "{normal:?} tangent leaves the cylinder: {a}");
+                    assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 2, "{normal:?} {mode}");
+                    continue;
+                }
                 assert!((a - want).abs() < want * 1e-6, "{normal:?} {mode}: {a} vs {want}");
                 assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{normal:?} {mode}");
                 let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());

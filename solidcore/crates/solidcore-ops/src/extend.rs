@@ -69,6 +69,12 @@ pub enum Continuation {
     Ruled,
 }
 
+/// [`Error::Unsupported`]'s reason for a [`Continuation::Ruled`] extension of an edge trimmed
+/// within a curved surface: its trim grows along the surface itself, which bends, so a flat
+/// run-off is not that; the caller builds the flat strip from the edge instead.
+pub const FLAT_RUN_OFF_OF_A_TRIMMED_EDGE: &str =
+    "a flat run-off of an edge trimmed within a curved surface is not grown on the surface";
+
 /// Points sampled along a side to find whether an edge runs along all of it.
 const SAMPLES: u32 = 9;
 
@@ -388,7 +394,12 @@ fn one_face(
         // a face that is its surface's whole box, the edge all of one side of it, grows its
         // surface past that side; one trimmed within its surface (or with holes) grows its trim
         // within the surface, the surface continued past its box where the trim needs it
+        // (a flat run-off is not the trim grown along the bending surface: it is refused with
+        // its own reason, for the caller to build from the edge)
         return match surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance)? {
+            Err(e) if trimmed_within(&e) && how == Continuity::Ruled => {
+                Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
+            }
             Err(e) if trimmed_within(&e) => curved_trim_grown(k, b, f, picked, how, distance),
             r => Ok(r),
         };
