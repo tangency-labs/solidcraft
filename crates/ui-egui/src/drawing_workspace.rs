@@ -2596,7 +2596,6 @@ mod tests {
         assert!((saved.line_angle - (-42_f64).to_radians()).abs() < 1e-12);
     }
 
-    /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     /// #31816: Ctrl+W on a sheet closes its view, but a Ctrl+W chord bound to a tool the sheet has
     /// (here Ctrl+Shift+W for Dimension) still opens that tool there and closes nothing.
     #[test]
@@ -2615,6 +2614,7 @@ mod tests {
         assert_eq!((h.app.docs.views.len(), h.app.docs.count()), (views, 1), "nothing closed");
     }
 
+    /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
         let mut h = Harness::new();
