@@ -1742,7 +1742,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let picks = items(inputs, SPLIT_TOOL);
             // The direction picked, else the saved one while it is kept (Edit Feature).
             let along = match items(inputs, SPLIT_DIRECTION).first() {
-                Some(x) => Some(crate::dialogs::axis_of(app, x).ok_or_else(|| app.tr("ui.split_face_direction_pick").to_string())?.1),
+                // `picked_axis`: a part's origin axis picked by its Browser row while its Origin
+                // folder is off is an axis too (#29270).
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or_else(|| app.tr("ui.split_face_direction_pick").to_string())?.1),
                 None => direction.filter(|_| *keep_direction),
             };
             // A sketch: its curves divide the faces (#17555), or the 3D curves picked (#22414).
@@ -2300,12 +2302,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
             }
             let tool_items: Vec<Sel> = if tool_picks.is_empty() { tool_sel(app, plane, tool.as_ref()).into_iter().collect() } else { tool_picks };
-            // A direction along an origin axis is that axis picked (the split's component's axis,
-            // as the pick is read in an edit); any other stays as saved, held in world axes as a
-            // picked direction is: Edit Feature maps it back into the split's component frame, so
-            // a component turned since keeps its saved direction on OK.
-            let axis = direction.and_then(|d| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == d.0));
-            let saved = direction.filter(|_| axis.is_none()).map(|d| solidcraft_engine::doc::apply_vector(frame, d.0));
+            // The saved direction in world axes, as a picked direction is: Edit Feature maps both
+            // back into the split's component frame, so a component turned since keeps its saved
+            // direction on OK. One that points along a world origin axis is that axis picked; any
+            // other stays as saved.
+            let world = direction.map(|d| solidcraft_engine::doc::apply_vector(frame, d.0));
+            let axis = world.and_then(|d| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == d));
+            let saved = world.filter(|_| axis.is_none());
             let k = Surf::SplitFace { direction: saved, keep_direction: saved.is_some() };
             let along: Vec<Sel> = axis.map(|(name, _)| Sel::Axis { name: name.into(), feature: None }).into_iter().collect();
             let on = body.as_ref().map(|b| b.as_ref());
