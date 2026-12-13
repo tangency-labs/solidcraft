@@ -1495,10 +1495,27 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
-            Event::Usage(usage) => {
+            Event::Usage(mut usage) => {
                 if !usage.is_empty() {
+                    let from_protocol = usage.compact_window.is_some();
+                    let is_claude = self.backend.as_ref().is_some_and(|b| b.claude_code());
+                    let model_win = usage.context_window.or_else(|| self.usage.and_then(|u| u.context_window));
+                    let claude_cap = if !from_protocol && is_claude {
+                        model_win.map(|win| acp::effective_compact_window(win, &acp::claude_compact_settings()))
+                    } else {
+                        None
+                    };
+                    if let Some(cap) = claude_cap {
+                        usage.compact_window = cap;
+                    }
                     match &mut self.usage {
-                        Some(current) => current.merge(usage),
+                        Some(current) => {
+                            current.merge(usage);
+                            // Clear a previously cached cap if the user removed it from Claude settings.
+                            if let Some(cap) = claude_cap {
+                                current.compact_window = cap;
+                            }
+                        }
                         None => self.usage = Some(usage),
                     }
                 }

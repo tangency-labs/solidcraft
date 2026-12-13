@@ -12115,3 +12115,24 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
 }
+
+#[test]
+fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_tooltip() {
+    let uncapped = backend::Usage { input_tokens: Some(570_000), output_tokens: None, context_window: Some(1_000_000), compact_window: None };
+    let (short, tip) = panel::format_usage(uncapped);
+    assert_eq!(short, "570k / 1M (57%)");
+    assert!(tip.contains("Context window: 1000000"), "{tip}");
+
+    let capped = backend::Usage { compact_window: Some(600_000), ..uncapped };
+    let (short, tip) = panel::format_usage(capped);
+    assert_eq!(short, "570k / 600k (95%)");
+    assert!(tip.contains("Auto-compact window: 600000"), "{tip}");
+    assert!(tip.contains("Model context window: 1000000"), "{tip}");
+
+    // A compact window larger than or equal to the model's context window is ignored.
+    let smaller_model =
+        backend::Usage { input_tokens: Some(100_000), output_tokens: None, context_window: Some(200_000), compact_window: Some(600_000) };
+    let (short, tip) = panel::format_usage(smaller_model);
+    assert_eq!(short, "100k / 200k (50%)");
+    assert!(tip.contains("Context window: 200000"), "{tip}");
+}
