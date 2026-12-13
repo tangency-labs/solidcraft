@@ -1506,6 +1506,18 @@ mod tests {
             let got = fillet_weld(&weld(&narrow, vec![FilletPick::Faces(faces)], FilletSize::Legs([0.5, 0.5]), FilletFace::Flat)).unwrap();
             close(got.body.volume_at(1e-9).unwrap(), 0.125 * 30.0, &format!("narrow {faces:?}"));
         }
+        // ribs far apart on a plate narrower than the gap (bherbruck's case on #28970): the
+        // first rib alone, legs 6 along its 30, one stretch and no gap told
+        let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 400.0, 10.0)).unwrap();
+        let first = box_solid(Vec3::new(45.0, 10.0, 10.0), Vec3::new(55.0, 40.0, 60.0)).unwrap();
+        let second = box_solid(Vec3::new(45.0, 300.0, 10.0), Vec3::new(55.0, 330.0, 60.0)).unwrap();
+        let apart = solidcraft_kernel::boolean(&plate, &first, BoolOp::Union).unwrap().unwrap();
+        let apart = solidcraft_kernel::boolean(&apart, &second, BoolOp::Union).unwrap().unwrap();
+        for faces in [[[45.0, 25.0, 30.0], [30.0, 25.0, 10.0]], [[30.0, 25.0, 10.0], [45.0, 25.0, 30.0]]] {
+            let got = fillet_weld(&weld(&apart, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat)).unwrap();
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * 30.0, &format!("apart {faces:?}"));
+            assert!(!got.notices.iter().any(|n| matches!(n, FilletNotice::StopsAtGap { .. })), "apart {faces:?}: {:?}", got.notices);
+        }
     }
 
     /// Unequal legs past the notch (#28970 review): legs 6 and 4, the first on the face picked
