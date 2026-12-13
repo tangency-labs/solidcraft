@@ -115,3 +115,13 @@ fn revolved_semicircle_is_a_full_sphere_whose_only_face_cannot_be_opened() {
     let want = 4.0 / 3.0 * std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 40.0 * 40.0 * 40.0);
     assert!((body["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-6 * want, "{body}");
 }
+
+// Refs #3105: Shell on a box must accept two opposite removed faces.
+#[test]
+fn box_shell_opens_two_opposite_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 50}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 20, 25], [30, 20, 25]], "thickness": 2, "tangent_chain": true}));
+    // The cavity runs through x, leaving a 2 mm wall on each y and z side.
+    check(&s, 30.0 * (40.0 * 50.0 - 36.0 * 46.0));
+}
