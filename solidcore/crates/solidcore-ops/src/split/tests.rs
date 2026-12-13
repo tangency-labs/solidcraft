@@ -844,7 +844,7 @@ fn canopy(nu: usize, nv: usize) -> (Body, Order) {
 fn window(n: usize) -> Vec<Tool> {
     let at = |i: usize| {
         let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
-        let (c, s) = (a.cos(), a.sin());
+        let (c, s) = (det::cos(a), det::sin(a));
         [
             380.0 * c.abs().sqrt().copysign(c),
             950.0 + 90.0 * s.abs().sqrt().copysign(s),
