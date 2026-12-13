@@ -10,7 +10,7 @@ use cad_values::{Plane, Region2, Vec3};
 use solidcraft_feature_frames::frames_api::JointPlateFailure as Error;
 use solidcraft_feature_frames::joint_plate as kj;
 use solidcraft_feature_frames::ops::frame_joint_plate::{
-    Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, find_joints, joint, layout,
+    Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, find_joints, joint, layout, stagger_gauge, stagger_pair,
 };
 use solidcraft_kernel::{BoolOp as BooleanOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
@@ -300,4 +300,18 @@ fn find_joints_maps_the_k_joint() {
     assert_eq!(got, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
     let refused = |e: solidcraft_feature_frames::ops::frame_joint_plate::Error| matches!(e, Error::Refused(_));
     assert!(refused(find_joints(&face(), &lines, f64::NAN, v(0.0, 0.0, 0.0)).unwrap_err()));
+}
+
+/// Staggered lines 36 apart at pitch 54: neighbouring holes are √(36² + 27²) = 45 apart.
+#[test]
+fn stagger_pair_is_the_distance_between_the_lines_holes() {
+    assert_eq!(stagger_pair(36.0, 54.0), 45.0);
+}
+
+/// Neighbouring holes 45 apart at pitch 54 need lines √(45² − 27²) = 36 apart; a half pitch of 50
+/// already past a pair of 45 needs none.
+#[test]
+fn stagger_gauge_is_the_inverse_of_the_pair() {
+    assert_eq!(stagger_gauge(45.0, 54.0), 36.0);
+    assert_eq!(stagger_gauge(45.0, 100.0), 0.0);
 }

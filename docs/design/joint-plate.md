@@ -502,7 +502,8 @@ on rule values and lengths, not coordinates.
    `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
    hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
    `solidcraft_feature_frames::joint_plate_data`. The joints on a picked face come from
-   `joint_plate_find_joints`.
+   `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
+   `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
    the edges.
 4. Builds the packer bodies.

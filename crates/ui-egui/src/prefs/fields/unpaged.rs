@@ -93,6 +93,9 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// Company joint rule sets, offered by the Joint Plate dialog of every design in this profile
+            /// (#21885). No page reset discards this user-authored library.
+            joint_rule_sets: crate::joint_rule_sets::Library = crate::joint_rule_sets::Library::default();
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.

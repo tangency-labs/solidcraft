@@ -972,7 +972,7 @@ pub struct Dialog {
     pub(crate) confirm: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
-    reset_scroll: bool,
+    pub(crate) reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
     /// Preserve Apply intent across asynchronous evaluation; never a command parameter.
@@ -7384,6 +7384,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.op_check.abandon();
         return;
     };
+    // The Fabrication Rules window over a Joint Plate dialog owns this frame's Enter and Escape,
+    // read before the dialog's own footer turns them into OK or Cancel.
+    let rules_keys = crate::dialogs_fabrication_rules::is_open(ctx, Some(&d))
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
     if matches!(d.kind, Kind::PluginPick { .. }) {
         // Escape stops picking at once; the plugin's window closes on it too, as a tool's does.
@@ -7769,11 +7773,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
-    if preset_prompt {
+    if preset_prompt || rules_keys {
         enter = false;
         ok = false;
         cancel = false;
     }
+    // The Fabrication Rules window over a Joint Plate dialog owns Enter and Escape while open;
+    // the dialog's OK, Cancel and close stay live. A set it saved, renamed or deleted, the dialog follows.
+    let (rules_window, changed) =
+        if matches!(d.kind, Kind::JointPlate(_)) { crate::dialogs_fabrication_rules::show(ctx, app) } else { (false, None) };
+    if let (Some((old, new)), Kind::JointPlate(k)) = (changed, &mut d.kind) {
+        crate::dialogs_joint_plate::company_changed(app, k, &old, new.as_ref());
+    }
+    let preset_prompt = preset_prompt | rules_window;
     // New Sketch: the dialog waits while its sketch is drawn.
     if std::mem::take(&mut d.new_sketch) {
         crate::command_sketch::begin(app, d, None);

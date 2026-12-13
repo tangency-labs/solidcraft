@@ -1591,12 +1591,25 @@ fn places_components(command: &str, params: &Value) -> bool {
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
 /// show their result in place of the bodies they change. When the feature fails (a boolean the
-/// kernel can't do yet), the tool body is still shown, with the error.
+/// kernel can't do yet), the tool body is still shown, with the error. A Joint Plate's checks come
+/// with it, even when the plate is refused: nothing is drawn then, and the error stands.
 pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let outcome = compute_scene(s, cmds, colors);
+    let Some(checks) = crate::dialogs_frame::joint_plate_checks(s, cmds) else { return outcome };
+    let mut b = match outcome.job {
+        Ok(b) => b,
+        // Empty states: a scene with nothing in it.
+        Err(e) => Built { error: Some(e), ..build_tool(&ModelState::default(), &ModelState::default(), colors, "join") },
+    };
+    b.joint_plate_checks = Some(checks);
+    WorkerResult { job: Ok(b), unretried: outcome.unretried }
+}
+
+fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -1759,7 +1772,6 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
     b.members = crate::dialogs_frame::member_bodies(&p);
-    b.joint_plate_checks = crate::dialogs_frame::joint_plate_checks(&p);
     WorkerResult::settled(Ok(b))
 }
 

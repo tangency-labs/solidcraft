@@ -21,7 +21,7 @@ const EXTRUDE_TOLERANCE: f64 = 1e-7;
 pub type Error = JointPlateFailure<KernelError>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use crate::joint_plate::{Axes, Edges, Lines, Note};
+pub use crate::joint_plate::{Axes, Edges, Lines, Note, stagger_gauge, stagger_pair};
 pub use crate::joint_plate_data::{Measured, Sides, Slab};
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each

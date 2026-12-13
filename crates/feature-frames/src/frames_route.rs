@@ -222,6 +222,16 @@ pub fn joint_plate_layout(
     joint_plate::layout(&joint, measured, &settings).map(joint_plate::Layout::data)
 }
 
+/// The distance between neighbouring holes of two staggered hole lines `gauge` apart at `pitch`.
+pub fn joint_plate_stagger_pair(gauge: f64, pitch: f64) -> f64 {
+    joint_plate::stagger_pair(gauge, pitch)
+}
+
+/// The gauge of two staggered hole lines whose neighbouring holes at `pitch` are `pair` apart.
+pub fn joint_plate_stagger_gauge(pair: f64, pitch: f64) -> f64 {
+    joint_plate::stagger_gauge(pair, pitch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

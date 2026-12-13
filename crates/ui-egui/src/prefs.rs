@@ -2100,7 +2100,11 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Company joint rule sets change in the Fabrication Rules window, not here: Cancel keeps a
+        // set saved there meanwhile.
+        let joint_rule_sets = std::mem::take(&mut app.preferences.joint_rule_sets);
         app.preferences = self.prefs;
+        app.preferences.joint_rule_sets = joint_rule_sets;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2183,6 +2187,7 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
             held == app.preferences
         };
         same_prefs
@@ -2224,6 +2229,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -16498,6 +16504,28 @@ mod perspective_fov_tests {
         raw("ui.prefs", json!({"button": "cancel"}));
         let cam = raw("ui.camera", serde_json::Value::Null);
         assert!((cam["result"]["distance"].as_f64().unwrap() / distance - 1.0).abs() < 1e-9, "{cam}");
+    }
+
+    /// Company joint rule sets saved in the Fabrication Rules window while Preferences is open
+    /// stay through its Cancel, and the held settings written meanwhile carry them (#21885).
+    #[test]
+    fn cancel_keeps_a_company_rule_set_saved_meanwhile() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Graphics"}));
+        let acme = solidcraft_engine::doc::joint_rules::Company {
+            name: "Acme".into(),
+            base: solidcraft_engine::doc::joint_rules::Set::Eurocode,
+            edge_factor: 1.1,
+            pitch_factor: 1.0,
+            bolts: Vec::new(),
+            thicknesses: Vec::new(),
+            punching: true,
+        };
+        h.app.preferences.joint_rule_sets.add(acme).unwrap();
+        let held = super::held_overlay(&h.app).unwrap();
+        assert_eq!(held["preferences"]["joint_rule_sets"].as_array().map(Vec::len), Some(1), "{held:?}");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.joint_rule_sets.sets().len(), 1);
     }
 
     /// The angle is kept between runs.

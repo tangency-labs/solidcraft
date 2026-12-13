@@ -257,19 +257,24 @@ pub(crate) fn centrelines(p: &solidcraft_engine::Preview) -> Vec<Centreline> {
     p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).flat_map(|id| feature_centrelines(p, id)).collect()
 }
 
-/// The checks of the first Joint Plate a preview's replies name, read from the state before it
-/// as `frame.joint_plate.check` reads them; None when no reply names one.
-pub fn joint_plate_checks(p: &solidcraft_engine::Preview) -> Option<Vec<joint_plate::Check>> {
-    let f = p
-        .replies
-        .iter()
-        .filter_map(|r| r.get("feature").and_then(Value::as_u64))
-        .filter_map(|id| p.doc.feature(id))
-        .find(|f| matches!(f.kind, FeatureKind::FrameJointPlate { .. }))?;
-    Some(
-        joint_plate::checks(&p.doc, &p.doc.evaluation_values(), f, &p.model.state_before(f.id))
-            .unwrap_or_else(|e| vec![joint_plate::Check { level: joint_plate::Level::Error, text: e.to_string() }]),
-    )
+/// The checks of the Joint Plate that commands `cmds` make or redefine, as
+/// `frame.joint_plate.check {params}` gives them on session `s` before the commands (for an edit,
+/// the design its step runs in): a plate Enforce refuses still lists every break. None when no
+/// command makes one.
+pub fn joint_plate_checks(s: &solidcraft_engine::Session, cmds: &[(String, Value)]) -> Option<Vec<joint_plate::Check>> {
+    let (params, step) = cmds.iter().find_map(|(c, p)| match c.as_str() {
+        "frame.joint_plate" => Some((p, None)),
+        "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("frame.joint_plate") => {
+            Some((p.get("params")?, p.get("feature").and_then(Value::as_u64)))
+        }
+        _ => None,
+    })?;
+    let mut scratch = crate::dialogs_rotate_member::design_of(s, step);
+    let checks = scratch
+        .execute("frame.joint_plate.check", &serde_json::json!({ "params": params }))
+        .map_err(|e| e.to_string())
+        .and_then(|r| serde_json::from_value(r["checks"].clone()).map_err(|e| e.to_string()));
+    Some(checks.unwrap_or_else(|e| vec![joint_plate::Check::new(joint_plate::Level::Error, e)]))
 }
 
 /// The centrelines of Frame Member feature `id` among a preview's features, in member order:

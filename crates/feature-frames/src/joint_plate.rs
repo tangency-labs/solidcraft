@@ -35,6 +35,7 @@
 use std::f64::consts::{PI, TAU};
 
 use cad_geom::Aabb3;
+use cad_geom::det;
 use cad_geom::plate_layout::{
     self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, distances_to,
     line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance,
@@ -1213,6 +1214,19 @@ const FLUSH: f64 = 1e-6;
 /// [`MIN_PACKER`], in member order. For [`Levels::near_gaps`] or [`Levels::far_gaps`].
 pub fn thin_gaps(gaps: &[f64]) -> Vec<(usize, f64)> {
     gaps.iter().copied().enumerate().filter(|&(_, g)| FLUSH < g && g < MIN_PACKER).collect()
+}
+
+/// The distance between neighbouring holes of two staggered lines `gauge` apart, whose holes
+/// sit `pitch` apart along each line with the second line's half a pitch along.
+pub fn stagger_pair(gauge: f64, pitch: f64) -> f64 {
+    det::hypot(gauge, pitch / 2.0)
+}
+
+/// The gauge of two staggered lines whose neighbouring holes, `pitch` apart along each line with
+/// the second line's half a pitch along, are `pair` apart: the inverse of [`stagger_pair`], 0
+/// when half a pitch already reaches `pair`.
+pub fn stagger_gauge(pair: f64, pitch: f64) -> f64 {
+    (pair * pair - (pitch / 2.0) * (pitch / 2.0)).max(0.0).sqrt()
 }
 
 #[cfg(test)]

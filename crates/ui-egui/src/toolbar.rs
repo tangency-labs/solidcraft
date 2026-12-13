@@ -3506,7 +3506,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_fabrication_rules::is_open(ctx, app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
     // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
     let inline_editor = crate::dim_view::editing() || crate::drawing_workspace::table_window::editing(app, ctx);

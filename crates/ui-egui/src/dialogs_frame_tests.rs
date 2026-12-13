@@ -4170,10 +4170,12 @@ fn joint_plate_dialog_sends_every_setting() {
         pitch,
         gauge,
         end_clearance,
+        rules,
     } = &f.kind
     else {
         panic!("{:?}", f.kind)
     };
+    assert_eq!(*rules, None);
     use solidcraft_engine::doc::joint_plate as jp;
     assert_eq!(joints.len(), 1);
     assert_eq!(joints[0].members.len(), 3);
@@ -4346,6 +4348,737 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
     let now = serde_json::to_value(app.preview.joint_plate_checks.as_ref().unwrap()).unwrap();
     assert_eq!(now, checks_once_made(&app));
     assert_eq!(now.as_array().unwrap().len(), 6, "{now}");
+}
+
+/// The position of bolt `name` in the dialog's list.
+fn bolt(name: &str) -> usize {
+    solidcraft_engine::doc::joint_rules::BOLTS.iter().position(|(n, _)| *n == name).unwrap()
+}
+
+/// The K joint's dialog with one hole line, its rule set chosen as the Rules rows choose it.
+fn eurocode_dialog(app: &mut SolveApp, m: &[String]) -> Dialog {
+    let face = chord_top(app, &m[0]);
+    let mut d = joint_plate_dialog(app, face);
+    let k = joint_plate(&mut d);
+    assert_eq!(k.lines, 1);
+    let was = k.rules.clone();
+    k.rules.set = 1;
+    crate::dialogs_joint_plate::rules_changed(app, k, &was);
+    d
+}
+
+#[test]
+fn choosing_eurocode_fills_the_typical_spacings() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    // Long enough for a hole on the chord past the braces: under Enforce a member without one is refused.
+    joint_plate(&mut d).reach = "260 mm".into();
+    let Kind::JointPlate(k) = &d.kind else { panic!() };
+    // M20, d₀ 22: the minimums × 1.25 up to a whole 5 mm.
+    assert_eq!([&k.edge_distance, &k.pitch, &k.end_clearance], ["35 mm", "65 mm", "35 mm"]);
+    assert_eq!(k.gauge, "70 mm");
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    assert!(p.get("hole_diameter").is_none(), "the hole comes from the bolt: {p}");
+    let rules = json!({
+        "set": "eurocode", "mode": "enforce", "preset": "typical", "bolt": "M20", "bolt_grade": "8.8", "exc": "exc2",
+        "edge_grade": "p1", "holes": "drilled", "exposed": true,
+    });
+    assert_eq!(p["rules"], rules);
+    assert_eq!((&p["edge_distance"], &p["pitch"], &p["end_clearance"]), (&json!("35 mm"), &json!("65 mm"), &json!("35 mm")));
+    run_all(&mut app, c);
+    let FeatureKind::FrameJointPlate { hole_diameter, rules: Some(r), .. } = &app.session.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!((hole_diameter.as_str(), r.bolt.as_str()), ("22 mm", "M20"));
+}
+
+#[test]
+fn a_bigger_bolt_moves_values_up_under_enforce() {
+    // One hole line: the gauge row is hidden, so the gauge isn't moved or noted.
+    for (mode, want) in [(0, ["36 mm", "66 mm", "70 mm", "36 mm"]), (1, ["28 mm", "65 mm", "70 mm", "35 mm"])] {
+        let (mut app, m) = joint_plate_k();
+        let mut d = eurocode_dialog(&mut app, &m);
+        let k = joint_plate(&mut d);
+        k.rules.preset = 2;
+        k.rules.mode = mode;
+        k.edge_distance = "28 mm".into();
+        let was = k.rules.clone();
+        k.rules.bolt = bolt("M27");
+        crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+        // M27, d₀ 30: e ≥ 36, p ≥ 66, gauge ≥ 72, end ≥ 36.
+        assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], want, "mode {mode}");
+        let notes: &[&str] =
+            if mode == 0 { &["Edge distance 28 → 36 mm for M27", "Pitch 65 → 66 mm for M27", "End clearance 35 → 36 mm for M27"] } else { &[] };
+        assert_eq!(k.moved, notes, "mode {mode}");
+        assert_eq!(k.rules.preset, 2, "a bump keeps Custom");
+    }
+}
+
+/// The bump reads a bare number in the design's units, as OK does: in an inch design an edge of
+/// "2" (50.8 mm) is over M27's 36 mm and stays.
+#[test]
+fn the_bump_reads_bare_numbers_in_the_designs_units() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    app.session.doc_mut().units = "in".into();
+    let k = joint_plate(&mut d);
+    k.rules.preset = 2;
+    k.edge_distance = "2".into();
+    let was = k.rules.clone();
+    k.rules.bolt = bolt("M27");
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    assert_eq!(k.edge_distance, "2");
+    assert!(!k.moved.iter().any(|n| n.starts_with("Edge distance")), "{:?}", k.moved);
+}
+
+/// Two staggered lines under Custom and Enforce: M20 → M27 (d₀ 30) moves the pitch 65 → 72, as
+/// note 5 keeps two holes of one line 2.4 d₀ = 72 apart too, then the gauge to keep the diagonal
+/// pairs 72 apart at that pitch: √(72² − 36²) = 62.35 → 62.4 (note 5's 1.2 d₀ = 36 alone would
+/// keep 55). Typing a spacing clears the notes.
+#[test]
+fn a_bigger_bolt_moves_a_staggered_gauge_with_the_pitch() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    let k = joint_plate(&mut d);
+    (k.lines, k.pattern, k.rules.preset) = (2, 1, 2);
+    [k.edge_distance, k.pitch, k.gauge, k.end_clearance] = ["40 mm", "65 mm", "55 mm", "40 mm"].map(String::from);
+    let was = k.rules.clone();
+    k.rules.bolt = bolt("M27");
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["40 mm", "72 mm", "62.4 mm", "40 mm"]);
+    assert_eq!(k.moved, ["Pitch 65 → 72 mm for M27", "Gauge 55 → 62.4 mm for M27"]);
+    let typed = [k.edge_distance.clone(), k.pitch.clone(), k.gauge.clone(), k.end_clearance.clone()];
+    k.pitch = "70 mm".into();
+    crate::dialogs_joint_plate::spacings_changed(k, &typed, 1);
+    assert!(k.moved.is_empty(), "{:?}", k.moved);
+}
+
+/// Review Focus 5: under Enforce every break is listed with its clause and OK is grey; Warn only
+/// keeps the typed values, lists them as warnings and enables OK.
+#[test]
+fn enforce_lists_every_break_and_greys_ok() {
+    let (app, m) = joint_plate_k();
+    let mut h = crate::scenario::Harness::new();
+    *h.app = app;
+    let mut d = eurocode_dialog(&mut h.app, &m);
+    let k = joint_plate(&mut d);
+    k.rules.preset = 2;
+    k.pitch = "40 mm".into();
+    k.edge_distance = "20 mm".into();
+    h.app.dialog = Some(d);
+    let breaks = [
+        "edge distance 20 mm is under 1.2 d₀ = 26.4 mm (EN 1993-1-8 Table 3.3); make it at least 26.4 mm",
+        "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm",
+    ];
+    for (mode, level, ok) in [(0, joint_plate::Level::Error, 0.0), (1, joint_plate::Level::Warn, 1.0)] {
+        joint_plate(h.app.dialog.as_mut().unwrap()).rules.mode = mode;
+        h.frame();
+        settle_preview(&mut h.app);
+        h.frames(2);
+        let checks = h.app.preview.joint_plate_checks.clone().unwrap();
+        let broken: Vec<&str> = checks.iter().filter(|c| c.level == level).map(|c| c.text.as_str()).collect();
+        assert_eq!(broken, breaks, "mode {mode}: {checks:?}");
+        assert!(checks.iter().filter(|c| c.level == level).all(|c| c.clause.as_deref() == Some("EN 1993-1-8 Table 3.3")));
+        assert!(!checks.iter().any(|c| c.level == joint_plate::Level::Error && mode == 1), "{checks:?}");
+        assert_eq!(h.app.preview.error.is_some(), mode == 0, "{:?}", h.app.preview.error);
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(ok), "mode {mode}");
+        let k = joint_plate(h.app.dialog.as_mut().unwrap());
+        assert_eq!((k.pitch.as_str(), k.edge_distance.as_str(), k.rules.preset), ("40 mm", "20 mm", 2));
+        // Each break shows with where it comes from.
+        let lines: Vec<String> = crate::dialogs_joint_plate::check_lines(&h.app).into_iter().map(|(t, _)| t).collect();
+        let at = lines.iter().position(|l| l == breaks[0]).unwrap();
+        assert_eq!(lines[at + 1], "EN 1993-1-8 Table 3.3 · EN 1993-1-8:2005 · checked");
+    }
+}
+
+#[test]
+fn joint_plate_rules_edit_round_trip() {
+    let (mut app, m) = joint_plate_k();
+    let face = chord_top(&app, &m[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    let k = joint_plate(&mut d);
+    let was = k.rules.clone();
+    k.rules.set = 1;
+    k.rules.bolt = bolt("M24");
+    k.rules.mode = 1;
+    k.rules.holes = 1;
+    k.rules.exposed = false;
+    k.rules.bolt_grade = 3;
+    k.rules.exc = 2;
+    k.rules.edge_grade = 2;
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    let made = apply_commands(&app, &d).unwrap();
+    let rules = json!({
+        "set": "eurocode", "mode": "warn", "preset": "typical", "bolt": "M24", "bolt_grade": "10.9", "exc": "exc3",
+        "edge_grade": "p3", "holes": "punched", "exposed": false,
+    });
+    assert_eq!(made[0].1["rules"], rules);
+    run_all(&mut app, made.clone());
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"], made[0].1);
+}
+
+/// A company set tightening Eurocode: edge and pitch × 1.1, the bolts given, any thickness.
+fn company(name: &str, bolts: &[&str]) -> solidcraft_engine::doc::joint_rules::Company {
+    solidcraft_engine::doc::joint_rules::Company {
+        name: name.into(),
+        base: solidcraft_engine::doc::joint_rules::Set::Eurocode,
+        edge_factor: 1.1,
+        pitch_factor: 1.1,
+        bolts: bolts.iter().map(|b| b.to_string()).collect(),
+        thicknesses: Vec::new(),
+        punching: true,
+    }
+}
+
+/// The preferences' company sets, replaced by `sets`.
+fn company_sets(app: &mut SolveApp, sets: &[solidcraft_engine::doc::joint_rules::Company]) {
+    app.preferences.joint_rule_sets = crate::joint_rule_sets::Library::default();
+    for set in sets {
+        app.preferences.joint_rule_sets.add(set.clone()).unwrap();
+    }
+}
+
+/// Choosing entry `i` of the set picker, as the Rules rows do.
+fn choose_set(app: &SolveApp, k: &mut crate::dialogs_joint_plate::JointPlate, i: usize) {
+    let was = k.rules.clone();
+    crate::dialogs_joint_plate::choose_set(app, &mut k.rules, i);
+    crate::dialogs_joint_plate::rules_changed(app, k, &was);
+}
+
+/// Review Focus 4, Ruling 7: a company set chosen under Custom and Enforce whose bolts leave out
+/// M20 moves the bolt to the next size up it lists, noted, and the spacings up to its tightened
+/// minimums (M24, d₀ 26: edge and end 1.2 × 26 × 1.1 = 34.32, pitch 2.2 × 26 × 1.1 = 62.92 under
+/// the 65 typed). With no bigger size listed, the bolt takes the largest.
+#[test]
+fn company_set_moves_the_bolt_into_its_list() {
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, &[company("Acme", &["M16", "M24"]), company("Small", &["M12", "M16"])]);
+    let mut d = eurocode_dialog(&mut app, &m);
+    let k = joint_plate(&mut d);
+    k.rules.preset = 2;
+    [k.edge_distance, k.pitch, k.end_clearance] = ["30 mm", "65 mm", "30 mm"].map(String::from);
+    let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
+    assert_eq!((sets.as_slice(), chosen), (["None", "Eurocode (draft)", "Acme", "Small"].map(String::from).as_slice(), 1));
+    choose_set(&app, k, 2);
+    assert_eq!(k.rules.company, Some(company("Acme", &["M16", "M24"])));
+    assert_eq!(k.rules.bolt, bolt("M24"));
+    assert_eq!([&k.edge_distance, &k.pitch, &k.end_clearance], ["34.32 mm", "65 mm", "34.32 mm"]);
+    assert_eq!(k.moved, ["Bolt M20 → M24 for Acme", "Edge distance 30 → 34.32 mm for M24", "End clearance 30 → 34.32 mm for M24"]);
+    choose_set(&app, k, 3);
+    assert_eq!(k.rules.bolt, bolt("M16"));
+    assert_eq!(k.moved, ["Bolt M24 → M16 for Small"]);
+    // Back to Eurocode: M16 is taken, nothing moves.
+    choose_set(&app, k, 1);
+    assert_eq!((k.rules.company.as_ref(), k.rules.bolt), (None, bolt("M16")));
+    assert!(k.moved.is_empty(), "{:?}", k.moved);
+}
+
+/// Review Focus 2: a plate keeps its company set after preferences change or delete it. The
+/// command sends the set in full with its base; the edit lists the stored set by name, chosen,
+/// and sends it unchanged.
+#[test]
+fn edit_keeps_a_company_set_missing_from_preferences() {
+    let acme = company("Acme", &["M16", "M20", "M24"]);
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, std::slice::from_ref(&acme));
+    let mut d = eurocode_dialog(&mut app, &m);
+    choose_set(&app, joint_plate(&mut d), 2);
+    // Long enough for a hole on the chord past the braces: under Enforce a member without one is refused.
+    joint_plate(&mut d).reach = "260 mm".into();
+    let made = apply_commands(&app, &d).unwrap();
+    assert_eq!(made[0].1["rules"]["set"], "eurocode");
+    assert_eq!(made[0].1["rules"]["company"], serde_json::to_value(&acme).unwrap());
+    run_all(&mut app, made.clone());
+    let f = app.session.doc.features.last().unwrap().id;
+    let changed = solidcraft_engine::doc::joint_rules::Company { edge_factor: 1.5, ..acme.clone() };
+    for library in [vec![changed], vec![]] {
+        company_sets(&mut app, &library);
+        let mut e = edit_dialog(&app, f, None).unwrap();
+        let k = joint_plate(&mut e);
+        assert_eq!(k.rules.company.as_ref(), Some(&acme));
+        let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
+        assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (3 + library.len(), Some("Acme (saved in this plate)")));
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].1["params"], made[0].1, "{library:?}");
+    }
+}
+
+/// Review Focus 5: a hand-edited settings file's company sets that don't read, are looser than
+/// their base, have an unknown key or repeat a name in any case are dropped; the rest of the
+/// preferences load.
+#[test]
+fn a_bad_company_set_in_preferences_is_dropped() {
+    let good = serde_json::to_value(company("Acme", &["M20"])).unwrap();
+    let with = |name: &str, key: &str, v: Value| {
+        let mut set = good.clone();
+        set["name"] = json!(name);
+        set[key] = v;
+        set
+    };
+    let sets = json!([
+        null,
+        good,
+        with("Loose", "edge_factor", json!(0.9)),
+        with("ACME", "pitch_factor", json!(1.2)),
+        with("Extra", "colour", json!("red")),
+        with("M99", "bolts", json!(["M99"])),
+        {"name": "Incomplete"},
+        serde_json::to_value(company("Beta", &[])).unwrap(),
+    ]);
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.load_prefs(&json!({"preferences": {"length_decimals": 4, "joint_rule_sets": sets}}).to_string());
+    assert_eq!(app.preferences.length_decimals, 4);
+    let names: Vec<&str> = app.preferences.joint_rule_sets.sets().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Acme", "Beta"]);
+}
+
+/// Settings saved before company sets load with none, and the picker lists the built-in sets only.
+#[test]
+fn older_settings_load_with_no_company_sets() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &[])]);
+    app.preferences.length_decimals = 4;
+    let mut saved: Value = serde_json::from_str(&app.prefs()).unwrap();
+    assert!(saved["preferences"].as_object_mut().unwrap().remove("joint_rule_sets").is_some());
+    let mut older = SolveApp::new(Session::default(), Services::default());
+    older.load_prefs(&saved.to_string());
+    assert_eq!(older.preferences.length_decimals, 4);
+    assert!(older.preferences.joint_rule_sets.sets().is_empty());
+    let (sets, _) = crate::dialogs_joint_plate::set_choices(&older, &crate::dialogs_joint_plate::Rules::default(), false);
+    assert_eq!(sets, ["None", "Eurocode (draft)"]);
+}
+
+/// A set refused by `add`, `replace` or `import` leaves the library as it was; an import adds the
+/// valid sets whose names are free and names the rest.
+#[test]
+fn a_refused_company_set_leaves_the_library_unchanged() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &["M20"])]);
+    let library = &mut app.preferences.joint_rule_sets;
+    let before = library.clone();
+    let loose = solidcraft_engine::doc::joint_rules::Company { edge_factor: 0.9, ..company("Loose", &[]) };
+    assert!(library.add(loose.clone()).unwrap_err().contains("edge_factor"));
+    assert_eq!(library.add(company("ACME", &[])).unwrap_err(), "A rule set named \"ACME\" already exists");
+    assert!(library.replace("Acme", loose.clone()).is_err());
+    assert_eq!(*library, before);
+    assert_eq!(library.import(vec![company("Beta", &[]), loose, company("acme", &[])]), (1, vec!["Loose".to_string(), "acme".to_string()]));
+    let names: Vec<&str> = library.sets().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Acme", "Beta"]);
+    assert!(library.replace("beta", company("Acme", &[])).is_err(), "a rename onto another set's name");
+    library.replace("beta", company("Gamma", &[])).unwrap();
+    library.remove("ACME");
+    assert_eq!(library.get("gamma"), Some(&company("Gamma", &[])));
+    assert_eq!(library.sets().len(), 1);
+}
+
+/// The Fabrication Rules window's names of the company sets in preferences.
+fn company_names(app: &SolveApp) -> Vec<String> {
+    app.preferences.joint_rule_sets.sets().iter().map(|c| c.name.clone()).collect()
+}
+
+/// Ruling 3: Copy to Company Set… on Eurocode makes a company set of factors 1 with no
+/// restrictions, shown and editable; None has nothing to copy. The limits table shows each
+/// limit's value with the company factor alongside (Appendix A: e₁ 1.2 × d₀), its clause, edition
+/// and confidence as a word.
+#[test]
+fn copy_eurocode_makes_an_editable_company_set() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Set;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    m.select(library, Shown::Builtin(Set::None));
+    assert!(m.copy(library, "Shop").is_err(), "None has no limits to copy");
+    assert!(library.sets().is_empty());
+    m.select(library, Shown::Builtin(Set::Eurocode));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    assert_eq!(rows.len(), 14);
+    assert_eq!(rows[3], ["Least edge distance (× d₀)", "1.2", "EN 1993-1-8 Table 3.3", "EN 1993-1-8:2005", "checked"].map(String::from));
+    m.copy(library, "  Shop ").unwrap();
+    let shop = solidcraft_engine::doc::joint_rules::Company { edge_factor: 1.0, pitch_factor: 1.0, punching: true, ..company("Shop", &[]) };
+    assert_eq!(library.get("Shop"), Some(&shop));
+    assert_eq!(m.shown, Shown::Company("Shop".into()));
+    // Edited: stricter factors, two bolts, two thicknesses, no punching.
+    let draft = m.draft.as_mut().unwrap();
+    // A decimal comma reads as in every number field (#1347): thicknesses part at semicolons or
+    // spaces, so "12,5" is one thickness.
+    draft.edge_factor = "1,1".into();
+    draft.pitch_factor = "1.25".into();
+    draft.bolts[2] = true;
+    draft.bolts[4] = true;
+    draft.thicknesses = "12,5; 15".into();
+    draft.punching = false;
+    assert!(m.modified(library));
+    m.save(library).unwrap();
+    assert!(!m.modified(library));
+    assert_eq!(m.draft.as_ref().map(|d| d.thicknesses.as_str()), Some("12.5; 15"), "the stored values, as stored");
+    let saved = library.get("Shop").unwrap();
+    assert_eq!((saved.edge_factor, saved.pitch_factor, saved.punching), (1.1, 1.25, false));
+    assert_eq!((saved.bolts.as_slice(), saved.thicknesses.as_slice()), (["M16", "M20"].map(String::from).as_slice(), [12.5, 15.0].as_slice()));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    assert_eq!((rows[3][1].as_str(), rows[5][1].as_str(), rows[0][1].as_str()), ("1.2 × 1.1", "2.2 × 1.25", "1"));
+    // A company set copies as a duplicate; a name taken in any case is refused.
+    m.copy(library, "Shop 2").unwrap();
+    assert_eq!(library.get("Shop 2").map(|c| c.bolts.len()), Some(2));
+    assert!(m.copy(library, "shop").unwrap_err().contains("already exists"));
+    m.rename(library, "Yard").unwrap();
+    assert_eq!(company_names(&app), ["Shop", "Yard"]);
+}
+
+/// An edit that would loosen the set (an edge factor under 1), or that doesn't read, is refused
+/// with its text in the window, and preferences keep the set as it was.
+#[test]
+fn a_looser_edit_is_refused_and_not_saved() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &["M20"])]);
+    let before = app.preferences.joint_rule_sets.clone();
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    m.select(library, Shown::Company("Acme".into()));
+    for (edge, thicknesses, refusal) in
+        [("0.9", "", "edge_factor"), ("1.2", "10, ten", "\"ten\" is not a number"), ("NaN", "", "\"NaN\" is not a number")]
+    {
+        let draft = m.draft.as_mut().unwrap();
+        draft.edge_factor = edge.into();
+        draft.thicknesses = thicknesses.into();
+        assert!(m.save(library).is_err());
+        assert!(m.error.as_deref().unwrap().contains(refusal), "{:?}", m.error);
+        assert_eq!(*library, before);
+        assert!(m.modified(library), "the typed values stay in the window");
+    }
+}
+
+/// Export writes every company set; importing the file back skips and names the sets whose names
+/// preferences have (Ruling 4) and adds the rest.
+#[test]
+fn export_then_import_round_trips_and_skips_clashes() {
+    let folder = std::env::temp_dir().join(format!("solidcraft-joint-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("joint-rules.json").to_string_lossy().into_owned();
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let (acme, beta) = (company("Acme", &["M16", "M20"]), company("Beta", &[]));
+    company_sets(&mut app, &[acme, beta.clone()]);
+    let (message, error) = crate::dialogs_fabrication_rules::export(&mut app, &path);
+    assert_eq!((message.as_str(), error), ("Exported 2 rule sets.", false));
+    let mut other = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut other, &[company("ACME", &[])]);
+    let (message, error) = crate::dialogs_fabrication_rules::import(&mut other, &path);
+    assert!(!error, "{message}");
+    assert!(message.starts_with("Imported 1 rule sets.") && message.ends_with(": Acme."), "{message}");
+    assert_eq!(other.preferences.joint_rule_sets.get("Beta"), Some(&beta));
+    assert_eq!(other.preferences.joint_rule_sets.get("acme"), Some(&company("ACME", &[])), "a clash never changes a set");
+    let mut fresh = SolveApp::new(Session::default(), Services::default());
+    crate::dialogs_fabrication_rules::import(&mut fresh, &path);
+    assert_eq!(fresh.preferences.joint_rule_sets, app.preferences.joint_rule_sets);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Review Focus 1: a hostile file (a looser factor in one set, an unknown key, a file over the
+/// size limit, not JSON) is refused whole and preferences are unchanged.
+#[test]
+fn a_refused_joint_rule_file_leaves_preferences_unchanged() {
+    let folder = std::env::temp_dir().join(format!("solidcraft-joint-rules-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("bad.json").to_string_lossy().into_owned();
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &["M20"])]);
+    let before = app.preferences.joint_rule_sets.clone();
+    let good = serde_json::to_value(company("Beta", &[])).unwrap();
+    let mut loose = serde_json::to_value(company("Loose", &[])).unwrap();
+    loose["pitch_factor"] = json!(0.9);
+    let file = |sets: Value| json!({"format": "solidcraft-joint-rules", "version": 1, "sets": sets}).to_string();
+    // A valid file padded past the size limit: refused for its size alone.
+    let valid = file(json!([good.clone()]));
+    let padded = format!("{valid}{}", " ".repeat(solidcraft_engine::doc::joint_rule_file::MAX_FILE_BYTES));
+    for text in [file(json!([good.clone(), loose])), file(json!([good, {"name": "X", "colour": "red"}])), padded, "{".into()] {
+        std::fs::write(&path, text).unwrap();
+        let (message, error) = crate::dialogs_fabrication_rules::import(&mut app, &path);
+        assert!(error && message.starts_with("Couldn't import rule sets"), "{message}");
+        assert_eq!(app.preferences.joint_rule_sets, before);
+    }
+    // Unpadded, the same file imports.
+    std::fs::write(&path, valid).unwrap();
+    let (message, error) = crate::dialogs_fabrication_rules::import(&mut app, &path);
+    assert!(!error, "{message}");
+    assert_eq!(company_names(&app), ["Acme", "Beta"]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Delete asks through a confirmation first: pressing it removes nothing; confirming removes the
+/// set and shows Eurocode. A built-in set can't be deleted.
+#[test]
+fn delete_asks_first() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Set;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &[]), company("Beta", &[])]);
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    m.ask_delete();
+    assert!(!m.deleting, "Eurocode is built in");
+    m.select(library, Shown::Company("Acme".into()));
+    m.ask_delete();
+    assert!(m.deleting);
+    assert_eq!(library.sets().len(), 2);
+    m.delete(library);
+    assert_eq!((m.shown.clone(), m.deleting), (Shown::Builtin(Set::Eurocode), false));
+    assert_eq!(company_names(&app), ["Beta"]);
+}
+
+/// I1: Manage… saves, renames or deletes the company set a new plate's dialog has chosen. The dialog
+/// follows (Ruling 7's bolt move with it), and the preview and the command use the set as it is
+/// now; the restriction checks cite the set with no empty edition. Deleted, the plate falls back to
+/// Eurocode with a note. A set the dialog holds that preferences don't have is listed by name only.
+#[test]
+fn a_new_plate_follows_the_company_set_the_window_changes() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Company;
+    let acme = company("Acme", &["M16", "M20", "M24"]);
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, std::slice::from_ref(&acme));
+    let mut d = eurocode_dialog(&mut app, &m);
+    choose_set(&app, joint_plate(&mut d), 2);
+    let mut w = Manager::default();
+    w.select(&app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
+    let follow = |app: &SolveApp, d: &mut Dialog, w: &mut Manager| {
+        let (old, new) = w.changed.take().expect("a change to follow");
+        crate::dialogs_joint_plate::company_changed(app, joint_plate(d), &old, new.as_ref());
+    };
+    // Save: a stricter edge factor, and bolts without M20.
+    let draft = w.draft.as_mut().unwrap();
+    draft.edge_factor = "1,3".into();
+    draft.bolts[bolt("M20")] = false;
+    w.save(&mut app.preferences.joint_rule_sets).unwrap();
+    follow(&app, &mut d, &mut w);
+    let stricter = Company { edge_factor: 1.3, bolts: vec!["M16".into(), "M24".into()], ..acme.clone() };
+    let k = joint_plate(&mut d);
+    assert_eq!((k.rules.company.as_ref(), k.rules.bolt), (Some(&stricter), bolt("M24")));
+    assert_eq!(k.moved.first().map(String::as_str), Some("Bolt M20 → M24 for Acme"));
+    let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, false);
+    assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (3, Some("Acme")));
+    let made = apply_commands(&app, &d).unwrap();
+    assert_eq!(made[0].1["rules"]["company"], serde_json::to_value(&stricter).unwrap());
+    app.dialog = Some(d);
+    settle_preview(&mut app);
+    let lines: Vec<String> = crate::dialogs_joint_plate::check_lines(&app).into_iter().map(|(t, _)| t).collect();
+    assert!(lines.iter().any(|l| l == "Acme · checked"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("·  ·")), "{lines:?}");
+    let mut d = app.dialog.take().unwrap();
+    // Rename.
+    w.rename(&mut app.preferences.joint_rule_sets, "Yard").unwrap();
+    follow(&app, &mut d, &mut w);
+    let yard = Company { name: "Yard".into(), ..stricter.clone() };
+    let k = joint_plate(&mut d);
+    assert_eq!(k.rules.company.as_ref(), Some(&yard));
+    assert_eq!(crate::dialogs_joint_plate::set_choices(&app, &k.rules, false), (["None", "Eurocode (draft)", "Yard"].map(String::from).to_vec(), 2));
+    // A set held but missing from preferences: by name, not "saved in this plate".
+    let mut held = k.rules.clone();
+    held.company = Some(acme.clone());
+    assert_eq!(crate::dialogs_joint_plate::set_choices(&app, &held, false).0.last().map(String::as_str), Some("Acme"));
+    // Delete.
+    w.delete(&mut app.preferences.joint_rule_sets);
+    follow(&app, &mut d, &mut w);
+    let k = joint_plate(&mut d);
+    assert_eq!((k.rules.set, k.rules.company.as_ref()), (1, None));
+    assert_eq!(k.moved.last().map(String::as_str), Some("Yard was deleted; Eurocode is used"));
+    assert_eq!(crate::dialogs_joint_plate::set_choices(&app, &k.rules, false), (["None", "Eurocode (draft)"].map(String::from).to_vec(), 1));
+    let made = apply_commands(&app, &d).unwrap();
+    assert!(made[0].1["rules"].get("company").is_none_or(Value::is_null), "{}", made[0].1["rules"]);
+}
+
+/// I1 for an edit: a stored set that merely shares its name with one in preferences doesn't follow
+/// a save; one picked from preferences in the edit does. Deleted, the edit keeps the copy it
+/// stores, listed as saved in the plate.
+#[test]
+fn an_edited_plate_keeps_its_stored_set_when_the_window_deletes_it() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Company;
+    let acme = company("Acme", &["M16", "M20", "M24"]);
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, std::slice::from_ref(&acme));
+    let mut d = eurocode_dialog(&mut app, &m);
+    choose_set(&app, joint_plate(&mut d), 2);
+    joint_plate(&mut d).reach = "260 mm".into();
+    let made = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, made);
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut w = Manager::default();
+    let change = |app: &mut SolveApp, w: &mut Manager, edge: &str| {
+        w.select(&app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
+        w.draft.as_mut().unwrap().edge_factor = edge.into();
+        w.save(&mut app.preferences.joint_rule_sets).unwrap();
+        w.changed.take().unwrap()
+    };
+    // Preferences' Acme changed before the edit opened: the stored one doesn't follow a save.
+    change(&mut app, &mut w, "1.2");
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let (old, new) = change(&mut app, &mut w, "1.4");
+    let k = joint_plate(&mut e);
+    crate::dialogs_joint_plate::company_changed(&app, k, &old, new.as_ref());
+    assert_eq!(k.rules.company.as_ref(), Some(&acme));
+    // Picked from preferences in this edit, it follows a save.
+    let was = k.rules.clone();
+    crate::dialogs_joint_plate::choose_set(&app, &mut k.rules, 2);
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    let (old, new) = change(&mut app, &mut w, "1.5");
+    let k = joint_plate(&mut e);
+    crate::dialogs_joint_plate::company_changed(&app, k, &old, new.as_ref());
+    let stored = Company { edge_factor: 1.5, ..acme.clone() };
+    assert_eq!(k.rules.company.as_ref(), Some(&stored));
+    // Deleted: the edit keeps its copy, listed as saved in the plate.
+    w.delete(&mut app.preferences.joint_rule_sets);
+    let (old, new) = w.changed.take().unwrap();
+    crate::dialogs_joint_plate::company_changed(&app, k, &old, new.as_ref());
+    assert_eq!((k.rules.set, k.rules.company.as_ref()), (1, Some(&stored)));
+    let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, true);
+    assert_eq!(sets.get(chosen).map(String::as_str), Some("Acme (saved in this plate)"));
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["rules"]["company"], serde_json::to_value(&stored).unwrap());
+}
+
+/// An edited plate whose stored set equals the one in preferences: a save of the preferences'
+/// set doesn't change the plate's, as the user never picked it in this edit.
+#[test]
+fn an_edited_plate_keeps_its_stored_set_equal_to_the_librarys() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    let acme = company("Acme", &["M16", "M20", "M24"]);
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, std::slice::from_ref(&acme));
+    let mut d = eurocode_dialog(&mut app, &m);
+    choose_set(&app, joint_plate(&mut d), 2);
+    joint_plate(&mut d).reach = "260 mm".into();
+    let made = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, made);
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let mut w = Manager::default();
+    w.select(&app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
+    w.draft.as_mut().unwrap().edge_factor = "1.5".into();
+    w.save(&mut app.preferences.joint_rule_sets).unwrap();
+    let (old, new) = w.changed.take().unwrap();
+    let k = joint_plate(&mut e);
+    crate::dialogs_joint_plate::company_changed(&app, k, &old, new.as_ref());
+    assert_eq!(k.rules.company.as_ref(), Some(&acme));
+}
+
+/// Enter in Delete's confirmation deletes: the window under it leaves Enter alone.
+#[test]
+fn enter_confirms_a_fabrication_rules_prompt() {
+    use crate::dialogs_fabrication_rules::Shown;
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    company_sets(&mut h.app, &[company("Acme", &[])]);
+    let d = eurocode_dialog(&mut h.app, &m);
+    h.app.dialog = Some(d);
+    h.frames(2);
+    crate::dialogs_fabrication_rules::open(&h.ctx, &h.app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:fabrication_rules:delete"}})).unwrap();
+    h.frames(2);
+    h.frame_with(vec![key(egui::Key::Enter, true)]);
+    h.frame_with(vec![key(egui::Key::Enter, false)]);
+    h.frames(2);
+    assert!(company_names(&h.app).is_empty(), "{:?}", company_names(&h.app));
+}
+
+/// A name longer than the Copy and Rename prompt holds is refused, never cut: "A", 255 spaces and
+/// "B" cut to 256 characters would trim to "A".
+#[test]
+fn a_name_the_prompt_cuts_is_refused() {
+    use crate::dialogs_fabrication_rules::{Manager, Prompt, Shown};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    company_sets(&mut app, &[company("Acme", &[])]);
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    m.select(library, Shown::Company("Acme".into()));
+    let mut name = format!("A{}B", " ".repeat(255));
+    m.bound(&mut name);
+    assert_eq!(name.trim(), "A");
+    assert!(m.answer(library, &Prompt::Rename(name)).is_err());
+    assert_eq!(company_names(&app), ["Acme"]);
+    // Typed shorter again, a name is taken.
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut name = "Yard".to_string();
+    m.bound(&mut name);
+    m.answer(library, &Prompt::Rename(name)).unwrap();
+    assert_eq!(company_names(&app), ["Yard"]);
+}
+
+/// m1: with the Fabrication Rules window open over the Joint Plate dialog, Enter and Escape are
+/// the window's (Escape closes it, the dialog stays), and the dialog's own Cancel still works.
+#[test]
+fn the_joint_plate_dialog_answers_its_buttons_with_fabrication_rules_open() {
+    use crate::dialogs_fabrication_rules::Shown;
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    let d = eurocode_dialog(&mut h.app, &m);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let features = h.app.session.doc.features.len();
+    for k in [egui::Key::Enter, egui::Key::Escape] {
+        crate::dialogs_fabrication_rules::open(&h.ctx, &h.app.preferences.joint_rule_sets, Shown::default());
+        h.frames(2);
+        assert!(crate::dialogs_fabrication_rules::is_open(&h.ctx, h.app.dialog.as_ref()));
+        h.frame_with(vec![key(k, true)]);
+        h.frame_with(vec![key(k, false)]);
+        h.frames(2);
+        assert!(h.app.dialog.is_some(), "{k:?} is the window's");
+        assert_eq!(h.app.session.doc.features.len(), features, "{k:?} made no plate");
+    }
+    assert!(!crate::dialogs_fabrication_rules::is_open(&h.ctx, h.app.dialog.as_ref()), "Escape closed the window");
+    crate::dialogs_fabrication_rules::open(&h.ctx, &h.app.preferences.joint_rule_sets, Shown::default());
+    h.frames(2);
+    // By its label: the window's Close publishes `dialog:cancel` too.
+    h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "the dialog's Cancel closed it with the window open");
+    assert!(!crate::dialogs_fabrication_rules::is_open(&h.ctx, h.app.dialog.as_ref()));
+}
+
+/// The Fabrication Rules window at 1600 × 1000 with a company set shown: every action is on screen
+/// above the window's Close, and the clause, edition and confidence columns hold their widest text.
+#[test]
+fn fabrication_rules_fit_a_1600_by_1000_window() {
+    use crate::dialogs_fabrication_rules::Shown;
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+    company_sets(&mut h.app, &[company("Acme", &["M16", "M20"])]);
+    let d = eurocode_dialog(&mut h.app, &m);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    crate::dialogs_fabrication_rules::open(&h.ctx, &h.app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
+    h.frames(4);
+    let screen = h.ctx.content_rect();
+    let close = handle_at(&format!("dialog:{}", tr!("ui.close"))).expect("the window's Close");
+    for action in ["save", "copy", "rename", "delete", "import", "export"] {
+        let at = handle_at(&format!("dialog:fabrication_rules:{action}")).unwrap();
+        assert!(screen.contains(at) && at.y < close.y - 20.0, "{action} at {at:?}, Close at {close:?}, screen {screen:?}");
+    }
+    let snapshot = solidcraft_engine::doc::joint_rules::resolve(&company("Acme", &["M16", "M20"])).unwrap();
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&snapshot);
+    // Taller, so the whole table is in view: its column widths don't depend on the height.
+    h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+    h.frames(3);
+    let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
+    for (i, column) in [(2, "ui.joint_rules.clause"), (3, "ui.joint_rules.edition"), (4, "ui.joint_rules.confidence")] {
+        for (r, row) in rows.iter().enumerate() {
+            let cell = rect_of(&format!("dialog:table:fabrication_rules_limits:limit_{r}:cell:{}", tr(column))).unwrap();
+            let text = &row[i];
+            let width = h.ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE).size().x);
+            assert!(width <= cell.width(), "{text:?} ({width}) in a {} wide cell", cell.width());
+        }
+    }
 }
 
 #[test]
