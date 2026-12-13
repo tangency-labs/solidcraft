@@ -3848,7 +3848,7 @@ fn ratio_scale(s: &Session, a: u64, ia: usize, b: u64, ib: usize) -> f64 {
 fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.limits";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Change) {
         return Err(bad(cmd, why));
     }
     let i = num(p, "index").unwrap_or(0.0).max(0.0) as usize;
@@ -4190,7 +4190,7 @@ fn kind_change_keeps_links(s: &Session, id: u64, k: JointKind, cmd: &str) -> Res
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
     let cmd = "joint.edit";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Change) {
         return Err(bad(cmd, why));
     }
     let keep_in_place = match p.get("keep_in_place") {
@@ -4576,7 +4576,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, DeleteJointResult { deleted: JointDeleted::Link { deleted_link: i }, param_warnings: Vec::new() });
     }
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Delete) {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
