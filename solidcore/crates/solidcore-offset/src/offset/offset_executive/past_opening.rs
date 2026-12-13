@@ -399,7 +399,7 @@ pub(super) fn cavity(
     } in parts
     {
         let Some(mut made) = declined(as_it_came(k, |k| {
-            isolated::private_cavity(k, &mut part, options, &kept)
+            isolated::private_cavity(k, &mut part, options, &kept, false)
         }))?
         else {
             return Ok(None);

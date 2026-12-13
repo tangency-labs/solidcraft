@@ -3883,7 +3883,9 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 pub(crate) fn nearest_edge(m: &Mesh, p: Vec3) -> Option<(usize, Vec3, f64)> {
     let mut best: Option<(usize, Vec3, f64)> = None;
     for (i, e) in m.edges.iter().enumerate() {
-        if m.seams.get(i).copied().unwrap_or(false) {
+        // A hidden seam is not picked; an authored split on one smooth surface (a Split Face
+        // edge across a cylinder) is a seam too, but drawn and picked, so it projects (#31921).
+        if m.seams.get(i).copied().unwrap_or(false) && !m.sharp_edges.get(i).copied().unwrap_or(false) {
             continue;
         }
         for w in e.windows(2) {
