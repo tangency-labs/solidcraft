@@ -10,6 +10,7 @@
 //! selection still fits, and undo back to the old samples makes it fit again.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use solidcraft_doc::point_cloud::PointCloud;
@@ -25,6 +26,13 @@ use crate::point_cloud_pick::section_keeps;
 /// on the front surface (slanted ones too) are kept, a back wall behind them is not.
 const FRONT_BAND_FACTOR: f64 = 2.0;
 
+/// The last edit mark handed out: every selection's every state gets its own.
+static EDITS: AtomicU64 = AtomicU64::new(0);
+
+fn next_edit() -> u64 {
+    EDITS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// A set of samples of one cloud, by index into the samples the cloud held when it was made.
 #[derive(Clone, Debug)]
 pub struct SampleSelection {
@@ -35,7 +43,8 @@ pub struct SampleSelection {
     len: usize,
     bits: Vec<u64>,
     count: usize,
-    /// Bumped by every change, so a view of the selection knows when to draw it again.
+    /// A mark no other selection, nor this one in another state, has had: a view of the
+    /// selection knows when to draw it again.
     edits: u64,
 }
 
@@ -43,7 +52,14 @@ impl SampleSelection {
     /// An empty selection of `cloud`'s samples as they are now.
     pub fn new(cloud: &PointCloud) -> SampleSelection {
         let len = cloud.len();
-        SampleSelection { cloud: cloud.id, samples: Arc::downgrade(cloud.points.samples()), len, bits: vec![0; len.div_ceil(64)], count: 0, edits: 0 }
+        SampleSelection {
+            cloud: cloud.id,
+            samples: Arc::downgrade(cloud.points.samples()),
+            len,
+            bits: vec![0; len.div_ceil(64)],
+            count: 0,
+            edits: next_edit(),
+        }
     }
 
     /// The id of the cloud the selection belongs to.
@@ -56,7 +72,8 @@ impl SampleSelection {
         self.count
     }
 
-    /// How many times the selection has changed.
+    /// A mark of the selection as it is now: it changes with every change, and no other selection
+    /// (a new one after a clear, say) has had it, so it tells a view the drawn one is stale.
     pub fn edits(&self) -> u64 {
         self.edits
     }
@@ -92,7 +109,7 @@ impl SampleSelection {
             }
         }
         if self.count != before {
-            self.edits += 1;
+            self.edits = next_edit();
         }
         self.count - before
     }
@@ -110,7 +127,7 @@ impl SampleSelection {
             }
         }
         if self.count != before {
-            self.edits += 1;
+            self.edits = next_edit();
         }
         before - self.count
     }
@@ -118,7 +135,7 @@ impl SampleSelection {
     /// Deselect every sample.
     pub fn clear(&mut self) {
         if self.count > 0 {
-            self.edits += 1;
+            self.edits = next_edit();
         }
         self.bits.fill(0);
         self.count = 0;

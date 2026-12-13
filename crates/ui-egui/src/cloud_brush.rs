@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use cad_geom::vec_geom::{depth_on_ray, steps_along, within_radius};
+use cad_geom::vec_geom::{clip_segment, steps_along, within_radius};
 use egui::{Event, PointerButton, Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::SectionPlane;
@@ -32,28 +32,57 @@ const CELL: f32 = 4.0;
 const MAX_HIGHLIGHT: usize = 50_000;
 const MAX_MARKERS: usize = 5_000;
 /// The most dabs between two places of a stroke: dabs half a radius (at least a point) apart
-/// across any view up to this many points, so a stroke inside the view never leaves gaps.
+/// across any view up to this many points, so a stroke (clipped to the view) never leaves gaps.
 const MAX_DABS: usize = 16_384;
+/// The most places of a stroke kept while it waits for an index; beyond them every other one
+/// along a drag is let go, the dabs between its neighbours then covering its path.
+const MAX_WAITING: usize = 4_096;
 /// The default and largest page of sample numbers `ui.cloudSelection` hands out.
 const PAGE: usize = 10_000;
 const MAX_PAGE: usize = 100_000;
 
 /// The card's brush: on or off, its radius, whether it takes samples out, the stroke being
-/// painted (where the pointer was last), the part of it still waiting for an index to be built
-/// (from where, to where), and the samples under it where it rests.
+/// painted (where the pointer was last), the strokes still waiting for an index to be built, and
+/// the samples under it where it rests.
 #[derive(Clone, Debug)]
 pub struct Brush {
     pub on: bool,
     pub radius: f32,
     pub subtract: bool,
     painting: Option<Pos2>,
-    waiting: Option<(Option<Pos2>, Pos2)>,
+    waiting: Option<Waiting>,
     preview: Option<Preview>,
 }
 
 impl Default for Brush {
     fn default() -> Self {
         Brush { on: false, radius: DEFAULT_RADIUS, subtract: false, painting: None, waiting: None, preview: None }
+    }
+}
+
+/// The places of strokes still waiting for an index to be built, in order: each joined to the one
+/// before it (a drag) or not (a stroke's first), after `last`, the place painted last.
+#[derive(Clone, Debug, PartialEq)]
+struct Waiting {
+    last: Option<Pos2>,
+    steps: Vec<(Pos2, bool)>,
+}
+
+impl Waiting {
+    /// `waiting` with the place `at` after it, `joined` to the one before (from `last` when
+    /// nothing waits yet); past [`MAX_WAITING`] places, every other joined one is let go.
+    fn then(waiting: Option<Waiting>, last: Option<Pos2>, at: Pos2, joined: bool) -> Waiting {
+        let mut w = waiting.unwrap_or(Waiting { last, steps: Vec::new() });
+        w.steps.push((at, joined));
+        if w.steps.len() > MAX_WAITING {
+            let end = w.steps.len() - 1;
+            let mut k = 0;
+            w.steps.retain(|(_, joined)| {
+                k += 1;
+                !*joined || k % 2 == 0 || k - 1 == end
+            });
+        }
+        w
     }
 }
 
@@ -95,7 +124,7 @@ struct Preview {
 }
 
 /// The selected samples drawn highlighted (their places in the view), while `eligible` holds and
-/// the selection has had `edits` changes.
+/// the selection is as it was (its edit mark, which no other selection shares).
 struct Highlight {
     eligible: Eligible,
     cloud: u64,
@@ -227,8 +256,10 @@ fn dab(app: &mut SolveApp, proj: &Proj, id: u64, at: Pos2, radius: f32, subtract
 }
 
 /// Dabs from `from` (the stroke's last place) to `to`, half a radius apart so a quick drag leaves
-/// no gaps; one at `to` for a stroke's first. False when a dab waits for an index: the dabs
-/// before it are done, and painting the same way again later repeats them harmlessly.
+/// no gaps; one at `to` for a stroke's first. Only the part within a radius of the view is
+/// painted, so a drag far outside it neither spreads its dabs thin nor wastes them. False when a
+/// dab waits for an index: the dabs before it are done, and painting the same way again later
+/// repeats them harmlessly.
 #[allow(clippy::too_many_arguments)]
 fn paint_to(
     app: &mut SolveApp,
@@ -240,19 +271,50 @@ fn paint_to(
     subtract: bool,
     feedback: Option<&egui::Context>,
 ) -> bool {
+    let view = proj.rect.expand(radius);
     let dabs = match from {
-        Some(f) => steps_along(xy(f), xy(to), f64::from(radius * 0.5).max(1.0), MAX_DABS),
-        None => vec![xy(to)],
+        Some(f) => match clip_segment(xy(f), xy(to), xy(view.min), xy(view.max)) {
+            // Entering the view: a dab where the drag comes in, then on along it.
+            Some((a, b)) => {
+                let mut dabs = if a == xy(f) { Vec::new() } else { vec![a] };
+                dabs.extend(steps_along(a, b, f64::from(radius * 0.5).max(1.0), MAX_DABS));
+                dabs
+            }
+            None => Vec::new(),
+        },
+        None => [xy(to)].into_iter().filter(|_| view.contains(to)).collect(),
     };
     dabs.into_iter().all(|[x, y]| dab(app, proj, id, Pos2::new(x as f32, y as f32), radius, subtract, feedback) != Some(false))
 }
 
+/// Paint the strokes that waited, in order; what still waits for an index, if anything.
+#[allow(clippy::too_many_arguments)]
+fn paint_waiting(
+    app: &mut SolveApp,
+    proj: &Proj,
+    id: u64,
+    waiting: Waiting,
+    radius: f32,
+    subtract: bool,
+    feedback: Option<&egui::Context>,
+) -> Option<Waiting> {
+    let mut last = waiting.last;
+    for (k, (to, joined)) in waiting.steps.iter().enumerate() {
+        if !paint_to(app, proj, id, last.filter(|_| *joined), *to, radius, subtract, feedback) {
+            return Some(Waiting { last, steps: waiting.steps[k..].to_vec() });
+        }
+        last = Some(*to);
+    }
+    None
+}
+
 /// The viewport's pointer while the brush is on: a press over the view starts a stroke, a drag
 /// paints, the release ends it. Navigating, or a view gone out of focus, ends it too. A part of a
-/// stroke that waits for an index to be built is painted once it is (the release doesn't drop it).
+/// stroke that waits for an index to be built is kept, every place it went in order, and painted
+/// once the index is (the release doesn't drop it).
 pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool, navigating: bool) {
     let Some(p) = app.tree.cloud_panel.as_ref().filter(|p| p.brush.on) else { return };
-    let (id, radius, subtract, mut painting, mut waiting) = (p.cloud, p.brush.radius, p.brush.subtract, p.brush.painting, p.brush.waiting);
+    let (id, radius, subtract, mut painting, mut waiting) = (p.cloud, p.brush.radius, p.brush.subtract, p.brush.painting, p.brush.waiting.clone());
     let feedback = Some(ui.ctx());
     if navigating || !ui.input(|i| i.focused) {
         (painting, waiting) = (None, None);
@@ -260,19 +322,19 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         if inside {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        waiting = waiting.filter(|(from, to)| !paint_to(app, proj, id, *from, *to, radius, subtract, feedback));
+        waiting = waiting.and_then(|w| paint_waiting(app, proj, id, w, radius, subtract, feedback));
         for event in ui.input(|i| i.events.clone()) {
             match event {
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
                     if inside && proj.rect.contains(pos) && !crate::shell::covered(app, pos) =>
                 {
-                    waiting = (!paint_to(app, proj, id, None, pos, radius, subtract, feedback)).then_some((None, pos));
+                    let w = Waiting::then(waiting.take(), None, pos, false);
+                    waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
                     painting = Some(pos);
                 }
                 Event::PointerMoved(pos) if let Some(last) = painting => {
-                    // Still waiting: paint from where the waiting part starts, through to here.
-                    let from = waiting.map_or(Some(last), |(from, _)| from);
-                    waiting = (!paint_to(app, proj, id, from, pos, radius, subtract, feedback)).then_some((from, pos));
+                    let w = Waiting::then(waiting.take(), Some(last), pos, true);
+                    waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
                     painting = Some(pos);
                 }
                 Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } | Event::PointerGone => painting = None,
@@ -285,27 +347,49 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     }
 }
 
-/// The places in the view of the selected samples the view shows: those the cloud's filters (as
-/// drawn) and the section keep and no body or cut face hides, at most [`MAX_HIGHLIGHT`] of them.
-/// `None` while an index they need is being built.
+/// The places in the view of the selected samples the view shows, by the brush's own rules: those
+/// the cloud's filters (as drawn) and the section keep, at the front of the scan in their screen
+/// cell and not hidden by a body or cut face, at most [`MAX_HIGHLIGHT`] of them. `None` while an
+/// index they need is being built.
 fn visible_selected(app: &SolveApp, proj: &Proj, sel: &SampleSelection, raw: &PointCloud, feedback: &egui::Context) -> Option<Vec<Pos2>> {
+    if cloud_index_pending(app, raw, Some(feedback)) {
+        return None;
+    }
     let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw.id, k));
     let cloud = crate::point_clouds::as_drawn(raw, playing);
     let filter = cloud.point_filter();
     let section = crate::viewport::section_planes(app);
+    let index = app.viewport.cloud_pick_index.of(raw.points.values());
     let mut covers = Covers::new(app, proj, &section, Some(feedback));
+    // The selected samples in the view, by the screen cell they lie in.
     let stride = sel.count().div_ceil(MAX_HIGHLIGHT).max(1);
-    let mut dots = Vec::new();
+    let mut cells: HashMap<(i32, i32), Vec<(usize, Pos2)>> = HashMap::new();
     for i in sel.indices().step_by(stride) {
         let Some(world) = cloud.world_point(i) else { continue };
         if !filter.keeps(i, world) || !section_keeps(&section, world) {
             continue;
         }
-        let Some(q) = proj.to_screen(world).filter(|q| proj.rect.contains(*q)) else { continue };
-        let hidden = covers.at(Covers::cell_of(q)).is_some_and(|c| depth_on_ray(c.o, c.d, world, c.d, 0.0).is_none_or(|t| t > c.t));
-        if !hidden {
-            dots.push(q);
+        if let Some(q) = proj.to_screen(world).filter(|q| proj.rect.contains(*q)) {
+            cells.entry(Covers::cell_of(q)).or_default().push((i, q));
         }
+    }
+    // Each cell's samples the view shows, as a brush over just that cell takes them.
+    let mut dots = Vec::new();
+    for (cell, chosen) in cells {
+        let centre = Pos2::new((cell.0 as f32 + 0.5) * CELL, (cell.1 as f32 + 0.5) * CELL);
+        let (o, d) = proj.ray(centre);
+        // Out to the cell's corners; its front band as the brush's.
+        let (a, b) = crate::pick_index::reach(proj, centre, CELL * 0.75);
+        let (cell_a, cell_b) = crate::pick_index::reach(proj, centre, CELL * 0.5);
+        let shows = samples_under_brush(
+            &cloud,
+            index.as_deref(),
+            &BrushReach { o, d, a, b, cell_a, cell_b },
+            &section,
+            |world| proj.to_screen(world).map(Covers::cell_of).filter(|c| *c == cell),
+            |c| covers.at(c),
+        );
+        dots.extend(chosen.into_iter().filter(|(i, _)| shows.binary_search(i).is_ok()).map(|(_, q)| q));
     }
     (!covers.waiting).then_some(dots)
 }

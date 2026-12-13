@@ -234,3 +234,21 @@ fn the_index_and_a_full_scan_agree() {
     assert_eq!(with, brush.take(&c, &[], |_| None));
     assert!(!with.is_empty());
 }
+
+#[test]
+fn a_new_selection_never_shares_the_edit_mark_of_one_before_it() {
+    let c = cloud(&grid(3, 0.0), IDENTITY);
+    let mut a = SampleSelection::new(&c);
+    a.add([1]);
+    let (marked, count) = (a.edits(), a.count());
+    // Cleared and painted elsewhere with as many samples: another mark all the same.
+    let mut b = SampleSelection::new(&c);
+    b.add([5]);
+    assert_eq!(b.count(), count);
+    assert_ne!(b.edits(), marked);
+    let unchanged = b.edits();
+    b.add([5]);
+    assert_eq!(b.edits(), unchanged, "a change that changes nothing keeps the mark");
+    b.clear();
+    assert_ne!(b.edits(), unchanged);
+}

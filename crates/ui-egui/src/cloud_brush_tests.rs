@@ -225,3 +225,44 @@ fn the_highlight_shows_only_selected_samples_the_view_shows() {
     assert_eq!(shown(&h), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// How many selected samples the highlight draws in the view as it is now.
+fn highlighted(h: &Harness, id: u64) -> usize {
+    let ctx = egui::Context::default();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let raw = h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap();
+    super::visible_selected(&h.app, &proj, super::selection(&h.app).unwrap(), raw, &ctx).unwrap().len()
+}
+
+#[test]
+fn the_highlight_leaves_out_selected_samples_behind_the_front_of_the_scan() {
+    let (mut h, id, dir) = scan("behind");
+    // From the front the layer at z = -20 shows: a stroke along it takes some of its samples.
+    h.call("ui.view", json!({"view": "front"}));
+    h.settle();
+    let (a, b) = (screen(&mut h, [-8.0, 0.0, -20.0]), screen(&mut h, [8.0, 0.0, -20.0]));
+    selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [a, b], "radius": 4}));
+    let taken = all_indices(&mut h);
+    assert!(taken.iter().any(|i| *i >= 441), "the back layer, seen from the front: {taken:?}");
+    assert_eq!(highlighted(&h, id), taken.len());
+    // From the top the layer at z = 0 lies in front of it: those samples are not highlighted.
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    assert_eq!(highlighted(&h, id), taken.iter().filter(|i| **i < 441).count());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_drag_out_far_beyond_the_view_still_paints_its_whole_path_in_it() {
+    let (mut h, _, dir) = scan("far");
+    if let Some(p) = h.app.tree.cloud_panel.as_mut() {
+        p.brush.radius = 2.0;
+    }
+    let [x0, y0] = screen(&mut h, [-10.0, 0.0, 0.0]);
+    // One move a million points long: spread over it, the dabs would miss most samples.
+    h.call("ui.drag", json!({"x0": x0, "y0": y0, "x1": x0 + 1.0e6, "y1": y0, "steps": 1}));
+    h.settle();
+    let taken = all_indices(&mut h);
+    assert!((210..231).all(|i| taken.contains(&i)), "every sample along the drag's line in the view: {taken:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

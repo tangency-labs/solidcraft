@@ -279,6 +279,39 @@ pub fn steps_along(from: [f64; 2], to: [f64; 2], spacing: f64, max: usize) -> Ve
         .collect()
 }
 
+/// The part of the segment from `from` to `to` (in a plane) inside the box `min`..`max`, as
+/// (where it enters, where it leaves), in the segment's direction; `None` when it misses the box
+/// or anything is not finite. A brush dragged through a view paints only what lies in it.
+#[must_use]
+pub fn clip_segment(
+    from: [f64; 2],
+    to: [f64; 2],
+    min: [f64; 2],
+    max: [f64; 2],
+) -> Option<([f64; 2], [f64; 2])> {
+    if ![from, to, min, max].iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let ([fx, fy], [tx, ty], [x0, y0], [x1, y1]) = (from, to, min, max);
+    let (dx, dy) = (tx - fx, ty - fy);
+    // The fraction of the way along the segment it is within `lo`..`hi` on one axis.
+    let span = |f: f64, d: f64, lo: f64, hi: f64| {
+        if d == 0.0 {
+            (lo..=hi)
+                .contains(&f)
+                .then_some((f64::NEG_INFINITY, f64::INFINITY))
+        } else {
+            let (a, b) = ((lo - f) / d, (hi - f) / d);
+            Some((a.min(b), a.max(b)))
+        }
+    };
+    let (ax, bx) = span(fx, dx, x0, x1)?;
+    let (ay, by) = span(fy, dy, y0, y1)?;
+    let (enter, leave) = (ax.max(ay).max(0.0), bx.min(by).min(1.0));
+    let at = |f: f64| [fx + dx * f, fy + dy * f];
+    (enter <= leave).then(|| (at(enter), at(leave)))
+}
+
 /// How deep along the ray `origin` + `dir`·t (as a distance, `dir` of any length) the point lies
 /// that is `t` along another ray `from` + `toward`·t: the depth of a hit found along one view ray,
 /// in the frame of another, so points on one ray from the eye keep their order. `None` for a
@@ -379,6 +412,26 @@ mod tests {
 
     /// A hit along a ray beside the brush's keeps its order with a point just behind it on the
     /// same ray: a plane at z = 10 hides a sample at z = 10.02 on the slanted ray too.
+    #[test]
+    fn a_segment_is_clipped_to_the_part_inside_a_box() {
+        let (min, max) = ([0.0, 0.0], [10.0, 10.0]);
+        assert_eq!(
+            clip_segment([2.0, 3.0], [8.0, 4.0], min, max),
+            Some(([2.0, 3.0], [8.0, 4.0]))
+        );
+        assert_eq!(
+            clip_segment([-10.0, 5.0], [20.0, 5.0], min, max),
+            Some(([0.0, 5.0], [10.0, 5.0]))
+        );
+        assert_eq!(
+            clip_segment([5.0, 20.0], [5.0, 5.0], min, max),
+            Some(([5.0, 10.0], [5.0, 5.0]))
+        );
+        assert_eq!(clip_segment([-5.0, -5.0], [15.0, -1.0], min, max), None);
+        assert_eq!(clip_segment([-1.0, 5.0], [-1.0, 6.0], min, max), None);
+        assert_eq!(clip_segment([f64::NAN, 0.0], [1.0, 1.0], min, max), None);
+    }
+
     #[test]
     fn a_hit_on_one_ray_is_measured_along_another() {
         let o = Vec3::new(0.0, 0.0, 0.0);
