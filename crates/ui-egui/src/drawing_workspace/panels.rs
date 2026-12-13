@@ -6,10 +6,9 @@ use solidcraft_engine::doc::drawing::{
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
-use solidcraft_engine::drawing_view::Filter;
+use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
 
-use super::view_bodies::{Bodies, Row};
+use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
@@ -254,15 +253,6 @@ pub(super) struct ViewEdit {
     read_from: Option<ReadFrom>,
 }
 
-#[derive(PartialEq)]
-struct ReadFrom {
-    revision: u64,
-    source: Option<OccurrencePaths>,
-    hide: Option<OccurrencePaths>,
-    hide_bodies: Option<HiddenBodies>,
-    shows: Shows,
-}
-
 /// Edit View's Shows (#22107). As shown in the design is `shows: "design"`; All bodies and Chosen
 /// are both `shows: "all"`, Chosen with the view's own list of what it leaves out. The list also
 /// applies as shown in the design, on top of what the Browser hides.
@@ -295,17 +285,8 @@ impl ShowsChoice {
 /// source keeps, ticked as its `hide` and `hide_bodies` leave them. A component is named as the
 /// Browser names its occurrence.
 fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies> {
-    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
-    let source = Filter::new(from.source.as_deref(), &[], &[]);
-    let listed: Vec<(Vec<u64>, String)> = read["bodies"]
-        .as_array()?
-        .iter()
-        .filter_map(|body| Some((serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?, body["body"].as_str()?.to_owned())))
-        .filter(|(path, body)| source.keeps(path, body))
-        .collect();
-    let session = &app.session;
-    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
-    Some(Bodies::new(listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default(), name))
+    let listed = view_bodies::listed(app, view, from.source.as_deref())?;
+    Some(view_bodies::bodies(app, &listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default()))
 }
 
 /// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
@@ -486,7 +467,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        valid &= edit.scale.trim().parse::<Scale>().is_ok();
+        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -1193,14 +1179,19 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Whether the sheet's title block reads the design (`documents`): its part number, material, mass
-/// and Design Properties. A new drawing's sheets do; ticking it on a sheet made before sets it to
-/// the drawing's design, unticking it leaves the block to its own text (`drawing.sheet.set`).
+/// Whether the sheet reads the design (`documents`): its title block and notes show its part
+/// number, material, mass and Design Properties. A new drawing's sheets do; ticking it on a sheet
+/// made before sets it to the drawing's own design, unticking it leaves the title block and notes
+/// to their own text (`drawing.sheet.set`). It can't be ticked on a drawing whose design can't be
+/// read (only a linked one, or none).
 fn title_block_design_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
     next_sheet_section(ui, "ui.drawing_panel.title_block");
-    let design = drawing.own_source().or_else(|| drawing.sources.first().map(|source| source.id));
+    // Only the design itself can be read: a linked design's file can't be yet, and a drawing with
+    // no source has none. Unticking stays open, so a sheet that reads one can stop.
+    let design = drawing.own_source();
     let mut reads = sheet.documents.is_some();
-    let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads);
+    let enabled = reads || design.is_some();
+    let check = ui.add_enabled_ui(enabled, |ui| ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads)).inner;
     crate::scenario::publish_target("drawing:settings:title_reads_design", check.rect);
     let toggled = check.changed();
     settings_note(ui, "ui.drawing_panel.title_reads_design_help");
