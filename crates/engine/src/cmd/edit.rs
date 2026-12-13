@@ -3614,6 +3614,50 @@ fn only_constraints_changed(
     })
 }
 
+// A Join consumes its tools. Moving a blend across it can change which body owns the
+// very same edges. Only change the body scope if every persistent name survives on
+// exactly one input (or, moving later, the joined result). Never repick by proximity.
+fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc::Model, from: usize, to: usize) -> Option<()> {
+    let f = next.features.get_mut(to)?;
+    let (body, edges) = match &mut f.kind {
+        FeatureKind::Chamfer { body, edges, .. } | FeatureKind::Fillet { body, edges, .. } => (body, edges),
+        _ => return None,
+    };
+    let owner = body.as_ref()?;
+    if edges.is_empty() || f.edge_names.len() != edges.len() || f.edge_names.iter().any(String::is_empty) {
+        return None;
+    }
+    let crossed = if to < from { old.features.get(to..from)? } else { old.features.get(from + 1..=to)? };
+    let state = after.state_before(f.id);
+    let mut found = None;
+    for step in crossed {
+        let FeatureKind::Combine { target, tools, operation: Operation::Join, keep_tools: false, placement, .. } = &step.kind else { continue };
+        if !placement.is_empty() {
+            continue;
+        }
+        let candidates = if to < from && owner == target {
+            tools.as_slice()
+        } else if to > from && tools.contains(owner) {
+            std::slice::from_ref(target)
+        } else {
+            continue;
+        };
+        for candidate in candidates {
+            let Some(b) = state.body(&candidate.0) else { continue };
+            let names = solidcraft_doc::naming::edge_names(b);
+            if f.edge_names.iter().all(|n| names.iter().filter(|x| *x == n).count() == 1) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(candidate.clone());
+            }
+        }
+    }
+    *body = Some(found?);
+    f.edge_refs = solidcraft_doc::edge_refs(&state, body, &solidcraft_doc::plain(edges));
+    Some(())
+}
+
 pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3641,6 +3685,12 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     // Everything in the history that evaluated before must still evaluate.
     let mut after = s.model.clone();
     after.evaluate(&next);
+    if after.result(id).is_some_and(|r| r.error.is_some())
+        && s.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped)
+        && blend_across_join(&s.doc, &mut next, &after, from, to).is_some()
+    {
+        after.evaluate(&next);
+    }
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
     let allow = allow_errors(p, cmd)?;
