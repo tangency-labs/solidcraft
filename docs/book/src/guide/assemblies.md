@@ -80,7 +80,9 @@ every part back where it was when the mode began; Undo brings the work back. Sta
 While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
 planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
 the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
-selection box, and Move, Align and Joints still place parts from anywhere. In the mode, Alt + left
+selection box, and Move, Align and Joints still place parts from anywhere. A part that joints hold
+to something grounded still drags along its joints outside the mode: a hinge swings and a slider
+slides, so it never leaves its place. In the mode, Alt + left
 drag on a free part turns it about one steady axis: the world axis that points most at you, through
 the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
 face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
@@ -115,8 +117,19 @@ centers of its holes and round edges (a pin's end centers) land exactly on the s
 points of another part when you bring them within a few pixels. Center to center, center to middle
 and corner to corner all snap, and a hole's or pin's center also slides onto another part's
 parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
-in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
-Corners and Axes on or off.
+in the drag's one undo step. While you drag or turn a part it is drawn see-through, so you can see
+the faces behind it. A flat face of the dragged part that comes within a few pixels of a flat face
+of another part that it faces and overlaps lands flush on it: both faces light up and the part goes
+on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
+Middles, Corners, Axes and Faces on or off.
+
+**Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
+From: pick a flat face on the part to move, then a flat face on another part, and the part holding
+the first face is the one that moves. It turns and moves so the first face lies flush on the
+second, facing it; tick **Flip** to put them back to back in one plane instead. Points, edges and
+planes work as in Align from the model. It is one undo step, made with `occurrence.align`
+(`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
+rims, too.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
@@ -306,7 +319,10 @@ the exact faces and edges; the meshes only rule out pairs that are too far apart
 left are checked in parallel. `inspect.interference` remains for the overlaps alone: it clears
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
-not checked.
+not checked. `against: "*"` checks `bodies` against every other body. Each overlap
+says whether it is meant to be there (`intent`): `unintended`, or `intended:` and why, when a
+Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
+(`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
@@ -564,7 +580,9 @@ two (or `step` apart), and the first contact is bisected until no part moves mor
 (`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
-they start. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
+its bearing, stands as it started: it is not measured, and the pair is listed in
+`turning_in_place`. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each

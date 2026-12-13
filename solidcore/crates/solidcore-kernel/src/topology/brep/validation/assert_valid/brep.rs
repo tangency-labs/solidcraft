@@ -563,7 +563,7 @@ fn validate_and_update_body(
             // not upstream: a use of a face whose neighbourhood (its edges, vertices and their
             // tolerances) passed this pass on a body before has no gap over its tolerance
             // ([`crate::geom::check_memo`]); only a check reads the memo
-            if crate::geom::check_memo::face_clean(k, f) {
+            if crate::geom::check_memo::face_tolerances_clean(k, f) {
                 continue;
             }
             // not upstream: an edge use pair the update found clean on a body before
