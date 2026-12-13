@@ -13,6 +13,10 @@
 #![deny(clippy::disallowed_methods)]
 
 pub mod accuracy;
+// The history types are the record's wire format, moved as they are (solidcore-record re-exports
+// them as `brep::history`): each type says what it is, and its fields are the names it says, so
+// fields are not documented one by one, as in the record.
+#[allow(missing_docs)]
 pub mod history;
 pub mod plane;
 // Profiles are SolidCraft's sketch wire format, carried over as it is: each variant says what it
