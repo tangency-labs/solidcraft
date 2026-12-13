@@ -995,6 +995,12 @@ impl HeldBody for Loopback {
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
+    fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+        // solidcore's integration of its own body, kept on it as for any body it measures.
+        let m = crate::measure::measure_mass(&self.body);
+        Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
+    }
+
     fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
         // solidcore's exact test on its own body; ids are its record's indices.
         let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
@@ -1232,6 +1238,20 @@ mod tests {
             assert!(held.retained_bytes() <= solid.retained_bytes(), "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// A held body's volume, area and centre are the loopback's answer ([`HeldBody::mass`]):
+    /// solidcore's integration of its own body, to the bit, for a drilled box.
+    #[test]
+    fn a_held_bodys_mass_is_solidcores_integration() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::measure::measure_mass(&drilled).unwrap();
+        let held = hold(drilled);
+        let given = held.held_body().and_then(|h| h.mass()).unwrap().unwrap();
+        assert_eq!(given.volume.to_bits(), want.volume.to_bits());
+        assert_eq!(given.area.to_bits(), want.area.to_bits());
+        assert_eq!(given.centroid.map(f64::to_bits), [want.centroid.x, want.centroid.y, want.centroid.z].map(f64::to_bits));
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
