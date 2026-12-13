@@ -1387,6 +1387,34 @@ impl<'a> DistanceShape<'a> {
         DistanceShape { body: std::marker::PhantomData, mesh, chord }
     }
 
+    /// [`DistanceShape::new`] from a prebuilt triangle hierarchy of the mesh placed by
+    /// `mesh_transform`: the stub keeps no hierarchy (it answers no mesh query), so it takes the
+    /// mesh and chord alone.
+    pub fn with_triangle_set<S>(
+        body: &'a Body,
+        mesh: &'a solidcraft_kernel_api::Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: S,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        let _ = (mesh_transform, set);
+        Self::new(body, mesh, chord)
+    }
+
+    /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        0
+    }
+
+    /// The nearest points of the two meshes, if they come within `limit`: unanswered, as the stub
+    /// keeps no triangle hierarchy to search.
+    #[must_use]
+    pub fn mesh_closest(&self, other: &DistanceShape, limit: f64) -> Option<solidcraft_kernel_api::body_values::MeshClosest> {
+        let _ = (other, limit);
+        unanswered("DistanceShape::mesh_closest", None)
+    }
+
     /// The box around the body: its mesh's, grown by the chord tolerance.
     pub fn bounds(&self) -> cad_geom::Aabb3 {
         self.mesh_bounds().inflated(self.chord)
@@ -1401,6 +1429,13 @@ impl<'a> DistanceShape<'a> {
     pub fn chord(&self) -> f64 {
         self.chord
     }
+}
+
+/// Whether two solid bodies share no interior volume: undecided (`None`), as for a body the
+/// kernel can't take, since the stub reads none.
+#[must_use]
+pub fn interiors_disjoint(_a: &Body, _b: &Body) -> Option<bool> {
+    unanswered("interiors_disjoint", None)
 }
 
 /// The minimum distance between the bodies of `a` and `b`, when it is within `limit`.

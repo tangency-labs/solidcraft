@@ -12,6 +12,22 @@
 use cad_values::Vec3;
 use serde::Serialize;
 
+/// The nearest points of two meshes, and the triangles they lie on: what a distance shape's mesh
+/// query answers before any exact one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshClosest {
+    /// How far apart the two points are (mm).
+    pub distance: f64,
+    /// The nearest point on the first mesh.
+    pub a: Vec3,
+    /// The nearest point on the second mesh.
+    pub b: Vec3,
+    /// The first mesh's triangle `a` lies on.
+    pub tri_a: u32,
+    /// The second mesh's triangle `b` lies on.
+    pub tri_b: u32,
+}
+
 /// The minimum distance between two bodies and the points where it is reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyDistance {
