@@ -110,9 +110,6 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
-    /// Models digested for the cache keys of the features that start from them
-    /// ([`super::ModelState::digest`]).
-    pub state_digests: usize,
 }
 
 thread_local! {
@@ -168,7 +165,6 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
-            state_digests: 0,
         })
     };
 }
@@ -282,6 +278,25 @@ fn searched(f: impl FnOnce()) -> usize {
 }
 
 /// The work `f` does on this thread.
+thread_local! {
+    /// Models digested on this thread for the cache keys of the features that start from them
+    /// ([`super::ModelState::digest`]). Kept apart from [`Counts`]: digesting a model the first
+    /// time a feature starts from it is no work the tests of [`Counts`] weigh.
+    static STATE_DIGESTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one model digested on this thread.
+pub(crate) fn count_state_digest() {
+    STATE_DIGESTS.with(|c| c.set(c.get() + 1));
+}
+
+/// The models `f` digested on this thread.
+fn state_digests_in(f: impl FnOnce()) -> usize {
+    let before = STATE_DIGESTS.with(Cell::get);
+    f();
+    STATE_DIGESTS.with(Cell::get) - before
+}
+
 pub(crate) fn counted(f: impl FnOnce()) -> Counts {
     COUNTS.with(|c| c.set(Counts::default()));
     f();
@@ -356,7 +371,6 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
-        state_digests,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -409,7 +423,6 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
-        c.state_digests += state_digests;
     });
 }
 
@@ -5075,7 +5088,7 @@ fn an_edit_set_back_digests_no_model_again() {
         }
     }
     let mut model = Model::new();
-    let built = counted(|| model.evaluate(&doc)).state_digests;
+    let built = state_digests_in(|| model.evaluate(&doc));
     assert!(built > 0, "each feature's key digests the model it starts from");
     // The first box after the first sheet, set to 5 and back: every feature after it comes
     // from the cache from then on.
@@ -5083,7 +5096,7 @@ fn an_edit_set_back_digests_no_model_again() {
     let mut again = Vec::new();
     for height in [5, 4, 5, 4] {
         set_box_height(&mut doc, first_box, height);
-        again.push(counted(|| model.evaluate(&doc)).state_digests);
+        again.push(state_digests_in(|| model.evaluate(&doc)));
         assert!(model.results.iter().all(|r| r.error.is_none()), "the design builds at {height}");
     }
     assert_eq!(model.last_recomputed, 0, "every feature comes from the cache");

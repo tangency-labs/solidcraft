@@ -2082,7 +2082,7 @@ impl ModelState {
     /// the body counter, threads, sheet bodies and construction geometry.
     fn digest(&self) -> u64 {
         #[cfg(test)]
-        cost_tests::count(|c| c.state_digests += 1);
+        cost_tests::count_state_digest();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for b in &self.bodies {
             b.name.hash(&mut h);
