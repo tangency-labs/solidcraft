@@ -58,6 +58,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -1268,6 +1269,7 @@ fn the_block_beside(others: &[(NamedView, [f64; 2])]) -> (Session, u64, Vec<u64>
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         ids.push(id);
     }
@@ -4867,6 +4869,7 @@ fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
