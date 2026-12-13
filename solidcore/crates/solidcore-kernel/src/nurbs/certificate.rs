@@ -10,6 +10,7 @@
 //! | [`turn_about_axis`] | (none)  |
 //! | [`on_circle`]      | (none)   |
 //! | [`meridian_collapse`] | (none) |
+//! | [`proved_polyline`], [`proved_pcurve`] | (none) |
 //!
 //! **What is bounded.** Between two stations the rail runs from parameter `t_a` to `t_b`
 //! and the surface holds a point near each end, at `(u_a, v_a)` and `(u_b, v_b)`. With
@@ -563,7 +564,16 @@ fn knot_lines(rects: &[[f64; 4]]) -> [Vec<f64>; 2] {
 /// `seg` cut where it crosses a knot line of the patches (`lines`, [`knot_lines`]) or a knot of
 /// `rail_knots`, the cut's crossing coordinate set to the knot itself (so a cut is not cut
 /// again); `None` where it crosses none.
-fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Segment>> {
+/// How close two crossings of a piece (as fractions of it) are one cut, with `merge_close`
+/// ([`cut`]): a pcurve's knots that close are one knot twice to a checker.
+const CLOSE_CUTS: f64 = 1e-10;
+
+fn cut(
+    seg: Segment,
+    lines: &[Vec<f64>; 2],
+    rail_knots: &[f64],
+    merge_close: bool,
+) -> Option<Vec<Segment>> {
     // each crossing: its fraction along the segment, and which coordinate is the knot
     let mut cuts: Vec<(f64, usize, f64)> = Vec::new();
     let mut cross = |x0: f64, x1: f64, knot: f64, which: usize| {
@@ -584,19 +594,45 @@ fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Se
     if cuts.is_empty() {
         return None;
     }
+    // with `merge_close`, a crossing within rounding of an end of the piece is that end
+    if merge_close {
+        cuts.retain(|c| CLOSE_CUTS < c.0 && c.0 < 1.0 - CLOSE_CUTS);
+        if cuts.is_empty() {
+            return None;
+        }
+    }
     cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // With `merge_close`, crossings within rounding of each other (a rail knot where the
+    // surface's knot line built from the same arc lies) are one cut, its point on every knot
+    // they cross: a piece between them would be of no length but rounding, and a pcurve's knots
+    // that close are one knot twice. The point is off the segment by rounding only, and the
+    // pieces either side are bounded as they are, so the bound still holds for them.
+    let mut groups: Vec<Vec<(f64, usize, f64)>> = Vec::new();
+    for c in cuts {
+        match groups.last_mut() {
+            Some(g) if merge_close && g.first().is_some_and(|f| c.0 - f.0 <= CLOSE_CUTS) => {
+                g.push(c);
+            }
+            _ => groups.push(vec![c]),
+        }
+    }
     let mut out = Vec::new();
     let (mut uv, mut t) = (seg.uv0, seg.t0);
-    for (f, which, knot) in cuts {
+    for group in groups {
+        let Some(&(f, _, _)) = group.first() else {
+            continue;
+        };
         let mut uv_at = Point2::new(
             seg.uv0.x + (seg.uv1.x - seg.uv0.x) * f,
             seg.uv0.y + (seg.uv1.y - seg.uv0.y) * f,
         );
         let mut t_at = seg.t0 + (seg.t1 - seg.t0) * f;
-        match which {
-            0 => uv_at.x = knot,
-            1 => uv_at.y = knot,
-            _ => t_at = knot,
+        for (_, which, knot) in group {
+            match which {
+                0 => uv_at.x = knot,
+                1 => uv_at.y = knot,
+                _ => t_at = knot,
+            }
         }
         out.push(Segment {
             uv0: uv,
@@ -666,6 +702,38 @@ fn bound_reaching(
     b: Node,
     tol: f64,
 ) -> Result<(f64, usize)> {
+    bound_reaching_pieces(
+        k,
+        surf,
+        patches,
+        rail_at,
+        rail,
+        p,
+        a,
+        b,
+        tol,
+        &mut Vec::new(),
+        false,
+    )
+}
+
+/// [`bound_reaching`], each final piece of the correspondence and its bound pushed to `pieces`
+/// (in no order). Past [`MAX_SEGMENTS`] the pieces are not all there (the bound is infinite).
+/// `merge_close`: crossings of a piece closer together than rounding are one cut ([`cut`]).
+#[allow(clippy::too_many_arguments)]
+fn bound_reaching_pieces(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+    pieces: &mut Vec<(Segment, f64)>,
+    merge_close: bool,
+) -> Result<(f64, usize)> {
     let rects = patches.rectangles()?;
     let slack = patches.slack();
     // the patches translated about `p`, each on the first piece that lies in it
@@ -694,7 +762,19 @@ fn bound_reaching(
             work.extend(parts);
             continue;
         }
-        if let Some(parts) = cut(seg, &lines, &rail_knots) {
+        if let Some(parts) = cut(seg, &lines, &rail_knots, merge_close) {
+            // For a pcurve (`merge_close`), a piece whose line is still far from the rail is
+            // halved first, at the rail's middle found on the surface, so that its cuts' nodes
+            // (on the line) lie near the rail: cut first, they slide off it, and no halving
+            // brings an end back.
+            if merge_close && seg.depth < MAX_HALVINGS {
+                if let Some(halves) =
+                    halved_onto_rail(k, surf, rail_at, seg, tol, &lines, &rail_knots)?
+                {
+                    work.extend(halves);
+                    continue;
+                }
+            }
             work.extend(parts);
             continue;
         }
@@ -731,6 +811,7 @@ fn bound_reaching(
             };
             if off(seg.uv0, seg.t0) || off(seg.uv1, seg.t1) {
                 worst = worst.max(bound);
+                pieces.push((seg, bound));
                 continue;
             }
             // the rail's middle found on the surface: the new node (its line midpoint where the
@@ -741,9 +822,15 @@ fn bound_reaching(
             let found = node_on(k, surf, q).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
+                pieces.push((seg, bound));
                 continue;
             }
             let uv = found.map_or(uv_mid, |(uv, _)| uv);
+            let uv = if merge_close {
+                onto_lines(uv, &lines)
+            } else {
+                uv
+            };
             let depth = seg.depth + 1;
             work.push(Segment {
                 uv0: seg.uv0,
@@ -762,8 +849,240 @@ fn bound_reaching(
             continue;
         }
         worst = worst.max(bound);
+        pieces.push((seg, bound));
     }
     Ok((worst, reached.len()))
+}
+
+/// `x` moved onto the knot of `knots` within [`CLOSE_CUTS`] of their span of it, if one is: a
+/// node that close to a knot line would leave a piece of rounding's length when a later piece
+/// is cut there. Nodes are not trusted (the bound holds whatever they are).
+fn snapped(x: f64, knots: &[f64]) -> f64 {
+    let (Some(lo), Some(hi)) = (
+        knots.iter().copied().reduce(f64::min),
+        knots.iter().copied().reduce(f64::max),
+    ) else {
+        return x;
+    };
+    let near = CLOSE_CUTS * (hi - lo);
+    knots
+        .iter()
+        .copied()
+        .find(|k| (x - k).abs() <= near)
+        .unwrap_or(x)
+}
+
+/// `uv` with each coordinate [`snapped`] onto the knot lines in its direction.
+fn onto_lines(uv: Point2, lines: &[Vec<f64>; 2]) -> Point2 {
+    Point2::new(snapped(uv.x, &lines[0]), snapped(uv.y, &lines[1]))
+}
+
+/// The two halves of `seg` at the rail's middle found on the surface, where the line's middle
+/// is farther than `tol` from the rail's and the rail's middle has a foot on the surface within
+/// `tol` (the distances only steer); `None` otherwise.
+fn halved_onto_rail(
+    k: &Kernel,
+    surf: &Surface,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    seg: Segment,
+    tol: f64,
+    lines: &[Vec<f64>; 2],
+    rail_knots: &[f64],
+) -> Result<Option<[Segment; 2]>> {
+    let uv_mid = Point2::new(0.5 * (seg.uv0.x + seg.uv1.x), 0.5 * (seg.uv0.y + seg.uv1.y));
+    let t_mid = snapped(0.5 * (seg.t0 + seg.t1), rail_knots);
+    let q = rail_at(t_mid)?;
+    let near = surf
+        .evaluate_point(k, uv_mid)
+        .is_ok_and(|on| on.distance(q) <= tol);
+    if near {
+        return Ok(None);
+    }
+    let Ok((uv, d)) = node_on(k, surf, q) else {
+        return Ok(None);
+    };
+    if d > tol {
+        return Ok(None);
+    }
+    let uv = onto_lines(uv, lines);
+    let depth = seg.depth + 1;
+    Ok(Some([
+        Segment {
+            uv0: seg.uv0,
+            t0: seg.t0,
+            uv1: uv,
+            t1: t_mid,
+            depth,
+        },
+        Segment {
+            uv0: uv,
+            t0: t_mid,
+            uv1: seg.uv1,
+            t1: seg.t1,
+            depth,
+        },
+    ]))
+}
+
+/// Not upstream: a pcurve of the rail on the surface whose every point is proved within `tol`
+/// of the rail's point at the same parameter. It is the correspondence [`span_bound`] bounds
+/// from `a` to `b`, halved until every piece's bound is within `tol` (its new nodes the rail's
+/// middles found on the surface): on each piece the surface's parameters are linear in the
+/// rail's, so the pcurve is the degree-1 spline through the nodes. Returns the nodes in order
+/// of `t`, from `a` to `b`.
+///
+/// `None` where that is not proved: a piece whose bound stays above `tol` after
+/// [`MAX_HALVINGS`] halvings, more than [`MAX_SEGMENTS`] pieces, or pieces that do not join end
+/// to end in the surface's parameters (one taken the short way across a closed surface's
+/// seam, which no single pcurve follows).
+///
+/// # Errors
+///
+/// Those of [`span_bound`].
+#[allow(clippy::too_many_arguments)]
+pub fn proved_polyline(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_curve: &crate::curve::curve::Curve,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+) -> Result<Option<Vec<Node>>> {
+    let rail_at = |t| rail_curve.evaluate_point(k, t);
+    let mut pieces = Vec::new();
+    let (worst, _) = bound_reaching_pieces(
+        k,
+        surf,
+        patches,
+        &rail_at,
+        rail,
+        p,
+        a,
+        b,
+        tol,
+        &mut pieces,
+        true,
+    )?;
+    // a NaN bound proves nothing
+    if worst.is_nan() || worst > tol {
+        return Ok(None);
+    }
+    // a cut where two knot lines cross at one point leaves a piece of no length: it covers no
+    // parameter, and is dropped
+    pieces.retain(|(seg, _)| !(seg.t0 == seg.t1 && seg.uv0 == seg.uv1));
+    pieces.sort_by(|x, y| x.0.t0.total_cmp(&y.0.t0));
+    let mut nodes = vec![a];
+    for (seg, _) in &pieces {
+        let Some(last) = nodes.last() else {
+            return Ok(None);
+        };
+        // each piece starts where the one before it ended, in the rail's parameter and the
+        // surface's (the cuts and halvings share their ends exactly)
+        if seg.t0 != last.t || seg.uv0 != last.uv || seg.t1 <= seg.t0 || seg.t1.is_nan() {
+            return Ok(None);
+        }
+        nodes.push(Node {
+            t: seg.t1,
+            uv: seg.uv1,
+        });
+    }
+    let ends = nodes
+        .last()
+        .is_some_and(|z| z.t == b.t && z.uv == b.uv && nodes.len() > 1);
+    Ok(ends.then_some(nodes))
+}
+
+/// A pcurve [`proved_pcurve`] makes: its knots and its control points, degree 1.
+pub type ProvedPcurve = (Vec<f64>, Vec<[f64; 2]>);
+
+/// Not upstream: [`proved_polyline`] for a record surface and curve. `surface` is a spline
+/// over `domain`, taken in its own parameters (not recognised as an analytic surface);
+/// `curve` a spline or a line, its parameter the record's, over `interval`. The ends' surface
+/// parameters are the curve's ends found on the surface ([`node_on`], not trusted: the bound
+/// holds for any). Returns the pcurve's knots and control points (degree 1, clamped, from
+/// the interval's start to its end), every point of it proved within `tol` of the curve at
+/// the same parameter. `None` where that is not proved, for a surface that is no spline, or
+/// for a curve that is neither a spline nor a line.
+///
+/// # Errors
+///
+/// Those of the conversions, the projection and [`proved_polyline`].
+pub fn proved_pcurve(
+    k: &Kernel,
+    surface: &crate::eval::Surface,
+    domain: [[f64; 2]; 2],
+    curve: &crate::eval::Curve,
+    interval: [f64; 2],
+    tol: f64,
+) -> Result<Option<ProvedPcurve>> {
+    use crate::curve::curve::CurveKind;
+    use crate::eval::{Curve as RecordCurve, Surface as Record};
+    let [t0, t1] = interval;
+    if !(t0 < t1 && tol > 0.0 && tol.is_finite()) {
+        return Ok(None);
+    }
+    if !matches!(
+        surface,
+        Record::Spline { .. } | Record::RationalSpline { .. }
+    ) {
+        return Ok(None);
+    }
+    // a line is the degree-1 spline through its points at the interval's ends, on the same
+    // parameter (both affine in it)
+    let line;
+    let curve = match curve {
+        RecordCurve::Spline { .. } | RecordCurve::RationalSpline { .. } => curve,
+        RecordCurve::Line { start, end } => {
+            let at = |t: f64| -> [f64; 3] {
+                let [s0, s1, s2] = *start;
+                let [e0, e1, e2] = *end;
+                [s0 + t * (e0 - s0), s1 + t * (e1 - s1), s2 + t * (e2 - s2)]
+            };
+            line = RecordCurve::Spline {
+                knots: vec![t0, t0, t1, t1],
+                points: vec![at(t0), at(t1)],
+            };
+            &line
+        }
+        _ => return Ok(None),
+    };
+    let (surf, _) = crate::surface::from_parameters::from_parameters(k, surface, domain)?;
+    let edge = crate::curve::from_parameters::from_parameters(k, curve, interval)?;
+    let CurveKind::BSpline(rb) = edge.curve.kind() else {
+        return Ok(None);
+    };
+    let Some(nurb) = rb.gw_nurb() else {
+        return Ok(None);
+    };
+    let (q0, q1) = (
+        edge.curve.evaluate_point(k, t0)?,
+        edge.curve.evaluate_point(k, t1)?,
+    );
+    let (a, b) = (
+        Node {
+            t: t0,
+            uv: node_on(k, &surf, q0)?.0,
+        },
+        Node {
+            t: t1,
+            uv: node_on(k, &surf, q1)?.0,
+        },
+    );
+    let spans = RailSpans::about(nurb, q0)?;
+    let patches = BezierPatches::of(k, &surf)?;
+    let Some(nodes) = proved_polyline(k, &surf, &patches, &edge.curve, &spans, q0, a, b, tol)?
+    else {
+        return Ok(None);
+    };
+    let mut knots = Vec::with_capacity(nodes.len() + 2);
+    knots.push(t0);
+    knots.extend(nodes.iter().map(|n| n.t));
+    knots.push(t1);
+    let points = nodes.iter().map(|n| [n.uv.x, n.uv.y]).collect();
+    Ok(Some((knots, points)))
 }
 
 /// The Bézier patches of `surf` that [`span_bound`] takes, decomposed once for every span a
@@ -2534,7 +2853,7 @@ mod halving_tests {
             t1: 1.0,
             depth: 0,
         };
-        let parts = cut(seg, &knot_lines(&rects), &[]).unwrap();
+        let parts = cut(seg, &knot_lines(&rects), &[], false).unwrap();
         let ends: Vec<f64> = parts.iter().map(|p| p.uv1.x).collect();
         assert_eq!(ends, [4.0 / 64.0, 5.0 / 64.0, 6.0 / 64.0, 7.0 / 64.0, 0.12]);
         assert_eq!(parts.first().unwrap().uv0.x, 0.055);
@@ -2591,5 +2910,128 @@ mod halving_tests {
     fn a_piece_with_its_ends_on_the_rail_is_halved_within_the_tolerance() {
         let bound = bound_on(1);
         assert!(bound <= 0.01, "not halved within the tolerance: {bound}");
+    }
+}
+
+#[cfg(test)]
+mod proved_pcurve_tests {
+    use super::*;
+    use crate::eval::{Curve as RecordCurve, Surface as Record};
+
+    const W: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+    /// A quarter of the cylinder of radius 5 about z, from x to y, z from 0 to 10: u along the
+    /// circle (rational quadratic), v along the axis.
+    fn quarter_cylinder() -> Record {
+        let row =
+            |x: f64, y: f64, w: f64| vec![[x * w, y * w, 0.0, w], [x * w, y * w, 10.0 * w, w]];
+        Record::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![row(5.0, 0.0, 1.0), row(5.0, 5.0, W), row(0.0, 5.0, 1.0)],
+        }
+    }
+
+    /// The cylinder's section by the plane z = x scaled by `r / 5` across the axis: on the
+    /// cylinder for `r = 5`, an ellipse from (5, 0, 5) to (0, 5, 0) there.
+    fn section(r: f64) -> RecordCurve {
+        let s = r / 5.0;
+        RecordCurve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [5.0 * s, 0.0, 5.0, 1.0],
+                [5.0 * s * W, 5.0 * s * W, 5.0 * W, W],
+                [0.0, 5.0 * s, 0.0, 1.0],
+            ],
+        }
+    }
+
+    #[test]
+    fn a_curve_on_the_surface_gets_a_proved_polyline_pcurve() {
+        let k = Kernel::default();
+        let tol = 1e-4;
+        let (knots, points) = proved_pcurve(
+            &k,
+            &quarter_cylinder(),
+            [[0.0, 1.0], [0.0, 1.0]],
+            &section(5.0),
+            [0.0, 1.0],
+            tol,
+        )
+        .unwrap()
+        .expect("a proved pcurve");
+        // degree 1, clamped, one knot per node and one more at each end
+        assert_eq!(knots.len(), points.len() + 2);
+        assert_eq!((knots[0], knots[knots.len() - 1]), (0.0, 1.0));
+        // v runs from 0.5 to 0 along a cosine: not straight, so the correspondence was halved
+        assert!(points.len() > 2, "{points:?}");
+        let (first, last) = (points[0], points[points.len() - 1]);
+        assert!(
+            (first[0]).abs() < 1e-9 && (first[1] - 0.5).abs() < 1e-9,
+            "{first:?}"
+        );
+        assert!(
+            (last[0] - 1.0).abs() < 1e-9 && last[1].abs() < 1e-9,
+            "{last:?}"
+        );
+        // the knots increase with the nodes
+        assert!(knots.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn a_ruling_line_gets_a_proved_pcurve_along_it() {
+        // the cylinder's line at u = 0 (x = 5, y = 0), its parameter the record's z / 10
+        let k = Kernel::default();
+        let line = RecordCurve::Line {
+            start: [5.0, 0.0, 0.0],
+            end: [5.0, 0.0, 10.0],
+        };
+        let (knots, points) = proved_pcurve(
+            &k,
+            &quarter_cylinder(),
+            [[0.0, 1.0], [0.0, 1.0]],
+            &line,
+            [0.25, 0.75],
+            1e-6,
+        )
+        .unwrap()
+        .expect("a pcurve");
+        assert_eq!(knots.first(), Some(&0.25));
+        assert_eq!(knots.last(), Some(&0.75));
+        assert_eq!(knots.len(), points.len() + 2);
+        for p in &points {
+            assert!(p[0].abs() < 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_curve_off_the_surface_gets_none() {
+        let k = Kernel::default();
+        let made = proved_pcurve(
+            &k,
+            &quarter_cylinder(),
+            [[0.0, 1.0], [0.0, 1.0]],
+            &section(5.1),
+            [0.0, 1.0],
+            1e-4,
+        )
+        .unwrap();
+        assert!(made.is_none());
+        // and a line off the surface gets none either
+        let line = RecordCurve::Line {
+            start: [6.0, 0.0, 0.0],
+            end: [6.0, 0.0, 10.0],
+        };
+        let k = Kernel::default();
+        let none = proved_pcurve(
+            &k,
+            &quarter_cylinder(),
+            [[0.0, 1.0], [0.0, 1.0]],
+            &line,
+            [0.0, 1.0],
+            1e-4,
+        )
+        .unwrap();
+        assert!(none.is_none());
     }
 }

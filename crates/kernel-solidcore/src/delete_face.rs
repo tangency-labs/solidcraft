@@ -1786,8 +1786,11 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         face.natural_out = outward;
         for u in face.loops.iter_mut().flatten() {
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
-            let pcurve = cone::fitted_pcurve(&on, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, size * 1e-6)
-                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve", surface_kind(rec, fi))))?;
+            // every point of the pcurve proved within the edge's tolerance of the edge
+            let tol = e.tolerance.max(q);
+            let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, tol)
+                .map_err(|e| fail(format!("face {fi} ({}): {e}", surface_kind(rec, fi))))?
+                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve proved on it", surface_kind(rec, fi))))?;
             u.given = Some(pcurve);
         }
         face.nurbs = Some(nurbs);
