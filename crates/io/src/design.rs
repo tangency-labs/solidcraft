@@ -1464,6 +1464,24 @@ pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcra
     Ok((reader.read_document()?, model))
 }
 
+/// A design container already in memory, with the model cache another build wrote for exactly
+/// its document ([`DesignFile::stale`]), which [`read_design_with_model`] leaves out. `None` for a
+/// plain JSON design, a signed one, one without a cache, or one whose cache this build takes.
+pub fn read_design_with_stale_model(bytes: &[u8]) -> Option<(Document, solidcraft_doc::SavedModel)> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
+    if reader.has_provenance() {
+        return None;
+    }
+    let model = match reader.cache_before_document()? {
+        (model, CacheStanding::Stale) => model,
+        (_, CacheStanding::Current) => return None,
+    };
+    Some((reader.read_document().ok()?, model))
+}
+
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
 /// whether it is signed, its provenance records and, when asked, the signature check, all from
 /// one reading of the file.
