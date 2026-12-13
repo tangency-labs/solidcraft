@@ -9,7 +9,8 @@ use super::TypedContract;
 pub struct Set {
     /// The material's name, as the design names it.
     pub material: String,
-    /// One of the open drawing's patterns, by id, or a built-in: `lines_45` or `cross_hatch`.
+    /// A built-in pattern's name (`WOOD_LONG_GRAIN`, `LINES_45`, …), or one of the open drawing's
+    /// patterns by id.
     pub pattern: String,
     /// How much the pattern is stretched on paper, 0.01 to 100 (1 when left out).
     pub scale: Option<f64>,
@@ -38,11 +39,20 @@ pub struct Reading {
     pub angle_deg: f64,
 }
 
-/// The open drawing's hatch for each material, in the order they were given.
+/// A built-in pattern a material can take by name.
+#[derive(Serialize, JsonSchema)]
+pub struct Builtin {
+    pub name: String,
+    pub description: String,
+}
+
+/// The open drawing's hatch for each material, in the order they were given, and the built-in
+/// patterns.
 #[derive(Serialize, JsonSchema)]
 pub struct Readings {
     pub drawing: String,
     pub material_hatches: Vec<Reading>,
+    pub patterns: Vec<Builtin>,
 }
 
 pub static SET: TypedContract<Set> = TypedContract::new();

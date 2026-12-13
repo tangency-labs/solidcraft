@@ -16,13 +16,13 @@ use crate::{Result, Session};
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.material_hatch.set", "Set Material Hatch", crate::checked!("drawing.material_hatch.set", set))
         .in_drawing().doc_only().icon("settings").contract(&contract::SET).output(output_schema_for::<contract::Readings>)
-        .params("material: a material's name; pattern: one of the open drawing's patterns by id (drawing.pattern.import), or lines_45 or cross_hatch; scale?: 0.01 to 100 (1); angle_deg?: how far the pattern turns on paper (0). Each section view then hatches cut parts of that material with that pattern, a touching part of the same material turned a quarter turn. The pattern is copied, so deleting it later keeps the hatch. Replaces the material's hatch if it has one, in one drawing undo step."),
+        .params("material: a material's name; pattern: a built-in pattern's name (drawing.material_hatch.list: WOOD_LONG_GRAIN, WOOD_PLYWOOD, WOOD_MDF, METAL_STEEL, GLASS, DIN_HOLZ_LAENGS, LINES_45, …) or one of the open drawing's patterns by id (drawing.pattern.import); scale?: 0.01 to 100 (1); angle_deg?: how far the pattern turns on paper (0). Each section view then hatches cut parts of that material with that pattern, a touching part of the same material turned a quarter turn. The pattern is copied, so deleting it later keeps the hatch. Replaces the material's hatch if it has one, in one drawing undo step."),
     CommandSpec::new("drawing.material_hatch.remove", "Remove Material Hatch", crate::checked!("drawing.material_hatch.remove", remove))
         .in_drawing().doc_only().icon("delete").contract(&contract::REMOVE).output(output_schema_for::<contract::Readings>)
         .params("material: a material's name. Its parts go back to plain section lines, in one drawing undo step."),
     CommandSpec::new("drawing.material_hatch.list", "List Material Hatches", crate::checked!("drawing.material_hatch.list", list))
         .in_drawing().doc_only().noundo().icon("inspect").contract(&contract::LIST).output(output_schema_for::<contract::Readings>)
-        .params("→ the open drawing's hatch for each material: {material, pattern (its name), scale, angle_deg}. Read-only."),
+        .params("→ the open drawing's hatch for each material: {material, pattern (its name), scale, angle_deg}, and the built-in patterns {name, description}. Read-only."),
 ];
 
 fn reply(cmd: &str, value: impl Serialize) -> Result<Value> {
@@ -35,19 +35,31 @@ fn readings(d: &Drawing) -> contract::Readings {
         .iter()
         .map(|h| contract::Reading { material: h.material.clone(), pattern: h.pattern.name.clone(), scale: h.scale, angle_deg: h.angle.to_degrees() })
         .collect();
-    contract::Readings { drawing: ids::encode(d.id), material_hatches }
+    let patterns = builtin_patterns().iter().map(|p| contract::Builtin { name: p.name.clone(), description: p.description.clone() }).collect();
+    contract::Readings { drawing: ids::encode(d.id), material_hatches, patterns }
 }
 
-/// The pattern `name` names in `d`: a built-in, or one of its patterns by id.
+/// The built-in section patterns: SolidCraft's own (assets/hatches/section-hatches.pat, in paper
+/// millimetres: WOOD_LONG_GRAIN, WOOD_PLYWOOD, METAL_STEEL, GLASS, DIN_HOLZ_LAENGS, …), then the plain
+/// presets. Every one reads (`solidcraft_io`'s test of that file), so none is missing here.
+/// Read once.
+pub fn builtin_patterns() -> &'static [Pattern] {
+    static PATTERNS: std::sync::OnceLock<Vec<Pattern>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let source = include_str!("../../../../assets/hatches/section-hatches.pat");
+        let read = solidcraft_io::read_pat(source.as_bytes(), solidcraft_io::PatImportOptions::default()).unwrap_or_default();
+        read.into_iter().chain([Pattern::lines_45(), Pattern::cross_hatch()]).collect()
+    })
+}
+
+/// The pattern `name` names in `d`: a built-in by name, ignoring case, or one of its patterns by id.
 fn pattern(cmd: &str, d: &Drawing, name: &str) -> Result<Pattern> {
-    match name {
-        "lines_45" => Ok(Pattern::lines_45()),
-        "cross_hatch" => Ok(Pattern::cross_hatch()),
-        _ => {
-            let id = ids::decode(name).ok_or_else(|| bad(cmd, "pattern is lines_45, cross_hatch or the id of one of the drawing's patterns"))?;
-            d.hatch_pattern(id).map(|p| p.pattern.clone()).ok_or_else(|| bad(cmd, "the open drawing has no such pattern"))
-        }
+    if let Some(builtin) = builtin_patterns().iter().find(|p| p.name.eq_ignore_ascii_case(name.trim())) {
+        return Ok(builtin.clone());
     }
+    let id = ids::decode(name)
+        .ok_or_else(|| bad(cmd, "pattern is a built-in pattern's name (drawing.material_hatch.list) or the id of one of the drawing's patterns"))?;
+    d.hatch_pattern(id).map(|p| p.pattern.clone()).ok_or_else(|| bad(cmd, "the open drawing has no such pattern"))
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {

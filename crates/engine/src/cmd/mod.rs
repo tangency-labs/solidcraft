@@ -72,6 +72,8 @@ pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_material_hatch;
+/// The built-in section hatch patterns a material can take by name (`drawing.material_hatch.set`).
+pub use drawing_material_hatch::builtin_patterns as section_hatch_patterns;
 mod drawing_model_dimensions;
 mod drawing_note;
 mod drawing_object;

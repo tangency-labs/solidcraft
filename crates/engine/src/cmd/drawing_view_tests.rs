@@ -6749,8 +6749,12 @@ fn drawn_material_hatches(s: &Session, id: u64) -> (ShownSet, crate::drawing_vie
 
 /// The directions a hatch's strokes run on paper, in degrees from 0 up to 180, each once.
 fn stroke_directions(h: &crate::drawing_view::BodyHatch) -> Vec<i64> {
-    let mut out: Vec<i64> =
-        h.strokes.iter().map(stroke_ends).map(|(a, b)| ((b - a).y.det_atan2((b - a).x).to_degrees().rem_euclid(180.0).round() as i64) % 180).collect();
+    let mut out: Vec<i64> = h
+        .strokes
+        .iter()
+        .map(stroke_ends)
+        .map(|(a, b)| ((b - a).y.det_atan2((b - a).x).to_degrees().rem_euclid(180.0).round() as i64) % 180)
+        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -6832,6 +6836,34 @@ fn a_section_hatches_each_part_by_its_materials_hatch() {
     let (set, after) = drawn_material_hatches(&s, cut);
     let side = hatch_of(&set, &after.bodies, "Side");
     assert_eq!((side.material.as_ref(), side.angle, side.spacing_mm), (None, plain_side.angle, plain_side.spacing_mm));
+}
+
+/// A built-in woodwork pattern hatches an oak part and an aluminium one drawn at round sizes, whose
+/// cut faces' edges fall exactly on the patterns' lines at the paper's origin: the pattern is nudged
+/// a hair instead of the part falling back to plain lines (reported from a test build: oak stayed
+/// plain). The built-in patterns are listed by name.
+#[test]
+fn a_built_in_woodwork_pattern_hatches_a_part_at_round_sizes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "new", "body_name": "Body2"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Body1"], "material": "Aluminum"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Body2"], "material": "Oak"}));
+    let (mut s, cut) = front_section(s, &[[-10.0, 10.0], [50.0, 10.0]]);
+    let listed = run(&mut s, "drawing.material_hatch.set", json!({"material": "Oak", "pattern": "WOOD_LONG_GRAIN"}));
+    let names: Vec<&str> = listed["patterns"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    for name in ["WOOD_LONG_GRAIN", "WOOD_PLYWOOD", "METAL_STEEL", "GLASS", "LINES_45"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    run(&mut s, "drawing.material_hatch.set", json!({"material": "Aluminum", "pattern": "metal_steel"}));
+    let (set, hatching) = drawn_material_hatches(&s, cut);
+    assert_eq!((&hatching.refused, &hatching.plain), (&vec![], &vec![]), "{hatching:?}");
+    let (oak, aluminium) = (hatch_of(&set, &hatching.bodies, "Body2"), hatch_of(&set, &hatching.bodies, "Body1"));
+    assert_eq!((oak.material.as_deref(), aluminium.material.as_deref()), (Some("Oak"), Some("Aluminum")));
+    for h in [oak, aluminium] {
+        assert!(h.filled || !h.strokes.is_empty(), "{h:?}");
+        assert_hatching_inside(h);
+    }
 }
 
 /// A view turned on its sheet (#13044) turns its box about its centre: a quarter turn swaps the

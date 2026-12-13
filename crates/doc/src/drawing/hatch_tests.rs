@@ -4,7 +4,7 @@ use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 
-use super::Pattern;
+use super::{NUDGES, Pattern};
 
 fn continuous() -> LineFamily {
     LineFamily { angle: 0.0, origin: Vec2::ZERO, delta_x: 0.0, delta_y: 5.0, dashes: vec![] }
@@ -159,4 +159,20 @@ fn decoding_is_not_numeric_validation_and_failed_validation_preserves_the_record
     assert!(edited.validate().is_ok());
     edited.families.last_mut().unwrap().delta_y = 0.0;
     assert!(edited.validate().is_err());
+}
+
+#[test]
+fn a_pattern_on_a_regions_edge_is_nudged_clear() {
+    // Dots along y = 0 sit exactly on the square's bottom edge: the clipper can't tell inside from
+    // outside and refuses; nudged a hair, the pattern marks the square.
+    let dots = Pattern {
+        name: "DOTS".into(),
+        description: String::new(),
+        families: vec![LineFamily { angle: 0.0, origin: Vec2::ZERO, delta_x: 0.6, delta_y: 0.6, dashes: vec![0.0, -1.2] }],
+    };
+    let outer = cad_values::Loop2::polygon(&[Vec2::ZERO, Vec2::new(6.0, 0.0), Vec2::new(6.0, 6.0), Vec2::new(0.0, 6.0)]);
+    let square = cad_values::Region2 { outer, holes: vec![] };
+    assert!(dots.marks(&square).is_err());
+    assert!(dots.marks_clear(&square).is_ok_and(|marks| !marks.is_empty()));
+    assert!(NUDGES.iter().all(|(x, y)| x.hypot(*y) < 0.03), "a nudge stays far below a line's width");
 }

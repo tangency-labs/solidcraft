@@ -2,41 +2,81 @@
   "en": {
     "cmd.drawing.material_hatch.list": "List Material Hatches",
     "cmd.drawing.material_hatch.remove": "Remove Material Hatch",
-    "cmd.drawing.material_hatch.set": "Set Material Hatch"
+    "cmd.drawing.material_hatch.set": "Set Material Hatch",
+    "ui.drawing_panel.hatch_plain": "Plain lines",
+    "ui.drawing_panel.hatch_scale": "Hatch scale",
+    "ui.drawing_panel.section_hatches": "Section hatches",
+    "ui.drawing_settings.section_hatches_help": "Each material's hatch in section views. Saved with the drawing and its template, so set it once in your template.",
+    "ui.drawing_settings.section_hatches_none": "Give the design's bodies a material to choose their section hatches here."
   },
   "ar": {
     "cmd.drawing.material_hatch.list": "عرض تهشيرات المواد",
     "cmd.drawing.material_hatch.remove": "إزالة تهشير المادة",
-    "cmd.drawing.material_hatch.set": "تعيين تهشير المادة"
+    "cmd.drawing.material_hatch.set": "تعيين تهشير المادة",
+    "ui.drawing_panel.hatch_plain": "خطوط عادية",
+    "ui.drawing_panel.hatch_scale": "مقياس التهشير",
+    "ui.drawing_panel.section_hatches": "تهشيرات المقاطع",
+    "ui.drawing_settings.section_hatches_help": "تهشير كل مادة في مساقط المقاطع. يُحفظ مع الرسم وقالبه، فاضبطه مرة واحدة في قالبك.",
+    "ui.drawing_settings.section_hatches_none": "أعطِ أجسام التصميم مادة لاختيار تهشيرات مقاطعها هنا."
   },
   "de": {
     "cmd.drawing.material_hatch.list": "Werkstoffschraffuren auflisten",
     "cmd.drawing.material_hatch.remove": "Werkstoffschraffur entfernen",
-    "cmd.drawing.material_hatch.set": "Werkstoffschraffur festlegen"
+    "cmd.drawing.material_hatch.set": "Werkstoffschraffur festlegen",
+    "ui.drawing_panel.hatch_plain": "Einfache Linien",
+    "ui.drawing_panel.hatch_scale": "Schraffurmaßstab",
+    "ui.drawing_panel.section_hatches": "Schnittschraffuren",
+    "ui.drawing_settings.section_hatches_help": "Die Schraffur jedes Werkstoffs in Schnittansichten. Wird mit der Zeichnung und ihrer Vorlage gespeichert, also einmal in der Vorlage festlegen.",
+    "ui.drawing_settings.section_hatches_none": "Weisen Sie den Körpern des Entwurfs einen Werkstoff zu, um hier ihre Schnittschraffuren zu wählen."
   },
   "he": {
     "cmd.drawing.material_hatch.list": "הצגת קווקווי חומרים",
     "cmd.drawing.material_hatch.remove": "הסרת קווקוו חומר",
-    "cmd.drawing.material_hatch.set": "הגדרת קווקוו חומר"
+    "cmd.drawing.material_hatch.set": "הגדרת קווקוו חומר",
+    "ui.drawing_panel.hatch_plain": "קווים פשוטים",
+    "ui.drawing_panel.hatch_scale": "קנה מידה של הקווקוו",
+    "ui.drawing_panel.section_hatches": "קווקוו חתכים",
+    "ui.drawing_settings.section_hatches_help": "הקווקוו של כל חומר במבטי חתך. נשמר עם השרטוט והתבנית שלו, לכן קבעו אותו פעם אחת בתבנית.",
+    "ui.drawing_settings.section_hatches_none": "תנו לגופי התכן חומר כדי לבחור כאן את קווקוו החתכים שלהם."
   },
   "ja": {
     "cmd.drawing.material_hatch.list": "材料ハッチングの一覧",
     "cmd.drawing.material_hatch.remove": "材料ハッチングを削除",
-    "cmd.drawing.material_hatch.set": "材料ハッチングを設定"
+    "cmd.drawing.material_hatch.set": "材料ハッチングを設定",
+    "ui.drawing_panel.hatch_plain": "単純な線",
+    "ui.drawing_panel.hatch_scale": "ハッチングの尺度",
+    "ui.drawing_panel.section_hatches": "断面ハッチング",
+    "ui.drawing_settings.section_hatches_help": "断面ビューでの各材料のハッチング。図面とそのテンプレートに保存されるので、テンプレートで一度設定してください。",
+    "ui.drawing_settings.section_hatches_none": "ここで断面ハッチングを選ぶには、設計のボディに材料を割り当ててください。"
   },
   "ko": {
     "cmd.drawing.material_hatch.list": "재료 해칭 목록",
     "cmd.drawing.material_hatch.remove": "재료 해칭 제거",
-    "cmd.drawing.material_hatch.set": "재료 해칭 설정"
+    "cmd.drawing.material_hatch.set": "재료 해칭 설정",
+    "ui.drawing_panel.hatch_plain": "단순 선",
+    "ui.drawing_panel.hatch_scale": "해칭 축척",
+    "ui.drawing_panel.section_hatches": "단면 해칭",
+    "ui.drawing_settings.section_hatches_help": "단면 뷰에서 각 재료의 해칭입니다. 도면과 템플릿에 저장되므로 템플릿에서 한 번만 설정하세요.",
+    "ui.drawing_settings.section_hatches_none": "여기서 단면 해칭을 고르려면 설계의 바디에 재료를 지정하세요."
   },
   "vi": {
     "cmd.drawing.material_hatch.list": "Liệt kê mặt cắt vật liệu",
     "cmd.drawing.material_hatch.remove": "Xóa mặt cắt vật liệu",
-    "cmd.drawing.material_hatch.set": "Đặt mặt cắt vật liệu"
+    "cmd.drawing.material_hatch.set": "Đặt mặt cắt vật liệu",
+    "ui.drawing_panel.hatch_plain": "Đường thẳng thường",
+    "ui.drawing_panel.hatch_scale": "Tỷ lệ gạch",
+    "ui.drawing_panel.section_hatches": "Mặt cắt gạch",
+    "ui.drawing_settings.section_hatches_help": "Kiểu gạch của từng vật liệu trong hình cắt. Được lưu cùng bản vẽ và mẫu của nó, nên chỉ cần đặt một lần trong mẫu.",
+    "ui.drawing_settings.section_hatches_none": "Gán vật liệu cho các thân của thiết kế để chọn kiểu gạch mặt cắt tại đây."
   },
   "zh": {
     "cmd.drawing.material_hatch.list": "列出材料剖面线",
     "cmd.drawing.material_hatch.remove": "删除材料剖面线",
-    "cmd.drawing.material_hatch.set": "设置材料剖面线"
+    "cmd.drawing.material_hatch.set": "设置材料剖面线",
+    "ui.drawing_panel.hatch_plain": "普通线条",
+    "ui.drawing_panel.hatch_scale": "填充比例",
+    "ui.drawing_panel.section_hatches": "剖面填充",
+    "ui.drawing_settings.section_hatches_help": "剖视图中每种材料的填充图案。随图纸及其模板保存，因此只需在模板中设置一次。",
+    "ui.drawing_settings.section_hatches_none": "为设计中的实体指定材料后，即可在此选择其剖面填充。"
   }
 }

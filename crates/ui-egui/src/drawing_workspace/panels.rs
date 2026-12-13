@@ -1187,6 +1187,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
+            section_hatch_fields(app, ui, &drawing);
             title_block_design_field(app, ui, &drawing, sheet);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
@@ -1290,6 +1291,86 @@ fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing)
         change_drawing(app, "tangent_edges", json!(if shown == 1 { "show" } else { "hide" }));
     }
     settings_note(ui, "ui.drawing_settings.tangent_edges_help");
+}
+
+/// The scales a material's section hatch is offered at: how much its pattern is stretched on paper.
+const HATCH_SCALES: [f64; 7] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0];
+
+/// Each material's section hatch (#30410): one row per material a body of the design has, or the
+/// drawing lists, choosing plain lines or a built-in pattern (WOOD_LONG_GRAIN, METAL_STEEL, …), and
+/// its scale once it has one. The drawing's own list, which a template carries, so a shop sets it
+/// once in its template: `drawing.material_hatch.set` / `.remove`, one undo step each. A pattern the
+/// drawing imported (`drawing.pattern.import`) shows by its name and stays chosen.
+fn section_hatch_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    use solidcraft_engine::doc::drawing::material_hatch;
+    next_sheet_section(ui, "ui.drawing_panel.section_hatches");
+    let mut materials: Vec<String> = Vec::new();
+    let used = app.session.doc.materials.values().cloned().chain(drawing.material_hatches.iter().map(|h| h.material.clone()));
+    for material in used {
+        if !materials.iter().any(|own| material_hatch::same_material(own, &material)) {
+            materials.push(material);
+        }
+    }
+    materials.sort_by_key(|m| m.to_lowercase());
+    if materials.is_empty() {
+        settings_note(ui, "ui.drawing_settings.section_hatches_none");
+        return;
+    }
+    let builtins = solidcraft_engine::cmd::section_hatch_patterns();
+    let mut change: Option<(&'static str, Value)> = None;
+    for material in &materials {
+        let own = material_hatch::for_material(&drawing.material_hatches, material);
+        let mut names: Vec<String> = vec![tr!("ui.drawing_panel.hatch_plain").to_string()];
+        names.extend(builtins.iter().map(|p| p.name.clone()));
+        // A pattern of the drawing's own (imported) is listed too, so it stays chosen.
+        if let Some(h) = own
+            && !builtins.iter().any(|p| p.name == h.pattern.name)
+        {
+            names.push(h.pattern.name.clone());
+        }
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let current = own.and_then(|h| names.iter().skip(1).position(|n| *n == h.pattern.name).map(|at| at + 1)).unwrap_or(0);
+        let mut chosen = current;
+        let id = format!("drawing:settings:hatch:{}", material.to_lowercase());
+        ui_kit::choice_row(ui, material, &id, &mut chosen, &labels);
+        if chosen != current {
+            change = Some(match (chosen, names.get(chosen)) {
+                (0, _) | (_, None) => ("drawing.material_hatch.remove", json!({"material": material})),
+                (_, Some(name)) => {
+                    let scale = own.map_or(1.0, |h| h.scale);
+                    let angle_deg = own.map_or(0.0, |h| h.angle.to_degrees());
+                    ("drawing.material_hatch.set", json!({"material": material, "pattern": name, "scale": scale, "angle_deg": angle_deg}))
+                }
+            });
+        }
+        // An imported pattern has no built-in name to set it by again, so only a built-in one's
+        // scale is offered here (drawing.material_hatch.set by id sets an imported one's).
+        if let Some(h) = own.filter(|h| builtins.iter().any(|p| p.name == h.pattern.name)) {
+            let labels: Vec<String> = HATCH_SCALES.iter().map(|x| format!("{x}\u{d7}")).collect();
+            let mut labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let custom = format!("{}\u{d7}", h.scale);
+            let mut at = HATCH_SCALES.iter().position(|x| (x - h.scale).abs() < 1e-9);
+            if at.is_none() {
+                labels.push(&custom);
+                at = Some(labels.len() - 1);
+            }
+            let current = at.unwrap_or(0);
+            let mut chosen = current;
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.hatch_scale"), &format!("{id}:scale"), &mut chosen, &labels);
+            if chosen != current
+                && let Some(scale) = HATCH_SCALES.get(chosen)
+            {
+                let params = json!({"material": material, "pattern": h.pattern.name, "scale": scale, "angle_deg": h.angle.to_degrees()});
+                change = Some(("drawing.material_hatch.set", params));
+            }
+        }
+    }
+    settings_note(ui, "ui.drawing_settings.section_hatches_help");
+    if let Some((id, params)) = change
+        && let Err(error) = app.run(id, params)
+    {
+        app.set_status(error, true);
+    }
 }
 
 /// One setting of the open drawing, by `drawing.set`: an error is the status line's.

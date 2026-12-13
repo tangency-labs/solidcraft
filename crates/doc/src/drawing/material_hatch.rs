@@ -1,10 +1,14 @@
-//! A drawing's hatch for each material (#30410): a section view hatches a cut part whose material
-//! is on the drawing's list with that material's pattern, instead of the plain lines picked by the
-//! part's name. A furniture shop's plywood, MDF and solid wood then read differently in a section.
+//! Each material's section hatch (#30410): a section view hatches a cut part of a material that
+//! has one with that material's pattern, instead of the plain lines picked by the part's name. A
+//! furniture shop's plywood, MDF and solid wood then read differently in a section.
 //!
-//! - **The list lives in the drawing**, so a drawing saved as a template keeps it and every new
-//!   drawing made from the template starts with it. Each entry keeps a whole copy of its pattern,
-//!   as a sheet fill's pattern snapshot does, so it never points at a record that can go.
+//! - **The list lives in the drawing and travels with its template** (commands
+//!   `drawing.material_hatch.*`, Drawing settings › Section hatches): a shop sets its materials'
+//!   hatches once in its template and every new drawing starts with them. Each entry keeps a whole
+//!   copy of its pattern, as a sheet fill's pattern snapshot does, so it never points at a record
+//!   that can go.
+//! - **Built-in patterns** for woodwork, metal, glass and DIN 201 materials ship with SolidCraft
+//!   (`assets/hatches/section-hatches.pat`) and are offered by name, so none needs importing.
 //! - **A material is matched by name**, ignoring case and the spaces around it, as the design's
 //!   materials are ([`crate::Document::material_name`]). A part with no material, or one not on the
 //!   list, keeps the plain lines.

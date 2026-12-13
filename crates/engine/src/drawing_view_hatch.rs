@@ -313,11 +313,13 @@ fn spacing(colour: usize) -> f64 {
 }
 
 /// `pattern`'s lines across the cut faces, each followed as a closed polygon ([`polygonal`]), or the
-/// hatcher's refusal. A pattern's dots are left out: a section's strokes are lines.
+/// hatcher's refusal. A pattern's dots are left out: a section's strokes are lines. A face whose
+/// edge falls exactly on one of the pattern's lines gets the pattern nudged a hair
+/// ([`Pattern::marks_clear`]).
 fn pattern_across(regions: &[Region2], pattern: &Pattern) -> std::result::Result<Vec<Seg2>, String> {
     let mut out = Vec::new();
     for region in regions {
-        let marks = pattern.marks(&polygonal(region)).map_err(|e| e.to_string())?;
+        let marks = pattern.marks_clear(&polygonal(region)).map_err(|e| e.to_string())?;
         out.extend(marks.into_iter().filter_map(|mark| match mark {
             Mark::Line { a, b } => Some(Seg2::Line { a, b }),
             Mark::Dot { .. } => None,
