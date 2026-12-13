@@ -2093,6 +2093,26 @@ fn emboss_direction_icons_stay_inside_the_tile() {
     assert!(past.is_empty(), "past the tile's margin: {past:#?}");
 }
 
+/// The Direction icons sit centred top to bottom in their tile (#25634): painted at the icon's real
+/// size, the space from the tile's top to the highest mark equals the space from the lowest mark to
+/// the tile's bottom, within a pixel. The bounds are those of the shapes drawn, strokes and dotted
+/// lines included.
+#[test]
+fn emboss_direction_icons_are_centred_top_to_bottom_in_their_tile() {
+    let t = Tokens::get();
+    let height = t.control_height + t.space_8;
+    let tile = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2((height * 1.3).round(), height));
+    let figure = tile.shrink(t.space_2);
+    let ctx = egui::Context::default();
+    for picture in tool_definitions::emboss_direction_pictures() {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ui_kit::paint_figure_marks(ui.painter(), figure, &picture.figure));
+        out.textures_delta.clear();
+        let drawn = out.shapes.iter().map(|c| c.shape.visual_bounding_rect()).filter(|r| r.is_positive()).reduce(|a, b| a.union(b)).expect("marks");
+        let (top, bottom) = (drawn.top() - tile.top(), tile.bottom() - drawn.bottom());
+        assert!((top - bottom).abs() <= 1.0, "{}: {top} above and {bottom} below in a tile of {tile:?}, drawn {drawn:?}", picture.key);
+    }
+}
+
 /// Texts these dialogs draw themselves read in the user's language: the joints' Play button, the
 /// Motion Study's Loop, the Stitch tolerance hint, the Flange type and the Emboss note.
 #[test]

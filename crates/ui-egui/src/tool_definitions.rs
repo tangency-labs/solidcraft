@@ -270,18 +270,38 @@ pub(super) fn emboss_direction_pictures() -> Vec<solidcraft_ui_intent::form::Pic
         vec![FigureMark::Guide(vec![CENTRE, along(-HALF_WIDTH, RADIUS + RISE)]), FigureMark::Guide(vec![CENTRE, along(HALF_WIDTH, RADIUS + RISE)])];
     face_figure.extend(patch(&|t, rise| along(t * HALF_WIDTH, RADIUS + rise)));
     face_figure.push(arc);
+    // Each figure is moved straight up or down so that the middle of its extent is the tile's
+    // centre. The figures are built about the arc, which puts the sketch's high and the face's low.
+    let centred = |figure: Vec<FigureMark>| {
+        let ys = figure.iter().flat_map(|m| match m {
+            FigureMark::Line(points) | FigureMark::Guide(points) | FigureMark::Fill(points) => points.iter().map(|q| q[1]).collect::<Vec<_>>(),
+            FigureMark::Circle { centre, radius } => vec![centre[1] - radius, centre[1] + radius],
+        });
+        let (low, high) = ys.fold((f32::MAX, f32::MIN), |(low, high), y| (low.min(y), high.max(y)));
+        let shift = -(low + high) / 2.0;
+        let lifted = |points: Vec<[f32; 2]>| points.into_iter().map(|[x, y]| [x, y + shift]).collect::<Vec<_>>();
+        figure
+            .into_iter()
+            .map(|mark| match mark {
+                FigureMark::Line(points) => FigureMark::Line(lifted(points)),
+                FigureMark::Guide(points) => FigureMark::Guide(lifted(points)),
+                FigureMark::Fill(points) => FigureMark::Fill(lifted(points)),
+                FigureMark::Circle { centre: [x, y], radius } => FigureMark::Circle { centre: [x, y + shift], radius },
+            })
+            .collect::<Vec<_>>()
+    };
     vec![
         PictureOption {
             key: "emboss-direction:normal_to_sketch".into(),
             label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_sketch").into(),
             help: tr!("ui.emboss_normal_to_sketch_help").into(),
-            figure: sketch_figure,
+            figure: centred(sketch_figure),
         },
         PictureOption {
             key: "emboss-direction:normal_to_face".into(),
             label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_face").into(),
             help: tr!("ui.emboss_normal_to_face_help").into(),
-            figure: face_figure,
+            figure: centred(face_figure),
         },
     ]
 }
