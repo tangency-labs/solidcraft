@@ -28,9 +28,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             fillet: String = String::new() => shown_expr(&s(fillet), ValueKind::Length),
             ribs: String = "0".into() => ribs.as_deref().map(str::to_string).unwrap_or_else(|| "0".into()),
-            rib_thickness: String = "1 mm".into() => rib_thickness.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "1 mm".into()),
-            rib_length: String = "3 mm".into() => rib_length.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "3 mm".into()),
-            rib_offset: String = "1 mm".into() => rib_offset.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "1 mm".into()),
+            rib_thickness: String = "1 mm".into() => rib_size(rib_thickness, ribs, "1 mm"),
+            rib_length: String = "3 mm".into() => rib_size(rib_length, ribs, "3 mm"),
+            rib_offset: String = "1 mm".into() => rib_size(rib_offset, ribs, "1 mm"),
         } => json!({"diameter": diameter, "height": height});
         Lip("plastic.lip", "LIP", [("Rim face", FACES, false)],
             FeatureKind::Lip { groove, width, height, gap, outside, .. }) {
@@ -373,8 +373,12 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
                 .get("direction")
                 .and_then(|v| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?)))
                 .or(face_normal(app, inputs));
-            let dir = n.map(hook_dirs).and_then(|d| d.get(*hook).map(|x| x.1)).ok_or("pick a planar face")?;
-            p["hook"] = pt(dir);
+            match n.map(hook_dirs).and_then(|d| d.get(*hook).map(|x| x.1)) {
+                Some(dir) => p["hook"] = pt(dir),
+                // Edit Feature on a catch pointing none of the four ways listed: it keeps its own.
+                None if extra.contains_key("hook") => {}
+                None => return Err("pick a planar face".into()),
+            }
             for (key, v) in
                 [("length", length), ("thickness", thickness), ("width", width), ("catch_depth", catch_depth), ("catch_length", catch_length)]
             {
@@ -433,6 +437,19 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
     Ok(vec![(cmd.to_string(), p)])
 }
 
+/// A boss's rib size as Edit Feature shows it. A size its ribs were given none of (a count of ribs
+/// and no size, as a command or a script may leave it) stays empty, so OK keeps the size the boss
+/// takes itself; the dialog's `default` is only for a boss that had no ribs yet (none, or a count
+/// below one, which makes none).
+fn rib_size(size: &Option<solidcraft_engine::doc::Expr>, ribs: &Option<solidcraft_engine::doc::Expr>, default: &str) -> String {
+    let has_ribs = ribs.as_deref().is_some_and(|r| r.trim().parse::<f64>().map_or(true, |n| n >= 1.0));
+    match size {
+        Some(v) => shown_expr(v, ValueKind::Length),
+        None if has_ribs => String::new(),
+        None => default.into(),
+    }
+}
+
 fn s(o: &Option<solidcraft_engine::doc::Expr>) -> String {
     o.as_deref().map(str::to_string).unwrap_or_default()
 }
@@ -460,12 +477,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            let h = hook_dirs(direction.0).iter().position(|(_, d)| d.dist(hook.0) < 1e-6);
+            let dirs = hook_dirs(direction.0);
+            let h = dirs.iter().position(|(_, d)| d.dist(hook.0) < 1e-6);
             if h.is_none() {
                 extra.insert("hook".into(), pt(hook.0));
             }
             let f = Pl::SnapFit {
-                hook: h.unwrap_or(0),
+                // None of the four listed (past their end): OK keeps the feature's own catch.
+                hook: h.unwrap_or(dirs.len()),
                 length: shown_expr(length, ValueKind::Length),
                 thickness: shown_expr(thickness, ValueKind::Length),
                 width: shown_expr(width, ValueKind::Length),

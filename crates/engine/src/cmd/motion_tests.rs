@@ -927,6 +927,45 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
+/// A study keying a suppressed joint moves nothing there, and leaves the joint as it was: its
+/// value and the expression it follows. Playing it stored the keyed value, so the part jumped to
+/// it when the joint was unsuppressed, as a drive of a suppressed joint once did (#9742).
+#[test]
+fn a_study_leaves_a_suppressed_joint_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "{}", b_x(&s));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let rail =
+        |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| (j.values.clone(), j.exprs.value(0).map(|e| e.to_string())));
+    let before = rail(&s);
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 10, "quiet": true}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    assert_eq!(rail(&s), before, "playing the study changed the suppressed joint");
+    // Sweeping it, which drives it the same way, is refused with the reason.
+    for (cmd, p) in [("joint.sweep", json!({"joint": "Rail", "from": 10, "to": 30, "apply": true})), ("joint.find_limits", json!({"joint": "Rail"}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("Rail is suppressed"), "{cmd}: {e}");
+    }
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "unsuppressed, B jumped to {}", b_x(&s));
+    // Unsuppressed, the study moves it.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
+    assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
+}
+
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
 /// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
 /// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
@@ -3949,6 +3988,91 @@ fn route_check_judges_each_pose_on_its_own_spans() {
     assert_eq!(samples[1]["span"], 1, "{checked}");
     assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
     assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `routed_mm` is the cable along the path the route lays, bends included, beside the anchor
+/// polyline `lengths_mm`: two 10 mm legs rounded at R5 lay 10 + 5π/2 of cable where the
+/// polyline is 20, and a pose whose arcs do not fit lays none.
+#[test]
+fn route_check_gives_the_routed_length_of_a_rounded_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), 2, "{checked}");
+    for length in routed {
+        assert!((length.as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+
+    // The pose whose outgoing leg is too short for its arc has no routed length.
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let fits = checked["rounded"]["samples"][0]["length_mm"].as_f64().expect("the first pose fits");
+    assert_eq!(checked["routed_mm"], json!([fits, null]), "{checked}");
+}
+
+/// A route with lengths lays the cable its shape solves: `routed_mm` is that cable's length at
+/// each pose it solves, not the anchors' chord, and `null` where the cable is too short.
+#[test]
+fn route_check_gives_the_routed_length_of_a_cable_of_set_length() {
+    let mut s = lid();
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    let open = json!([
+        {"occurrence": "Lid", "point": [0.0, 30.0 * (-0.5) - 6.0 * 0.75f64.sqrt(), 30.0 * 0.75f64.sqrt() + 6.0 * (-0.5)]},
+        {"occurrence": "Base", "point": [10, -25, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"anchors": open, "lengths": [45.0]}));
+    let checked = run(&mut s, "route.check", json!({"route": made["route"], "joint": "Hinge", "from": 120, "to": 0, "samples": 13}));
+    let samples = checked["shape"]["samples"].as_array().unwrap();
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), samples.len(), "{checked}");
+    assert!(checked["lengths_mm"][0].as_f64().is_some_and(|chord| chord < 40.0), "{checked}");
+    for (sample, length) in samples.iter().zip(routed) {
+        if sample["result"] == "solved" {
+            assert!((length.as_f64().unwrap_or(f64::NAN) - 45.0).abs() < 1e-6, "{checked}");
+        } else {
+            assert!(length.is_null(), "{checked}");
+        }
+    }
+    assert!(samples.iter().any(|k| k["result"] == "too_short"), "{checked}");
+}
+
+/// Without lengths or rounded corners the route's path is its polyline: `routed_mm` is
+/// `lengths_mm`, sample by sample.
+#[test]
+fn route_check_gives_the_polyline_as_the_routed_length_of_a_plain_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert_eq!(checked["routed_mm"], checked["lengths_mm"], "{checked}");
+    assert_eq!(checked["routed_mm"].as_array().map(Vec::len), Some(5), "{checked}");
 }
 
 /// `round` on an end of the route, or on a corner with no radius to round at, is refused
