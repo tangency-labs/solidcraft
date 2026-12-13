@@ -573,11 +573,6 @@ impl Documents {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut())
     }
 
-    /// Disjoint mutable access to one background tab slot and the parked Main assistant.
-    pub(crate) fn slot_and_shared_mut(&mut self, index: usize) -> (Option<&mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
-        (self.slots.get_mut(index).and_then(Option::as_mut), self.shared_agent_chat.as_deref_mut())
-    }
-
     /// Disjoint mutable access to background tab slots and the active tab's parked dedicated assistant.
     pub(crate) fn background_and_active_dedicated_mut(&mut self) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.active_tab_dedicated_chat.as_deref_mut())

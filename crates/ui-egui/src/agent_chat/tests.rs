@@ -13450,7 +13450,7 @@ fn per_tab_assistants_keep_linked_hierarchy_reservation() {
     let script_b = Script::default();
     app.agent_chat.backend = Some(Box::new(script_b.clone()));
     app.agent_chat.state = Some(State::Ready);
-    let (tx_b, rx_b) = channel();
+    let (_tx_b, rx_b) = channel();
     app.agent_chat.tools_rx = Some(rx_b);
     send(&mut app, &ctx, "edit child".into());
 
