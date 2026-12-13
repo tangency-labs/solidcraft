@@ -1702,16 +1702,20 @@ pub fn step_value_field(d: &mut Dialog, step: i64) {
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
 /// Whether the box now shows the handle's value.
 pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(d, handle) else { return false };
+    d.extra.insert("value_field".into(), json!(field));
+    true
+}
+
+/// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
+/// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
+pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
         crate::gizmo::Handle::Axis(i) => i.min(2),
         crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
-        _ => return false,
+        _ => return None,
     };
-    let shown = fields(d).contains(&field);
-    if shown {
-        d.extra.insert("value_field".into(), json!(field));
-    }
-    shown
+    fields(d).contains(&field).then_some(field)
 }
 
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
