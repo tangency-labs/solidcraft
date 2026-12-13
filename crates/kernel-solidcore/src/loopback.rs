@@ -218,6 +218,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
+    fn union_all(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::union_all(&own))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -471,6 +476,14 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn stitch(&self, bodies: &[&dyn HeldBody], tol: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
         Self::held(crate::stitch(&own, tol))
+    }
+
+    fn join_pieces(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<Body> = bodies.iter().map(|b| Self::own(*b).cloned()).collect::<Option<_>>()?;
+        match crate::join_apart(&own) {
+            Ok(made) => Self::held(Ok(made?)),
+            Err(e) => Some(Err(BackendError::from(e))),
+        }
     }
 
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -931,6 +944,7 @@ impl HeldBody for Loopback {
         let shape = Body {
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -979,6 +993,33 @@ impl HeldBody for Loopback {
         // solidcore's proof of its own body's faces built fast; ids are its record's indices.
         let asked: Option<Vec<usize>> = faces.map(|f| f.iter().filter_map(|&id| usize::try_from(id).ok()).collect());
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
+    }
+
+    fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+        // solidcore's integration of its own body, kept on it as for any body it measures.
+        let m = crate::measure::measure_mass(&self.body);
+        Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
+    }
+
+    fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        // solidcore's exact test on its own body; ids are its record's indices.
+        let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(crate::blend::edges_within(&self.body, &edges, angle).map_err(BackendError::from))
+    }
+
+    fn edge_chain(&self, seeds: &[u64], passed_over: &[u64], angles: solidcraft_kernel_api::ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
+        // solidcore's walk on its own body; ids are its record's indices.
+        let index = |ids: &[u64]| ids.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>();
+        let (Some(seeds), Some(passed_over)) = (index(seeds), index(passed_over)) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(
+            crate::blend::chain_walk(&self.body, &seeds, &passed_over, angles)
+                .map(|c| c.into_iter().map(|e| e as u64).collect())
+                .map_err(BackendError::from),
+        )
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -1093,6 +1134,39 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    /// Which edges of a held body join smoothly is the loopback's exact answer
+    /// ([`HeldBody::edges_within`]), the same as solidcore's on its own body: a rounded box's
+    /// round meets its faces smoothly, its other edges are creases.
+    #[test]
+    fn a_held_bodys_smooth_joins_are_its_kernels() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let edges: Vec<usize> = (0..rounded.edge_count()).collect();
+        let want = crate::blend::smooth_joins(&rounded, &edges).unwrap();
+        assert!(want.iter().any(|s| *s) && want.iter().any(|s| !*s), "{want:?}");
+        assert_eq!(held.held_edges_within(&edges, crate::smooth_edges::ANGLE).map(|g| g.len()), Some(edges.len()), "the loopback answers");
+        assert_eq!(crate::blend::smooth_joins(&held, &edges).unwrap(), want);
+    }
+
+    /// A held body's tangent chain is the loopback's walk ([`HeldBody::edge_chain`]), the
+    /// same chain, points and closing as solidcore's on its own body, and no record of it is
+    /// made: a box with its four vertical edges rounded, its top outline picked at one edge.
+    #[test]
+    fn a_held_bodys_tangent_chain_is_its_kernels_with_no_record() {
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 30.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+        let rounded = crate::fillet(&block, &corners, 5.0).unwrap();
+        let pick = [Vec3::new(20.0, 30.0, 20.0)];
+        let (want_edges, want_points) =
+            (crate::blend::tangent_chain_edges(&rounded, &pick).unwrap(), crate::blend::tangent_chain(&rounded, &pick).unwrap());
+        assert_eq!(want_edges.len(), 8, "the top outline: {want_edges:?}");
+        let held = hold(rounded.clone());
+        assert_eq!(crate::blend::tangent_chain_edges(&held, &pick).unwrap(), want_edges);
+        assert_eq!(crate::blend::tangent_chain(&held, &pick).unwrap(), want_points);
+        assert!(crate::blend::tangent_chain_closes(&held, pick[0]).unwrap());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     #[test]
     fn a_held_body_operates_as_its_record_once_read() {
         let solid = boxed();
@@ -1196,6 +1270,20 @@ mod tests {
             assert!(held.retained_bytes() <= solid.retained_bytes(), "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// A held body's volume, area and centre are the loopback's answer ([`HeldBody::mass`]):
+    /// solidcore's integration of its own body, to the bit, for a drilled box.
+    #[test]
+    fn a_held_bodys_mass_is_solidcores_integration() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::measure::measure_mass(&drilled).unwrap();
+        let held = hold(drilled);
+        let given = held.held_body().and_then(|h| h.mass()).unwrap().unwrap();
+        assert_eq!(given.volume.to_bits(), want.volume.to_bits());
+        assert_eq!(given.area.to_bits(), want.area.to_bits());
+        assert_eq!(given.centroid.map(f64::to_bits), [want.centroid.x, want.centroid.y, want.centroid.z].map(f64::to_bits));
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

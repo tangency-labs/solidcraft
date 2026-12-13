@@ -125,6 +125,7 @@ pub mod prism;
 pub mod probe;
 pub mod profile;
 pub mod provenance;
+pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
 #[doc(hidden)]
