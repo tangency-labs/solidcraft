@@ -243,7 +243,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
 fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
-    let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
+    let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[&b.body], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
     let bores: Vec<Bore> = read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth }).collect();
     if bores.is_empty() {
@@ -436,8 +436,18 @@ fn one_hole(
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
     let (source_feature, thread) = match source_of(doc, b, narrowest, sources) {
-        Some((f, t)) => (Some(f), t.or_else(|| thread_from_state(threads, entry, into, hi - lo))),
-        None => (None, thread_from_state(threads, entry, into, hi - lo)),
+        // A copy a body mirror made keeps the hole's face names, so it traces to the Hole
+        // feature, but its thread turns the other way: the hand is the evaluated thread's, the
+        // one of the feature's own size on the hole's axis (not a thread on a wider step of it).
+        Some((f, Some(mut t))) => {
+            let size = solidcraft_doc::read_thread(&t.designation).ok().map(|s| (s.major_diameter, s.pitch));
+            if let Some(r) = size.and_then(|size| thread_from_state(threads, entry, into, hi - lo, Some(size))) {
+                t.hand = r.hand;
+            }
+            (Some(f), Some(t))
+        }
+        Some((f, None)) => (Some(f), thread_from_state(threads, entry, into, hi - lo, None)),
+        None => (None, thread_from_state(threads, entry, into, hi - lo, None)),
     };
     let hole = Hole {
         body: b.name.clone(),
@@ -653,11 +663,13 @@ fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, sources: &mut Sources) 
 
 /// Fallback thread lookup from the evaluated world state's internal thread records (linked bodies,
 /// mirrored/patterned bodies, or separate `solid.thread` features whose bore has no local
-/// `FeatureKind::Hole` in the active timeline).
-fn thread_from_state(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, depth: f64) -> Option<HoleThread> {
+/// `FeatureKind::Hole` in the active timeline). With `size` (major diameter and pitch, mm), only a
+/// thread of that size.
+fn thread_from_state(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, depth: f64, size: Option<(f64, f64)>) -> Option<HoleThread> {
     let hole_axis = (arr(entry), arr(into), (0.0, depth));
     let (best, modeled) = threads
         .iter()
+        .filter(|(t, _)| size.is_none_or(|(major, pitch)| (t.major_diameter - major).abs() < 1e-6 && (t.pitch - pitch).abs() < 1e-6))
         .filter_map(|&(t, modeled)| {
             let thread_axis = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
             let overlap = solidcraft_kernel::coaxial_overlap(hole_axis, thread_axis, COAXIAL_MM, 1e-3);

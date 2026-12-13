@@ -60,6 +60,10 @@ mod changed_faces_tests;
 #[path = "viewport_refine_wait_tests.rs"]
 mod refine_wait_tests;
 
+#[cfg(test)]
+#[path = "viewport_plan_first_tests.rs"]
+mod plan_first_tests;
+
 #[path = "body_gizmo.rs"]
 mod body_gizmo;
 
@@ -1222,10 +1226,14 @@ pub(crate) fn failed_sketches(
 /// Where a lost projection's face, edge or vertex was on the model (#5048): the point it was
 /// picked at (`at`) and the point under it in its sketch's plane (`foot`), both placed where the
 /// world places the sketch.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LostSource {
     pub at: Vec3,
     pub foot: Vec3,
+    /// The sketch the lost projection is in.
+    pub sketch: u64,
+    /// The projection's first curve: what a click on its ring selects (#27398).
+    pub curve: Option<String>,
 }
 
 /// The sources of `unplaced`'s lost face, edge and vertex projections, placed as `placed` (the same
@@ -1240,25 +1248,33 @@ fn lost_sources_of(unplaced: &solidcraft_engine::doc::SolvedSketch, placed: &sol
             continue;
         }
         let foot = placed.plane.to_world(unplaced.plane.to_local(*at));
-        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot });
+        let curve = unplaced.sketch.link_curves(&link.id).first().and_then(|c| unplaced.sketch.curves.get(*c)).map(|c| c.id.clone());
+        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot, sketch: placed.feature, curve });
     }
 }
 
 /// The lost projections' sources to mark: those of the sketch open for editing, and of every
 /// failed sketch shown ([`failed_sketches`]). Display only, as those sketches are.
 pub(crate) fn lost_sources(app: &SolveApp) -> Vec<LostSource> {
+    let mut out = active_lost_sources(app);
+    let built = failed_sketches_built(app);
+    let (placed, _) = failed_sketches(app);
+    for placed in placed.iter() {
+        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
+            lost_sources_of(unplaced, placed, &mut out);
+        }
+    }
+    out
+}
+
+/// The lost projections' sources of the sketch open for editing alone: what a click can pick
+/// ([`pick_hits`]), without building the failed sketches shown, as [`lost_sources`] does.
+fn active_lost_sources(app: &SolveApp) -> Vec<LostSource> {
     let mut out = Vec::new();
     if let Some(sid) = app.session.active_sketch {
         let model = app.session.model.state();
         let world = crate::open_meshing::shown_world(app);
         if let (Some(unplaced), Some(placed)) = (model.sketch(sid), world.sketch(sid)) {
-            lost_sources_of(unplaced, placed, &mut out);
-        }
-    }
-    let built = failed_sketches_built(app);
-    let (placed, _) = failed_sketches(app);
-    for placed in placed.iter() {
-        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
             lost_sources_of(unplaced, placed, &mut out);
         }
     }
@@ -4149,6 +4165,7 @@ fn thin_edges(
             .bodies
             .iter()
             .map(|body| {
+                plan_before_mesh(app, body);
                 let support_frame = body.support_frame();
                 if support_frame == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
                     return (body.name.clone(), solidcraft_engine::render::view_bounds(&body.mesh_bounds()), Mat4::IDENTITY);
@@ -5701,9 +5718,10 @@ pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
 
 /// The plane Create Sketch would put the sketch on: the origin or construction plane under the
 /// pointer while it waits (#6975), or the plane selected in the view (#10804). The grid is drawn
-/// on it, so the sketch's plane shows before the click.
+/// on it, so the sketch's plane shows before the click. With the Grid switch off there is no grid
+/// to draw on it, so no plane is previewed (#28838).
 pub fn previewed_sketch_plane(app: &SolveApp) -> Option<Plane> {
-    if crate::sketch_view::active_sketch(app).is_some() {
+    if !app.ui.show_grid || crate::sketch_view::active_sketch(app).is_some() {
         return None;
     }
     if app.picking_sketch_plane() {
@@ -6151,6 +6169,23 @@ fn plane_cover(pl: &Plane, b: &solidcraft_engine::geom::Aabb3) -> solidcraft_eng
     r.inflated(size.x.max(size.y) * 0.1)
 }
 
+/// Make `b`'s display plan before its reference mesh when the view draws it from that plan at
+/// Normal quality: the mesh then takes the plan ([`solidcraft_engine::doc::ModelBody::warm_plan_in_place`]),
+/// as the meshing of a design being opened does ([`crate::open_meshing::warm`]). A box or a
+/// triangle count asked first made the mesh alone, and the scene then planned the whole body a
+/// second time for its plan: every new body of a large assembly twice, on the window thread.
+pub(crate) fn plan_before_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    if !b.mesh_in_place_made()
+        && app.viewport.gpu.is_some_and(|g| g.tess)
+        && app.ui.visual_style != 2
+        && crate::prefs::drawn_quality(app) == DisplayQuality::Normal
+        && app.body_drawn(&b.name)
+    {
+        b.warm_plan_in_place(DisplayQuality::Normal);
+    }
+}
+
 /// Pick what is under `pos`: sketch points, sketch curves, vertices, edges and axes first, then
 /// the surfaces along the ray (profiles, faces, planes) nearest first.
 /// Bounding boxes of the shown model's bodies (cached until the model changes).
@@ -6172,6 +6207,7 @@ pub(crate) fn body_bounds(
             st.bodies
                 .iter()
                 .map(|b| {
+                    plan_before_mesh(app, b);
                     let (mesh, m) = b.mesh_in_place();
                     let key = (std::sync::Arc::as_ptr(&mesh) as usize, std::array::from_fn(|i| m[i / 4][i % 4].to_bits()));
                     let bounds = match known.remove(&key).or_else(|| now.get(&key).cloned()) {
@@ -6965,12 +7001,28 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
-    for (name, feature, point) in construction_points_in(&shown_session) {
+    // The red ring where a lost projection's source was is what the user sees of it: a click on
+    // it picks the projection's curve in the sketch being edited, so Delete can remove it (#27398).
+    // It is a point-like target, so it is measured with the construction points, within its ring.
+    let rings: Vec<(Hit, Vec3, f32)> = match crate::sketch_view::active_sketch(app) {
+        Some(active) if active_tool.is_none() && app.dialog.is_none() => active_lost_sources(app)
+            .into_iter()
+            .filter(|source| source.sketch == active)
+            .filter_map(|source| {
+                let hit = Hit::SketchCurve { sketch: active, id: source.curve?, straight: false, point: source.at, ink_frame: None };
+                Some((hit, source.at, LOST_SOURCE_RING + 3.0))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let construction =
+        construction_points_in(&shown_session).into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
+    for (hit, point, reach) in construction.chain(rings) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
-            if dd < 8.0 && best.wants(rank) {
-                best.offer(rank, Hit::ConstructionPoint { name, feature });
+            if dd < reach && best.wants(rank) {
+                best.offer(rank, hit);
             }
         }
     }
@@ -27151,11 +27203,11 @@ mod grid_plane_tests {
         assert!(on(&app, 0), "on YZ, whose browser row is under the pointer");
         app.viewport.hover_plane = None;
         assert!(on(&app, 2), "back on the ground");
-        // With the grid turned off, the preview still shows the plane, as an open sketch's grid does.
+        // With the Grid switch off there is no preview grid either (#28838); the plane still lights up.
         app.ui.show_grid = false;
         assert!(grid(&app).is_empty());
         app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
-        assert!(on(&app, 1), "the preview grid is drawn even with the grid off");
+        assert!(grid(&app).is_empty(), "no preview grid with the Grid switch off");
     }
 
     /// #10804: a plane selected in the view, before Create Sketch, is the plane it would use, so
@@ -27184,6 +27236,10 @@ mod grid_plane_tests {
         // Select XZ: the grid lies on it before Create Sketch is clicked.
         app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         assert!(on(&app, 1), "the selected plane shows on the grid");
+        // With the Grid switch off, selecting a plane brings no grid back (#28838).
+        app.ui.show_grid = false;
+        assert!(build_sketch_scene(&app, &projection(&app, rect)).under.is_empty(), "the Grid switch is off");
+        app.ui.show_grid = true;
         // Deselecting it returns the grid to the ground.
         app.session.selection.clear();
         assert!(on(&app, 2), "deselecting returns the grid");
@@ -27593,6 +27649,47 @@ mod grid_plane_tests {
         }
     }
 
+    /// The grid choice made in one sketch is how the next new sketch starts, in another design
+    /// and after a restart too; a sketch that is already there keeps its own (#28838).
+    #[test]
+    fn a_new_sketch_starts_with_the_grid_choice_made_last() {
+        let new_app = || SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut app = new_app();
+        let create = |app: &mut SolveApp| app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].clone();
+        let shown = create(&mut app);
+        // A script's own option is not the user's choice.
+        app.run("sketch.options", json!({"grid": false})).unwrap();
+        assert!(!app.preferences.sketch_grid_hidden);
+        app.run("sketch.options", json!({"grid": true})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        create(&mut app);
+        assert!(app.grid_shown());
+        app.run("view.grid", json!({"on": false})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+
+        let undo = app.session.undo.len();
+        create(&mut app);
+        assert!(!app.grid_shown(), "the next sketch starts without its grid");
+        assert_eq!(app.session.undo.len(), undo + 1, "one undo step makes the sketch");
+        let sketches = |app: &SolveApp| app.session.world_state().unwrap().sketches.len();
+        let before = sketches(&app);
+        app.run("sketch.cancel", json!({})).unwrap();
+        assert_eq!(sketches(&app), before - 1, "Cancel Sketch still takes the new sketch away");
+
+        app.run("sketch.edit", json!({"sketch": shown})).unwrap();
+        assert!(app.grid_shown(), "an existing sketch keeps its own choice");
+        app.run("sketch.finish", json!({})).unwrap();
+
+        let mut restarted = new_app();
+        restarted.load_prefs(&app.prefs());
+        create(&mut restarted);
+        assert!(!restarted.grid_shown(), "the choice is kept after a restart");
+        restarted.run("view.grid", json!({"on": true})).unwrap();
+        restarted.run("sketch.finish", json!({})).unwrap();
+        create(&mut restarted);
+        assert!(restarted.grid_shown(), "turned on again, the next sketch has its grid");
+    }
+
     #[test]
     fn imported_scene_projection_toggle_keeps_front_components_in_clip_range() {
         use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
@@ -27976,6 +28073,9 @@ mod grid_plane_tests {
         h.call("ui.move", json!({"x": row.x, "y": row.y}));
         assert_eq!(h.app.viewport.hover_plane.as_deref(), Some("XY"));
         assert!(on(previewed_sketch_plane(&h.app), "XY"), "XY under the pointer in the browser");
+        h.app.ui.show_grid = false;
+        assert!(previewed_sketch_plane(&h.app).is_none(), "no grid previews a plane with the Grid switch off");
+        h.app.ui.show_grid = true;
         h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
         let state = crate::open_meshing::session_world(&h.app.session);
         assert!(on(state.sketches.first().map(|s| s.plane), "XZ"), "the click sketches on XZ");

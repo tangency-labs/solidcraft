@@ -242,6 +242,18 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     app.session.undo.truncate(depth);
 }
 
+/// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
+/// that made it.
+pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
+    if !app.preferences.sketch_grid_hidden || !matches!(id, "sketch.create" | "sketch.create3d") {
+        return;
+    }
+    let Some(sketch) = app.session.active_sketch else { return };
+    let depth = app.session.undo.len();
+    let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
+    app.session.undo.truncate(depth);
+}
+
 /// Selected curves of the active sketch.
 fn selected_curves(app: &SolveApp) -> Vec<String> {
     app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect()
@@ -939,10 +951,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.ui.sketch_open_view = choice;
     }
     if let Some((key, on)) = set {
+        let grid = key == "grid";
         let mut params = serde_json::Map::new();
         params.insert(key, Value::Bool(on));
-        if let Err(error) = app.run("sketch.options", Value::Object(params)) {
-            app.set_status(error, true);
+        match app.run("sketch.options", Value::Object(params)) {
+            // Kept for the next new sketch (#28838).
+            Ok(_) if grid => app.preferences.sketch_grid_hidden = !on,
+            Ok(_) => {}
+            Err(error) => app.set_status(error, true),
         }
     }
     // With a construction line tool running, the Construction mode box switches the tool's
@@ -1105,6 +1121,9 @@ mod tests {
             assert_ne!(h.app.session.doc.to_json(), before, "{key}");
             for (&(other, _), was) in TOGGLES.iter().zip(&states) {
                 assert_eq!(option_on(&h, other), *was != (other == key), "clicking {key}: {other}");
+            }
+            if key == "grid" {
+                assert!(h.app.preferences.sketch_grid_hidden, "the choice is kept for the next new sketch");
             }
             assert_eq!(h.app.session.undo.len(), undo + 1, "{key}");
             assert_eq!(h.app.session.active_sketch, Some(active));

@@ -1,1 +1,0 @@
-boolean: a modelled thread whose groove cuts through a coaxial wall is refused instead of leaving a coil (#29912)
