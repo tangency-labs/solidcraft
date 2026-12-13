@@ -63,6 +63,10 @@ enum K {
     Plane,
     /// A body name, or a list of them.
     Body,
+    /// Points on a combine's tools (one, or a list): into the frame of the body `target` names,
+    /// where it is shown. The combine moves its tools into its target's frame before it grows
+    /// the faces picked on them.
+    TargetPoints,
     /// A position in the named body's frame, independent of the frame of any tool picks.
     BodyPoint,
     /// A point (or a list of picks) for the sketch being made or edited: into that sketch's
@@ -232,8 +236,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // A combine's tools keep the names of further placements (`Drill (Hinge:2)`): each cuts
         // where its own occurrence puts it, not at the component's first placement (#20040). So
         // does its target: the combine itself makes that placement independent, which needs to
-        // know which placement it is, and takes the model's name for it otherwise.
-        "solid.combine" => &[],
+        // know which placement it is, and takes the model's name for it otherwise. The tool faces
+        // an offset grows are found on the tools moved into the target's frame.
+        "solid.combine" => &[("offset_faces", TargetPoints)],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
@@ -533,6 +538,24 @@ impl Mapper<'_> {
         }
         self.changed = true;
         Some(pt(apply_point(&m, p)))
+    }
+
+    /// A point (`[x, y, z]`, `{x, y, z}` or `{point}`), or each point of a list, into `frame`. A
+    /// face given by name stays as it is.
+    fn points_in(&mut self, frame: &Mat, v: &Value) -> Option<Value> {
+        if let Some(p) = crate::params::vec3(v) {
+            return self.local_point(frame, p);
+        }
+        match v {
+            Value::Array(items) => Some(Value::Array(items.iter().map(|x| self.points_in(frame, x).unwrap_or_else(|| x.clone())).collect())),
+            Value::Object(o) => {
+                let point = self.local_point(frame, o.get("point").and_then(crate::params::vec3)?)?;
+                let mut out = o.clone();
+                out.insert("point".into(), point);
+                Some(Value::Object(out))
+            }
+            _ => None,
+        }
     }
 
     /// [`K::ActiveDir`]: a direction turned with the active component's frame.
@@ -1741,6 +1764,15 @@ fn map_local_with_input(
                 }
             }
         }
+        // A combine's offset faces given back as it saved them (`timeline.inspect`), in its
+        // target's frame, stay as they are; picked again, they are points in the world.
+        if let (solidcraft_doc::FeatureKind::Combine { offset_faces, .. }, "solid.combine") = (&feature.kind, cmd)
+            && let Some(given) = params.get("params").and_then(|p| p.get("offset_faces")).and_then(Value::as_array)
+            && given.len() == offset_faces.len()
+            && given.iter().zip(offset_faces).all(|(g, saved)| same_coordinates(g, &pt(saved.0)))
+        {
+            inner["offset_faces"] = Value::Array(given.clone());
+        }
         let mut out = params.clone();
         out["params"] = inner;
         return Some(out);
@@ -2028,6 +2060,11 @@ fn map_local_with_input(
                 Plane => m.limit(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
+                TargetPoints => {
+                    let target = obj.get("target").and_then(Value::as_str);
+                    let frame = target.and_then(|t| m.f.bodies(s).iter().find(|(world, own, _)| world == t || own == t).map(|(.., frame)| *frame));
+                    frame.and_then(|frame| m.points_in(&frame, v))
+                }
                 BodyPoint => body.as_deref().and_then(|name| {
                     let point = crate::params::vec3(v)?;
                     let frame = m.f.bodies(s).iter().find(|(world, _, _)| world == name).map(|(.., frame)| *frame)?;
@@ -2077,7 +2114,8 @@ fn placement_point(p: &solidcraft_doc::PointExpr) -> Value {
     )
 }
 
-/// A primitive's saved placement inputs, in its component's frame, for redefining it with `cmd`.
+/// A primitive's saved placement inputs (and the point a Scale grows about), in its
+/// component's frame, for redefining it with `cmd`.
 fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'static str, Value)> {
     use solidcraft_doc::FeatureKind as Feature;
     let point = placement_point;
@@ -2087,6 +2125,15 @@ fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'
         (Feature::Wedge { corner, .. }, "solid.wedge") => vec![("corner", point(corner))],
         (Feature::Cylinder { base, axis, .. }, "solid.cylinder") => vec![("base", point(base)), ("axis", point(axis))],
         (Feature::Coil { base, axis, .. }, "solid.coil") => vec![("base", point(base)), ("axis", point(axis))],
+        // A cell grid's anchor: a point of its component's space, as saved.
+        (Feature::CellGrid { anchor: Some(anchor), .. }, "solid.cell_grid") => vec![("anchor", point(anchor))],
+        (Feature::Cone { base, axis, .. }, "solid.cone") => vec![("base", point(base)), ("axis", point(axis))],
+        // A fold or jog given by two points, as saved in its sheet's frame.
+        (Feature::SheetFold { curve: None, a, b, .. }, "sheet.fold") | (Feature::SheetJog { curve: None, a, b, .. }, "sheet.jog") => {
+            vec![("points", Value::Array(vec![pt(a.0), pt(b.0)]))]
+        }
+        // What a Scale grows about when it keeps no reference to follow: its saved point.
+        (Feature::Scale { origin, about: None, .. }, "solid.scale") => vec![("origin", pt(origin.0))],
         _ => Vec::new(),
     }
 }
@@ -2106,12 +2153,14 @@ fn saved_references<'a>(kind: &'a solidcraft_doc::FeatureKind, cmd: &str) -> &'a
 /// Do two coordinate lists hold the same values (`0` and `0.0` and `"0"` alike, expressions
 /// by their text)?
 fn same_coordinates(a: &Value, b: &Value) -> bool {
-    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    // A bare number is millimetres, and a form shows it as `10 mm`: the same value.
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().strip_suffix("mm").unwrap_or(s).trim().parse::<f64>().ok()));
     match (a.as_array(), b.as_array()) {
         (Some(a), Some(b)) => {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(x, y)| match (number(x), number(y)) {
                     (Some(x), Some(y)) => x == y,
+                    _ if x.is_array() => same_coordinates(x, y),
                     _ => x.as_str().map(str::trim).is_some_and(|x| Some(x) == y.as_str().map(str::trim)),
                 })
         }

@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "cad-mesh",
  "cad-values",
+ "libm",
  "serde",
  "solidcore-numerics",
 ]
@@ -6248,6 +6249,8 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
 ]
 
@@ -6435,6 +6438,7 @@ dependencies = [
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
  "wat",
+ "zip",
 ]
 
 [[package]]
@@ -6703,6 +6707,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-kernel",
  "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
@@ -6832,7 +6837,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-nurbs",
- "solidcore-record",
  "solidcraft-kernel-api",
  "solidcraft-kernel-services",
  "solidcraft-math",
@@ -6939,9 +6943,11 @@ name = "solidcraft-kernel"
 version = "0.63.0"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "log",
  "serde",
  "serde_json",
+ "solidcore-nurbs",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
@@ -6990,6 +6996,7 @@ version = "0.63.0"
 dependencies = [
  "cad-geom",
  "dhat",
+ "flate2",
  "log",
  "occt-capi",
  "proptest",
