@@ -203,3 +203,8 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
 fn reply(cmd: &str, out: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "split_files_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

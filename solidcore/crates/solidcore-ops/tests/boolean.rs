@@ -13109,3 +13109,338 @@ fn cylinder_and_quarter_turn_revolve_with_tangent_rim_arch_agree_in_both_orders(
         }
     }
 }
+
+/// #31718: a notch box whose vertical wall passes through a pointed cone's apex and axis with its
+/// floor strictly between base and tip must succeed for Subtract, Intersect, and Union (in either
+/// operand order and regardless of cone seam azimuth), producing valid single solids matching the
+/// exact closed-form half-tip volume `pi * r_floor^2 * (h - z_floor) / 6`.
+#[test]
+fn issue_31718_notch_through_cone_apex_and_axis() {
+    use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
+
+    struct NotchCase {
+        label: &'static str,
+        radius: f64,
+        height: f64,
+        z_floor: f64,
+        seam_rot_z: f64,
+        revolved: bool,
+        all_ops: bool,
+    }
+
+    let make_revolved_cone = |r: f64, h: f64, axis_z: f64| {
+        let profile = [
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [r, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [r, 0.0, 0.0],
+                end: [0.0, 0.0, h],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, h],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        revolve(&profile, [0.0, 0.0, 0.0], [0.0, 0.0, axis_z], TAU, true).unwrap()
+    };
+
+    let cases = [
+        NotchCase {
+            label: "revolved R=5 H=25 z=10 default seam",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 10.0,
+            seam_rot_z: 0.0,
+            revolved: true,
+            all_ops: true,
+        },
+        NotchCase {
+            label: "revolved R=5 H=25 z=10 seam=0.6131",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 10.0,
+            seam_rot_z: 0.6131,
+            revolved: true,
+            all_ops: true,
+        },
+        NotchCase {
+            label: "revolved R=5 H=25 z=10 seam on wall (pi/2)",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 10.0,
+            seam_rot_z: std::f64::consts::FRAC_PI_2,
+            revolved: true,
+            all_ops: true,
+        },
+        NotchCase {
+            label: "revolved R=5 H=25 z=5",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 5.0,
+            seam_rot_z: 0.0,
+            revolved: true,
+            all_ops: false,
+        },
+        NotchCase {
+            label: "revolved R=5 H=25 z=15",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 15.0,
+            seam_rot_z: 0.0,
+            revolved: true,
+            all_ops: false,
+        },
+        NotchCase {
+            label: "revolved R=6 H=15 z=6",
+            radius: 6.0,
+            height: 15.0,
+            z_floor: 6.0,
+            seam_rot_z: 0.0,
+            revolved: true,
+            all_ops: false,
+        },
+        NotchCase {
+            label: "revolved R=10 H=20 z=8",
+            radius: 10.0,
+            height: 20.0,
+            z_floor: 8.0,
+            seam_rot_z: 0.0,
+            revolved: true,
+            all_ops: false,
+        },
+        NotchCase {
+            label: "primitive R=5 H=25 z=10",
+            radius: 5.0,
+            height: 25.0,
+            z_floor: 10.0,
+            seam_rot_z: 0.0,
+            revolved: false,
+            all_ops: true,
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes([]).unwrap();
+        }
+        for c in &cases {
+            let cone = if c.revolved {
+                make_revolved_cone(c.radius, c.height, -1.0)
+            } else {
+                make_cone([0.0, 0.0, 0.0], c.radius, 0.0, c.height).unwrap()
+            };
+            if c.seam_rot_z != 0.0 {
+                cone.transform(
+                    &solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], c.seam_rot_z)
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+            let bx = 20.0;
+            let by = 30.0;
+            let bz = c.height + 5.0;
+            let rect = [
+                Curve::Line {
+                    start: [0.0, -0.5 * by, c.z_floor],
+                    end: [bx, -0.5 * by, c.z_floor],
+                },
+                Curve::Line {
+                    start: [bx, -0.5 * by, c.z_floor],
+                    end: [bx, 0.5 * by, c.z_floor],
+                },
+                Curve::Line {
+                    start: [bx, 0.5 * by, c.z_floor],
+                    end: [0.0, 0.5 * by, c.z_floor],
+                },
+                Curve::Line {
+                    start: [0.0, 0.5 * by, c.z_floor],
+                    end: [0.0, -0.5 * by, c.z_floor],
+                },
+            ];
+            let notch = extrude(&rect, [0.0, 0.0, 1.0], bz, 0.0, DraftCorner::Round, true).unwrap();
+
+            let v_cone = PI * c.radius * c.radius * c.height / 3.0;
+            let v_box = bx * by * bz;
+            let h_tip = c.height - c.z_floor;
+            let r_floor = c.radius * h_tip / c.height;
+            let v_inter = PI * r_floor * r_floor * h_tip / 6.0;
+
+            let ops: &[(&str, bool, BooleanOp, f64)] = if c.all_ops {
+                &[
+                    ("cone - box", false, BooleanOp::Subtract, v_cone - v_inter),
+                    ("box - cone", true, BooleanOp::Subtract, v_box - v_inter),
+                    ("cone & box", false, BooleanOp::Intersect, v_inter),
+                    ("box & cone", true, BooleanOp::Intersect, v_inter),
+                    (
+                        "cone | box",
+                        false,
+                        BooleanOp::Union,
+                        v_cone + v_box - v_inter,
+                    ),
+                    (
+                        "box | cone",
+                        true,
+                        BooleanOp::Union,
+                        v_cone + v_box - v_inter,
+                    ),
+                ]
+            } else {
+                &[
+                    ("cone - box", false, BooleanOp::Subtract, v_cone - v_inter),
+                    ("cone & box", false, BooleanOp::Intersect, v_inter),
+                    (
+                        "cone | box",
+                        false,
+                        BooleanOp::Union,
+                        v_cone + v_box - v_inter,
+                    ),
+                ]
+            };
+
+            for &(op_label, swap, op, want_vol) in ops {
+                let (a, b) = if swap {
+                    (notch.copy().unwrap(), cone.copy().unwrap())
+                } else {
+                    (cone.copy().unwrap(), notch.copy().unwrap())
+                };
+                match boolean(a, b, op) {
+                    Ok(Some(res)) => {
+                        let chk = res.check(CheckLevel::All).unwrap();
+                        if !chk.is_valid() {
+                            failures.push(format!(
+                                "{} [{op_label}] all_on={all_on}: invalid: {}",
+                                c.label, chk.text
+                            ));
+                            continue;
+                        }
+                        let solids = res.solid_count().unwrap();
+                        if solids != 1 {
+                            failures.push(format!(
+                                "{} [{op_label}] all_on={all_on}: expected 1 solid, got {solids}",
+                                c.label
+                            ));
+                            continue;
+                        }
+                        let vol = res.volume(1e-7).unwrap();
+                        if !vol.is_finite() || (vol - want_vol).abs() > 1e-4 {
+                            failures.push(format!(
+                                "{} [{op_label}] all_on={all_on}: vol={vol:.6}, want={want_vol:.6}",
+                                c.label
+                            ));
+                        }
+                    }
+                    Ok(None) => failures.push(format!(
+                        "{} [{op_label}] all_on={all_on}: unexpectedly empty",
+                        c.label
+                    )),
+                    Err(e) => failures.push(format!(
+                        "{} [{op_label}] all_on={all_on}: err={e:?}",
+                        c.label
+                    )),
+                }
+            }
+        }
+
+        // Also test a cone standing on a cylinder (pointed pin, #31718): cylinder R=5 H=10
+        // below cone R=5 H=25 (apex at z=35), notched from x=0 above z=20.
+        let pin_profile = [
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [5.0, 0.0, 10.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 10.0],
+                end: [0.0, 0.0, 35.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 35.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let pin = revolve(&pin_profile, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], TAU, true).unwrap();
+        let pin_rect = [
+            Curve::Line {
+                start: [0.0, -15.0, 20.0],
+                end: [20.0, -15.0, 20.0],
+            },
+            Curve::Line {
+                start: [20.0, -15.0, 20.0],
+                end: [20.0, 15.0, 20.0],
+            },
+            Curve::Line {
+                start: [20.0, 15.0, 20.0],
+                end: [0.0, 15.0, 20.0],
+            },
+            Curve::Line {
+                start: [0.0, 15.0, 20.0],
+                end: [0.0, -15.0, 20.0],
+            },
+        ];
+        let pin_notch = extrude(
+            &pin_rect,
+            [0.0, 0.0, 1.0],
+            30.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        let v_pin = PI * 25.0 * 10.0 + PI * 25.0 * 25.0 / 3.0;
+        let v_pin_box = 20.0 * 30.0 * 30.0;
+        let v_pin_inter = PI * 9.0 * 15.0 / 6.0;
+        for (op_label, op, want_vol) in [
+            ("pin - box", BooleanOp::Subtract, v_pin - v_pin_inter),
+            ("pin & box", BooleanOp::Intersect, v_pin_inter),
+            (
+                "pin | box",
+                BooleanOp::Union,
+                v_pin + v_pin_box - v_pin_inter,
+            ),
+        ] {
+            match boolean(pin.copy().unwrap(), pin_notch.copy().unwrap(), op) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!(
+                            "pointed pin [{op_label}] all_on={all_on}: invalid: {}",
+                            chk.text
+                        ));
+                    } else if res.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "pointed pin [{op_label}] all_on={all_on}: expected 1 solid"
+                        ));
+                    } else {
+                        let vol = res.volume(1e-7).unwrap();
+                        if !vol.is_finite() || (vol - want_vol).abs() > 1e-4 {
+                            failures.push(format!(
+                                "pointed pin [{op_label}] all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => failures.push(format!(
+                    "pointed pin [{op_label}] all_on={all_on}: unexpectedly empty"
+                )),
+                Err(e) => failures.push(format!(
+                    "pointed pin [{op_label}] all_on={all_on}: err={e:?}"
+                )),
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "issue #31718 failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
