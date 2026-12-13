@@ -3960,26 +3960,35 @@ pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
 pub(crate) struct WindowTitle {
     initialized: bool,
     design: Option<(String, String, bool)>,
+    /// The kernel the title names: the one the router asks first, when it is not solidcore.
+    kernel: Option<String>,
 }
 
 impl WindowTitle {
-    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str) -> Option<String> {
-        let unchanged = match (&self.design, name) {
-            (None, None) => true,
-            (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
-            _ => false,
-        };
+    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str, kernel: Option<&str>) -> Option<String> {
+        let unchanged = self.kernel.as_deref() == kernel
+            && match (&self.design, name) {
+                (None, None) => true,
+                (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
+                _ => false,
+            };
         if self.initialized && unchanged {
             return None;
         }
         self.initialized = true;
         self.design = name.map(|name| (name.to_owned(), language.to_owned(), dirty));
+        self.kernel = kernel.map(str::to_owned);
+        // The kernel the designs are built on, when it is not solidcore (Preferences' Kernel).
+        let app = match kernel {
+            Some(kernel) => format!("SolidCraft ({kernel})"),
+            None => "SolidCraft".into(),
+        };
         Some(match name {
             Some(name) => {
                 let name = solidcraft_ui_text::Locale::for_language(language).given_name(name);
-                format!("{name}{} — SolidCraft", if dirty { " *" } else { "" })
+                format!("{name}{} — {app}", if dirty { " *" } else { "" })
             }
-            None => "SolidCraft".into(),
+            None => app,
         })
     }
 }
@@ -4003,7 +4012,8 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         format!("{} · {window}", locale.given_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
-    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language) {
+    let kernel = solidcraft_engine::kernel::held_kernel::first();
+    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 }
@@ -5899,11 +5909,16 @@ mod tests {
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
         let mut title = WindowTitle::default();
-        assert_eq!(title.update(Some("Plate"), false, "en").as_deref(), Some("Plate — SolidCraft"));
-        assert!(title.update(Some("Plate"), false, "en").is_none());
-        assert_eq!(title.update(Some("Plate"), true, "en").as_deref(), Some("Plate * — SolidCraft"));
-        assert_eq!(title.update(None, true, "en").as_deref(), Some("SolidCraft"));
-        assert!(title.update(None, false, "fr").is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert!(title.update(Some("Plate"), false, "en", None).is_none());
+        assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
+        assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
+        assert!(title.update(None, false, "fr", None).is_none());
+        // The kernel the designs are built on, when it is not solidcore, and back.
+        assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
+        assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert_eq!(title.update(None, false, "en", Some("other")).as_deref(), Some("SolidCraft (other)"));
     }
 
     #[test]

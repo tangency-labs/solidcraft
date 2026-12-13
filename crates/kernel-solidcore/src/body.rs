@@ -13,7 +13,7 @@ use crate::{Contact, EdgeCurveKind, EdgeOnFace, KernelError, OpenStretch, Result
 pub use solidcore_ops::section_nearest::SectionNearest;
 
 #[path = "planar_regularize.rs"]
-mod planar_regularize;
+pub(crate) mod planar_regularize;
 #[path = "planar_sources.rs"]
 mod planar_sources;
 #[path = "shell_groups.rs"]
@@ -1391,6 +1391,47 @@ impl Body {
         }
     }
 
+    /// The tangent chain of `seeds` (canonical edge indices, each once) as the kernel holding
+    /// this body walks it ([`solidcraft_kernel_api::HeldBody::edge_chain`]), in canonical
+    /// indices, seeds first; `passed_over` the edges a pick passed over. `None` when no other
+    /// kernel holds it, its kernel gives no topology or no answer (an error or a panic is
+    /// logged), an edge is past the body's edges, or the answer is not the seeds then other
+    /// edges of the body, each once: the record answers then.
+    pub(crate) fn held_tangent_chain(
+        &self,
+        seeds: &[usize],
+        passed_over: &[usize],
+        angles: solidcraft_kernel_api::ChainAngles,
+    ) -> Option<Vec<usize>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids = |edges: &[usize]| edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<Vec<u64>>>();
+        let (seed_ids, passed_ids) = (ids(seeds)?, ids(passed_over)?);
+        let given =
+            match crate::guard("tangent chain", || cell.body.edge_chain(&seed_ids, &passed_ids, angles).transpose().map_err(KernelError::from)) {
+                Ok(given) => given?,
+                Err(e) => {
+                    log::warn!("the body {} holds gives no tangent chain ({e}); its record answers", cell.body.backend());
+                    return None;
+                }
+            };
+        let chain: Option<Vec<usize>> = given.iter().map(|id| numbering.edges.get(id).map(|&e| e as usize)).collect();
+        let fits = |chain: &[usize]| {
+            let mut seen = std::collections::BTreeSet::new();
+            chain.starts_with(seeds) && chain.iter().all(|&e| seen.insert(e))
+        };
+        match chain {
+            Some(chain) if fits(&chain) => Some(chain),
+            _ => {
+                log::warn!(
+                    "the body {} holds gives a tangent chain that is not its seeds then other edges of it; its record answers",
+                    cell.body.backend()
+                );
+                None
+            }
+        }
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -1811,6 +1852,20 @@ impl Body {
     /// SMLib's refusal of the record, or of the check, in its words.
     pub fn is_manifold_solid(&self) -> Result<bool> {
         self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: SMLib's
+    /// form of it for a body solidcore holds ([`Body::smlib`], kept on the body), and nothing to
+    /// read for a body another kernel holds, which that kernel measures and works on itself (no
+    /// record of it is made). A shell's walls are checked this way before the body is kept.
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, in its words.
+    pub fn reads_back(&self) -> Result<()> {
+        if self.held_body().is_some() && self.own().is_none() {
+            return Ok(());
+        }
+        self.smlib().map(|_| ())
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is
@@ -2439,11 +2494,61 @@ impl Body {
 
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
-    fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+    pub(crate) fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+        // A body another kernel holds: its kernel's distances, renumbered into face order, so no
+        // record of it is made.
+        if let Some(given) = self.held_face_distances(p, reach) {
+            return given;
+        }
         let Some(form) = self.ops_body() else { return Ok(Vec::new()) };
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
         Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
+    }
+
+    /// [`Body::face_distances_near`] as the kernel holding the body answers
+    /// ([`solidcraft_kernel_api::HeldBody::face_distances`]), in face order. `None` when no other
+    /// kernel holds it, or it gives no topology to number the faces by or no answer (a panic is
+    /// logged): the record answers then. A face id its topology does not have is an error.
+    fn held_face_distances(&self, p: Vec3, reach: f64) -> Option<Result<Vec<(usize, f64)>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let given = match crate::guard("face distances", || cell.body.face_distances([p.x, p.y, p.z], reach).transpose().map_err(KernelError::from)) {
+            Ok(given) => given?,
+            Err(e) => return Some(Err(e)),
+        };
+        Some((|| {
+            let mut out = given
+                .into_iter()
+                .map(|(id, d)| {
+                    let face = numbering
+                        .faces
+                        .get(&id)
+                        .ok_or_else(|| KernelError::Invalid(format!("face distances: the kernel names a face {id} its topology does not have")))?;
+                    Ok((*face as usize, d))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            out.sort_by_key(|&(f, _)| f);
+            Ok(out)
+        })())
+    }
+
+    /// The nearest point to `p` of the faces or edges `to` (canonical indices) as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::closest_to_point`]): the point
+    /// and its distance, `Ok(None)` when it finds none. `None` when no other kernel holds it, it
+    /// gives no topology to name them by, a member is past the body's, or it gives no answer (a
+    /// panic is logged): the record answers then.
+    pub(crate) fn held_closest_to_point(&self, p: Vec3, to: crate::Members<'_>) -> Option<Result<Option<(Vec3, f64)>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let (faces, edges): (Vec<u64>, Vec<u64>) = match to {
+            crate::Members::Faces(f) => (f.iter().map(|&i| numbering.face_id(i)).collect::<Option<_>>()?, Vec::new()),
+            crate::Members::Edges(e) => (Vec::new(), e.iter().map(|&i| numbering.edge_id(i)).collect::<Option<_>>()?),
+        };
+        match crate::guard("closest point", || cell.body.closest_to_point([p.x, p.y, p.z], &faces, &edges).transpose().map_err(KernelError::from)) {
+            Ok(given) => Some(Ok(given?.map(|(at, d)| (Vec3::from(at), d)))),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn nearest_face_query(&self, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {

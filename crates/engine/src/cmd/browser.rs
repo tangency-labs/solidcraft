@@ -4387,6 +4387,37 @@ mod tests {
         assert_eq!(names(&s)[1], b);
     }
 
+    /// #31602: a body renamed in the window of the feature that makes it (its redefinition)
+    /// keeps the sketch drawn on its face, as `body.rename` does, and the undo is one step.
+    #[test]
+    fn a_body_renamed_in_its_feature_keeps_the_sketch_on_its_face() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 5, "name": "Pad"}));
+        assert_eq!(names(&s), ["Body1"]);
+        run(&mut s, "sketch.create", json!({"plane": {"face": [10, 5, 5]}, "name": "Top"}));
+        run(&mut s, "sketch.line", json!({"points": [[2, 2], [8, 2]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let undo = s.undo.len();
+        let params = json!({"sketch": "Base", "distance": 5, "body_name": "Plate"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Pad", "command": "solid.extrude", "params": params}));
+        assert_eq!(names(&s), ["Plate"]);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names(&s), ["Body1"]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // A long name of four-byte characters renames the body and the sketch's face as well.
+        let long = "\u{1F600}".repeat(126);
+        let params = json!({"sketch": "Base", "distance": 5, "body_name": long});
+        run(&mut s, "timeline.redefine", json!({"feature": "Pad", "command": "solid.extrude", "params": params}));
+        assert_eq!(names(&s), [long]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
     /// #12341: `bodies` renames a selection with one name, numbering the bodies after the first
     /// as the app numbers a STEP file's same-named solids. A numbered name another body has is
     /// skipped, the bodies' users follow them, and it is one undo step.
