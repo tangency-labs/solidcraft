@@ -7321,42 +7321,6 @@ fn chamfer_sides_impl(
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
-    let pass = |trim: &ConcaveTrim| {
-        chamfer_sides_pass(
-            body,
-            order,
-            edges,
-            along,
-            (distance, second, size),
-            contract,
-            trim,
-        )
-    };
-    // (#24779) As [`blend_session`]: a chamfer trimmed by the walls past its face's rims (the
-    // concave-overflow trim, as a session reported taking it) that then failed or gave no solid
-    // is built again without that trim on the untouched `body`, so it is refused as before the
-    // trim, never worse.
-    let trim = ConcaveTrim::on();
-    let again =
-        |e: &Error| trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    match pass(&trim) {
-        Ok(Err(e)) if again(&e) => pass(&ConcaveTrim::with(false))?,
-        Err(e) if again(&e) => pass(&ConcaveTrim::with(false))?,
-        other => other?,
-    }
-}
-
-/// One build of [`chamfer_sides_impl`]'s chamfers of `size` (`distance` and `second` as
-/// asked), the concave-overflow trim as `trim` says.
-fn chamfer_sides_pass(
-    body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-    along: Along<'_>,
-    (distance, second, size): (f64, ChamferSecond, ChamferSize),
-    contract: Contract,
-    trim: &ConcaveTrim,
-) -> Result<Result<()>> {
     with_body("chamfer_sides", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
         let picked = match each_once(edge_order, edges) {
@@ -7433,7 +7397,8 @@ fn chamfer_sides_pass(
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
-            trim,
+            // not a [`blend_session`]: no retry, the trim on
+            trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
             // A fixed angle scales both setbacks with the first distance. Explicit
@@ -7465,7 +7430,7 @@ fn chamfer_sides_pass(
             return Ok(Err(e));
         }
         done(k, b, expect, contract)
-    })
+    })?
 }
 
 /// A radius law's data checked: a clamped B-spline of `degree` 1 to 3 from 0 to 1, 2 to

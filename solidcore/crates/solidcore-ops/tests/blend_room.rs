@@ -831,8 +831,11 @@ fn slotted_revolved_tube() -> Body {
 /// 270 pi less 4 (36 acos(5 / 6) - 5 sqrt(11)), the slot's cut. Before, every C from the
 /// floor's width (1) up was refused as a concave overflow; now the chamfer face runs out to
 /// the outer wall, continued, and replaces the floor (6 faces). Below the width it is built as
-/// before (7 faces); a hair under (0.99999), the floor's sliver is below the tolerance and
-/// stays refused, the body untouched.
+/// before (7 faces). A hair under (0.99999) the floor left beside the chamfer is under 1e-5
+/// wide (|y| < yc = 0.011): the chamfer takes the floor's place as from 1 up (6 faces), its edge
+/// on the outer wall split where that sliver's two ends meet the floor's rim (14 edges and 10
+/// vertices, two more of each than from 1 up), its volume still the C < 1 form (the sliver's
+/// share is about 1e-12).
 #[test]
 #[allow(clippy::disallowed_methods)] // the closed form the test checks against
 fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
@@ -877,14 +880,18 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
         want(1.2)
     );
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // A hair under the floor's width: refused as before, the body untouched.
+    // A hair under the floor's width: the sliver of floor left is under 1e-5 wide, and the
+    // chamfer takes its place, its edge on the outer wall split at the sliver's two ends.
+    let c = 0.99999;
     let b = slotted_revolved_tube();
-    let before = b.volume(1e-12).unwrap();
     let e = edge_at(&b, [5.0, 0.0, -4.0]);
-    let r = chamfer_sides_facing(&b, &[e], 0.99999, at_45, up);
-    assert!(
-        matches!(r, Err(Error::NoRoom | Error::TooLarge { .. })),
-        "{r:?}"
-    );
-    assert_eq!(b.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+    let v = b.volume(1e-12).unwrap();
+    assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+    assert_eq!(b.counts().unwrap(), [6, 14, 10], "C {c}: counts");
+    let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+    for y in [-yc, yc] {
+        vertex_at(&b, [5.0 + c, y, -4.0]);
+    }
 }

@@ -955,7 +955,8 @@ curved or flat, is continued to trim the chamfer; the floor itself is consumed. 
 corner where the far rail runs over such a rim, the end is built as a corner of mixed convexity.
 Where a continued curved end face cuts the strip into more than two pieces, the one piece
 holding the end's section is kept. A chamfer a hair narrower than the floor, leaving a sliver
-below the tolerance, stays refused. Test: `blend_room.rs`
+of floor narrower than the tolerance, is built the same way: the sliver is consumed and the
+chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
