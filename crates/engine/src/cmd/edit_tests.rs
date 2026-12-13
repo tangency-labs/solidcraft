@@ -856,6 +856,45 @@ fn timeline_folders_are_command_backed_saved_undoable_and_follow_feature_ids() {
     assert!(s.doc.timeline_groups.is_empty());
 }
 
+/// `timeline.delete` and `timeline.suppress` with the history rolled back name, in `failing`, the
+/// features after the marker that they break, as `selection.delete` does (#3471). Before, only
+/// the features before the marker were checked, so the reply said nothing broke and the error
+/// marks turned up only once the history was rolled forward. With the marker before or after the
+/// feature, the reply is the one the same change at the end of the history gives.
+#[test]
+fn deleting_or_suppressing_in_a_rolled_back_history_names_the_features_after_the_marker_it_breaks() {
+    // A, B, C with the marker at `marker`: C cuts the plate A makes; B makes another body.
+    let design = |marker: Option<usize>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "A", "body_name": "Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"name": "B", "body_name": "Other", "corner": [30, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "C", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+        );
+        if let Some(position) = marker {
+            run(&mut s, "timeline.roll_to", json!({"position": position}));
+        }
+        s
+    };
+    for (cmd, params) in [("timeline.delete", json!({"feature": "A"})), ("timeline.suppress", json!({"feature": "A", "suppressed": true}))] {
+        for marker in [None, Some(0), Some(1), Some(2)] {
+            let mut s = design(marker);
+            let reply = run(&mut s, cmd, params.clone());
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            let cut = s.doc.find_feature("C").map(|f| f.id).unwrap();
+            let error = s.model.result(cut).and_then(|r| r.error.clone()).expect("C fails without the plate it cuts");
+            assert_eq!(reply["failing"], json!([{"feature": "C", "error": error}]), "{cmd}, marker {marker:?}: {reply}");
+            // What breaks nothing says nothing, rolled back too.
+            let mut other = params.clone();
+            other["feature"] = json!("B");
+            let reply = run(&mut design(marker), cmd, other);
+            assert!(reply.get("failing").is_none(), "{cmd}, marker {marker:?}: {reply}");
+        }
+    }
+}
+
 /// #14884: deleting the last feature behind the rollback marker leaves the marker at the end of
 /// the history. Nothing is rolled back then, but the commands that move bodies, features and
 /// placements into a component still refused as if it were. While a feature is still behind the
@@ -1442,6 +1481,45 @@ fn edit_refuses_unknown_fields() {
     assert!(e.contains("unknown field `flip`") && e.contains("`combine`") && e.contains("`plane.name`"), "{e}");
     let def = run(&mut s, "timeline.inspect", json!({"feature": "Twin"}))["definition"].clone();
     assert_eq!(def["combine"], json!(true), "{def}");
+}
+
+/// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
+/// that holds it are changed by `timeline.rename`, `timeline.suppress` and
+/// `component.move_features`, which check what they change; a change to one given in `set` is
+/// refused, says which command makes it, and changes nothing. Given at the value it has, as a
+/// script that sends back a feature's fields does, it is no change and the edit goes ahead. A
+/// 10 mm box is 1000 mm³.
+#[test]
+fn edit_refuses_the_name_the_suppression_and_the_component() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "Taken"}));
+    for (set, field, command) in [
+        (json!({"name": "Taken"}), "name", "timeline.rename"),
+        (json!({"name": "Fresh"}), "name", "timeline.rename"),
+        (json!({"suppressed": true}), "suppressed", "timeline.suppress"),
+        (json!({"component": part}), "component", "component.move_features"),
+        (json!({"length": "20", "name": "Fresh"}), "name", "timeline.rename"),
+    ] {
+        let e = s
+            .execute("timeline.edit", &json!({"feature": "Base", "set": set}))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("{set} was accepted"));
+        assert!(e.contains(&format!("`{field}`")) && e.contains(command), "{set}: {e}");
+        let base = s.doc.features.iter().find(|f| f.name == "Base").unwrap_or_else(|| panic!("{set} renamed Base"));
+        assert!(!base.suppressed && base.component == 0, "{set} changed Base");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Base", "Taken"], "{set}");
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2000.0).abs() < 1e-6, "{set}: {volume}");
+    }
+    // The definition still edits as before, with the three at the values they have.
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "20", "name": "Base", "suppressed": false, "component": 0}}));
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3000.0).abs() < 1e-6, "{volume}");
 }
 
 /// The check before a delete (`timeline.dependents`) evaluates on the session's model, so it
@@ -3751,6 +3829,59 @@ fn remove_history_keeps_a_feature_another_body_shares() {
     assert_eq!(t.doc, doc);
 }
 
+/// #30886: after Remove History keeps a feature that also cuts another body, the timeline has two
+/// bodies named `Block` in turn: the kept features' one, which `Remove Block` takes away, and the
+/// base feature's. Renaming the base feature's body renames it alone: the kept features and the
+/// Remove still act on the earlier body, and the design keeps its two bodies and their shapes.
+#[test]
+fn renaming_the_body_remove_history_left_keeps_the_earlier_bodys_references() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "corner": [-50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [60, 20, 10], "operation": "new", "body_name": "Other"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 200, "base": [-70, 30, 20], "axis": "X", "operation": "cut", "targets": ["Block", "Other"], "name": "Cross bore"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 40, "base": [0, 30, 0], "axis": "Z", "operation": "cut", "targets": ["Block"], "name": "Block bore"}),
+    );
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["kept"], json!(["Box1", "Cross bore"]), "{out}");
+    assert_eq!(out["remove"], json!("Remove Block"), "{out}");
+    let (block, other) = (body_shape(&s, "Block"), body_shape(&s, "Other"));
+    // The box less two bores of radius 5 (200 mm across 100 mm of it, 40 mm through it, crossing
+    // inside): 229,671.09 mm³; the cube less its 20 mm of the cross bore: 6,429.20 mm³.
+    assert!((block.3 - 229_671.092_4).abs() < 1e-3, "{block:?}");
+    assert!((other.3 - 6_429.203_7).abs() < 1e-3, "{other:?}");
+    let history = s.doc.features.clone();
+
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Other", "Part"]);
+    same_body_shape(block, body_shape(&s, "Part"));
+    same_body_shape(other, body_shape(&s, "Other"));
+    // The features before the base feature still name the earlier body.
+    for name in ["Cross bore", "Remove Block"] {
+        let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        let json = serde_json::to_string(f).unwrap();
+        assert!(json.contains("\"Block\"") && !json.contains("\"Part\""), "{name}: {json}");
+    }
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "after a full evaluation");
+    same_body_shape(block, body_shape(&fresh, "Part"));
+    same_body_shape(other, body_shape(&fresh, "Other"));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features, history, "one undo step");
+}
+
 /// The base feature's B-rep is saved inside the design as a binary part, not text in its JSON,
 /// and reopens as the same body with references to its faces still found.
 #[test]
@@ -4041,7 +4172,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(rec.native, "frozen valid body must set native: true");
     let st = s.model.state();
     let mb = st.body("Block").unwrap();
-    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(solidcraft_kernel::Checked::Passed)));
 
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -5249,6 +5380,61 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
 }
 
 #[test]
+fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // What the Extrude and Surface Extrude windows send back on OK.
+    let solid = json!({"distance": 4, "taper": 3, "operation": "new"});
+    let surface = json!({"distance": 3, "direction": "positive"});
+    let mut made = solid.clone();
+    made["corner"] = json!("round");
+    run(&mut s, "solid.extrude", made);
+    let pad = s.doc.features.last().unwrap().id;
+    let mut made = surface.clone();
+    made["distance2"] = json!(2);
+    run(&mut s, "surface.extrude", made);
+    let wall = s.doc.features.last().unwrap().id;
+    for (id, command, params) in [(pad, "solid.extrude", solid), (wall, "surface.extrude", surface)] {
+        let before = s.doc.feature(id).unwrap().kind.clone();
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": params}));
+        assert_eq!(s.doc.feature(id).unwrap().kind, before, "{command}");
+    }
+    // In inches the stored lengths are still the same millimetres, and `one_side` is the way
+    // `positive` goes.
+    let walls = |s: &Session| match &s.doc.feature(wall).unwrap().kind {
+        solidcraft_doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.distance2.as_deref().map(str::to_string),
+        _ => None,
+    };
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "timeline.redefine", json!({"feature": wall, "command": "surface.extrude", "params": {"distance": "3 mm", "direction": "one_side"}}));
+    assert_eq!(walls(&s).as_deref(), Some("2 mm"));
+}
+
+#[test]
+fn redefining_an_auto_extrude_still_cuts_the_part_it_cut() {
+    // The root is active and the part is in a component: the cut takes part in every body.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Stock"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 10]}, "project_edges": false}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [5, 5], "corner": [6, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"distance": -3, "operation": "auto"});
+    run(&mut s, "solid.extrude", params.clone());
+    let id = s.doc.features.last().unwrap().id;
+    let made = s.doc.feature(id).unwrap().kind.clone();
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": params}));
+    assert_eq!(s.doc.feature(id).unwrap().kind, made);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let volume = state.bodies[0].volume().unwrap();
+    assert!((volume - 988.0).abs() < 1e-6, "{volume}");
+}
+
+#[test]
 fn redefining_a_join_with_another_touching_choice_takes_it() {
     // Two boxes that meet along one edge: separate bodies unless the join says `one_body`.
     let made = |touching: &str| {
@@ -5270,4 +5456,37 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
+/// them out, as it leaves out a STEP import's text: in a large assembly they made a reply of
+/// hundreds of MB, and the caller got a closed connection instead of the feature.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
+    use solidcraft_doc::FeatureKind;
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-records-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Bracket"}));
+    let f = s.doc.find_feature("Bracket").unwrap();
+    assert!(matches!(&f.kind, FeatureKind::Import { records: Some(_), .. }), "the linked design is kept as records");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    assert!(def.get("records").is_none(), "the records are left out: {}", def.to_string().len());
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    assert!(omitted.contains(&"records"), "the reply says what it left out: {omitted:?}");
+    assert!(inspected.to_string().len() < 16 * 1024, "{inspected}");
+    // The design keeps them.
+    assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
+    let _ = std::fs::remove_dir_all(&dir);
 }
