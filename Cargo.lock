@@ -6738,8 +6738,8 @@ dependencies = [
 name = "solidcraft-feature-ink-shapes"
 version = "0.63.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
- "solidcraft-math",
 ]
 
 [[package]]

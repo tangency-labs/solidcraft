@@ -27,6 +27,7 @@ pub mod exact;
 pub mod forms;
 pub mod frame;
 pub mod hash;
+pub mod ink_shape;
 pub mod interval;
 pub mod lean_geom;
 pub mod mass;

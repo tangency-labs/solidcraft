@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::vec_geom::Vec3Geom;
 
 fn near(a: Vec3, b: [f64; 3]) {
     let a = [a.x, a.y, a.z];
