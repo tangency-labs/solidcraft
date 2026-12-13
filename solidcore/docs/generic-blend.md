@@ -992,7 +992,10 @@ Each cause is decided from its own geometry, before the construction that it wou
   it, at the contact of each station's section: a face that bends tighter than the ball only on the
   strip beside the edge, which the round takes away, has no offset collapsing where the ball rolls,
   and the round is traced (or collapses, as wide as the ball at every contact). A zone open at the
-  contacts too is refused as the edge's points read it, naming the same radius.
+  contacts too is refused as the edge's points read it, naming the same radius. A ball the enclosure
+  check refuses (`NotEnclosed`) names its size from the edge's points alone: the contacts only lift
+  a refusal, and a ball refused already keeps the cap of the face's least radius along the edge
+  (a leaning slot's end wall names its tip radius).
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).

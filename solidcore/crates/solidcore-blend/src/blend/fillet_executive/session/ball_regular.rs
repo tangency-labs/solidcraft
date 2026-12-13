@@ -835,7 +835,8 @@ pub(crate) fn ball_section_at(
 /// [`ball_zone_state`] for the solver's ball (of `radius`, `None`: its own), its faces read
 /// where the ball touches them (solidcraft #23594). Read first at the edge's points, as
 /// before; only where that finds the zone open (the refusal of `refuse_collapsed_offsets`
-/// and the cap of `refuse_irregular_balls`) are the ball's sections solved
+/// and the hand-off to it in `refuse_irregular_balls`; the size a ball refused there names
+/// is read at the edge's points alone) are the ball's sections solved
 /// ([`ball_contacts_along_edge`]) and the faces read again at their contacts. A face is as
 /// wide as the ball where the ball touches it, not on the strip beside the edge the round
 /// takes away. The second reading only lifts the first: where it finds the zone open too,
