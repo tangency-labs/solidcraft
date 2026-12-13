@@ -1730,7 +1730,7 @@ mod tests {
                     limit: DEFAULT_READ_LIMIT,
                     summary_only: false,
                     include_model_summary: false,
-                    shared_conversation: true,
+                    conversation: WaitConversation::SharedMain,
                 },
                 false,
             )
@@ -1738,7 +1738,12 @@ mod tests {
             "single wait on running target tab must keep waiting"
         );
         assert!(
-            eval_wait(&mut app, &WaitTarget::Many { document_ids: vec![work_doc_id.clone()], include_model_summary: false }, false).is_none(),
+            eval_wait(
+                &mut app,
+                &WaitTarget::Many { targets: vec![(work_doc_id.clone(), WaitConversation::SharedMain)], include_model_summary: false },
+                false,
+            )
+            .is_none(),
             "multi-tab wait including running target tab must keep waiting"
         );
 
