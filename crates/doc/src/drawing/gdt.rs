@@ -30,7 +30,7 @@ use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standa
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 
 use super::dimension::{DimensionKind, Lookup, ModelEdge, ModelFace, Reference, Status, check_edge, check_face};
 use super::{Drawing, require};
@@ -283,15 +283,19 @@ impl Drawing {
 }
 
 impl Document {
+    /// Where edge `edge` stands with the model now, and the point `along` it (a part of its length
+    /// from its start; none, its middle) a leader ends on: one lookup for drawing and model GD&T.
+    pub fn edge_along(&self, model: &Model, edge: &ModelEdge, along: Option<f64>) -> (Status, Option<Vec3>) {
+        let (status, point, _) = Lookup::new(self, model).along(edge, along);
+        (status, point)
+    }
+
     /// Where what `controls` names stands with the model now, and the model point its leader ends on
     /// when it ends on one: an edge's middle (or `along` it). An outline's leader ends at its saved
     /// place on paper and a dimension's frame has none, so neither gives a point.
     pub fn resolve_controls(&self, model: &Model, drawing: &Drawing, controls: &Controls) -> (Status, Option<Vec3>) {
         match controls {
-            Controls::Edge { edge, along } => {
-                let (status, point, _) = Lookup::new(self, model).along(edge, *along);
-                (status, point)
-            }
+            Controls::Edge { edge, along } => self.edge_along(model, edge, *along),
             Controls::Face { face, .. } => {
                 if self.finds_one(model, Reference::Face(face)) {
                     (Status::Ok, None)

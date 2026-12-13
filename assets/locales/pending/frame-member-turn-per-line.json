@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.frame.member_turn_more": "Turn another 90°"
+  },
+  "ar": {
+    "ui.frame.member_turn_more": "تدوير 90° أخرى"
+  },
+  "de": {
+    "ui.frame.member_turn_more": "Um weitere 90° drehen"
+  },
+  "fr": {
+    "ui.frame.member_turn_more": "Tourner de 90° de plus"
+  },
+  "he": {
+    "ui.frame.member_turn_more": "סיבוב נוסף של 90°"
+  },
+  "ja": {
+    "ui.frame.member_turn_more": "さらに90°回転"
+  },
+  "vi": {
+    "ui.frame.member_turn_more": "Xoay thêm 90°"
+  },
+  "zh": {
+    "ui.frame.member_turn_more": "再旋转 90°"
+  }
+}

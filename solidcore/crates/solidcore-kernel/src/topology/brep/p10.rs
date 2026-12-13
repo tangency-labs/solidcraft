@@ -1582,6 +1582,10 @@ fn fill_shells(
 ) -> Result<()> {
     let regions = p1::regions(b, None)?;
     let mut shell_count = 0usize;
+    // the faces on each shell, so a face is looked for in a set, not its list (68 000 faces
+    // on one shell made that a quadratic scan)
+    let mut faces_on: std::collections::HashMap<ShellId, std::collections::HashSet<FaceId>> =
+        std::collections::HashMap::new();
 
     for region in regions {
         let shells = b.region(region)?.shells.clone();
@@ -1649,7 +1653,13 @@ fn fill_shells(
                             core::mem::swap(&mut fu1, &mut fu2);
                         }
                         let fu = if rfu.orientation != 0 { fu1 } else { fu2 };
-                        post_insert_faceuse(b, s, fu)?;
+                        let listed = match faces_on.entry(s) {
+                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(b.shell(s)?.faces.iter().copied().collect())
+                            }
+                        };
+                        post_insert_faceuse(b, s, fu, listed)?;
                         add_attributes(env, EntityRef::Faceuse(fu), &rfu.topology.attributes)?;
                         set_topology(env, EntityRef::Faceuse(fu), &rfu.topology);
                         kk += 1;
@@ -1661,8 +1671,14 @@ fn fill_shells(
     Ok(())
 }
 
-/// `pShell->PostInsert(pFU)`, keeping the skeleton's face lists.
-fn post_insert_faceuse(b: &mut Brep, s: ShellId, fu: FaceuseId) -> Result<()> {
+/// `pShell->PostInsert(pFU)`, keeping the skeleton's face lists; `listed` is the set of the
+/// faces on shell `s`'s list.
+fn post_insert_faceuse(
+    b: &mut Brep,
+    s: ShellId,
+    fu: FaceuseId,
+    listed: &mut std::collections::HashSet<FaceId>,
+) -> Result<()> {
     if b.faceuse(fu)?.shell.is_some() {
         return Err(SolidError::invalid_input(
             OP_MAKE,
@@ -1681,7 +1697,7 @@ fn post_insert_faceuse(b: &mut Brep, s: ShellId, fu: FaceuseId) -> Result<()> {
         members => *members = ShellMembers::Faceuses(vec![fu]),
     }
     if let Some(f) = face {
-        if !shell.faces.contains(&f) {
+        if listed.insert(f) {
             shell.faces.push(f);
         }
         if !mate_on_shell {
@@ -2018,6 +2034,11 @@ impl ClassGeometryMut<IntersectObject> for MergeCurvesWorld<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for MergeCurvesWorld<'_, '_> {
+    fn growth_is_bounded(&self) -> bool {
+        // this adapter also serves read-time healing of imported data, whose gap is the data's
+        // own error; the curve imprint keeps upstream's growth as it did before #23891
+        false
+    }
     fn merge_context(&mut self, o: IntersectObject) -> Option<MergeContext<'_, IntersectObject>> {
         let IntersectObject::Topology(target, side) = o else {
             return None;
@@ -2680,7 +2701,7 @@ fn test_closure_split_region_at_faceuse(
         fu,
     ) {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.upstream_status().is_some() => Ok(None),
+        Err(e) if e.is_failed_routine() => Ok(None),
         Err(e) => Err(e),
     }
 }

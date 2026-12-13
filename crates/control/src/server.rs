@@ -136,9 +136,7 @@ impl Hub {
         patient: bool,
     ) -> std::io::Result<Stop> {
         let addr = listener.local_addr()?;
-        if !addr.ip().is_loopback() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")));
-        }
+        require_loopback(addr)?;
         let (hub, open, max_line) = (Arc::clone(self), Arc::clone(&self.open), self.max_line);
         let token = Arc::new(token);
         let shared = Arc::new(Accepted::default());
@@ -158,6 +156,16 @@ impl Hub {
             })
             .map(drop)?;
         Ok(stop)
+    }
+}
+
+/// The control channel listens on loopback only: refuse any address that is not loopback, so the
+/// channel never goes on the network.
+fn require_loopback(addr: std::net::SocketAddr) -> std::io::Result<()> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")))
     }
 }
 
@@ -503,9 +511,13 @@ pub struct Waits {
     pub token: Duration,
 }
 
+/// How long a long request (a batch, or any request on a patient connection) waits for the app's
+/// reply before the server says it is still running ([`Waits::long`] by default).
+pub const LONG_WAIT: Duration = Duration::from_secs(3600);
+
 impl Default for Waits {
     fn default() -> Self {
-        Waits { short: Duration::from_secs(60), long: Duration::from_secs(3600), token: TOKEN_WAIT }
+        Waits { short: Duration::from_secs(60), long: LONG_WAIT, token: TOKEN_WAIT }
     }
 }
 
@@ -637,6 +649,41 @@ impl Running {
         let ticket = Arc::clone(&req.ticket);
         self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started, owner, ticket });
         Listing { running: Arc::clone(self), key }
+    }
+
+    /// The requests of connections other than `asker`'s, as `control.running` lists them.
+    fn others(&self, asker: u64) -> Vec<Value> {
+        let rows = self.result(asker);
+        rows.get("running").and_then(Value::as_array).into_iter().flatten().filter(|r| r.get("self").is_none()).cloned().collect()
+    }
+
+    /// `control.cancel {connection, id?}` from `asker`'s connection: cancel the request another
+    /// connection of this app (so with its token) has running, as that connection would. Waiting
+    /// its turn it is removed, computing off the window thread it is stopped; on the window thread
+    /// it cannot be. Its own connection's `control.pending` then reports how it ended.
+    fn cancel_other(&self, asker: u64, connection: u64, id: Option<&Value>) -> Value {
+        let id = id.filter(|v| !v.is_null());
+        let found = self
+            .lock()
+            .iter()
+            .find(|e| e.connection == connection && id.is_none_or(|id| *id == e.id))
+            .map(|e| (e.id.clone(), e.method.clone(), Arc::clone(&e.ticket)));
+        let Some((id, method, job)) = found else {
+            return json!({"ok": false, "error": format!(
+                "nothing to cancel: connection {connection} has no such request running (control.running lists them)"
+            )});
+        };
+        let (outcome, note) = match job.cancel() {
+            Cancel::Removed => ("removed", "cancelled: it was still waiting its turn and will not run; nothing was applied"),
+            Cancel::Stopped { .. } => ("stopped", "stopped: it was computing off the window thread; nothing was applied"),
+            Cancel::Already => ("already", "it was already cancelled or stopped; nothing of it was applied"),
+            Cancel::Running => {
+                return json!({"ok": false, "cancellable": false, "error": format!(
+                    "cannot be cancelled: request {id} of connection {connection} is running on the app's window thread; it finishes and its connection gets the reply"
+                )});
+            }
+        };
+        json!({"ok": true, "result": {"cancelled": id, "connection": connection, "by": asker, "method": method, "outcome": outcome, "note": note}})
     }
 
     /// Cancel an active request owned by `owner` (from an authorized out-of-band side channel of
@@ -836,6 +883,7 @@ impl Subscription {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
         let (from, changes) = (counted.from(), counted.changes());
+        let seen = (seen, in_progress_of(reply));
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -856,6 +904,11 @@ fn document_of(reply: &Value) -> Option<(String, u64)> {
     Some((result.get("document_id")?.as_str()?.to_string(), result.get("revision")?.as_u64()?))
 }
 
+/// Whether a `control.subscribe` reply says a live edit (a sketch drag) is open (#25965).
+fn in_progress_of(reply: &Value) -> bool {
+    reply.get("result").and_then(|result| result.get("in_progress")).and_then(Value::as_bool) == Some(true)
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -871,10 +924,12 @@ impl Drop for Subscription {
 /// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
-/// design differs from the last one the connection was told of (`seen`), after those events. With
-/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `changes`: the
-/// revision they count from (`since`, the one in `seen`) and the features created, changed and
-/// deleted since then, or null where the watch does not know them.
+/// design differs from the last one the connection was told of (`seen`, with whether a live edit
+/// was open), after those events. With `changes` (`control.subscribe {"changes": true}`, #25222)
+/// that line also carries `changes`: the revision they count from (`since`, the one in `seen`)
+/// and the features created, changed and deleted since then, or null where the watch does not
+/// know them. While a live edit (a sketch drag) is open, the line carries `"in_progress": true`;
+/// its end is a line without it, even when the revision did not move (#25965).
 /// Holds the connection's seat on the watch (`seat`), which it leaves when the thread ends: on
 /// `stop`, or on the first write a closed client refuses (#7226).
 #[allow(clippy::too_many_arguments)]
@@ -883,13 +938,14 @@ fn send_events(
     event: &str,
     lines: &Lines,
     stop: &AtomicBool,
-    mut seen: (String, u64),
+    seen: ((String, u64), bool),
     mut cursor: u64,
     changes: bool,
     seat: Arc<Seat>,
 ) {
+    let (mut seen, mut seen_in_progress) = seen;
     'events: while !stop.load(Ordering::Relaxed) {
-        let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
+        let n = watch.next_live(&seen, seen_in_progress, cursor, stop, Duration::from_secs(1));
         cursor = n.cursor;
         if n.dropped > 0 && lines.send(&json!({"event": "events.dropped", "params": {"count": n.dropped}})).is_err() {
             break;
@@ -899,16 +955,21 @@ fn send_events(
                 break 'events;
             }
         }
-        let Some(now) = n.design.filter(|now| *now != seen) else { continue };
+        let Some(now) = n.design.filter(|now| *now != seen || n.in_progress != seen_in_progress) else { continue };
         let mut params = json!({"document_id": now.0, "revision": now.1});
         if changes && let Some(fields) = params.as_object_mut() {
             let since = seen.1;
             fields.insert("changes".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| json!({"since": since, "features": c.to_json()})));
         }
+        if n.in_progress
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert("in_progress".into(), Value::Bool(true));
+        }
         if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
         }
-        seen = now;
+        (seen, seen_in_progress) = (now, n.in_progress);
         std::thread::sleep(EVENT_GAP);
     }
     // The client is gone: it is not counted on the watch any more, whatever the connection's own
@@ -950,8 +1011,8 @@ impl Hub {
             if reader.get_ref().stop_requested() {
                 break;
             }
-            let line = match input {
-                Ok(Some(l)) => String::from_utf8_lossy(&l).into_owned(),
+            let raw = match input {
+                Ok(Some(l)) => l,
                 Ok(None) => break,
                 // Closed without a word: a client that connected early and only now sends its first
                 // request would read a line here as the reply to it. It finds the connection closed
@@ -962,6 +1023,10 @@ impl Hub {
                     break;
                 }
             };
+            // Bytes that are not UTF-8 are replaced only to find a blank line and the token, so a
+            // request in another encoding is told what is wrong with it, not that it is
+            // unauthorized. The request itself is read from the bytes, below.
+            let line = String::from_utf8_lossy(&raw);
             if line.trim().is_empty() {
                 continue;
             }
@@ -980,7 +1045,14 @@ impl Hub {
                     }
                 }
             }
-            let reply = match serde_json::from_str::<Value>(&line) {
+            // A line that is not UTF-8 is not JSON. Read with its other bytes replaced it was run
+            // with text the client never sent: `file.save_as` with a path in a legacy code page
+            // saved under another name.
+            let request = match std::str::from_utf8(&raw) {
+                Ok(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string()),
+                Err(_) => Err("the request is not UTF-8".to_string()),
+            };
+            let reply = match request {
                 Ok(msg) => {
                     let id = msg.get("id").cloned().unwrap_or(Value::Null);
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
@@ -999,7 +1071,22 @@ impl Hub {
                         self.orphans.prune();
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
-                        json!({"ok": true, "result": self.protocol.capabilities()})
+                        let mut capabilities = self.protocol.capabilities();
+                        // Every request of a patient connection waits as long as a batch: a client
+                        // reads that, so it does not give up on its reply first.
+                        if patient && let Some(c) = capabilities.as_object_mut() {
+                            c.insert("patient_wait_ms".into(), json!(u64::try_from(waits.long.as_millis()).unwrap_or(u64::MAX)));
+                        }
+                        json!({"ok": true, "result": capabilities})
+                    } else if method == "control.cancel"
+                        && late.is_none()
+                        && let Some(other) = params.get("connection").and_then(Value::as_u64).filter(|c| *c != connection)
+                    {
+                        // Another connection's request: an agent that reconnected (a new MCP
+                        // session on the same bridge token) can stop what its old one left running.
+                        let r = running.cancel_other(connection, other, params.get("id"));
+                        (self.wake)();
+                        r
                     } else if method == "control.cancel" {
                         let r = if pending.is_none()
                             && params.get("id").is_none_or(Value::is_null)
@@ -1014,7 +1101,20 @@ impl Hub {
                         r
                     } else if method == "control.pending" {
                         match (pending.take(), late) {
-                            (None, _) => json!({"ok": true, "result": with_background(json!({"pending": null}), &*self.protocol)}),
+                            (None, _) => {
+                                // What other connections of this app have running (#3654): a client
+                                // that reconnected sees its old connection's request, not "nothing".
+                                let mut r = json!({"pending": null});
+                                let others = running.others(connection);
+                                if !others.is_empty() {
+                                    r["note"] = json!(format!(
+                                        "nothing of this connection is running; {} request(s) of other connections are (cancel one with control.cancel {{connection, id}})",
+                                        others.len()
+                                    ));
+                                    r["others"] = Value::Array(others);
+                                }
+                                json!({"ok": true, "result": with_background(r, &*self.protocol)})
+                            }
                             (Some(p), Some(reply)) => {
                                 json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": true, "reply": reply}), &*self.protocol)})
                             }
@@ -1209,17 +1309,18 @@ mod tests {
         Arc::new(Hub::new(Plain, || {}, MAX_LINE).with_waits(waits).with_watch(watch))
     }
 
-    /// The channel never goes on the network: a listener on any address but loopback is refused,
-    /// and nothing is served on it.
+    /// The channel never goes on the network: an address that is not loopback is refused, and
+    /// loopback is accepted. The test checks the rule by address and opens no socket. A real
+    /// non-loopback listener triggers a firewall permission prompt for the test binary on every
+    /// build.
     #[test]
     fn a_listener_off_loopback_is_refused() {
-        let (tx, _rx) = channel::<ControlRequest>();
-        let open = TcpListener::bind("0.0.0.0:0").unwrap();
-        let e = hub(Waits::default(), &DOCUMENT_WATCH).listen(open, "0123456789abcdef0123456789abcdef".into(), tx.clone(), false).unwrap_err();
+        let e = require_loopback("0.0.0.0:0".parse().unwrap()).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
         assert!(e.to_string().contains("loopback only"), "{e}");
-        let local = TcpListener::bind("127.0.0.1:0").unwrap();
-        assert!(hub(Waits::default(), &DOCUMENT_WATCH).listen(local, "0123456789abcdef0123456789abcdef".into(), tx, false).is_ok());
+        assert!(require_loopback("192.168.1.5:8765".parse().unwrap()).is_err());
+        assert!(require_loopback("127.0.0.1:0".parse().unwrap()).is_ok());
+        assert!(require_loopback("[::1]:0".parse().unwrap()).is_ok());
     }
 
     /// #10967: a connection past the limit reads why it was refused, and then the end of the
@@ -1473,6 +1574,22 @@ mod tests {
         let r = ask(&mut a, json!({"id": 8, "method": "control.cancel"}));
         assert!(r["ok"] == true && r["result"]["cancelled"].is_null(), "{r}");
         assert_eq!(*ran.lock().unwrap(), ["slow"], "the cancelled request never ran");
+
+        // Named by its connection (as `control.running` lists it), another connection's request
+        // is cancelled as its own would be: a client that reconnected stops what it left running.
+        let r = ask(&mut a, json!({"id": 9, "method": "queued"}));
+        assert_eq!(r["running"], true, "{r}");
+        let r = ask(&mut b, json!({"id": 3, "method": "control.pending"}));
+        assert_eq!(r["result"]["pending"], Value::Null, "{r}");
+        let others = r["result"]["others"].as_array().cloned().unwrap_or_default();
+        assert_eq!(others.len(), 1, "the other connection's request is shown: {r}");
+        assert_eq!(others[0]["id"], 9, "{r}");
+        let conn = others[0]["connection"].clone();
+        let r = ask(&mut b, json!({"id": 4, "method": "control.cancel", "params": {"connection": conn, "id": 99}}));
+        assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.starts_with("nothing to cancel")), "{r}");
+        let r = ask(&mut b, json!({"id": 5, "method": "control.cancel", "params": {"connection": conn, "id": 9}}));
+        assert_eq!((&r["ok"], &r["result"]["cancelled"], &r["result"]["outcome"]), (&json!(true), &json!(9), &json!("removed")), "{r}");
+        assert_eq!(*ran.lock().unwrap(), ["slow"], "the request cancelled from another connection never ran");
     }
 
     /// #1618: a request that outlasts its wait says it is still running; the connection keeps its
@@ -1635,6 +1752,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: while a live edit (a sketch drag) is open, each `design.changed` line carries
+    /// `"in_progress": true`, the latest of a burst too. The end of the drag is one more line
+    /// without it, at the same revision. Nothing else changes.
+    #[test]
+    fn a_drag_in_progress_is_marked_and_its_end_is_a_line_of_its_own() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                WATCH.publish("d-1", 3);
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+            }
+        });
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut out, mut lines) = (stream.try_clone().unwrap(), BufReader::new(stream));
+        let mut next = || -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let changed = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision}});
+        let dragged = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision, "in_progress": true}});
+        writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token})).unwrap();
+        assert_eq!(next()["result"]["revision"], 3);
+
+        WATCH.publish_live("d-1", 4, true);
+        assert_eq!(next(), dragged(4));
+        // A burst of frames: every line is marked, up to the latest.
+        for revision in 5..=9 {
+            WATCH.publish_live("d-1", revision, true);
+        }
+        let mut last = 4;
+        while last < 9 {
+            let e = next();
+            assert_eq!(e["params"]["in_progress"], true, "{e}");
+            last = e["params"]["revision"].as_u64().unwrap();
+        }
+        // The drag ends: the revision stays, and one line without the mark says so.
+        WATCH.publish_live("d-1", 9, false);
+        assert_eq!(next(), changed(9));
+        // The same design again is no news; the next edit is a plain line, as before.
+        WATCH.publish("d-1", 9);
+        WATCH.publish("d-1", 10);
+        assert_eq!(next(), changed(10));
     }
 
     /// #25222: a connection that subscribes with `changes: true` is told, on each `design.changed`
@@ -2067,6 +2241,52 @@ mod tests {
         let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
+    }
+
+    /// A request line that is not UTF-8 is not JSON: it is refused as any other bad line, and
+    /// the connection goes on serving. Read with its other bytes replaced it was run instead, so
+    /// `file.save_as` with a path in a legacy code page (`café` as Latin-1) saved under a name
+    /// the client never sent.
+    #[test]
+    fn a_request_that_is_not_utf8_is_refused_not_run_with_its_text_changed() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = ran.clone();
+        std::thread::spawn(move || {
+            for req in rx {
+                seen.lock().unwrap().push(req.method.clone());
+                let _ = req.reply.send(json!({"ok": true, "result": null}));
+            }
+        });
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let save = json!({"id": 1, "method": "engine.execute", "token": token, "params": {"command": "file.save_as", "params": {"path": "caf?.sc"}}});
+        // 0xE9 is `é` in Latin-1, and on its own it is not UTF-8.
+        let mut bytes: Vec<u8> = save.to_string().bytes().map(|b| if b == b'?' { 0xE9 } else { b }).collect();
+        bytes.push(b'\n');
+        s.write_all(&bytes).unwrap();
+        writeln!(s, "{}", json!({"id": 2, "method": "ui.inspect"})).unwrap();
+        let mut reader = BufReader::new(s);
+        let mut read_reply = || {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let refused = read_reply();
+        assert_eq!((&refused["ok"], &refused["error"]), (&json!(false), &json!("bad JSON: the request is not UTF-8")), "{refused}");
+        let next = read_reply();
+        assert_eq!((&next["id"], &next["ok"]), (&json!(2), &json!(true)), "the connection keeps serving: {next}");
+        assert_eq!(*ran.lock().unwrap(), ["ui.inspect"], "the request that was not UTF-8 never reached the app");
     }
 
     /// A request longer than the cap is refused instead of allocated.

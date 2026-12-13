@@ -1,8 +1,8 @@
 //! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
 //! centre of mass of bodies.
 
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every body); the smallest radius of curvature of each and where it is"),
+        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CENTER_CONTRACT)
         .output(output_schema_for::<CentersOfMass>)
-        .params("bodies?: [names] (default all): the centre of mass (uniform density) of each and of all together, from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
+        .params("bodies?: [names] (default all): the centre of mass of each body and of all together (weighted by each body's material density), from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
 ];
 
 /// Curvature (signed, 1/mm) and unit normal of a segment at `t`.
@@ -107,8 +107,14 @@ fn teeth_exact(teeth: &[crate::kernel::CombTooth]) -> Vec<(Vec3, f64, Vec3)> {
 }
 
 /// The comb of the body edge whose exact curve passes nearest `at`, over the model's B-rep bodies
-/// (mesh bodies have no curves): `density` exact teeth along it.
-fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
+/// (mesh bodies have no curves): `density` exact teeth along it. `None` when there is none, or
+/// it is on a body `shown` leaves out.
+fn edge_teeth(
+    st: &solidcraft_doc::ModelState,
+    at: Vec3,
+    density: usize,
+    shown: impl Fn(&solidcraft_doc::ModelBody) -> bool,
+) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
     let mut best: Option<(f64, &solidcraft_doc::ModelBody, usize)> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         if let Some((d, edge)) = crate::kernel::comb_edge_near(&b.body, at)?
@@ -117,7 +123,9 @@ fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Resu
             best = Some((d, b, edge));
         }
     }
-    match best {
+    // The nearest edge is the one picked; one of a body `shown` leaves out is no edge there, not
+    // the next shown body's.
+    match best.filter(|(_, b, _)| shown(b)) {
         Some((_, b, edge)) => Ok(Some(teeth_exact(&crate::kernel::edge_comb(&b.body, edge, density)?))),
         None => Ok(None),
     }
@@ -132,7 +140,8 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
     let cmd = "inspect.curvature_comb";
     match pick {
         CombPick::Curve { sketch, curve } => {
-            let st = s.model.state();
+            // The sketch as it is shown: a placed component's where its occurrence puts it.
+            let st = s.world_state()?;
             let ss = st.sketch(*sketch).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| bad(cmd, format!("unknown curve `{curve}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -140,7 +149,9 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
             Ok(vec![(curve.clone(), teeth)])
         }
         CombPick::Edge { at } => {
-            let teeth = edge_teeth(&s.model.state(), *at, density)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            // The edge as it is shown: a placed component's where its occurrence puts it.
+            let world = s.world_state()?;
+            let teeth = edge_teeth(&world, *at, density, |_| true)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             Ok(vec![(format!("edge@{},{},{}", at.x, at.y, at.z), teeth)])
         }
         CombPick::Face { at, count } => {
@@ -263,10 +274,10 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face of a body at `at` (nearest triangle): (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3) -> Option<(usize, u32)> {
+/// The face at `at` (nearest triangle) of a body `shown` takes: (body index, face index).
+fn face_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
-    for (bi, b) in st.bodies.iter().enumerate() {
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
         let m = b.mesh();
         for (ti, t) in m.triangles.iter().enumerate() {
             let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
@@ -299,14 +310,28 @@ fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     [seg(a, b), seg(b, c), seg(c, a)].into_iter().min_by(|x, y| x.dist(p).total_cmp(&y.dist(p))).unwrap_or(a)
 }
 
-/// Smallest radius of curvature over a face of a mesh, from the turn of the vertex normals
-/// along each triangle side: (radius, where).
-fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> {
-    let mut best: Option<(f64, Vec3)> = None;
-    for (ti, t) in m.triangles.iter().enumerate() {
-        if m.tri_face.get(ti) != Some(&face) {
+#[cfg(test)]
+thread_local! {
+    /// Triangles `face_min_radius` has read on this thread, so the tests can count its scans.
+    static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Smallest radius of curvature over each of the `count` faces numbered from `first` of a mesh,
+/// from the turn of the vertex normals along each triangle side: (radius, where), one entry a face.
+///
+/// One pass over the triangles serves every face, instead of one pass a face (#28127). The result
+/// is the same as scanning the mesh once for each face: a face's entry is updated only by its own
+/// triangles (those whose `tri_face` is that face), still in triangle order and with the same sums,
+/// so each face keeps the same smallest radius, and the first of equal ones, bit for bit.
+fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Option<(f64, Vec3)>> {
+    let mut found: Vec<Option<(f64, Vec3)>> = vec![None; count as usize];
+    // A triangle without a `tri_face` entry is on no face, as `zip` leaves it out.
+    for (t, face) in m.triangles.iter().zip(&m.tri_face) {
+        #[cfg(test)]
+        TRIANGLES_READ.with(|n| n.set(n.get() + 1));
+        let Some(best) = face.checked_sub(first).and_then(|i| found.get_mut(i as usize)) else {
             continue;
-        }
+        };
         for k in 0..3 {
             let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
             let (Some(pi), Some(pj), Some(ni), Some(nj)) = (m.positions.get(i), m.positions.get(j), m.normals.get(i), m.normals.get(j)) else {
@@ -319,21 +344,24 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> 
             }
             let kappa = ((*nj - *ni).dot(d) / dd).abs();
             if kappa > 1e-6 && best.is_none_or(|b| 1.0 / kappa < b.0) {
-                best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
+                *best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
             }
         }
     }
-    best
+    found
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
-    let st = s.model.state();
+    // Curves, edges and faces are read, and every face listed, as they are shown: a placed
+    // component's where its occurrence puts it, each body placement once. A hidden body's edges
+    // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
+    let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
-        let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+        let ss = world.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
         for c in curves.iter().take(1000) {
             let ci = ss.sketch.curve_index(c).ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -345,7 +373,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
-            let teeth = edge_teeth(&st, at, 400)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, at, 400, |b| s.body_visible(&b.name))?.ok_or_else(|| bad(cmd, "no edge there"))?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
         }
     }
@@ -354,17 +382,17 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&st, *at).ok_or_else(|| bad(cmd, "no face there"))?;
-        let m = st.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f)));
+        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no face there"))?;
+        let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
+        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body.
-        for b in &st.bodies {
+        // Every face of every body, each body's faces in one pass over its mesh.
+        for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for f in 0..n.min(100_000) {
-                items.push((format!("{}:face{f}", b.name), face_min_radius(&m, f)));
+            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                items.push((format!("{}:face{f}", b.name), found));
             }
         }
     }
@@ -464,10 +492,16 @@ impl Session {
 fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.center_of_mass";
     let names = string_list(cmd, p, "bodies")?;
+    let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
+    // A name that is no body is refused, as inspect.interference refuses it: left out, the answer
+    // was the centre of the other bodies alone.
+    if let Some(n) = names.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
     let mut out = Vec::new();
-    let (mut vol, mut moment) = (0.0, Vec3::ZERO);
+    let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
@@ -479,10 +513,14 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
-        let measured = if b.has_cached_measure() {
-            b.measure().map(|m| (m.volume, m.centroid))
+        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
+        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
+        let measured = if perforated {
+            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
+        } else if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else {
-            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         };
         let (volume, centroid) = match measured {
             Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
@@ -495,8 +533,10 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
+        let body_mass = volume * s.doc.density(b.definition_name());
         vol += volume;
-        moment += centroid * volume;
+        mass += body_mass;
+        moment += centroid * body_mass;
         out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
@@ -504,17 +544,21 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             match skipped.first() {
                 Some(why) => format!("no body to measure: `{}`: {}", why.body, why.reason),
-                None if names.is_empty() => "there are no bodies".to_string(),
-                None => "no such bodies".to_string(),
+                None => "there are no bodies".to_string(),
             },
         ));
     }
-    let c = if vol.abs() > 1e-300 { moment / vol } else { Vec3::ZERO };
+    let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
+#[path = "sketch_inspect_min_radius_tests.rs"]
+mod min_radius_tests;
+
+#[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 
@@ -555,7 +599,7 @@ mod tests {
     /// options, a sketch curve keeps its own sketch, and `clear` turns the analysis off.
     #[test]
     fn added_combs_share_one_scale_and_clear_turns_them_off() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 10, "height": 10})).unwrap();
@@ -593,7 +637,7 @@ mod tests {
             .iter()
             .map(|t| {
                 let [a, b] = [0, 1].map(|i| [0, 1, 2].map(|k| t[i][k].as_f64().unwrap()));
-                (a, (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / scale)
+                (a, (0..3).map(|k| (b[k] - a[k]).det_powi(2)).sum::<f64>().sqrt() / scale)
             })
             .collect()
     }
@@ -614,10 +658,10 @@ mod tests {
             assert_eq!(teeth.len(), 7, "{r}");
             for (foot, k) in &teeth {
                 assert!((k - 1.0 / 0.75).abs() < 1e-9, "{k} at {foot:?}");
-                assert!(((foot[0] - 50.0).hypot(foot[1]) - 0.75).abs() < 1e-9 && (foot[2] - 40.0).abs() < 1e-9, "{foot:?}");
+                assert!(((foot[0] - 50.0).det_hypot(foot[1]) - 0.75).abs() < 1e-9 && (foot[2] - 40.0).abs() < 1e-9, "{foot:?}");
             }
             let tip = &r["combs"][0]["envelope"][2];
-            assert!((tip[0].as_f64().unwrap() - 50.0).hypot(tip[1].as_f64().unwrap()) > 0.75, "outside the circle");
+            assert!((tip[0].as_f64().unwrap() - 50.0).det_hypot(tip[1].as_f64().unwrap()) > 0.75, "outside the circle");
             assert!((r["combs"][0]["max_curvature"].as_f64().unwrap() - 1.0 / 0.75).abs() < 1e-9);
             feet.push(r["combs"][0]["teeth"].clone());
         }
@@ -644,22 +688,115 @@ mod tests {
         let r = s.execute("inspect.curvature_comb", &json!({"edges": [[0, b, 5]], "density": 40})).unwrap();
         let exact = |p: [f64; 3]| {
             let (c, sn) = (p[0] / a, p[1] / b);
-            a * b / (b * b * c * c + a * a * sn * sn).powf(1.5)
+            a * b / (b * b * c * c + a * a * sn * sn).det_powf(1.5)
         };
         let teeth = tooth_curvatures(&r, 0);
         assert!(teeth.len() >= 20, "{r}");
         for (foot, k) in &teeth {
-            assert!(((foot[0] / a).hypot(foot[1] / b) - 1.0).abs() < 1e-9, "on the ellipse: {foot:?}");
+            assert!(((foot[0] / a).det_hypot(foot[1] / b) - 1.0).abs() < 1e-9, "on the ellipse: {foot:?}");
             assert!((k - exact(*foot)).abs() < 1e-9 * exact(*foot), "{k} vs {} at {foot:?}", exact(*foot));
         }
         // The vertices: the teeth at the ends of the axes, wherever the edge's parameter puts them.
-        let at = |q: [f64; 2]| teeth.iter().find(|(f, _)| (f[0] - q[0]).hypot(f[1] - q[1]) < 1e-9).map(|t| t.1);
+        let at = |q: [f64; 2]| teeth.iter().find(|(f, _)| (f[0] - q[0]).det_hypot(f[1] - q[1]) < 1e-9).map(|t| t.1);
         let major = [[a, 0.0], [-a, 0.0]].into_iter().filter_map(at).collect::<Vec<_>>();
         let minor = [[0.0, b], [0.0, -b]].into_iter().filter_map(at).collect::<Vec<_>>();
         assert!(!major.is_empty() && !minor.is_empty(), "teeth at the vertices: {teeth:?}");
         assert!(major.iter().all(|k| (k - a / (b * b)).abs() < 1e-9), "{major:?}");
         assert!(minor.iter().all(|k| (k - b / (a * a)).abs() < 1e-12), "{minor:?}");
         assert!((r["combs"][0]["max_curvature"].as_f64().unwrap() - a / (b * b)).abs() < 1e-9, "{r}");
+    }
+
+    /// The inspection analyses find a moved component's edges and faces where they are shown.
+    /// A picked point was mapped into the component's own frame before these commands ran, but
+    /// isocurves and face combs look for the face in the placed model, so they found no face; an
+    /// edge comb and Minimum Radius Analysis looked in the component's frame and replied (and drew)
+    /// the comb and the smallest radius there, at its origin. The R5 × 10 cylinder, moved 100
+    /// along X, has its top rim on the circle about (100, 0, 10).
+    #[test]
+    fn a_moved_components_edges_and_faces_are_inspected_where_they_are_shown() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        let iso = s.execute("inspect.isocurve", &json!({"faces": [[105, 0, 5]], "count": 2})).unwrap();
+        assert!(!iso["curves"].as_array().unwrap().is_empty(), "{iso}");
+        for point in iso["curves"].as_array().unwrap().iter().flat_map(|c| c.as_array().unwrap()) {
+            let x = point[0].as_f64().unwrap();
+            assert!((95.0 - 1e-6..=105.0 + 1e-6).contains(&x), "on the moved side face: {point}");
+        }
+        let face = s.execute("inspect.curvature_comb", &json!({"faces": [[105, 0, 5]], "count": 2, "density": 8})).unwrap();
+        assert!(!face["combs"].as_array().unwrap().is_empty(), "{face}");
+        let r = s.execute("inspect.curvature_comb", &json!({"edges": [[105, 0, 10]], "density": 8})).unwrap();
+        let teeth = tooth_curvatures(&r, 0);
+        assert_eq!(teeth.len(), 8, "{r}");
+        for (foot, k) in &teeth {
+            assert!(((foot[0] - 100.0).det_hypot(foot[1]) - 5.0).abs() < 1e-9 && (foot[2] - 10.0).abs() < 1e-9, "on the moved rim: {foot:?}");
+            assert!((k - 0.2).abs() < 1e-9, "{k}");
+        }
+        let picked = s.execute("inspect.minimum_radius", &json!({"edges": [[105, 0, 10]], "faces": [[105, 0, 5]]})).unwrap();
+        let listed = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        for r in [&picked, &listed] {
+            let at: Vec<f64> = r["items"].as_array().unwrap().iter().filter_map(|i| i["at"][0].as_f64()).collect();
+            assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
+            assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
+        }
+    }
+
+    /// Minimum Radius Analysis leaves a hidden body out, as Isocurve Analysis and the other
+    /// analyses do: with nothing picked it listed the hidden body's faces and answered its smaller
+    /// radius, and a point on the hidden body picked one of its edges or faces. Shown again, it is
+    /// measured.
+    #[test]
+    fn minimum_radius_leaves_hidden_bodies_out() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 10, "body_name": "Wide"})).unwrap();
+        s.execute("solid.cylinder", &json!({"base": [50, 0, 0], "radius": 2, "height": 10, "operation": "new_body", "body_name": "Thin"})).unwrap();
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": false})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 8.0).abs() < 0.4, "the shown cylinder's radius: {r}");
+        let listed: Vec<&str> = r["items"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
+        assert!(!listed.is_empty() && listed.iter().all(|i| i.starts_with("Wide:")), "{listed:?}");
+        assert!(s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).is_err(), "no shown face there");
+        assert!(s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).is_err(), "no shown edge there");
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": true})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "shown again: {r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "{r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "the rim's radius: {r}");
+    }
+
+    /// A body name that is no body is refused, not left out of the answer.
+    #[test]
+    fn center_of_mass_refuses_a_name_that_is_no_body() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block", "Blokc"]}));
+        let why = r.expect_err("a misspelled body is not left out").to_string();
+        assert!(why.contains("Blokc"), "{why}");
+    }
+
+    /// A placed component's sketch curves are combed and measured where the sketch is shown, as
+    /// its edges and faces are.
+    #[test]
+    fn a_moved_components_sketch_curves_are_inspected_where_they_are_shown() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let c = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap()["curves"][0].clone();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        let comb = s.execute("inspect.curvature_comb", &json!({"sketch": sketch, "curves": [c], "density": 8})).unwrap();
+        for (foot, k) in &tooth_curvatures(&comb, 0) {
+            assert!(((foot[0] - 100.0).det_hypot(foot[1]) - 5.0).abs() < 1e-9, "on the moved circle: {foot:?}");
+            assert!((k - 0.2).abs() < 1e-9, "{k}");
+        }
+        let r = s.execute("inspect.minimum_radius", &json!({"sketch": sketch, "curves": [c]})).unwrap();
+        assert!((95.0 - 1e-6..=105.0 + 1e-6).contains(&r["at"][0].as_f64().unwrap()), "{r}");
     }
 
     /// A face comb follows the surface: on a cylinder's side the iso curves round it read 1/R at
@@ -684,7 +821,7 @@ mod tests {
                 // Out of the surface, along its normal (radially, at the tooth's height).
                 for t in comb["teeth"].as_array().unwrap() {
                     let q = |i: usize, k: usize| t[i][k].as_f64().unwrap();
-                    assert!((q(1, 2) - q(0, 2)).abs() < 1e-9 && q(1, 0).hypot(q(1, 1)) > 6.0 + 1e-6, "{t}");
+                    assert!((q(1, 2) - q(0, 2)).abs() < 1e-9 && q(1, 0).det_hypot(q(1, 1)) > 6.0 + 1e-6, "{t}");
                 }
             }
         }
@@ -751,7 +888,7 @@ mod tests {
         let r = s.execute("inspect.isocurve", &json!({"faces": [[58, 0, 5]], "count": 4})).unwrap();
         let curves = r["curves"].as_array().unwrap();
         let ring =
-            |c: &Value| c.as_array().unwrap().iter().all(|q| ((q[0].as_f64().unwrap() - 50.0).hypot(q[1].as_f64().unwrap()) - 8.0).abs() < 1e-6);
+            |c: &Value| c.as_array().unwrap().iter().all(|q| ((q[0].as_f64().unwrap() - 50.0).det_hypot(q[1].as_f64().unwrap()) - 8.0).abs() < 1e-6);
         assert!(curves.len() >= 8, "{}", curves.len());
         assert!(curves.iter().all(ring), "every curve lies on the cylinder");
         let flat = |c: &Value| {
@@ -790,10 +927,10 @@ mod tests {
         let r = s.execute("inspect.isocurve", &json!({"faces": [[0, 10, 20]], "count": 9})).unwrap();
         let curves = curve_points(&r);
         assert!(!curves.is_empty(), "{r}");
-        let from_hole = |q: &[f64; 3]| q[1].hypot(q[2] - 20.0) - 3.0;
+        let from_hole = |q: &[f64; 3]| q[1].det_hypot(q[2] - 20.0) - 3.0;
         for c in &curves {
             for q in c {
-                assert!((q[0].hypot(q[1]) - 10.0).abs() < 1e-6, "on the cylinder: {q:?}");
+                assert!((q[0].det_hypot(q[1]) - 10.0).abs() < 1e-6, "on the cylinder: {q:?}");
                 assert!(from_hole(q) > -1e-3, "not in the hole: {q:?}");
                 assert!((-1e-6..=40.0 + 1e-6).contains(&q[2]), "within its ends: {q:?}");
             }
@@ -840,9 +977,9 @@ mod tests {
         let face = &r["faces"][0];
         assert_eq!((face["u_curves"].as_u64(), face["v_curves"].as_u64()), (Some(5), Some(5)), "{face}");
         let curves = curve_points(&r);
-        let len = |q: &[f64; 3]| q[0].hypot(q[1]).hypot(q[2]);
+        let len = |q: &[f64; 3]| q[0].det_hypot(q[1]).det_hypot(q[2]);
         assert!(curves.iter().flatten().all(|q| (len(q) - 10.0).abs() < 1e-6), "on the sphere");
-        let pole = |q: &[f64; 3]| q[0].hypot(q[1]) < 1e-6 && (q[2].abs() - 10.0).abs() < 1e-6;
+        let pole = |q: &[f64; 3]| q[0].det_hypot(q[1]) < 1e-6 && (q[2].abs() - 10.0).abs() < 1e-6;
         let meridians = curves.iter().filter(|c| pole(c.first().unwrap()) && pole(c.last().unwrap())).count();
         assert_eq!(meridians, 5, "the meridians run from pole to pole");
     }
@@ -869,7 +1006,7 @@ mod tests {
         let spline = face["face"].as_u64().unwrap() as u32;
         for c in curve_points(&r) {
             for q in &c {
-                let p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+                let p = cad_values::Vec3::new(q[0], q[1], q[2]);
                 // On that face (within the display mesh's sag), within its extent, clear of the hole.
                 let d = mesh
                     .triangles
@@ -881,7 +1018,7 @@ mod tests {
                     .fold(f64::INFINITY, f64::min);
                 assert!(d < 2.0 * tol, "on the spline face: {q:?} is {d} from it");
                 assert!((-1e-6..=30.0 + 1e-6).contains(&q[2]) && q[1] > -1e-6, "{q:?}");
-                assert!((q[0] - 28.0).hypot(q[2] - 15.0) > 3.0 - 1e-3, "not in the hole: {q:?}");
+                assert!((q[0] - 28.0).det_hypot(q[2] - 15.0) > 3.0 - 1e-3, "not in the hole: {q:?}");
             }
         }
     }
@@ -924,5 +1061,49 @@ mod tests {
             .clone();
         let r = s.execute("inspect.center_of_mass", &json!({"bodies": [copy]})).unwrap();
         assert!((at(&r, 1) - 305.0).abs() < 1e-6, "{r}");
+    }
+
+    /// Multi-body `inspect.center_of_mass` weights each body by its assigned material density
+    /// (matching `component.properties`), including placed occurrence copies.
+    #[test]
+    fn center_of_mass_weights_bodies_by_material_density() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("material.create", json!({"name": "Light", "density_g_cm3": 2.0})),
+            ("material.create", json!({"name": "Heavy", "density_g_cm3": 8.0})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "LightBox"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "HeavyBox"})),
+            ("material.assign", json!({"bodies": ["LightBox"], "material": "Light"})),
+            ("material.assign", json!({"bodies": ["HeavyBox"], "material": "Heavy"})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let at = |r: &Value, k: usize| r["center"][k].as_f64().unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        // Equal volumes at x=5 (rho=2) and x=105 (rho=8) => mass-weighted x = (5*2 + 105*8) / 10 = 85.
+        assert!((at(&r, 0) - 85.0).abs() < 1e-6, "expected mass-weighted x=85, got {r}");
+        assert!((at(&r, 1) - 5.0).abs() < 1e-6 && (at(&r, 2) - 5.0).abs() < 1e-6, "{r}");
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "{k}: {r} vs {props}");
+        }
+
+        // A placed copy inherits its definition body's material density too.
+        for (c, p) in [
+            ("component.create", json!({"name": "Weight"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Slug"})),
+            ("material.assign", json!({"bodies": ["Slug"], "material": "Heavy"})),
+            ("component.activate", json!({"component": "root"})),
+            ("occurrence.copy", json!({"component": "Weight", "translate": [0, 100, 0]})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "with copy dim {k}: {r} vs {props}");
+        }
     }
 }

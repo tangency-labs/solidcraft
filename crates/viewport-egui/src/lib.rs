@@ -166,6 +166,15 @@ pub fn adopt(rs: &egui_wgpu::RenderState, built: Built) -> (GpuTarget, DrawStats
     (built.target, built.stats, built.ready)
 }
 
+/// For a host about to end the process: wait up to `within` for the GPU plan evaluation still
+/// compiling, if any; whether it has ended. A driver's compile cut off can crash it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn finish_tessellation(rs: &egui_wgpu::RenderState, within: std::time::Duration) -> bool {
+    // The renderer is not kept locked while this waits.
+    let later = rs.renderer.write().callback_resources.get_mut::<Renderer>().and_then(Renderer::take_tessellation);
+    later.is_none_or(|later| later.finish(within))
+}
+
 /// A GPU error no error scope caught is logged and handed to `report`, never a panic: a device's
 /// default handler panics with "wgpu error: ...", which would close the app with the open design
 /// (#5486 reported "wgpu error: Out of Memory" from such a panic). The headless picture devices do
@@ -272,13 +281,14 @@ mod tests {
                     ctx.set_pixels_per_point(scale);
                     let card = Rect::from_min_size(origin, vec2(240.0, 160.0));
                     let radius = egui::CornerRadius { nw: if header { 0 } else { 8 }, ne: if header { 0 } else { 8 }, sw: 8, se: 8 };
-                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         let ctx = ui.ctx();
                         let painter = ctx.layer_painter(egui::LayerId::background());
                         let start = painter.add(egui::Shape::Noop);
                         painter.rect_filled(card, 0, egui::Color32::RED);
                         super::clip_card(&painter, start, card, radius);
                     });
+                    output.textures_delta.clear();
                     let clips: Vec<_> =
                         output.shapes.iter().filter(|entry| matches!(entry.shape, egui::Shape::Rect(_))).map(|entry| entry.clip_rect).collect();
                     assert!(!clips.is_empty());

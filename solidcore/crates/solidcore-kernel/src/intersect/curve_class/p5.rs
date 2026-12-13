@@ -1757,6 +1757,18 @@ fn insert_solutions_in<O: ClassObject>(
     for sol in solutions {
         collapse_short_range(k, access.geometry(), sol, tol)?;
         if sol.solution_type == SolutionType::SingleValue {
+            // Not upstream (#26813): a tangent touch that reaches an end of the classified
+            // interval is that end's
+            if let Some(e) = edge {
+                super::p3::snap_tangent_touch_to_end(
+                    k,
+                    access.geometry(),
+                    classification,
+                    sol,
+                    e,
+                    tol,
+                )?;
+            }
             // Check whether it should have classified to a vertex.
             if let Some(e) = edge {
                 if edge_end_vertex_snap(k, access, classification, sol, e, source_zone, tol)? {

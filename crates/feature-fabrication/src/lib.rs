@@ -10,6 +10,7 @@ pub mod finger_joint_body;
 pub mod machinability;
 pub mod machinability_body;
 pub mod ops;
+pub mod overhang;
 pub mod plate_contact;
 pub mod tab_slot;
 pub mod tab_slot_body;

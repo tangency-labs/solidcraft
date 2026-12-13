@@ -5,7 +5,8 @@
 # drawings in crates/doc/src/drawing/format/), moves every change in its pending/ folder into its
 # v<N>/, where N is the number development builds have been writing for them (the family's last
 # folded format + 1). Commit the result with the release's version bump. Nothing to do for a family
-# with nothing pending. See crates/doc/src/format/pending/README.md.
+# with nothing pending. See crates/doc/src/format/pending/README.md. Then folds the kernel's pending
+# result changes (scripts/fold-result-versions-pending.sh).
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -34,3 +35,10 @@ while read -r folder last; do
   folded=$((folded + 1))
 done <<< "$families"
 [ "$folded" -eq 0 ] || echo "Commit crates/doc/src/ with the version bump."
+
+# The kernel's result numbers fold in the same step: their pending files join the BASE table
+# (crates/kernel/src/result_versions/pending/README.md). A copy of this script without it (as
+# scripts/test-format-pending.sh makes) folds only the formats.
+if [ -f "$root/scripts/fold-result-versions-pending.sh" ]; then
+  bash "$root/scripts/fold-result-versions-pending.sh"
+fi
