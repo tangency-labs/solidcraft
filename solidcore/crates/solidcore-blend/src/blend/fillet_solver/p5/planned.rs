@@ -42,7 +42,9 @@ impl Recovery<'_> {
     }
 
     /// Makes the pieces of `plan`, the plan of the solver's end at its vertex `end` (the
-    /// rails run from vertex 0 to vertex 1).
+    /// rails run from vertex 0 to vertex 1). The end is at vertex 0 or 1 by the order the edges
+    /// were picked in, so both are built: the same chain picked the other way round has its
+    /// planned end at the rails' start.
     ///
     /// # Errors
     ///
@@ -227,18 +229,7 @@ impl Recovery<'_> {
                 sections.push(tsect);
             }
             if j == n {
-                for (which, event) in plan.end_events.iter().enumerate() {
-                    let rail = self.rail_of(piece, which)?;
-                    let vertex = self.rail_vertex(rail, at_rail_end)?;
-                    let tsect = self.section_of(&event.section, at_rail_end)?;
-                    self.place(piece, which, vertex, &tsect, &event.section, tol)?;
-                    let record = self.fillets.fillet_vertex_mut(vertex)?;
-                    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
-                    record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(event.edge)));
-                }
-                let mut past = plan.bound;
-                past.centre += past.normal * radius;
-                sections.push(self.section_of(&past, at_rail_end)?);
+                sections.push(self.place_rail_ends(piece, plan, at_rail_end, radius, tol)?);
             }
             if !at_rail_end {
                 sections.reverse();
@@ -285,6 +276,34 @@ impl Recovery<'_> {
             self.solver.solver_mut().set_offsets_data(&saved)?;
         }
         Ok(())
+    }
+
+    /// The end of a planned End on its last piece `piece`: the two rail ends placed at the
+    /// plan's end events (Q on the fixed face, R on the side), each on the edge of the end
+    /// face its rail stops at, and the section a `radius` past the bound, which the piece is
+    /// built up to (the rail ends lie before it). `at_rail_end` where the planned end is at
+    /// the rails' end. Apart from the pieces, so a chain that ends at a corner can have its
+    /// pieces without this end.
+    fn place_rail_ends(
+        &mut self,
+        piece: FilletGeomId,
+        plan: &EndPlan,
+        at_rail_end: bool,
+        radius: f64,
+        tol: f64,
+    ) -> Result<TsectPnt> {
+        for (which, event) in plan.end_events.iter().enumerate() {
+            let rail = self.rail_of(piece, which)?;
+            let vertex = self.rail_vertex(rail, at_rail_end)?;
+            let tsect = self.section_of(&event.section, at_rail_end)?;
+            self.place(piece, which, vertex, &tsect, &event.section, tol)?;
+            let record = self.fillets.fillet_vertex_mut(vertex)?;
+            record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+            record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(event.edge)));
+        }
+        let mut past = plan.bound;
+        past.centre += past.normal * radius;
+        self.section_of(&past, at_rail_end)
     }
 
     /// The ball section `section` on the solver's supports as they are now, solved over their
