@@ -94,6 +94,14 @@ pub const MAX_ROUNDS: usize = 14;
 pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The quarters the last [`certify_regular_on`] on this thread put back to search that
+    /// were the whole box they came from: tests count the work spent on a box the parameters
+    /// cannot split.
+    static COPIES_SEARCHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 /// The degree of a certified offset in both directions.
 const DEGREE: usize = 3;
 
@@ -3533,6 +3541,10 @@ pub fn certify_regular_on(
     let mut examined = 0usize;
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
+    // a patch left neither certified nor split: its box is as small as the parameters go
+    let mut unsplittable = false;
+    #[cfg(test)]
+    COPIES_SEARCHED.with(|c| c.set(0));
     while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
         k.check_cancelled(OP)?;
         examined += 1;
@@ -3559,18 +3571,43 @@ pub fn certify_regular_on(
             [u0, um, vm, v1],
             [um, u1, vm, v1],
         ];
+        let searched = searched_quarters(&ranges);
+        if searched
+            .iter()
+            .zip(&ranges)
+            .all(|(&s, r)| !s || *r == range)
+        {
+            // No quarter is smaller than the box: the parameters cannot split it, and it is
+            // searched no further (#3447: where a round runs out its net has no normal, and
+            // 59,868 copies of that one patch spent the budget, 12 s a proof). It stays
+            // uncertified, so the face is not proved regular; the other patches are still
+            // searched for a fold.
+            unsplittable = true;
+            continue;
+        }
         let mut quarters: Vec<RegularityEntry> = Vec::with_capacity(4);
         let parts = geometry
             .as_ref()
             .map(|g| g.quarters().map(Some))
             .unwrap_or_default();
-        for ((q, g), r) in forms.quarters().into_iter().zip(parts).zip(ranges) {
+        for (((q, g), r), _) in forms
+            .quarters()
+            .into_iter()
+            .zip(parts)
+            .zip(ranges)
+            .zip(searched)
+            .filter(|(_, searched)| *searched)
+        {
             let place = if inside {
                 Place::Inside
             } else {
                 face.place(r, &reach(&q, &g, scale))
             };
             if place != Place::Outside {
+                #[cfg(test)]
+                if r == range {
+                    COPIES_SEARCHED.with(|c| c.set(c.get() + 1));
+                }
                 quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
             }
         }
@@ -3579,7 +3616,11 @@ pub fn certify_regular_on(
         stack.extend(quarters);
     }
     let Some(fold) = fold else {
-        return Ok(Regularity::Regular);
+        return Ok(if unsplittable {
+            Regularity::NotCertified
+        } else {
+            Regularity::Regular
+        });
     };
     let found = match least {
         Some(largest) => largest,
@@ -3603,6 +3644,28 @@ pub fn certify_regular_on(
     } else {
         Regularity::NotCertified
     })
+}
+
+/// Which of a box's four quarters `ranges` [`certify_regular_on`] searches: each but one that
+/// lies inside another quarter, or is a copy of an earlier one. Where a box is as narrow as the
+/// parameters go in a direction, its middle there falls on an end, so a quarter is a side of zero
+/// width inside the one beside it, or the box itself; the quarter holding it is searched whole,
+/// so leaving it out skips no part of the box (#3447).
+fn searched_quarters(ranges: &[[f64; 4]; 4]) -> [bool; 4] {
+    let within = |inner: &[f64; 4], outer: &[f64; 4]| {
+        let [a0, a1, b0, b1] = *inner;
+        let [c0, c1, d0, d1] = *outer;
+        c0 <= a0 && a1 <= c1 && d0 <= b0 && b1 <= d1
+    };
+    let mut searched = [true; 4];
+    for ((i, r), s) in ranges.iter().enumerate().zip(searched.iter_mut()) {
+        // a quarter held by another one, or the same as an earlier one, is left out
+        *s = !ranges
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && within(r, o) && (o != r || j < i));
+    }
+    searched
 }
 
 /// The point of the face `net` at `(u, v)`: the middle of its enclosure, `None` where that
@@ -5384,6 +5447,40 @@ mod tests {
             certify_regular(&k, &cone, -0.5, None).unwrap(),
             Regularity::Folds { largest, .. } if largest < 1e-6
         ));
+    }
+
+    /// #3447: where a net's normal vanishes at one point (here the corner (0, 0) of the plane
+    /// patch x = u² - v², y = 2uv, whose normal is 4(u² + v²) long; a round's run-out in the
+    /// issue), the boxes about it shrink until the parameters cannot split them, and such a box
+    /// was put back to search as a copy of itself, again and again (on the issue's round,
+    /// 59,868 copies of one patch, 12 s a proof). None is put back now: the face stays not
+    /// certified, as before. On the old code this test fails with thousands of copies.
+    #[test]
+    fn a_box_the_parameters_cannot_split_is_not_searched_again() {
+        // u² and v² in the quadratic Bernstein basis are [0, 0, 1]; u and v are [0, 1/2, 1]
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &patch, 0.5, None).unwrap(),
+            Regularity::NotCertified
+        );
+        let copies = COPIES_SEARCHED.with(core::cell::Cell::get);
+        assert_eq!(
+            copies, 0,
+            "{copies} copies of an unsplittable box searched again"
+        );
     }
 
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
