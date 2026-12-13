@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::Visibility;
 
 /// What is shown: a copy of the session's [`Visibility`] lists, without `locked_bodies` (locking
-/// is not how the design looks, so a state neither stores nor changes it). `==` compares two
+/// is not how the design looks, so a state neither stores nor changes it) and without
+/// `before_isolate` (Isolate is a mode with its own way back, not a look: a state saved while
+/// isolating keeps the isolated view, and applying any state ends the Isolate). `==` compares two
 /// states.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VisibilitySnapshot {
@@ -17,18 +19,18 @@ pub struct VisibilitySnapshot {
 impl VisibilitySnapshot {
     /// The state `visibility` holds now.
     pub fn capture(visibility: &Visibility) -> Self {
-        Self { visibility: Visibility { locked_bodies: Vec::new(), ..visibility.clone() } }
+        Self { visibility: Visibility { locked_bodies: Vec::new(), before_isolate: None, ..visibility.clone() } }
     }
     /// Make `visibility` this state, exactly, except that the bodies locked stay locked. Entries
     /// naming a body, sketch or placement that no longer exists stay in the lists: they hide
     /// nothing, and undoing the delete brings the item back as it was.
     pub fn apply(&self, visibility: &mut Visibility) {
         let locked_bodies = std::mem::take(&mut visibility.locked_bodies);
-        *visibility = Visibility { locked_bodies, ..self.visibility.clone() };
+        *visibility = Visibility { locked_bodies, before_isolate: None, ..self.visibility.clone() };
     }
     /// Does `visibility` show exactly what this state shows (locks apart)?
     pub fn matches(&self, visibility: &Visibility) -> bool {
-        self.visibility == Visibility { locked_bodies: Vec::new(), ..visibility.clone() }
+        self.visibility == Visibility { locked_bodies: Vec::new(), before_isolate: None, ..visibility.clone() }
     }
 }
 

@@ -295,3 +295,33 @@ fn a_deleted_configuration_takes_its_display_states_and_undo_returns_them() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.config_display_states.values().map(Vec::len).sum::<usize>(), 1);
 }
+
+// ---- Isolate (#3504, #21276) ----
+
+/// Isolate is a mode with its own way back (`before_isolate`), not a look: a state saved while
+/// isolating keeps the isolated view and no Isolate record, and applying a state ends the Isolate
+/// so that Exit Isolation never un-hides what the state hides.
+#[test]
+fn a_state_is_not_an_isolate_and_applying_one_ends_the_isolate() {
+    let (mut s, n) = session();
+    s.execute("browser.visibility", &json!({"visible": true, "items": [&n[0]], "isolate": true})).unwrap();
+    assert!(s.visibility.before_isolate.is_some());
+    s.execute("display.save", &json!({"name": "Only first"})).unwrap();
+    assert!(s.doc.display_states[0].snapshot.visibility.before_isolate.is_none());
+    assert_eq!(s.active_display_state(), Some("Only first"), "the isolated view matches the state");
+
+    s.execute("browser.unisolate", &json!({})).unwrap();
+    assert!(hidden(&s).is_empty());
+    s.execute("display.apply", &json!({"state": "Only first"})).unwrap();
+    assert!(s.visibility.before_isolate.is_none(), "the state shows the isolated view as a plain view");
+    assert_eq!(hidden(&s).len(), n.len() - 1);
+
+    // Applying a state while isolating ends the Isolate: Exit Isolation then has nothing to put back.
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+    s.execute("display.save", &json!({"name": "All"})).unwrap();
+    s.execute("browser.visibility", &json!({"visible": true, "items": [&n[1]], "isolate": true})).unwrap();
+    s.execute("display.apply", &json!({"state": "All"})).unwrap();
+    assert!(s.visibility.before_isolate.is_none());
+    assert!(hidden(&s).is_empty());
+    assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated any more");
+}
