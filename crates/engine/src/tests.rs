@@ -4585,6 +4585,28 @@ fn a_unit_on_import_matches_importing_in_millimetres_then_scaling() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #31568: a Hole at every point of a sketch (no `points` named, as the Hole window's All Sketch
+/// Points sends it) on a sketch with only a line, whose ends are no hole sites, was refused with
+/// "`points` must list 1…10000 sketch point ids", naming a list the caller never gave. The message
+/// says the sketch has nothing to drill at. An explicit empty list is still refused as before.
+#[test]
+fn a_hole_at_a_sketch_with_no_points_says_the_sketch_has_none() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "Lines"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let hole = json!({"type": "drilled", "depth": "5 mm", "sketch": "Lines", "diameter": "6 mm"});
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch has no points or circle centres to drill at"), "{err}");
+    assert!(!err.contains("`points`"), "{err}");
+    let mut listed = hole.clone();
+    listed["points"] = json!([]);
+    let err = s.execute("solid.hole", &listed).unwrap_err().to_string();
+    assert!(err.contains("`points` must list 1…10000 sketch point ids"), "{err}");
+    assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).count(), 0);
+}
+
 #[test]
 fn holes_at_sketch_points_threads_and_components() {
     let mut s = Session::default();

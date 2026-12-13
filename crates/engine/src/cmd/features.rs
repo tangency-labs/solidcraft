@@ -6924,6 +6924,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // No points named: every sketch point (standalone points and circle centres, not
             // line or arc ends, not the origin).
             let ids = if p.get("points").is_some() { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
+            // With no points named, an empty list is the sketch's: it has nothing to drill at
+            // (#31568), whatever the caller typed.
+            if ids.is_empty() && p.get("points").is_none() {
+                return Err(bad(
+                    cmd,
+                    "the sketch has no points or circle centres to drill at (line and arc ends are not hole sites): add a point where each hole goes",
+                ));
+            }
             if ids.is_empty() || ids.len() > 10_000 {
                 return Err(bad(cmd, "`points` must list 1…10000 sketch point ids"));
             }
