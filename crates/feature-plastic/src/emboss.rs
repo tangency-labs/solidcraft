@@ -537,8 +537,8 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
 
 fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64, qualify: bool) -> Result<EmbossOutcome> {
     body.require_brep("cylinder emboss")?;
-    if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 64 {
-        return Err(fail("needs finite nonzero depth and 1..64 profiles"));
+    if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
+        return Err(fail("needs finite nonzero depth and 1..4096 profiles"));
     }
     if !plane.origin.is_finite()
         || !plane.x.is_finite()
@@ -820,6 +820,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         } else {
                             "profile crosses a cylinder seam or endcap boundary"
                         }));
+                    }
+                    // Past a seam, on the plane's own outline: a cut may have notched it.
+                    if flats.iter().any(|f| !f.holds(*s, tol, &mut 256)) {
+                        return Err(fail("profile crosses an edge of a plane tangent to the cylindrical face"));
                     }
                 }
             }
@@ -3325,6 +3329,37 @@ mod tests {
         }
     }
 
+    /// A cut that notches the tangent plane (#21423's case table): the wrap carries on onto the
+    /// plane where its material is, as on a plane without the notch, and a profile reaching into
+    /// the notch is refused.
+    #[test]
+    fn a_wrap_carries_on_onto_a_tangent_plane_a_cut_has_notched() {
+        let seam = 5. * std::f64::consts::PI;
+        let body = round_ended(15.);
+        let notch = |x0: f64, z0: f64| {
+            let tool = solidcraft_kernel::box_solid(Vec3::new(x0, -11., z0), Vec3::new(x0 + 2., -9., 21.)).unwrap();
+            solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        // From 12 to 20 along the wall, heights 7 to 13: on the plane y = -10, x 0 to 20 - 5π.
+        let rect =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(12., -3.), Vec2::new(20., -3.), Vec2::new(20., 3.), Vec2::new(12., 3.)]), holes: vec![] };
+        // The notch at the plane's top edge, clear of the profile.
+        let notched = notch(10., 17.);
+        let before = volume(&notched);
+        for depth in [0.5, -0.5] {
+            let result = emboss_cylinder(&notched, &on_round_end(), std::slice::from_ref(&rect), depth).unwrap();
+            assert_eq!(result.shell_count(), 1);
+            assert!(result.validity().is_empty());
+            let rr: f64 = 10. + depth;
+            let want = depth.signum() * (seam - 12.) * 6. * (rr * rr - 100.).abs() / 20. + depth * (20. - seam) * 6.;
+            let change = volume(&result) - before;
+            assert!((change - want).abs() < 1e-6, "depth {depth}: {change} vs {want}");
+        }
+        // The notch down to height 12, over the profile's part on the plane.
+        let e = emboss_cylinder(&notch(2., 12.), &on_round_end(), std::slice::from_ref(&rect), 0.5).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("an edge of a plane tangent"), "{e}");
+    }
+
     #[test]
     fn the_wrap_onto_a_plane_stops_at_its_end_and_takes_a_chamfered_edge() {
         let seam = 5. * std::f64::consts::PI;
@@ -3543,6 +3578,21 @@ mod tests {
         }
     }
 
+    /// #31715: a hundred profiles wrap a cylinder, as a flat face takes them.
+    #[test]
+    fn a_hundred_profiles_wrap_a_cylinder() {
+        let shaft = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
+        let squares: Vec<Region2> = (0..100)
+            .map(|i| {
+                let (x, y) = (-10. + 2. * f64::from(i % 10), 2. + 1.6 * f64::from(i / 10));
+                let corners = [Vec2::new(x, y), Vec2::new(x + 1., y), Vec2::new(x + 1., y + 1.), Vec2::new(x, y + 1.)];
+                Region2 { outer: Loop2::polygon(&corners), holes: vec![] }
+            })
+            .collect();
+        let made = emboss_cylinder(&shaft, &plane(), &squares, 0.5).unwrap();
+        assert!(volume(&made) > volume(&shaft) + 40.);
+    }
+
     #[test]
     fn sleeve_depth_and_hostile_profiles_refuse_changes_atomically() {
         let outer = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
@@ -3558,7 +3608,8 @@ mod tests {
         assert_eq!(emboss_cylinder(&sleeve, &plane(), &[circle], 1.).unwrap().shell_count(), 1);
         let mut crossing = profile();
         crossing.outer = Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.), Vec2::new(2., 5.)]);
-        for (profiles, d) in [(vec![profile()], -2.), (vec![cap], 1.), (vec![crossing], 1.), (vec![profile()], f64::NAN), (vec![profile(); 65], 1.)] {
+        for (profiles, d) in [(vec![profile()], -2.), (vec![cap], 1.), (vec![crossing], 1.), (vec![profile()], f64::NAN), (vec![profile(); 4097], 1.)]
+        {
             assert!(emboss_cylinder(&sleeve, &plane(), &profiles, d).is_err());
         }
         // A pick anywhere on the exterior wall identifies it (#3782); one on the bore does not.

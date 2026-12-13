@@ -685,7 +685,8 @@ fn zoom_key(key: egui::Key) -> Option<bool> {
 
 /// View keys (#1541): the arrows turn the view 15° (with Shift a quarter turn, as the navigation
 /// navigator's arrows), Ctrl+arrows pan it a tenth of the view, and Ctrl+8 looks straight at the
-/// selected face, plane or sketch. PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
+/// selected face, plane or sketch. Alt+← → roll the view 15° about the line of sight (with Shift
+/// a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
 /// an arrow keeps turning the view at a steady rate (`step_key_hold`); the operating system's key
 /// repeat does nothing. Not while a menu, the command box or a focused widget has the keys.
 /// Returns whether the key was used.
@@ -693,8 +694,11 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     use egui::Key;
     let menu_open = view_keys_blocked(app, ctx, None);
     let ctrl = mods.command || mods.ctrl;
-    if mods.alt || menu_open {
+    if menu_open {
         return false;
+    }
+    if mods.alt {
+        return roll_key(app, key, mods, ctrl, repeat);
     }
     // The Browser has the keyboard (its last click was on a row): plain arrows move through its
     // tree instead of turning the view (#17931).
@@ -719,9 +723,8 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         if !repeat {
             let f = if zoom_in { 1.0 / KEY_ZOOM_FACTOR } else { KEY_ZOOM_FACTOR };
             let zoom = |app: &mut SolveApp| {
-                app.cancel_view_animation();
                 app.viewport.orbit_free = None;
-                zoom_in_view(app, f, None);
+                app.pan_or_zoom_view(|app| zoom_in_view(app, f, None));
             };
             if result {
                 crate::render_workspace::with_result_camera(app, zoom);
@@ -755,17 +758,38 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         app.viewport.key_hold = Some(KeyHold { key, action, shift: mods.shift, since: app.now });
         // Turn from where a step in flight is going, so taps add up and the one animation is
         // retargeted rather than a second started.
-        let from = app.cam_anim.map_or(app.cam, |a| a.to);
+        let from = app.cam_anim.map_or(app.cam, |a| a.end());
         let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
     }
     ctrl || !result
+}
+
+/// Alt+← and Alt+→ (`view_key`): roll the view 15° counterclockwise or clockwise about the line
+/// of sight, a quarter turn with Shift. One step a press, animated as the arrows' steps are; the
+/// operating system's key repeat does nothing. Not with Ctrl, nor over a rendered result.
+fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: bool, repeat: bool) -> bool {
+    let action = match key {
+        egui::Key::ArrowLeft => "counterclockwise",
+        egui::Key::ArrowRight => "clockwise",
+        _ => return false,
+    };
+    if ctrl || crate::render_workspace::result_active(app) {
+        return false;
+    }
+    if !repeat {
+        let degrees = if mods.shift { 90.0 } else { 15.0 };
+        // From where a step in flight is going, so taps add up.
+        let from = app.cam_anim.map_or(app.cam, |a| a.to);
+        let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
+    }
+    true
 }
 
 /// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
 /// the other view changes do. The direction, target, zoom and projection stay.
 pub(crate) fn level(app: &mut SolveApp) {
     // From where a glide in flight is going, as the arrow steps turn.
-    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let from = app.cam_anim.map_or(app.cam, |a| a.end());
     let _ = app.run("view.navigate", json!({"camera": from, "action": "level"}));
 }
 
@@ -1177,8 +1201,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }
             camera_motion(app, rect, params);
         } else {
-            app.cancel_view_animation();
-            zoom_in_view(app, f, anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
         }
     }
     if wheel_inside && scroll.is_finite() && scroll != 0.0 {
@@ -1192,8 +1215,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }
             camera_motion(app, rect, params);
         } else {
-            app.cancel_view_animation();
-            zoom_in_view(app, f, anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
         }
     }
     // Two-finger scroll pans the model with the fingers.
@@ -1202,8 +1224,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if app.preferences.nav == crate::prefs::TOUCHPAD_NAV {
             camera_motion(app, rect, json!({"motion":"pan","delta":[pan.x,pan.y]}));
         } else {
-            app.cancel_view_animation();
-            pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h);
+            app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h));
         }
     }
     if wheel_inside && caps.orbit && trackpad_orbit && orbit_points != egui::Vec2::ZERO {
@@ -1488,17 +1509,18 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             touch_twist_turn(app, rect, touch.rotation, touch.centre);
             app.viewport.twist_last = Some(now);
         }
-        if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
+        // Fingers that orbit stop a view change under way; a pan or pinch keeps it going.
+        if touch.delta != egui::Vec2::ZERO && touch.mode != Some(NavMode::Pan) {
             app.cancel_view_animation();
         }
         if touch.mode == Some(NavMode::Orbit) && caps.orbit && touch.delta != egui::Vec2::ZERO {
             orbit(app, rect, f64::from(touch.delta.x), f64::from(touch.delta.y), touch.centre);
         } else if touch.mode == Some(NavMode::Pan) && touch.delta != egui::Vec2::ZERO {
-            pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h);
+            app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h));
         }
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
-            zoom_in_view(app, f64::from(touch.zoom).det_powf(-crate::prefs::zoom_sign(app)), anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f64::from(touch.zoom).det_powf(-crate::prefs::zoom_sign(app)), anchor));
         }
         if caps.orbit && app.preferences.touch_twist_turns && touch.settle_twist && touch_flat {
             touch_twist_finish(app, rect, touch.centre);
@@ -1515,11 +1537,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             // As a Zoom tool drag (up zooms in unless the preset or the invert-zoom preference
             // turns it round), on what was under the pointer when the mode began.
             if delta.y != 0.0 {
-                app.cancel_view_animation();
                 app.viewport.orbit_free = None;
                 let anchor = model_zoom_anchor(app, rect, app.viewport.nav_toggle_at.or(hover), caps.orbit);
                 let sign = if crate::prefs::nav_preset(&app.preferences.nav).reverse_drag_zoom { -1.0 } else { 1.0 };
-                zoom_in_view(app, (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp(), anchor);
+                let factor = (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp();
+                app.pan_or_zoom_view(|app| zoom_in_view(app, factor, anchor));
             }
         } else if delta != egui::Vec2::ZERO {
             let mut params = json!({"motion":if mode == NavMode::Pan {"pan"} else {"orbit"},"delta":[delta.x,delta.y]});
@@ -1581,11 +1603,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             app.viewport.orbit_free = None;
         }
         if delta != egui::Vec2::ZERO {
-            if mode.is_some() {
-                app.cancel_view_animation();
-            }
             match mode {
-                Some(NavMode::Pan) => pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h),
+                Some(NavMode::Pan) => app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h)),
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
@@ -1598,7 +1617,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && mods.alt;
                     let movement = if horizontal { -delta.x } else { delta.y };
                     let f = (f64::from(movement) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp();
-                    zoom_in_view(app, f, anchor);
+                    app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
                 }
                 _ => {}
             }
@@ -2087,10 +2106,9 @@ fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: 
     if !pivot.is_finite() {
         return;
     }
-    app.cancel_view_animation();
     // `place` puts `pivot` at the given point of the camera's frame, whose origin is the middle
-    // of the view: the point comes there with the distance unchanged.
-    app.cam.place(pivot, Vec3::ZERO);
+    // of the view: the point comes there with the distance unchanged. A pan.
+    app.pan_or_zoom_view(|app| app.cam.place(pivot, Vec3::ZERO));
     set_centred_pivot(app, Some(pivot));
 }
 
@@ -2140,8 +2158,7 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     if single {
         let at = hover.unwrap_or(rect.center());
         let point = crate::prefs::pivot_under(app, &crate::viewport::projection(app, rect), at);
-        app.cancel_view_animation();
-        app.cam.target = point;
+        app.pan_or_zoom_view(|app| app.cam.target = point);
     }
     // egui pairs clicks of any buttons; the first click must have been the middle one too (or
     // both arrive in this frame).
@@ -7863,6 +7880,30 @@ mod view_key_tests {
             let proj = projection(&h.app, rect);
             let on_screen = proj.to_screen(Vec3::ZERO);
             assert!(on_screen.is_some() || d < 1.0 || h.app.cam.target.dist(Vec3::ZERO) < 40.0, "step {i}: the model left the frustum");
+        }
+    }
+
+    /// Alt+← → roll the view 15° about the line of sight, a quarter turn with Shift; the keys are
+    /// reserved like the arrows.
+    #[test]
+    fn alt_arrows_roll_the_view() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let turned = |from: f64, to: f64| (to - from).rem_euclid(std::f64::consts::TAU).to_degrees();
+        let start = h.app.cam.roll;
+        let look = h.app.cam.back();
+        h.step(&json!({"key": "ArrowRight", "alt": true})).unwrap();
+        h.frames(2);
+        assert!((turned(start, h.app.cam.roll) - 15.0).abs() < 1e-6, "Alt+→ rolls 15° clockwise: {}", h.app.cam.roll);
+        assert!(h.app.cam.back().dist(look) < 1e-9, "the line of sight stays");
+        let rolled = h.app.cam.roll;
+        h.step(&json!({"key": "ArrowLeft", "alt": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert!((turned(rolled, h.app.cam.roll) - 270.0).abs() < 1e-6, "Alt+Shift+← a quarter turn back: {}", h.app.cam.roll);
+        for key in ["Alt+Left", "Alt+Right", "Alt+Shift+Left", "Alt+Shift+Right"] {
+            assert!(crate::keymap::reserved_for("solid.fillet", key), "{key} is the window's");
         }
     }
 
