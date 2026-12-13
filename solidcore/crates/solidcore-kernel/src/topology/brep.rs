@@ -90,8 +90,7 @@ pub use p9::{make_vertex_loop, orient_sheet_surfaces, OrientSheetNote};
 /// `NotSolidBecause(VolumeUndecided)`.
 /// A body the enclosure cannot read at all is an error, not `false`: a face with no NURBS form
 /// (an offset surface, as the offset of a round keeps; a curve-bounded or in-volume surface),
-/// a face without trim loops, weights not proved positive, or a round read by its definition
-/// that is not enclosed where a point or a trim must be proved.
+/// a face without trim loops, or weights not proved positive.
 ///
 /// A region the kernel is unsure of is [`crate::SolidError::UnsureRegion`], not "not a solid":
 /// the volume's sign would read it as void.

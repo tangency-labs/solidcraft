@@ -213,3 +213,39 @@ fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() 
         "the same definitions, enclosures apart: {as_built:?} and {after:?}"
     );
 }
+
+/// #31253's review: a round whose definition is not enclosed at a trim's end is read on its
+/// net for the whole enclosure, as main reads every face, and counted; the body is not
+/// refused. `wr698`'s pipe root rounded r 2 is read with every point's box on the round
+/// refused (`refusing_point_reads`, since no body the tests build is refused there): its
+/// enclosure is the one on the nets, bit for bit, with the round counted once. The sign reads
+/// the nets first and decides there, so it is the same whether the round's definition would
+/// be refused or not.
+#[test]
+fn a_round_whose_definition_is_not_enclosed_at_a_trims_end_is_read_on_its_net() {
+    const WIDTH: f64 = 5e-4;
+    let (k, mut b) = super::blend_fillet_section_definition_box::wr698_rounded();
+    let on_nets = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
+    let refused = refusing_point_reads(|| enclose_volume(&k, &mut b, WIDTH)).unwrap();
+    assert_eq!(on_nets.counts.on_net, 0, "{on_nets:?}");
+    assert_eq!(refused.counts.on_net, 1, "{refused:?}");
+    assert_eq!(
+        (refused.lo, refused.hi, refused.stop, refused.counts.cells),
+        (on_nets.lo, on_nets.hi, on_nets.stop, on_nets.counts.cells),
+        "read on its net: {refused:?} against {on_nets:?}"
+    );
+    let read = enclose_volume(&k, &mut b, WIDTH).unwrap();
+    assert_eq!(read.counts.on_net, 0, "{read:?}");
+    let sign = |s: VolumeSign| match s {
+        VolumeSign::Positive(e) => e,
+        other => panic!("expected Positive, got {other:?}"),
+    };
+    let as_main = sign(volume_sign(&k, &mut b).unwrap());
+    let refusing = sign(refusing_point_reads(|| volume_sign(&k, &mut b)).unwrap());
+    assert_eq!(refusing, as_main);
+    assert_eq!(as_main.counts.on_net, 0, "{as_main:?}");
+    assert!(
+        as_main.lo <= on_nets.hi && on_nets.lo <= as_main.hi,
+        "the sign's enclosure {as_main:?} meets the nets' {on_nets:?}"
+    );
+}

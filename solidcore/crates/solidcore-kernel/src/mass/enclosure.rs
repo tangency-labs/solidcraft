@@ -44,8 +44,10 @@
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
 //! definition, read by the rows of its arc ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
-//! round's stations, the station invariant the rows' held pieces take). The sign
-//! ([`volume_sign`]) reads every face on its net first and the rounds' definitions only
+//! round's stations, the station invariant the rows' held pieces take). Such a round whose
+//! definition is not enclosed where a point or a trim must be proved is read on its net, as
+//! every face is otherwise ([`by_definitions`], counted in [`EnclosureCounts::on_net`]); the
+//! sign ([`volume_sign`]) reads every face on its net first and the rounds' definitions only
 //! where the nets leave it undecided.
 //! The enclosure refines the cell of widest enclosure, one bisection at a time,
 //! until it is as narrow as asked ([`enclose_volume`]) or decides the sign
@@ -219,6 +221,9 @@ pub struct EnclosureCounts {
     pub ranged: usize,
     /// Strip cells (the gaps between faces).
     pub strips: usize,
+    /// Rounds read on their nets, as every face is on main, because their definitions were
+    /// not enclosed where a point or a trim must be proved ([`DEFINITION_REFUSALS`]).
+    pub on_net: usize,
 }
 
 /// Why refinement ended.
@@ -328,8 +333,69 @@ pub fn enclose_volume(k: &Kernel, b: &mut Brep, width: f64) -> Result<VolumeEncl
     if width.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
         return Err(SolidError::invalid_input(OP, "width not positive"));
     }
-    let mut w = Work::new(k, b)?;
+    by_definitions(k, b, VOLUME, None, usize::MAX, |w| {
+        w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+    })
+}
+
+/// [`enclose_volume`] with every face read on its net, as main reads it: a test's comparison
+/// for a round read on its net ([`refusing_point_reads`]).
+///
+/// # Errors
+///
+/// Those of [`enclose_volume`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn enclose_volume_on_nets(k: &Kernel, b: &mut Brep, width: f64) -> Result<VolumeEnclosure> {
+    if width.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Err(SolidError::invalid_input(OP, "width not positive"));
+    }
+    let mut w = Work::over_within(k, b, VOLUME, None, usize::MAX, Nets::Every, None)?;
     w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+}
+
+/// The volume, the moment of order zero.
+const VOLUME: Quantity = Quantity::Moment { x: 0, y: 0, z: 0 };
+
+/// `run` on the work for `quantity` over `b`'s faces (or `only`), within `cap` cells
+/// ([`Work::over_within`]), its rounds read by their definitions where they can be
+/// ([`Work::defs`]). A round whose definition is refused where a point or a trim must be
+/// proved ([`DEFINITION_REFUSALS`]) is read on its net instead, as main reads every face, and
+/// the work begins again, at most once a face; [`EnclosureCounts::on_net`] counts them. So a
+/// body is never refused for its definitions where its nets are read.
+fn by_definitions<T>(
+    k: &Kernel,
+    b: &mut Brep,
+    quantity: Quantity,
+    only: Option<&[FaceId]>,
+    cap: usize,
+    mut run: impl FnMut(&mut Work<'_>) -> Result<T>,
+) -> Result<T> {
+    let refused = core::cell::Cell::new(None);
+    let mut on_net: Vec<FaceId> = Vec::new();
+    loop {
+        refused.set(None);
+        let got = Work::over_within(
+            k,
+            &mut *b,
+            quantity,
+            only,
+            cap,
+            Nets::Besides(&on_net),
+            Some(&refused),
+        )
+        .and_then(|mut w| {
+            w.counts.on_net = on_net.len();
+            run(&mut w)
+        });
+        match (got, refused.get()) {
+            (Err(SolidError::Unsupported { reason, .. }), Some(f))
+                if DEFINITION_REFUSALS.contains(&reason) && !on_net.contains(&f) =>
+            {
+                on_net.push(f);
+            }
+            (got, _) => return got,
+        }
+    }
 }
 
 /// What [`enclose_quantity`] encloses.
@@ -383,8 +449,9 @@ pub fn enclose_quantity(
             return Err(SolidError::invalid_input(OP, "a moment above degree 2"));
         }
     }
-    let mut w = Work::with(k, b, quantity)?;
-    w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+    by_definitions(k, b, quantity, None, usize::MAX, |w| {
+        w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+    })
 }
 
 /// An enclosure of the total area of the faces `faces` of `b` at most `width` wide, as
@@ -408,8 +475,9 @@ pub fn enclose_face_area(
     if faces.is_empty() {
         return Err(SolidError::invalid_input(OP, "no faces"));
     }
-    let mut w = Work::over(k, b, Quantity::Area, Some(faces))?;
-    w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+    by_definitions(k, b, Quantity::Area, Some(faces), usize::MAX, |w| {
+        w.refine(|e| e.hi - e.lo <= width, |_, _| false, absolute(width))
+    })
 }
 
 /// An enclosure of the total area of the faces `faces` of `b` at most `rel` of its own magnitude
@@ -436,8 +504,9 @@ pub fn enclose_face_area_relative(
     if faces.is_empty() {
         return Err(SolidError::invalid_input(OP, "no faces"));
     }
-    let mut w = Work::over(k, b, Quantity::Area, Some(faces))?;
-    w.refine(within(rel), |_, _| false, relative(rel))
+    by_definitions(k, b, Quantity::Area, Some(faces), usize::MAX, |w| {
+        w.refine(within(rel), |_, _| false, relative(rel))
+    })
 }
 
 /// Whether an enclosure is finite and at most `rel` of its own magnitude wide (false for
@@ -546,7 +615,9 @@ pub fn enclose_mass_properties(k: &Kernel, b: &mut Brep, rel: f64) -> Result<Mas
     let mut run = |b: &mut Brep, q: Quantity, width: Option<f64>| -> Result<(Ivl, EnclosureStop)> {
         let e = match width {
             Some(width) => enclose_quantity(k, b, q, width)?,
-            None => Work::with(k, b, q)?.refine(within(rel), |_, _| false, relative(rel))?,
+            None => by_definitions(k, b, q, None, usize::MAX, |w| {
+                w.refine(within(rel), |_, _| false, relative(rel))
+            })?,
         };
         cells += e.counts.cells;
         Ok((Ivl::new(e.lo, e.hi), e.stop))
@@ -650,8 +721,8 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// what it did before rounds were read by their definitions. Only where the nets leave it
 /// undecided and a face is a round of one radius between NURBS faces
 /// ([`definition_enclosable`]) is it read again with the rounds on their definitions
-/// ([`Work::defs`]), which may decide it; where that reading is refused, the nets' answer
-/// stands.
+/// ([`by_definitions`]), which may decide it; where that reading is refused, the nets'
+/// answer stands.
 ///
 /// # Errors
 ///
@@ -685,9 +756,6 @@ fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeS
     sign_of(k, b, usize::MAX, Some(budget))
 }
 
-/// The volume, the moment of order zero.
-const VOLUME: Quantity = Quantity::Moment { x: 0, y: 0, z: 0 };
-
 /// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
 /// nets, then, where they leave it undecided and a face is a round of one radius between
 /// NURBS faces, by the rounds' definitions.
@@ -699,15 +767,13 @@ fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Resul
         volume_sign_work(w)
     };
     let (on_nets, enclosable) = {
-        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every)?;
+        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every, None)?;
         (sign(&mut w)?, w.enclosable)
     };
     if !matches!(on_nets, VolumeSign::Undecided(_)) || !enclosable {
         return Ok(on_nets);
     }
-    match Work::over_within(k, b, VOLUME, None, cap, Nets::Besides(&[]))
-        .and_then(|mut w| sign(&mut w))
-    {
+    match by_definitions(k, b, VOLUME, None, cap, sign) {
         Ok(by_definitions) => Ok(by_definitions),
         Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
         Err(_) => Ok(on_nets),
@@ -3370,12 +3436,27 @@ struct Item {
 /// A face's loops as the integrator walks them: each edge use's edge, pcurve and direction.
 type Loops = Vec<Vec<(EdgeId, NurbsCurve, f64)>>;
 
+/// A round read by its definition not enclosed over a point's box (a trim's end, a strip's).
+const DEFINITION_AT_A_POINT: &str = "a definition not enclosed over a point's box";
+/// A round read by its definition not enclosed along a loop's closing segment.
+const DEFINITION_ALONG_A_SEGMENT: &str = "a definition not enclosed along a closing segment";
+/// A round read by its definition not enclosed along a trim, up to its base.
+const DEFINITION_ALONG_A_TRIM: &str = "a definition not enclosed along a trim";
+/// The refusals of a round read by its definition where a point or a trim must be proved:
+/// [`by_definitions`] reads the round on its net instead.
+pub const DEFINITION_REFUSALS: [&str; 3] = [
+    DEFINITION_AT_A_POINT,
+    DEFINITION_ALONG_A_SEGMENT,
+    DEFINITION_ALONG_A_TRIM,
+];
+
 /// Which faces an enclosure reads on their nets.
 #[derive(Clone, Copy, Debug)]
 enum Nets<'f> {
     /// Every face, as stored: the sign's first reading ([`volume_sign`]).
     Every,
-    /// Every face but a round read by its definition ([`Work::defs`]), and those listed.
+    /// Every face but a round read by its definition ([`Work::defs`]), and those listed,
+    /// whose definitions were refused ([`by_definitions`]).
     Besides(&'f [FaceId]),
 }
 
@@ -3386,6 +3467,36 @@ impl Nets<'_> {
             Self::Every => false,
             Self::Besides(listed) => !listed.contains(&f),
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    /// Whether a round read by its definition is refused at every point's box: a test's way
+    /// to a round whose definition is not enclosed at a trim's end ([`refusing_point_reads`]).
+    static REFUSE_POINT_READS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every round read by its definition refused at its trims' ends (a point's
+/// box) on this thread, as where its definition is not enclosed there: a test's way to
+/// [`by_definitions`]'s reading on the net, which no body the tests build reaches otherwise.
+#[cfg(any(test, feature = "test-support"))]
+pub fn refusing_point_reads<T>(f: impl FnOnce() -> T) -> T {
+    REFUSE_POINT_READS.with(|r| r.set(true));
+    let out = f();
+    REFUSE_POINT_READS.with(|r| r.set(false));
+    out
+}
+
+/// Whether [`refusing_point_reads`] runs on this thread.
+fn point_reads_refused() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        REFUSE_POINT_READS.with(core::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        false
     }
 }
 
@@ -3405,6 +3516,9 @@ pub struct Work<'a> {
     /// Whether a face is a round of one radius between NURBS faces
     /// ([`definition_enclosable`]), which a reading by definitions may read on its definition.
     enclosable: bool,
+    /// Where a face read by its definition is refused (not enclosed over a point's or a
+    /// trim's box), the face, for [`by_definitions`] to read it on its net.
+    refused: Option<&'a core::cell::Cell<Option<FaceId>>>,
     /// Owned pcurves and closing/run segments, indexed by [`Piece::curve`] and [`StripGeo::sides`].
     curves: Vec<NurbsCurve>,
     pieces: Vec<Piece>,
@@ -3706,29 +3820,25 @@ fn curve_series(d: &[V3<Ivl>], c: usize, n: usize) -> (Ivl, Bs) {
 }
 
 impl<'a> Work<'a> {
-    /// The enclosure of `b`'s volume (the moment of order zero).
+    /// The enclosure of `b`'s volume (the moment of order zero), its rounds read by their
+    /// definitions where they can be ([`Work::defs`]).
     pub fn new(k: &'a Kernel, b: &'a mut Brep) -> Result<Self> {
-        Self::with(k, b, Quantity::Moment { x: 0, y: 0, z: 0 })
-    }
-
-    fn with(k: &'a Kernel, b: &'a mut Brep, quantity: Quantity) -> Result<Self> {
-        Self::over(k, b, quantity, None)
+        Self::over_within(
+            k,
+            b,
+            Quantity::Moment { x: 0, y: 0, z: 0 },
+            None,
+            usize::MAX,
+            Nets::Besides(&[]),
+            None,
+        )
     }
 
     /// The work for `quantity` over every face of `b`, or over `only` (an area's faces;
-    /// the caller checks the quantity is an area).
-    fn over(
-        k: &'a Kernel,
-        b: &'a mut Brep,
-        quantity: Quantity,
-        only: Option<&[FaceId]>,
-    ) -> Result<Self> {
-        Self::over_within(k, b, quantity, only, usize::MAX, Nets::Besides(&[]))
-    }
-
-    /// [`Work::over`] evaluating at most `cap` cells: refused ([`SolidError::Unsupported`])
-    /// once its starting cells pass `cap`, and its refinement budget cut to the cells left.
-    /// `nets` says which faces are read on their nets.
+    /// the caller checks the quantity is an area), evaluating at most `cap` cells: refused
+    /// ([`SolidError::Unsupported`]) once its starting cells pass `cap`, and its refinement
+    /// budget cut to the cells left. `nets` says which faces are read on their nets, and
+    /// `refused` takes a face whose definition is refused ([`Work::refused`]).
     fn over_within(
         k: &'a Kernel,
         b: &'a mut Brep,
@@ -3736,6 +3846,7 @@ impl<'a> Work<'a> {
         only: Option<&[FaceId]>,
         cap: usize,
         nets: Nets<'_>,
+        refused: Option<&'a core::cell::Cell<Option<FaceId>>>,
     ) -> Result<Self> {
         let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
         let mid = bbox.mid();
@@ -3771,6 +3882,7 @@ impl<'a> Work<'a> {
             faces: Vec::new(),
             defs: Vec::new(),
             enclosable: false,
+            refused,
             curves: Vec::new(),
             pieces: Vec::new(),
             strips: Vec::new(),
@@ -4082,14 +4194,19 @@ impl<'a> Work<'a> {
         zcap: &mut [f64; 3],
     ) -> Result<()> {
         let ([s, su, sv], base) = {
-            let [s, su, sv] = self.partials_over_lk1(face, end.x, end.y)?.ok_or_else(|| {
-                SolidError::Unsupported {
-                    operation: OP,
-                    reason: if self.definition(face).is_some() {
-                        "a definition not enclosed over a point's box"
-                    } else {
-                        "a surface whose weights are not proved positive at a point"
-                    },
+            let point = if point_reads_refused() && self.definition(face).is_some() {
+                None
+            } else {
+                self.partials_over_lk1(face, end.x, end.y)?
+            };
+            let [s, su, sv] = point.ok_or_else(|| {
+                if self.definition(face).is_some() {
+                    self.definition_refused(face, DEFINITION_AT_A_POINT)
+                } else {
+                    SolidError::Unsupported {
+                        operation: OP,
+                        reason: "a surface whose weights are not proved positive at a point",
+                    }
                 }
             })?;
             let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
@@ -4138,10 +4255,7 @@ impl<'a> Work<'a> {
                             + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(width(v))
                     }))
                 })?
-                .ok_or(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a definition not enclosed along a closing segment",
-                });
+                .ok_or_else(|| self.definition_refused(face, DEFINITION_ALONG_A_SEGMENT));
         }
         let (u, v) = piece_hull(seg, seg.p);
         if let Some(len) = side_length(&fg.cn, u, v) {
@@ -4562,15 +4676,24 @@ impl<'a> Work<'a> {
     /// it meets ([`Work::partials_over_lk1`]): where a point's box must be proved.
     fn definition_lk1(&self, face_idx: usize, u: Ivl, v: Ivl) -> Result<[V3<Ivl>; 3]> {
         self.partials_over_lk1(face_idx, u, v)?
-            .ok_or(SolidError::Unsupported {
-                operation: OP,
-                reason: "a definition not enclosed over a point's box",
-            })
+            .ok_or_else(|| self.definition_refused(face_idx, DEFINITION_AT_A_POINT))
     }
 
     /// Face `face_idx`'s definition, where it is read by one ([`Work::defs`]).
     fn definition(&self, face_idx: usize) -> Option<&core::cell::RefCell<RowFace<'a>>> {
         self.defs.get(face_idx)?.as_ref()
+    }
+
+    /// The refusal of face `face_idx`'s definition where a point or a trim must be proved
+    /// (`reason`, one of [`DEFINITION_REFUSALS`]), the face kept in [`Work::refused`].
+    fn definition_refused(&self, face_idx: usize, reason: &'static str) -> SolidError {
+        if let (Some(cell), Some(fg)) = (self.refused, self.faces.get(face_idx)) {
+            cell.set(Some(fg.id));
+        }
+        SolidError::Unsupported {
+            operation: OP,
+            reason,
+        }
     }
 
     /// The highest remainder degree a cell on face `face_idx` is evaluated at: [`ORDER`] on
@@ -4798,13 +4921,15 @@ impl<'a> Work<'a> {
         let (a, b) = (a.min(b), a.max(b));
         self.cut_sum(a, b, |s0, s1| self.g_part(face_idx, u, s0, s1))?
             .map(|sum| sum.hi)
-            .ok_or_else(|| SolidError::Unsupported {
-                operation: OP,
-                reason: if self.definition(face_idx).is_some() {
-                    "a definition not enclosed along a trim"
+            .ok_or_else(|| {
+                if self.definition(face_idx).is_some() {
+                    self.definition_refused(face_idx, DEFINITION_ALONG_A_TRIM)
                 } else {
-                    "a surface whose weights are not proved positive along a trim"
-                },
+                    SolidError::Unsupported {
+                        operation: OP,
+                        reason: "a surface whose weights are not proved positive along a trim",
+                    }
+                }
             })
     }
 
