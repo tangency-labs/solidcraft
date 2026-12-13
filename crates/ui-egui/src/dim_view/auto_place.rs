@@ -78,7 +78,11 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
             let len = label_place::span_along(p0, p1, dir);
             if len < 2.0 * half.x + 24.0 * px {
                 let beside = len * 0.5 + half.x + 14.0 * px;
-                out.extend([Vec2::new(beside, side * off), Vec2::new(-beside, side * off)]);
+                // Both sides, the pointer's first: where a panel covers the pointer's side the
+                // mirrored pair may still be clear (#29997 review).
+                for s in [side, -side] {
+                    out.extend([Vec2::new(beside, s * off), Vec2::new(-beside, s * off)]);
+                }
             }
             // Inside: on the measured span itself, for a gap or an opening with room inside;
             // last of all: drawing standards dimension from the periphery and avoid dimensioning

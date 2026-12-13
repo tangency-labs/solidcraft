@@ -5808,6 +5808,10 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
             && !(navigator.is_positive() && navigator.contains(p))
             && !(navigation.is_positive() && navigation.contains(p))
             && !readout.is_some_and(|r| r.contains(p))
+            // And the agent's chip with its Stop button, where it was drawn last frame (#29997
+            // review).
+            && !(app.agent_computing().is_some()
+                && ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::unique("sc_agent_chip_rect"))).is_some_and(|r| r.contains(p)))
     })
 }
 
@@ -13333,7 +13337,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // pointer was at the last step, in the new view, and then still goes to the
                 // release, so the frame's last motion is not lost (#29997 review). Held, it only
                 // rebases: the pointer then moves the camera, not the value.
-                let before = ui.input(|i| i.pointer.latest_pos().map(|p| p - i.pointer.delta()));
+                // With no motion this frame the previous position may be unknown (the pointer
+                // left the window and came back with the release): then the saved anchor below
+                // is used, which a stationary release also gives (#29997 review).
+                let before = ui.input(|i| i.pointer.latest_pos().filter(|_| i.pointer.delta() != egui::Vec2::ZERO).map(|p| p - i.pointer.delta()));
                 match before.and_then(|p| active_sketch_point(app, &proj, p)).filter(|_| ui.input(|i| i.pointer.primary_released())) {
                     Some(from) => {
                         crate::dim_view::rebase_drag(from);
@@ -13370,7 +13377,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
         // While a dialog such as Report an Issue blocks the canvas's input, both buttons read up:
         // that is no release, and the drag stays until the input is the user's again.
-        if !crate::ui_kit::input_blocked() && ((owns && released && !(started_in_frame && down)) || (!down && !released)) {
+        // A window that lost focus may never get the release (it went to another window), and
+        // egui would keep Primary down: the drag ends then too, so hover does not move the value
+        // (#29997 review).
+        let unfocused = !ui.input(|i| i.focused);
+        if !crate::ui_kit::input_blocked() && ((owns && released && !(started_in_frame && down)) || (!down && !released) || unfocused) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;
@@ -13815,6 +13826,8 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
         }
         let pos = r.min;
         crate::scenario::publish_rect("agent:chip", r);
+        // For the batched press gate, which runs before the chip is drawn.
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_agent_chip_rect"), r));
         painter.rect_filled(r, t.radius_sm, t.overlay);
         painter.rect_stroke(r, t.radius_sm, Stroke::new(1.0, solidcraft_look::pointer::agent()), egui::StrokeKind::Inside);
         egui::Spinner::new()

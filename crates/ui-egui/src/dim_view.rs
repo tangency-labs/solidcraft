@@ -1968,6 +1968,10 @@ fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
             LinearAxis::Horizontal => "horizontal",
             LinearAxis::Vertical => "vertical",
         }),
+        // A slot's overall length is measured along the slot; with no orientation the command
+        // would read an axis from the new spot and commit the outer caps' projected gap
+        // instead (#29997 review).
+        ConstraintKind::SlotOverallLength { .. } => Some("aligned"),
         _ => None,
     }
 }
@@ -2527,8 +2531,18 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let key = draft.as_ref().map(|(param, _)| param.as_str());
             let kept = AUTO_SPOT
                 .with(|s| s.borrow().as_ref().filter(|(k, _, kind, ..)| Some(k.as_str()) == key && *kind == c.kind).map(|(_, stored, ..)| *stored));
-            if kept.is_some() {
-                text = kept;
+            // A panel that grew over the kept spot since (More on the Sketch Palette) would hide
+            // the value, and Enter would commit it there: the spot is dropped, and the draft and
+            // Enter take the usual placement (#29997 review).
+            let covering = crate::shell::covered_rects(app);
+            let clear = |s: Vec2| {
+                to(dim_layout_reaching(&frame, Some(s), px, half, reach).text)
+                    .is_none_or(|t| !covering.iter().any(|r| r.intersects(Rect::from_center_size(t, size))))
+            };
+            match kept {
+                Some(s) if clear(s) => text = Some(s),
+                Some(_) => AUTO_SPOT.with(|s| *s.borrow_mut() = None),
+                None => {}
             }
         }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
@@ -3719,6 +3733,15 @@ mod tests {
     /// and (100, 100), radius 5, drafted horizontal (a gap of 90): with its spot moved to
     /// (50, 75) and no orientation sent, the command chose Aligned there and measured about
     /// 131.42. On the old code no orientation was carried for this kind.
+    /// #29997 review: a slot's overall length is sent as `aligned`, so the command keeps it a
+    /// slot's overall length; with no orientation (the old code) it read the axis from the
+    /// spot and could commit the outer caps' horizontal or vertical gap.
+    #[test]
+    fn an_automatic_spot_keeps_a_slots_overall_length_along_the_slot() {
+        let kind = ConstraintKind::SlotOverallLength { a: 0, b: 1, value: 40.0 };
+        assert_eq!(linear_orientation(&kind), Some("aligned"));
+    }
+
     #[test]
     fn an_automatic_spot_keeps_the_axis_of_two_circles() {
         for (axis, want) in [(LinearAxis::Horizontal, "horizontal"), (LinearAxis::Vertical, "vertical"), (LinearAxis::Aligned, "aligned")] {
