@@ -5360,6 +5360,34 @@ mod tests {
         }
     }
 
+    /// A line ruled to a point has a bilinear net with a collapsed side. The face is a
+    /// triangle, so its principal curvatures are both zero and either offset is regular.
+    #[test]
+    fn a_bilinear_triangle_has_a_regular_offset_at_its_apex() {
+        let net = vec![
+            vec![
+                CPoint::new(-1.0, 0.0, 2.0, NOW),
+                CPoint::new(1.0, 0.0, 2.0, NOW),
+            ],
+            vec![CPoint::new(0.0, 1.0, 0.0, NOW); 2],
+        ];
+        let s = Nurb::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        for d in [-2.0, 2.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular
+            );
+        }
+    }
+
     /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
     /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
     /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
