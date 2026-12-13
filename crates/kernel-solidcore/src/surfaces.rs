@@ -949,7 +949,8 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     if left.is_empty() {
         return Err(invalid("that would delete every face of the body"));
     }
-    taken(body, r, &left)
+    // The lines the body's faces were split along on purpose stay, as through a healed delete.
+    Ok(taken(body, r, &left)?.inherit_split_lines(&[body]))
 }
 
 /// `h`, a history over one record whose faces and edges came from the parts `c` numbers, carried

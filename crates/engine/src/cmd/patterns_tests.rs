@@ -6051,6 +6051,73 @@ fn pattern_of_a_draft_follows_its_face_after_an_edit() {
     assert!(rel(volume(&mut s), want) < 1e-6, "30 long: {} vs {want}", volume(&mut s));
 }
 
+/// A 40 x 40 x 10 box `Block` whose four sides are split at z = 5 (`SplitSides`), and a Delete
+/// Face of the +X side's upper piece (`DeleteFace1`), healed or left open.
+fn block_with_split_sides(heal: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    let sides = json!([[20, 0, 5], [-20, 0, 5], [0, 20, 5], [0, -20, 5]]);
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"body": "Block", "faces": sides, "plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "name": "SplitSides"}),
+    );
+    run(&mut s, "face.delete", json!({"body": "Block", "faces": [[20, 0, 7.5]], "heal": heal, "name": "DeleteFace1"}));
+    s
+}
+
+/// The surface area of body `name` and its number of faces.
+fn area_and_faces(s: &Session, name: &str) -> (f64, usize) {
+    let st = s.model.state();
+    let b = st.body(name).unwrap();
+    (b.measure().map_or(f64::NAN, |m| m.area), b.body.face_count())
+}
+
+/// Runs `copy` on `s`, accepted with no error or warning, and checks that `Block` has `area` and
+/// `faces`, through undo and redo and in the design reopened.
+fn copies_leave(s: &mut Session, copy: &str, params: &Value, area: f64, faces: usize) {
+    let before = area_and_faces(s, "Block");
+    let r = run(s, copy, params.clone());
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+    let check = |s: &Session, when: &str| {
+        let (a, n) = area_and_faces(s, "Block");
+        assert!(rel(a, area) < 1e-9 && n == faces, "{copy} {params}: {when}: area {a} vs {area}, {n} faces vs {faces}");
+    };
+    check(s, "made");
+    run(s, "edit.undo", json!({}));
+    assert_eq!(area_and_faces(s, "Block"), before, "{copy} {params}: undone");
+    run(s, "edit.redo", json!({}));
+    check(s, "redone");
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+}
+
+/// A Delete Face's copies on one body each delete their own piece of a split face, also after
+/// the first copy: a circular pattern about Z of the Delete Face of the +X side's upper piece,
+/// 2, 3 or 4 copies 90 degrees apart, deletes the upper piece of each side it reaches, 200 mm^2
+/// and one face each, and leaves the lower pieces. Before, every copy after the first deleted the
+/// whole side, both pieces: 3 copies left 4000 mm^2 in 6 faces, not 4200 in 7.
+#[test]
+fn copies_of_a_delete_face_on_one_body_keep_the_pieces_of_split_faces_apart() {
+    for (count, area, faces) in [(2, 4400.0, 8), (3, 4200.0, 7), (4, 4000.0, 6)] {
+        let mut s = block_with_split_sides(false);
+        assert_eq!(area_and_faces(&s, "Block"), (4600.0, 9));
+        let angle = 90 * (count - 1);
+        let params = json!({"features": ["DeleteFace1"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": count, "angle": angle});
+        copies_leave(&mut s, "solid.pattern.circular", &params, area, faces);
+    }
+}
+
+/// Two copies on one body by a mirror: a second Delete Face takes the -X side's upper piece, and
+/// a mirror of both across the plane x = y deletes the +Y and -Y sides' upper pieces. Each copy
+/// takes its own piece: 4800 - 4 x 200 mm^2 in 10 - 4 faces.
+#[test]
+fn a_mirror_of_two_delete_faces_on_one_body_keeps_the_pieces_of_split_faces_apart() {
+    let mut s = block_with_split_sides(false);
+    run(&mut s, "face.delete", json!({"body": "Block", "faces": [[-20, 0, 7.5]], "heal": false, "name": "DeleteFace2"}));
+    let params = json!({"features": ["DeleteFace1", "DeleteFace2"], "plane": {"origin": [0, 0, 0], "normal": [1, -1, 0]}});
+    copies_leave(&mut s, "solid.mirror", &params, 4000.0, 6);
+}
+
 /// #31010: a pattern or mirror of a Delete Face deletes the copied faces and heals the gap, as
 /// the Delete Face does, instead of failing with "DeleteFace1 cannot be patterned or mirrored
 /// yet". Holes of radius 3 go through a 100 x 40 x 10 plate at x = 20 and x = 80; deleting the
