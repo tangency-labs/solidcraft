@@ -2146,7 +2146,10 @@ fn loft_blend(
         };
         match piece {
             Piece::Body(name, edges) => {
-                let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
+                // The edges are taken where their body is shown, as a sweep's path edges are: the
+                // model as seen from this feature's component (a body is kept in its own frame).
+                let shown = crate::eval::state_in_frame(doc, st, f.component)?;
+                let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
                 frames.push(kernel::loft_blend::section_frames(&b, edges, leave, stations)?);
             }
             Piece::Points(pts) => frames.push(point_frames(pts, leave, stations)?),
