@@ -2594,6 +2594,9 @@ mod tests {
             curves: Vec::new(),
         }];
         assert_eq!(width(&h), card * 3.0, "with a key the table gets the wide form");
+        h.frames(3);
+        crate::scenario::check(&mut h, &json!({"dialog_docked": {"min": card * 3.0 - 4.0, "max": card * 3.0 + 2.0}}))
+            .expect("the window is drawn in the wide form");
     }
 
     #[test]
