@@ -867,3 +867,44 @@ fn issue_17462_a_profile_tilted_across_the_sweep_stays_on_its_cylinder() {
         }
     }
 }
+
+/// #31030: an uncapped linear sweep of a partial arc (with `linear_sweep_arc_is_cylinder`)
+/// or a full circle against the arc's normal reverses the cylinder face so its normal points
+/// along `t x d` (radially inward), while keeping the canonical cylinder frame intact.
+#[test]
+fn issue_31030_open_cylinder_sweep_against_arc_normal_faces_inward() {
+    use solidcore::nurbs::knots::Side;
+
+    for (label, end_deg) in [("quarter arc", 90.0), ("full circle", 360.0)] {
+        for (dir, dist) in [
+            (Vec3::Z, 10.0),
+            (-Vec3::Z, 10.0),
+            (Vec3::Z, -10.0),
+            (-Vec3::Z, -10.0),
+        ] {
+            let mut k = Kernel::default();
+            k.fixes.linear_sweep_arc_is_cylinder = true;
+            let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+            let arc = circle(&k, &frame, 5.0, 0.0, end_deg);
+            let refs = [Some(&arc)];
+            let b = create_linear_sweep(&mut k, &refs, dir, dist, false).unwrap();
+            assert_eq!(kinds(&b), ["cylinder"], "{label} {dir:?} {dist}");
+            let face_id = b.face_list()[0];
+            let face = b.face(face_id).unwrap();
+            let surf = face.surface.as_ref().unwrap();
+            let mid = face.uv_domain.evaluate(0.5, 0.5);
+            let pt = surf.evaluate_point(&k, mid).unwrap();
+            let n = surf
+                .evaluate_normal(&k, mid, Side::Right, Side::Right)
+                .unwrap();
+            let radial = Vec3::new(pt.x, pt.y, 0.0).unitize().unwrap();
+            let sweep_z = (dir * dist).z.signum();
+            // Arc is CCW about +Z, so t x sweep_dir = sweep_z * radial.
+            let dot = n.dot(radial);
+            assert!(
+                (dot - sweep_z).abs() < 1e-9,
+                "{label} dir={dir:?} dist={dist}: normal·radial = {dot:+.4}, want {sweep_z:+.1}"
+            );
+        }
+    }
+}

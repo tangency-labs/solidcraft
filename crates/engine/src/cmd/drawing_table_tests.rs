@@ -1,3 +1,4 @@
+use crate::tests::{w23_add_parts_list, w23_assert_table_on_paper};
 use cad_values::Vec2;
 use solidcraft_derive::json;
 
@@ -762,6 +763,25 @@ fn hardware_rows_multiply_by_the_quantity_of_the_part() {
     assert_eq!((rows[1].0.as_str(), rows[1].4.as_str()), ("hardware:flush-nut.m5", "2"), "{rows:?}");
 }
 
+/// A part typed as 4 pieces a placement (`bom_quantity`) is four plates, each with its nuts: the
+/// hardware rows count 4 per placement, not 1. A length or a part fraction of a piece counts one.
+#[test]
+fn hardware_rows_multiply_by_the_typed_pieces_of_the_part() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [80, 30, 2]}));
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let nuts = |s: &mut Session, quantity: &str| {
+        s.execute("component.metadata.set", &json!({"component": "Plate", "bom_quantity": quantity})).unwrap();
+        listed_rows(s, true).into_iter().find(|r| r.0 == "hardware:flush-nut.m5").map(|r| r.4)
+    };
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("8"), "4 plates of 2 nuts");
+    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("16"), "2 placements of 4 plates of 2 nuts");
+    assert_eq!(nuts(&mut s, "2.5").as_deref(), Some("4"), "a part fraction: each placement one plate");
+    assert_eq!(nuts(&mut s, "1500 mm").as_deref(), Some("4"), "a length: each placement one plate");
+}
+
 /// A new parts list shows its hardware rows; a saved list without the flag does not, and saves no flag.
 #[test]
 fn a_new_parts_list_shows_hardware_and_an_old_one_does_not() {
@@ -775,71 +795,6 @@ fn a_new_parts_list_shows_hardware_and_an_old_one_does_not() {
     let saved = s.drawing("test").unwrap().to_json().unwrap();
     let Some(Kind::PartsList(list)) = s.drawing("test").unwrap().tables.by_id(table).map(|t| t.kind.clone()) else { panic!("no list") };
     assert!(!list.hardware && !saved.contains("press_in_hardware"));
-}
-
-/// Use the same first-level parts list layout as the on-sheet AS-03 recipe.
-fn w23_add_parts_list(s: &mut Session, sheet: Value) -> Value {
-    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
-    let recipe = contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap();
-    let step = recipe["steps"].as_array().unwrap().iter().find(|c| c["do"] == "drawing.table.add").unwrap();
-    let mut params = step["params"].clone();
-    params["sheet"] = sheet;
-    run(s, ADD, params)
-}
-
-/// Check the fixture's hand-counted fields and the actual words placed in their cells.
-/// The W23 parts list explicitly prints its part-number column.
-fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected: &[Vec<String>]) {
-    use solidcraft_geom::cell::HAlign;
-    use solidcraft_geom::paper::Item;
-
-    let d = s.drawing("test").unwrap().clone();
-    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
-    let state = built.tables.iter().find(|t| t.table == table).unwrap();
-    assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
-    let record = d.tables.by_id(table).unwrap();
-    let lettering = PaperFonts::new(&d.font, &d.language, true);
-    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
-    let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
-    let default_columns: &[&str] = if columns.contains(&"part_number") {
-        &["item", "quantity", "part_number", "name", "description", "material", "mass"]
-    } else {
-        &["revision", "description", "designer", "checker", "date"]
-    };
-    assert_eq!(printed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), default_columns);
-    assert_eq!(placed.rows.len(), expected.len());
-    assert_eq!(placed.layout.rows.len(), expected.len());
-    for (layout, want) in placed.layout.rows.iter().zip(expected) {
-        let row = placed.rows.iter().find(|r| layout.key.as_deref() == Some(r.key.as_str())).unwrap();
-        assert_eq!(want.len(), columns.len());
-        for (column, value) in columns.iter().zip(want) {
-            assert_eq!(row.fields.get(*column), Some(value), "{column}: {row:?}");
-            if let Some(i) = printed.iter().position(|c| c.name == *column) {
-                let text = layout.cells[i].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
-                assert_eq!(&text, value, "{column}: {layout:?}");
-            }
-        }
-    }
-    let group = built.scene.groups.iter().find(|g| g.object == table).unwrap();
-    let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
-    for cell in std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells) {
-        let along = match cell.align {
-            HAlign::Left => 0.0,
-            HAlign::Centre => 0.5,
-            HAlign::Right => 1.0,
-        };
-        for line in &cell.lines {
-            let at = runs
-                .iter()
-                .position(|run| {
-                    run.text == line.text && (run.origin.y - line.at.y).abs() < 1e-9 && (run.origin.x + run.reach() * along - line.at.x).abs() < 1e-9
-                })
-                .unwrap_or_else(|| panic!("missing word {:?} in table {table}", line.text));
-            assert_eq!(runs.swap_remove(at).angle, 0.0);
-        }
-    }
-    assert!(runs.is_empty(), "unexpected words on table {table}");
-    assert!(!built.scene.fonts.is_empty());
 }
 
 /// The two balloons and revision tag are on the very sheet being exported.
@@ -1106,6 +1061,103 @@ fn the_open_assembly_sheet_follows_a_deleted_holder() {
     exec(&mut s, "drawing.update", json!({}));
     check_sheet(&mut s, "1", true);
     assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+}
+
+#[test]
+fn w23_open_sheet_tables_balloons_and_dimensions() {
+    for deferred in [false, true] {
+        let (mut s, named) = crate::tests::w23_assembly_sheet();
+        let first = named["first_holder"];
+        let second = named["second_holder"];
+        let block = named["block"];
+        let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+        let created = exec(&mut s, "drawing.create", json!({}));
+        assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
+        let open = s.open_drawing;
+        assert!(open.is_some());
+        let sheet = sheet_of(&s);
+        let top =
+            exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+        let list = id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+        let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+            let reply = exec(
+                &mut s,
+                "drawing.balloon.add",
+                json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at, "parts_list": ids::encode(list)}),
+            );
+            assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &json!([holder, block])), "{reply}");
+            reply["balloon"].as_str().unwrap().to_owned()
+        });
+        assert_ne!(balloons[0], balloons[1]);
+        let dims = [(first, [50.0, 10.0, 40.0]), (second, [50.0, 50.0, 40.0])].map(|(holder, point)| {
+            let reply =
+                exec(&mut s, "drawing.dimension.add", json!({"view": top, "kind": {"length": {"edge": {"point": point, "path": [holder, block]}}}}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            reply
+        });
+        assert_ne!(dims[0]["dimension"], dims[1]["dimension"]);
+        let check_dims = |s: &mut Session, lost: bool| {
+            for (i, dim) in dims.iter().enumerate() {
+                let read = exec(s, "drawing.dimension.inspect", json!({"dimension": dim["dimension"]}));
+                assert_eq!(read["status"], if lost && i == 1 { "lost" } else { "ok" }, "{read}");
+                assert_eq!(read["record"], dim["record"]);
+                if !lost || i == 0 {
+                    assert_eq!(read["value"], dim["value"]);
+                }
+            }
+        };
+        let counts = |holders: &str| [["1", "BP-100", "1"], ["2", "HL-300", holders], ["3", "SC-M6", "4"]].map(|row| row.map(String::from).to_vec());
+        let inspect = |s: &mut Session, balloon: &str| exec(s, "drawing.balloon.inspect", json!({"balloon": balloon}));
+        let check_sheet = |s: &mut Session, holders: &str, lost: bool| {
+            assert_eq!(s.open_drawing, open);
+            w23_assert_table_on_paper(s, list, &["item", "part_number", "quantity"], &counts(holders));
+            let scene = exec(s, "drawing.scene", json!({"sheet": sheet}));
+            for (i, balloon) in balloons.iter().enumerate() {
+                let removed = lost && i == 1;
+                let info = inspect(s, balloon);
+                let word = scene["balloons"].as_array().unwrap().iter().find(|b| b["balloon"] == json!(balloon)).unwrap();
+                let id = ids::decode(balloon).unwrap();
+                let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+                assert_eq!(info["occurrence"], json!([if i == 0 { first } else { second }, block]));
+                assert_eq!(info["status"], if removed { "lost" } else { "ok" });
+                assert_eq!(info["row_status"], if removed { "not_found" } else { "ok" });
+                assert_eq!((&word["status"], &word["row_status"], &word["drawn"]), (&info["status"], &info["row_status"], &json!(true)));
+                assert_eq!(group["kind"], "balloon");
+                let items = group["items"].as_array().unwrap();
+                let text = items.iter().filter(|item| item["kind"] == "text").collect::<Vec<_>>();
+                let fills = items.iter().filter(|item| item["kind"] == "fill").count();
+                if removed {
+                    assert!(text.is_empty() && fills == 0, "{group}");
+                    assert!(items.iter().any(|item| item["kind"] == "stroke" && item["closed"] == true), "{group}");
+                } else {
+                    assert_eq!((&info["item"], &word["item"]), (&json!("2"), &json!("2")));
+                    assert_eq!(info["parts_list"], json!(ids::encode(list)));
+                    assert_eq!(text.len(), 1);
+                    assert_eq!(text[0]["text"], "2");
+                    assert_eq!(fills, 1);
+                }
+            }
+            assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+        };
+        exec(&mut s, "drawing.set", json!({"updates": if deferred {"deferred"} else {"automatic"}}));
+        exec(&mut s, "drawing.update", json!({}));
+        check_sheet(&mut s, "2", false);
+        check_dims(&mut s, false);
+        let before = inspect(&mut s, &balloons[1])["record"].clone();
+        exec(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        assert_eq!(s.open_drawing, open, "the model edit must not close the sheet");
+        let status = exec(&mut s, "drawing.status", json!({}));
+        assert!(status["waiting"].as_u64().unwrap() > 0, "{status}");
+        if deferred {
+            let held = exec(&mut s, "drawing.scene", json!({"sheet": sheet}));
+            assert!(held["out_of_date"].as_array().unwrap().contains(&top), "{held}");
+            exec(&mut s, "drawing.update", json!({}));
+        }
+        check_sheet(&mut s, "1", true);
+        check_dims(&mut s, true);
+        assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+    }
 }
 
 /// #28974: a second (and third) parts list added to a sheet without an explicit `place` stacks

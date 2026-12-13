@@ -733,7 +733,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The drawing's length format after `drawing.set` names a `format` and a `denominator`, either or
 /// both. Naming only a denominator changes the fraction of a drawing that is already fractional.
-fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, denominator: Option<u8>) -> Result<LengthFormat> {
+pub(super) fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, denominator: Option<u8>) -> Result<LengthFormat> {
     let fractional = |denominator: u8| {
         let next = LengthFormat::FractionalInch { denominator };
         next.validate().map(|()| next).map_err(|why| crate::params::bad(cmd, why))
