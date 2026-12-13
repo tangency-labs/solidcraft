@@ -192,6 +192,10 @@ pub(crate) fn delete_selected(app: &mut SolveApp) -> bool {
     if app.viewport.notes.owner != app.session.uid {
         app.viewport.notes.selected = None;
     }
+    // A row picked in the Browser since, in a workspace with no model view to let the note go.
+    if !app.tree.picked_components.is_empty() || !app.tree.picked_canvases.is_empty() || !app.tree.picked_joints.is_empty() {
+        app.viewport.notes.selected = None;
+    }
     let Some(note) = app.viewport.notes.selected.take() else { return false };
     if app.session.doc.notes.iter().any(|n| n.id == note)
         && let Err(why) = app.run("note.delete", json!({ "note": note }))
@@ -230,6 +234,15 @@ pub(crate) fn select(app: &mut SolveApp, note: Option<u64>) {
     if note.is_some() && !app.session.selection.is_empty() {
         let _ = app.run("select.clear", json!({}));
     }
+    // Rows picked in the Browser are no part of the selection: they go too, so Delete takes
+    // what was picked last, and only that.
+    if note.is_some() {
+        app.tree.picked_components.clear();
+        app.tree.picked_canvases.clear();
+        app.tree.picked_joints.clear();
+        app.tree.picked_links.clear();
+        app.tree.picked_timeline_groups.clear();
+    }
     app.viewport.notes.selected = note;
     app.viewport.notes.owner = app.session.uid;
 }
@@ -252,6 +265,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     if app.viewport.notes.selected.is_some_and(|id| !shown(id))
         || app.viewport.notes.owner != app.session.uid
         || !app.session.selection.is_empty()
+        || !app.tree.picked_components.is_empty()
+        || !app.tree.picked_canvases.is_empty()
+        || !app.tree.picked_joints.is_empty()
         || (app.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     {
         app.viewport.notes.selected = None;
