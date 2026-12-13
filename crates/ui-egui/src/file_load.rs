@@ -3447,14 +3447,14 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
                 app.file_load.zip_read = Some(rx);
                 ctx.request_repaint();
             }
-            Err(TryRecvError::Disconnected) => app.set_status(app.tr("ui.open_zip.stopped"), true),
+            Err(TryRecvError::Disconnected) => app.set_status(tr!(app, "ui.open_zip.stopped"), true),
         }
     }
     let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
         return;
     };
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", app.tr("ui.open_zip.title"))
-        .actions(app.tr("ui.open"), app.tr("ui.cancel"), None)
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", tr!(app, "ui.open_zip.title"))
+        .actions(tr!(app, "ui.open"), tr!(app, "ui.cancel"), None)
         .show(ctx, entries.get(selected).is_some(), |ui| {
             for (index, entry) in entries.iter().enumerate() {
                 let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
