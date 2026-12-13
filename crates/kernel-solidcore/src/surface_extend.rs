@@ -501,18 +501,23 @@ fn joined_at(piece: &brep::Brep, vertices: &[usize]) -> Result<Joined> {
                 let (record, _) = joined.to_record().map_err(|e| joining(e.to_string()))?;
                 Ok(Ok((record, edit)))
             }
-            Err(
-                e @ (solidcore_ops::Error::Cancelled
-                | solidcore_ops::Error::Reentered
-                | solidcore_ops::Error::OutOfFuel { .. }
-                | solidcore_ops::Error::Internal(_)),
-            ) => Err(joining(e.to_string())),
-            Err(_) => Ok(Err(())),
+            Err(e) => join_refusal(e).map(Err),
         }
     })
 }
 
 /// A failure joining the edges beside an extension.
+/// [`joined_at`]'s answer to the join's error: a geometric refusal is the crease (`Ok`); a
+/// cancelled, re-entered or out-of-fuel join fails the extension, and a kernel defect is
+/// [`KernelError::Internal`], so the caller tells it from a modelling failure.
+fn join_refusal(e: solidcore_ops::Error) -> Result<()> {
+    match e {
+        solidcore_ops::Error::Internal(m) => Err(KernelError::Internal(format!("extend: joining the edges beside the extension: {m}"))),
+        e @ (solidcore_ops::Error::Cancelled | solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. }) => Err(joining(e)),
+        _ => Ok(()),
+    }
+}
+
 fn joining(e: impl std::fmt::Display) -> KernelError {
     KernelError::Failed(format!("extend: joining the edges beside the extension: {e}"))
 }
@@ -1535,6 +1540,19 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// A kernel defect while joining the edges beside the extension stays
+    /// [`KernelError::Internal`]; a cancelled join fails the extension; a refusal, the edges
+    /// turning there, is the crease.
+    #[test]
+    fn a_kernel_defect_joining_the_edges_is_internal() {
+        assert!(matches!(
+            join_refusal(solidcore_ops::Error::Internal("boom".into())),
+            Err(KernelError::Internal(m)) if m.contains("boom")
+        ));
+        assert!(matches!(join_refusal(solidcore_ops::Error::Cancelled), Err(KernelError::Failed(_))));
+        assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
+    }
 
     /// A trim grown 10 or more crosses its face's own outline; a target 3 out is cut by any
     /// shorter one. The up-to search shortens past the crossing as past a fold: from 100 it is

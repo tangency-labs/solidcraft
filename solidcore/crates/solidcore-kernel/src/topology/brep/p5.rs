@@ -869,8 +869,10 @@ struct VertexJoin {
 /// ([`vertex::is_topological_vertex_between_curves`]). Where they do and either is not
 /// straight, the deleted edge's far parameter is not one of the surviving curve's, so the
 /// surviving curve is not extended to it: the two curves' copies are joined as plain
-/// B-splines, once [`match_junction`] has found them one curve through the vertex and made
-/// the join C1 there. Two straight edges keep upstream's reading, as upstream joins them at any
+/// B-splines, once [`junction_speeds`] has found them one curve through the vertex and
+/// [`match_speed`] has matched their speeds there. Where they meet at one parameter, either is
+/// not straight, and the survivor's curve does not run on over the deleted edge, they must be
+/// one curve as well. Two straight edges keep upstream's reading, as upstream joins them at any
 /// parameters.
 fn prepare_vertex_join(
     k: &Kernel,
@@ -922,23 +924,26 @@ fn prepare_vertex_join(
     );
     let survivor_interval = b.edge(survivor)?.interval;
     let deleted_interval = b.edge(deleted)?.interval;
+    // Not upstream (#30988): between curves, two edges not both straight must be one curve
+    // through the vertex ([`junction_speeds`]) at any parameters, unless the survivor's own
+    // curve runs on over the deleted edge (`same_geometry` below).
+    let curved = between_curves && !(is_straight(k, b, deleted)? && is_straight(k, b, survivor)?);
     // Not upstream (#30988): the surviving curve is read at the deleted edge's parameters,
     // which are its own only where both edges meet at one parameter (or both are straight,
     // as upstream reads them).
-    let one_parameter =
-        !between_curves || (is_straight(k, b, deleted)? && is_straight(k, b, survivor)?) || {
-            let at_vertex = |join_end: bool, interval: Extent1d| {
-                if join_end {
-                    interval.max()
-                } else {
-                    interval.min()
-                }
-            };
-            crate::geom::tol::are_same(
-                at_vertex(join_deleted, deleted_interval),
-                at_vertex(join_survivor, survivor_interval),
-            )
+    let one_parameter = !curved || {
+        let at_vertex = |join_end: bool, interval: Extent1d| {
+            if join_end {
+                interval.max()
+            } else {
+                interval.min()
+            }
         };
+        crate::geom::tol::are_same(
+            at_vertex(join_deleted, deleted_interval),
+            at_vertex(join_survivor, survivor_interval),
+        )
+    };
     // Curves in separate arena records are distinct owned values. Equal owner
     // metadata does not prove native pointer identity. Shared native geometry
     // cannot currently be represented by these slots; do not guess aliasing from
@@ -1022,17 +1027,26 @@ fn prepare_vertex_join(
             }));
         };
         if !one_parameter {
-            let length = edge_curve(b, deleted)?
-                .approximate_length(k, &deleted_interval, 5, false)?
-                .0;
             surviving_copy = plain_bspline(surviving_copy)?;
             deleted_copy = plain_bspline(deleted_copy)?;
-            match_junction(
+            let speeds = junction_speeds(
                 &surviving_copy,
                 join_survivor,
-                &mut deleted_copy,
+                &deleted_copy,
                 join_deleted,
-                length,
+                edge_length(k, b, deleted, deleted_interval)?,
+                max_gap,
+            )?;
+            match_speed(&mut deleted_copy, speeds)?;
+        } else if curved {
+            // at one parameter, where the survivor's curve does not run on over the deleted
+            // edge: a line and an arc met there tangent are two curves all the same
+            junction_speeds(
+                &plain_bspline(surviving_copy.copy(k)?)?,
+                join_survivor,
+                &plain_bspline(deleted_copy.copy(k)?)?,
+                join_deleted,
+                edge_length(k, b, deleted, deleted_interval)?,
                 max_gap,
             )?;
         }
@@ -1449,52 +1463,34 @@ fn plain_bspline(mut curve: Curve) -> Result<Curve> {
     Ok(Curve::from(bspline_curve_base_mut(&mut curve)?.copy()))
 }
 
+/// The approximate length of `edge` over `interval`, as [`junction_speeds`] reads it.
+fn edge_length(k: &Kernel, b: &Brep, edge: EdgeId, interval: Extent1d) -> Result<f64> {
+    Ok(edge_curve(b, edge)?
+        .approximate_length(k, &interval, 5, false)?
+        .0)
+}
+
 /// Not upstream (#30988): checks that the plain B-spline copies `survivor` and `deleted`
 /// ([`plain_bspline`]) run on as one curve through their junction (`survivor_end`,
-/// `deleted_end`: whether each meets it at its end), and makes their join C1 there.
-/// - One curve: over the deleted edge's `length`, the deleted curve strays from the
-///   survivor's osculating circle by about `|Δt| length + |Δκ| length² / 2` (`Δt` between
-///   their unit tangents through the junction, `Δκ` between their curvature vectors); that
-///   must be within `gap`. A line running tangent into an arc, or a kink within the vertex
-///   test's angle, is not one curve: [`TopologyFailure::CurvesNotOneCurve`]. Two curves alike
-///   to second order there pass; their join is exact all the same.
-/// - C1: the deleted copy's knots are rescaled so its speed at the junction is the survivor's.
-///   The join keeps each span's length, so the joined curve's first derivative is continuous
-///   where its geometry is, and [`remove_join_knot`] can merge two pieces of one span.
-fn match_junction(
+/// `deleted_end`: whether each meets it at its end), and gives their speeds there (the
+/// survivor's, the deleted copy's). Over the deleted edge's `length`, the deleted curve strays
+/// from the survivor's osculating circle by about `|Δt| length + |Δκ| length² / 2` (`Δt`
+/// between their unit tangents through the junction, `Δκ` between their curvature vectors);
+/// that must be within `gap`. So their tangents may differ by up to `gap / length` radians: a
+/// turn the joined edge's tolerance covers, not a C1 junction. A line running tangent into an
+/// arc, or a kink within the vertex test's angle, is not one curve:
+/// [`TopologyFailure::CurvesNotOneCurve`]. Two curves alike to second order there pass; their
+/// join is exact all the same.
+fn junction_speeds(
     survivor: &Curve,
     survivor_end: bool,
-    deleted: &mut Curve,
+    deleted: &Curve,
     deleted_end: bool,
     length: f64,
     gap: f64,
-) -> Result<()> {
-    use crate::curve::curve::CurveKind;
-    const NOT_PLAIN: &str = "a copy match_junction takes is not a plain B-spline, though \
-                             plain_bspline made both";
-    // the first and second derivatives at the junction end
-    let at_junction = |c: &BSplineCurve, at_end: bool| -> Result<(Vec3, Vec3)> {
-        let interval = c.natural_interval();
-        let t = if at_end {
-            interval.max()
-        } else {
-            interval.min()
-        };
-        match c.evaluate(t, 2, at_end, false)?.as_slice() {
-            [_, d1, d2] => Ok((*d1, *d2)),
-            _ => Err(defect(
-                "a B-spline evaluation asked for two derivatives gave another number",
-            )),
-        }
-    };
-    let CurveKind::BSpline(s) = survivor.kind() else {
-        return Err(broken_link(NOT_PLAIN));
-    };
-    let CurveKind::BSpline(d) = deleted.kind_mut() else {
-        return Err(broken_link(NOT_PLAIN));
-    };
-    let (s1, s2) = at_junction(s, survivor_end)?;
-    let (d1, d2) = at_junction(d, deleted_end)?;
+) -> Result<(f64, f64)> {
+    let (s1, s2) = junction_derivatives(survivor, survivor_end)?;
+    let (d1, d2) = junction_derivatives(deleted, deleted_end)?;
     let not_one = || named(TopologyFailure::CurvesNotOneCurve);
     let (Some((s_speed, s_unit)), Some((d_speed, d_unit))) =
         (s1.length_and_unit(), d1.length_and_unit())
@@ -1515,6 +1511,40 @@ fn match_junction(
     if !bound_within_tolerance(turn + bend, gap) {
         return Err(not_one());
     }
+    Ok((s_speed, d_speed))
+}
+
+/// A copy [`plain_bspline`] made of the first and second derivatives at its end (`at_end`) or
+/// start.
+fn junction_derivatives(c: &Curve, at_end: bool) -> Result<(Vec3, Vec3)> {
+    use crate::curve::curve::CurveKind;
+    let CurveKind::BSpline(c) = c.kind() else {
+        return Err(broken_link(NOT_PLAIN));
+    };
+    let interval = c.natural_interval();
+    let t = if at_end {
+        interval.max()
+    } else {
+        interval.min()
+    };
+    match c.evaluate(t, 2, at_end, false)?.as_slice() {
+        [_, d1, d2] => Ok((*d1, *d2)),
+        _ => Err(defect(
+            "a B-spline evaluation asked for two derivatives gave another number",
+        )),
+    }
+}
+
+/// Not upstream (#30988): the plain B-spline copy `deleted` with its knots rescaled so its speed
+/// at the junction is the survivor's (`speeds`: the survivor's, its own, from
+/// [`junction_speeds`]). The join keeps each span's length, so the joined curve's first
+/// derivative there differs only by the turn [`junction_speeds`] admits (none where the two are
+/// one curve), and [`remove_join_knot`] can merge two pieces of one span.
+fn match_speed(deleted: &mut Curve, (s_speed, d_speed): (f64, f64)) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    let CurveKind::BSpline(d) = deleted.kind_mut() else {
+        return Err(broken_link(NOT_PLAIN));
+    };
     let interval = d.natural_interval();
     let Some(nurb) = d.gw_nurb() else {
         return Err(broken_link(NOT_PLAIN));
@@ -1527,6 +1557,10 @@ fn match_junction(
     })?;
     d.set_from_gw_nurb(Some(&nurb))
 }
+
+/// The defect where a copy [`junction_speeds`] or [`match_speed`] takes is of another kind.
+const NOT_PLAIN: &str =
+    "a copy the junction check takes is not a plain B-spline, though plain_bspline made it";
 
 fn join_copied_curves(
     k: &Kernel,
@@ -6013,5 +6047,31 @@ mod tests {
         let end = edge::end_vertex(&b, kept).unwrap().unwrap();
         assert_eq!(b.vertex(start).unwrap().point, Point3::new(-3.0, 0.0, 0.0));
         assert_eq!(b.vertex(end).unwrap().point, Point3::new(1.0, 0.0, 0.0));
+    }
+
+    /// #30988: the line and quarter circle of
+    /// [`between_curves_a_line_into_an_arc_is_not_joined_and_two_lines_are`] met at one
+    /// parameter (the line a B-spline on [0, 1], the arc on [1, 2]): still two curves, not
+    /// joined, the B-rep as it was. The check is the geometry's, not the parameters'.
+    #[test]
+    fn between_curves_a_line_into_an_arc_at_one_parameter_is_not_joined() {
+        let mut k = Kernel::default();
+        let arc = bezier(
+            &[
+                Point3::ZERO,
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            ],
+            1.0,
+            2.0,
+            Some(&[1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+        );
+        let straight = bezier(&[Point3::new(-3.0, 0.0, 0.0), Point3::ZERO], 0.0, 1.0, None);
+        let (mut b, joint, _, _) = two_wire_edges(&mut k, straight, arc, true);
+        assert!(vertex::is_topological_vertex_between_curves(&k, &mut b, joint).unwrap());
+        let original = brep_bytes(&k, &b);
+        remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+        assert!(b.vertex(joint).is_ok());
+        assert_eq!(brep_bytes(&k, &b), original);
     }
 }

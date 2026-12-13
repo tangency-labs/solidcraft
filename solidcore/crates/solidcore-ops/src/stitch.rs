@@ -596,10 +596,14 @@ pub const MAX_JOINS: usize = 4096;
 /// - they leave it in one direction, to the kernel's angle tolerance (`tol::ANG_TOL_DEG`);
 /// - two straight edges lie in one line; two edges that are not both straight are pieces of
 ///   one curve, split at a point or sewn from two sheets with each curve held its own way (two
-///   pieces of one arc): where their parameters differ, they must agree to second order there,
-///   to within the joined edge's tolerance over the shorter edge, so a line running tangent into
-///   an arc stays two edges;
-/// - joining them grows no tolerance.
+///   pieces of one arc): at any parameters they must agree to second order there, to within
+///   the joined edge's tolerance over the shorter edge, so a line running tangent into an arc
+///   stays two edges;
+/// - each is the vertex of exactly two edges (a vertex that only marks a point on a face, a
+///   vertex loop, is none);
+/// - joining them grows no tolerance, nor does writing the result out (its history's export
+///   builds the UV trims a use lacks, as [`Body::to_record`] does, which may raise an edge):
+///   every edge and vertex keeps its tolerance.
 ///
 /// For an application that sews a face along part of a longer edge: Surface Extend's side
 /// lengthened along part of the edge of the face next to it (tangency-labs/solidcraft#30988)
@@ -621,6 +625,7 @@ pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(
             picked.push(v);
         }
     }
+    let before = with_body("join_edges_at", &result, |_, b| Ok(Some(tolerances(b))))?;
     let history = history::recorded(&result, &mapped, Made::Plain, || {
         let joined = with_body("join_edges_at", &result, |k, b| joined_at(k, b, &picked))?;
         if joined {
@@ -631,14 +636,61 @@ pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(
             ))
         }
     })?;
+    // the history's export builds the UV trims a use lacks, which may raise its edge: checked
+    // after it, on every edge and vertex the join kept
+    let widened = with_body("join_edges_at", &result, |_, b| {
+        Ok(before.as_ref().is_some_and(|before| widened(b, before)))
+    })?;
+    if widened {
+        return Err(Error::Unsupported(
+            "joining edges of a body whose written-out result widens an edge or a vertex",
+        ));
+    }
     Ok((result, history))
 }
 
 /// [`join_edges_at`]'s edit: the edges at each of `vertices` joined; whether every one was.
+/// Each must be the vertex of exactly two edges, and each join takes one edge out: a vertex
+/// that only marks a point on a face (a vertex loop), which the kernel's join deletes with its
+/// loop, is no join.
 fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
+    b.refresh_cached_topology();
+    for &v in vertices {
+        if solidcore::topology::vertex::edges(b, v, None)?.len() != 2 {
+            return Ok(false);
+        }
+    }
+    let edges = b.edge_list().len();
     remove_topological_joins_between_curves(k, b, vertices)?;
     b.refresh_cached_topology();
-    Ok(vertices.iter().all(|&v| b.vertex(v).is_err()))
+    Ok(vertices.iter().all(|&v| b.vertex(v).is_err())
+        && b.edge_list().len() + vertices.len() == edges)
+}
+
+/// The tolerances of a B-rep's edges and vertices, by id.
+struct Tolerances {
+    edges: Vec<(EdgeId, f64)>,
+    vertices: Vec<(VertexId, f64)>,
+}
+
+/// The tolerances of `b`'s edges and vertices.
+fn tolerances(b: &Brep) -> Tolerances {
+    Tolerances {
+        edges: b.edges().iter().map(|(e, r)| (e, r.tolerance)).collect(),
+        vertices: b.vertices().iter().map(|(v, r)| (v, r.tolerance)).collect(),
+    }
+}
+
+/// Whether an edge or vertex of `b` that `before` holds has a larger tolerance now.
+fn widened(b: &Brep, before: &Tolerances) -> bool {
+    before
+        .edges
+        .iter()
+        .any(|&(e, t)| b.edge(e).is_ok_and(|r| r.tolerance > t))
+        || before
+            .vertices
+            .iter()
+            .any(|&(v, t)| b.vertex(v).is_ok_and(|r| r.tolerance > t))
 }
 
 /// The edges at `indices` in `b`'s native edge list, each once, in the order first named;
@@ -1139,6 +1191,14 @@ mod tests {
     /// `split` (by its index in the kernel's list) cut at the middle of its interval: a vertex
     /// put there, on the edge's own line. With the record indices of those vertices.
     fn square(split: &[usize]) -> (Body, Vec<usize>) {
+        square_edited(split, |_, _| {})
+    }
+
+    /// [`square`], its B-rep then edited by `edit` before it is made a body.
+    fn square_edited(
+        split: &[usize],
+        edit: impl FnOnce(&mut Kernel, &mut Brep),
+    ) -> (Body, Vec<usize>) {
         let mut k = Kernel::default();
         let p = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
@@ -1169,6 +1229,8 @@ mod tests {
             b.set_editing_enabled(false);
             b.refresh_cached_topology();
         }
+        edit(&mut k, &mut b);
+        b.refresh_cached_topology();
         let sheet = Body::new(b);
         let cut = sheet
             .own_order()
@@ -1202,6 +1264,90 @@ mod tests {
             Some(Error::Argument)
         );
         assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// A vertex that only marks a point inside the square (a vertex loop) has no two edges to
+    /// join: refused, the loop kept. (The kernel's join deletes such a vertex with its loop, and
+    /// the vertex gone read as a join.)
+    #[test]
+    fn a_point_on_the_face_is_no_join() {
+        use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        all_fixes();
+        let (sheet, point) = square_edited(&[], |k, b| {
+            let face = b.face_list()[0];
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                solidcore::topology::brep::p9::make_vertex_loop(
+                    b,
+                    face,
+                    Point3::new(5.0, 5.0, 0.0),
+                    OrientType::Opposite,
+                    env,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+        assert_eq!(point.len(), 1);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &point),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+    }
+
+    /// A square cut on one side, another side (two corners its ends) without its UV trims and its
+    /// line lifted 1e-5 off the plane, the sheet's tolerance 1e-6: joining the cut side again
+    /// touches no other edge, but writing the result out builds the lifted side's trims and
+    /// raises it. Refused: every edge and vertex keeps its tolerance.
+    #[test]
+    fn a_join_whose_written_result_widens_another_edge_is_refused() {
+        use solidcore::curve::curve::Curve;
+        use solidcore::curve::line::Line;
+        all_fixes();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+        ];
+        let (sheet, cut) = square_edited(&[0], |k, b| {
+            let ends = |b: &Brep, e: EdgeId| {
+                let [a, z] = b.edge(e).unwrap().vertices;
+                [b.vertex(a).unwrap().point, b.vertex(z).unwrap().point]
+            };
+            let side = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| ends(b, e).iter().all(|p| corners.contains(p)))
+                .unwrap();
+            let [a, z] = ends(b, side);
+            let line = Curve::from(Line::from_points(
+                Point3::new(a.x, a.y, 1e-5),
+                Point3::new(z.x, z.y, 1e-5),
+                3,
+            ));
+            // its old curve and, through the change notification, its uses' UV trims deleted
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                edge::replace_3d_curve(b, side, Some(line), env)
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            for eu in b.edge(side).unwrap().edgeuses.clone() {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &cut),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
     }
 
     /// A straight edge cut in two is joined back where it was cut: one face (kept, the sheet's
