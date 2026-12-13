@@ -1,0 +1,1 @@
+offset: a Delete Face lump (the rest of a boss or pocket) with more than 128 distinct face directions is no longer grown whole; the pick keeps the plain refusal (#25777 review)
