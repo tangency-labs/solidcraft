@@ -24213,6 +24213,109 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         blend(&plate, Blend::Round, &corners, &[8.0], &[], Corners::Filled).unwrap();
         let boss = make_cyl([9.0, 12.5, 14.0], 9.5, 5.0, Some(SEAM_ANGLE));
         let rounded_plate = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let rounded_plate_base_vol = rounded_plate.volume(1e-9).unwrap();
+        // Exact slice-integrated volume added by a concave chamfer/round of size `sz` around the
+        // R = 9.5 boss at (9, 12.5), clipped flush to the 40 x 40 plate with R = 8 corner rounds.
+        let ray_plate_limit = |ux: f64, uy: f64| -> f64 {
+            let (ox, oy) = (9.0_f64, 12.5_f64);
+            let mut best = f64::INFINITY;
+            for (x_wall, dir) in [(20.0, ux), (-20.0, ux)] {
+                if dir.abs() > 1e-12 {
+                    let t = (x_wall - ox) / dir;
+                    if t > 0.0 && (oy + t * uy).abs() <= 12.0 + 1e-9 {
+                        best = best.min(t);
+                    }
+                }
+            }
+            for (y_wall, dir) in [(20.0, uy), (-20.0, uy)] {
+                if dir.abs() > 1e-12 {
+                    let t = (y_wall - oy) / dir;
+                    if t > 0.0 && (ox + t * ux).abs() <= 12.0 + 1e-9 {
+                        best = best.min(t);
+                    }
+                }
+            }
+            for (cx, cy) in [(12.0, 12.0), (-12.0, 12.0), (12.0, -12.0), (-12.0, -12.0)] {
+                let dx = ox - cx;
+                let dy = oy - cy;
+                let b = dx * ux + dy * uy;
+                let c = dx * dx + dy * dy - 64.0;
+                let disc = b * b - c;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    for t in [-b - s, -b + s] {
+                        if t > 0.0 {
+                            let px = ox + t * ux;
+                            let py = oy + t * uy;
+                            if (px - cx) * cx.signum() >= -1e-9 && (py - cy) * cy.signum() >= -1e-9
+                            {
+                                best = best.min(t);
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let n_ang = 2048_u32;
+        let dth_ang = std::f64::consts::TAU / f64::from(n_ang);
+        let ray_limits: Vec<f64> = (0..n_ang)
+            .map(|i| {
+                let th = (f64::from(i) + 0.5) * dth_ang;
+                ray_plate_limit(th.cos(), th.sin())
+            })
+            .collect();
+        let clipped_annulus_area = |w: f64| -> f64 {
+            let r_b = 9.5_f64;
+            let r_out = r_b + w;
+            let mut area = 0.0;
+            for &lim in &ray_limits {
+                if lim > r_b {
+                    let r_hi = lim.min(r_out);
+                    area += 0.5 * (r_hi * r_hi - r_b * r_b) * dth_ang;
+                }
+            }
+            area
+        };
+        let expected_rounded_plate_added = |sz: f64, kind: Blend| -> f64 {
+            let n = 64_u32;
+            match kind {
+                Blend::Chamfer => {
+                    let dh = sz / f64::from(n);
+                    let mut sum = 0.0;
+                    for i in 0..=n {
+                        let h = f64::from(i) * dh;
+                        let wt = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        sum += wt * clipped_annulus_area(sz - h);
+                    }
+                    sum * dh / 3.0
+                }
+                Blend::Round => {
+                    let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
+                    let mut sum = 0.0;
+                    for i in 0..=n {
+                        let th = f64::from(i) * dth;
+                        let w = sz * (1.0 - th.cos());
+                        let wt = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        sum += wt * clipped_annulus_area(w) * sz * th.cos();
+                    }
+                    sum * dth / 3.0
+                }
+                Blend::Curvature | Blend::Chord => unreachable!(),
+            }
+        };
         for (kind, sizes) in [
             (Blend::Chamfer, &[0.3_f64, 0.4, 0.8, 1.0, 1.2, 1.4][..]),
             (Blend::Round, &[0.4_f64, 1.0][..]),
@@ -24268,10 +24371,29 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
                     continue;
                 }
                 let vol = body.volume(1e-9).unwrap();
+                let added = vol - rounded_plate_base_vol;
+                let expected = expected_rounded_plate_added(sz, kind);
+                if !added.is_finite() || (added - expected).abs() >= 2e-2 {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: added={added:.6} vs clipped expected={expected:.6}"
+                    ));
+                }
                 if let Some(prev) = prev_vol {
-                    if vol <= prev {
+                    if !vol.is_finite() || vol <= prev {
                         failures.push(format!(
                             "rounded plate {kind:?} sz={sz} all_on={all_on}: volume {vol:.6} did not increase from {prev:.6}"
+                        ));
+                    }
+                }
+                // Verify points just outside the R = 8 corner arc (and outside the boss cylinder)
+                // stay Outside, confirming the blend is clipped flush to the corner wall.
+                let z_probe = 14.0 + 0.5 * sz;
+                for deg in [15.0_f64, 35.0, 55.0] {
+                    let th = deg.to_radians();
+                    let p = [12.0 + 8.02 * th.cos(), 12.0 + 8.02 * th.sin(), z_probe];
+                    if body.classify_point(p).unwrap() != solidcore_ops::PointClass::Outside {
+                        failures.push(format!(
+                            "rounded plate {kind:?} sz={sz} all_on={all_on}: blend protrudes past corner wall at {p:?}"
                         ));
                     }
                 }

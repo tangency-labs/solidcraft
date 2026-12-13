@@ -358,7 +358,15 @@ pub fn continued_cylinder_covering(
         origin + axis * (s_min - margin) + radial * radius,
         origin + axis * (s_max + margin) + radial * radius,
     ];
-    Ok(crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?.surface)
+    let continued =
+        crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
+    if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::OverflowPointDoesNotDrop(OverflowDrop::ContinuedCylinderExtent),
+        ));
+    }
+    Ok(continued.surface)
 }
 
 /// `sm_DistanceToSurface`: the distance from `point` to face `f`'s surface: to its plane

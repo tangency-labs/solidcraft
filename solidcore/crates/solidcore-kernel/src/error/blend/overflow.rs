@@ -48,6 +48,8 @@ pub enum OverflowDrop {
     EdgePieceEndOntoEdge,
     /// A sample of a closing face's loop, onto the face's surface.
     LoopSampleOntoSurface,
+    /// An axial extent target, onto a continued cylindrical wall.
+    ContinuedCylinderExtent,
 }
 
 impl OverflowDrop {
@@ -59,6 +61,9 @@ impl OverflowDrop {
             Self::EdgePieceEndOntoEdge => "an end of an edge's piece does not drop onto the edge",
             Self::LoopSampleOntoSurface => {
                 "a sample of a closing face's loop does not drop onto its surface"
+            }
+            Self::ContinuedCylinderExtent => {
+                "an axial extent target does not drop onto the continued cylindrical wall"
             }
         }
     }
