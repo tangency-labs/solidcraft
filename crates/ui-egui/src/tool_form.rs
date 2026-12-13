@@ -21,9 +21,10 @@ mod report;
 pub(crate) use report::filter_claimed_escape;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
-pub(crate) use solidcraft_panel_layout::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
+pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
 
 use crate::ui_kit as kit;
+use solidcraft_ui_intent::form::ReferenceAttention;
 
 /// The host can scroll the entire validation message and its recovery actions into view.
 pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> egui::Rect {
@@ -49,17 +50,29 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     #[cfg(test)]
     let fields = {
         let fields: Vec<_> = fields.into_iter().collect();
-        if let Err(reason) = solidcraft_panel_layout::form::validate(&fields) {
+        if let Err(reason) = solidcraft_ui_intent::form::validate(&fields) {
             panic!("invalid tool form: {reason}");
         }
         fields
     };
-    for Field { id, mut element, help, target, enabled, .. } in fields {
+    let mut fields = fields.into_iter().peekable();
+    let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
+    let mut first = true;
+    while let Some(Field { id, mut element, help, target, enabled, .. }) = fields.next() {
+        if let Element::Reference { attention, .. } = &mut element {
+            *attention = ReferenceAttention::Fixed(match *attention {
+                ReferenceAttention::Edited => true,
+                ReferenceAttention::Review => short_group,
+                ReferenceAttention::None => first && fields.peek().is_none(),
+                ReferenceAttention::Fixed(open) => open,
+            });
+        }
+        first = false;
         // The kit already publishes each editor. Only look up its subrectangle when a
         // caller requests an additional target, after the editor has actually been drawn.
         let scoped = match parent {
             Some(parent) => Some(format!("{parent}/{id}")),
-            None if matches!(element, Element::ReferenceCard { .. }) => Some(format!("dialog:reference:{id}")),
+            None if matches!(element, Element::Reference { .. }) => Some(format!("dialog:reference:{id}")),
             None => None,
         };
         let editor_alias = (target.is_some() || scoped.is_some()).then_some(()).and_then(|()| match &element {
@@ -179,7 +192,14 @@ fn show(
         Element::Binary { label, value, options } => {
             let translated = options.map(solidcraft_ui_text::tr_label);
             let mut selected = usize::from(*value);
-            let rect = kit::row(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, Default::default())).response.rect);
+            let mut switch = |ui: &mut egui::Ui, config| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, config)).response.rect;
+            // Unlabelled, it switches between two sides of the form: the row's full width, its two
+            // options always side by side (clipped rather than a dropdown when they don't fit).
+            let rect = if label.is_empty() {
+                switch(ui, kit::Segments { compact: true, ..Default::default() })
+            } else {
+                kit::row(ui, label, |ui| switch(ui, Default::default()))
+            };
             *control_rect = Some(rect);
             *value = selected == 1;
             false
@@ -214,7 +234,7 @@ fn show(
             false
         }
         Element::Status(text, severity) => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let tone = match severity {
                 ResultSeverity::Normal => kit::StatusTone::Dim,
                 ResultSeverity::Warning => kit::StatusTone::Warning,
@@ -233,14 +253,22 @@ fn show(
             }
             kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
         }
-        Element::ReferenceCard { label, icon, expanded, hovered, children, delete } => {
+        Element::Group { label, children, delete } => {
+            let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);
+            let response = kit::removable_heading(ui, label, name, delete.tooltip);
+            *delete.clicked = response.clicked();
+            visible_target(ui, delete.target, response.rect);
+            *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:heading:{label}"));
+            render_fields(ui, children, scoped)
+        }
+        Element::Reference { label, icon, attention, hovered, children, delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
             let enter = kit::card_section_with_trailing(
                 ui,
                 id,
                 label,
-                expanded,
-                (Some(icon), delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
+                matches!(attention, ReferenceAttention::Fixed(true)),
+                (icon, delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
                 |over| {
                     if let Some(hovered) = hovered {
                         *hovered = over;

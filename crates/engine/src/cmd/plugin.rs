@@ -2,8 +2,8 @@
 use super::CommandSpec;
 use crate::schema::plugin::{
     CheckParams, EditParams, FormValidation, GrantStatus, GrantsParams, GrantsResult, ImportParams, ImportedDesign, InspectParams, InspectResult,
-    InstallParams, InstallResult, ListParams, ListResult, ListedPlugin, MeshParams, MeshResult, PreviewParams, PreviewResult, RemoveParams,
-    RemoveResult, RevokeParams, RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
+    InstallParams, InstallResult, LastFailureParams, LastFailureResult, ListParams, ListResult, ListedPlugin, MeshParams, MeshResult, PreviewParams,
+    PreviewResult, RemoveParams, RemoveResult, RevokeParams, RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
 };
 use crate::{
     Result, Session, checked,
@@ -35,6 +35,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.install", "Install Plugin", checked!("plugin.install", install)).icon("import").noundo().doc_only()
         .contract(&TypedContract::<InstallParams>::new()).output(output_schema_for::<InstallResult>)
         .params("path?: plugin .zip, url?: owner/repo[@ref], or an HTTPS repository or release URL on github.com (exactly one of path/url; the Mac App Store build refuses url with unsupported_capability install_from_url); URL installs require both hashes from a reviewed dry run; repository?: GitHub owner/repo to preserve for an update installed from a local path; approval?: exact hash from a reviewed dry run (mismatch refuses installation), archive?: exact .zip hash from that dry run (any changed file refuses installation), replace?: bool (required to replace an installed plugin of the same id), dry_run?: bool, approve?: {command_groups, folders: [{name, path, read, write}], fuel?: exactly the manifest's limits.fuel, at most 10000000000000, memory_mib?: exactly the manifest's limits.memory_mib, allowed above the user's ceiling for this package, input_folder?: bool, only for an importer that asks for it}; validates requested approvals and checks the .zip (one plugin, safe paths, size caps, manifest) and unpacks it into the plugins folder; runs no plugin code"),
+    CommandSpec::new("plugin.last_failure", "Plugin Last Failure", checked!("plugin.last_failure", last_failure)).icon("inspect").noundo().read_only()
+        .contract(&TypedContract::<LastFailureParams>::new()).output(output_schema_for::<LastFailureResult>)
+        .params("No parameters. For a plugin's own code: its last failed run ({entry, at_ms, message}) until a run of it succeeds, so it can say in its panel what went wrong last time (a memory or time limit, a refused permission); null when there is none, and outside a plugin run. Needs no command group"),
     CommandSpec::new("plugin.list", "List Plugins", checked!("plugin.list", list)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<ListParams>::new()).output(output_schema_for::<ListResult>)
         .params("List inspected and installed plugin manifests, namespaced entries, declared effects and input schemas; no plugin code runs"),
@@ -306,16 +309,32 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let manifest = p.named.then(|| package.manifest.clone());
+    let plugin_id = package.manifest.id.clone();
     // The run's scratch session is a copy of this one: it carries the flag into the run.
     let was_preview = s.plugin_state.preview;
     s.plugin_state.preview |= p.preview;
+    let preview = s.plugin_state.preview;
     let result = plugin::run_with_ui_event(s, package, &p.entry, &p.params, p.ui_event.as_ref());
     s.plugin_state.preview = was_preview;
+    // A live preview's result is thrown away: it neither records nor clears the last failure.
+    if !preview {
+        match &result {
+            Ok(_) => s.plugin_state.run_failures.clear(&plugin_id),
+            Err(error) => s.plugin_state.run_failures.record(&plugin_id, &p.entry, &error.to_string()),
+        }
+    }
     let result = result.map_err(|e| match &manifest {
         Some(manifest) => plugin::explain_named(s, manifest, &p.entry, e),
         None => e,
     })?;
     serde_json::to_value(result).map_err(|e| bad("plugin.run", e.to_string()))
+}
+
+/// The calling plugin's own last failed run: `ui_caller` names the plugin only inside its run.
+fn last_failure(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: LastFailureParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.last_failure", e.to_string()))?;
+    let failure = s.plugin_state.ui_caller.as_deref().and_then(|plugin| s.plugin_state.run_failures.get(plugin)).cloned();
+    serde_json::to_value(LastFailureResult { failure, param_warnings: vec![] }).map_err(|e| bad("plugin.last_failure", e.to_string()))
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
