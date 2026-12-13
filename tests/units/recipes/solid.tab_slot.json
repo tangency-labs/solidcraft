@@ -1,0 +1,740 @@
+[
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "bit_diameter": "$V",
+        "count": 1,
+        "end_distance": "10 mm",
+        "relief": "dogbone",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm"
+      }
+    },
+    "field": ".bit_diameter",
+    "note": "reads the radius of the first cylinder face in Bottom, by kind rather than index (the boolean's face order shifts with the value): every relief cylinder has radius bit_diameter / 2",
+    "read": {
+      "path": "faces.[surface_type=cylinder].cylinder.radius",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Bottom"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1.905,
+        "text": 1.905,
+        "unit": 1.905
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "30 mm"
+        }
+      }
+    ],
+    "value": 0.15
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "clearance": "$V",
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm"
+      }
+    },
+    "field": ".clearance",
+    "note": "reads the x of the slot's -x end face in Bottom (model.faces index 6) = tab edge - clearance",
+    "read": {
+      "path": "faces.6.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Bottom"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 48.65,
+        "text": 48.65,
+        "unit": 48.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 2,
+        "end_distance": "$V",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "40 mm"
+      }
+    },
+    "field": ".end_distance",
+    "note": "two tabs; reads the x of the first tab's +x face = stretch start + end_distance + tab_width",
+    "read": {
+      "path": "faces.8.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Wall"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 66.35,
+        "text": 66.35,
+        "unit": 66.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "protrusion": "$V",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm"
+      }
+    },
+    "field": ".protrusion",
+    "note": "the tabs stand out past the slot plate's far face (z = 0): z min = -protrusion",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -6.35,
+        "text": -6.35,
+        "unit": -6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          {
+            "body": "Bottom",
+            "near": [
+              80,
+              33,
+              "$V"
+            ]
+          }
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm"
+      }
+    },
+    "field": ".slot_plates[]<PlateParam>.near",
+    "note": "a pick near the contact plane; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 100.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.tab_slot): invalid parameters for `solid.tab_slot`: `slot_plates`: `near` must be a point [x, y, z] of numbers"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "spacing": "$V",
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "0.1 mm"
+      }
+    },
+    "field": ".spacing",
+    "note": "not measured: with spacing the number of tabs is as many as fit, so it changes with the value (0.25 mm spacing is also below any tab width); no reading is linear in it. Placeholder reading, expect 'recipe'",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (0)",
+      "unit": 0.0
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          {
+            "body": "Wall",
+            "near": [
+              80,
+              "$V",
+              70
+            ]
+          }
+        ],
+        "tab_width": "50 mm"
+      }
+    },
+    "field": ".tab_plates[]<PlateParam>.near",
+    "note": "a pick on the wall: plain numbers in mm only",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 100.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.tab_slot): invalid parameters for `solid.tab_slot`: `tab_plates`: `near` must be a point [x, y, z] of numbers"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 33
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "$V"
+      }
+    },
+    "field": ".tab_width",
+    "note": "reads the x of the +x side face of the single tab (model.faces index 8 of Wall) = center + tab_width/2",
+    "read": {
+      "path": "faces.8.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Wall"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 83.175,
+        "text": 83.175,
+        "unit": 83.175
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm",
+        "thickness_clearance": "$V"
+      }
+    },
+    "field": ".thickness_clearance",
+    "note": "reads the y of the slot's -y side face in Bottom (model.faces index 7) = wall face - thickness_clearance",
+    "read": {
+      "path": "faces.7.centroid.1",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Bottom"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 23.65,
+        "text": 23.65,
+        "unit": 23.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm",
+        "tip_chamfer": "$V"
+      }
+    },
+    "field": ".tip_chamfer",
+    "note": "reads the z of the centroid of the tab's +x side face (model.faces index 9 of Wall): (slot plate thickness + chamfer) / 2",
+    "read": {
+      "path": "faces.9.centroid.2",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Wall"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 23.175,
+        "text": 23.175,
+        "unit": 23.175
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.tab_slot",
+      "params": {
+        "count": 1,
+        "end_distance": "10 mm",
+        "seed": 5,
+        "slot_plates": [
+          "Bottom"
+        ],
+        "tab_plates": [
+          "Wall"
+        ],
+        "tab_width": "50 mm",
+        "width_jitter": "$V"
+      }
+    },
+    "field": ".width_jitter",
+    "note": "seeded, so the same random fraction each run; reads the x of the +x side face of the single tab",
+    "read": {
+      "path": "faces.8.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Wall"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 103.014417,
+        "text": 103.014417,
+        "unit": 103.014417
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Bottom",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "40 mm",
+          "length": "160 mm",
+          "width": "100 mm"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Wall",
+          "corner": [
+            20,
+            30,
+            40
+          ],
+          "height": "60 mm",
+          "length": "120 mm",
+          "width": "6 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

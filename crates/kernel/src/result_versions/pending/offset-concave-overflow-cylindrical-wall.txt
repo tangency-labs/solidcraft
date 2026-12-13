@@ -1,0 +1,1 @@
+offset: Move/Offset Faces put-back reblends through FilletSession, which now allows concave fillet and chamfer sheets to continue along cylindrical rim walls and rotates cylinder seams away from acute unblended side edges

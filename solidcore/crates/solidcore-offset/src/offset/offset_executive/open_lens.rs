@@ -43,7 +43,7 @@
 //! Deviations: none (no upstream counterpart). No recursion; every loop is bounded by its
 //! face's edge uses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -51,7 +51,9 @@ use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::object::NotifyOperation;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
@@ -68,6 +70,7 @@ use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
 use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::p2 as face2;
+use crate::topology::topology;
 use crate::topology::{vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::open_lens";
@@ -78,27 +81,27 @@ fn missing(why: &'static str) -> SolidError {
 
 /// One curve of a rebuilt loop: its 3D curve, its UV curve on the rebuilt face's surface,
 /// its orientation in the loop, and the source edge uses it stands for.
-struct Slot {
-    curve: Curve,
-    uv: Option<Curve>,
-    orientation: OrientType,
-    sources: Vec<EdgeuseId>,
+pub(super) struct Slot {
+    pub(super) curve: Curve,
+    pub(super) uv: Option<Curve>,
+    pub(super) orientation: OrientType,
+    pub(super) sources: Vec<EdgeuseId>,
     /// Oriented to start where the slot before it ends (a lens's arc put in a loop).
-    chain: bool,
+    pub(super) chain: bool,
     /// The UV curve of the edge this slot's curve replaces, where it runs along a
     /// periodic surface's seam: the branch of its drop on that side is taken.
-    near: Option<Curve>,
+    pub(super) near: Option<Curve>,
     /// The whole of the closed curve the slot's edge lies on (an offset edge's), where it is
     /// closed.
-    whole: Option<Curve>,
+    pub(super) whole: Option<Curve>,
     /// The points of the slot's edge's two vertices (an offset edge's), where its curve may
     /// not reach them yet (an edge whose trim was held).
-    vertices: Option<[Point3; 2]>,
+    pub(super) vertices: Option<[Point3; 2]>,
 }
 
 /// An offset face's loop as it stands: each edge use a slot, with the source edge it is the
 /// offset of.
-type OffsetLoop = Vec<(Slot, Option<EdgeId>)>;
+pub(super) type OffsetLoop = Vec<(Slot, Option<EdgeId>)>;
 
 /// Each edge a rebuilt face was made with, and the source edge uses it stands for.
 type EdgeSources = Vec<(EdgeId, Vec<EdgeuseId>)>;
@@ -123,7 +126,7 @@ fn moved(k: &Kernel, c: &Curve, v: Vec3) -> Result<Curve> {
 }
 
 /// The two ends of `c` as `o` orients it.
-fn ends(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point3, Point3)> {
+pub(super) fn ends(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point3, Point3)> {
     let ivl = c.natural_interval();
     let a = c.evaluate_point(k, ivl.min())?;
     let b = c.evaluate_point(k, ivl.max())?;
@@ -136,7 +139,7 @@ fn ends(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point3, Point3)> {
 
 /// The orientation that runs `arc` the way `old`'s curve runs in its loop, read from their
 /// tangents at their middles (an arc put in place of an edge that runs along it).
-fn orient_like(k: &Kernel, arc: &Curve, old: &Slot) -> Result<OrientType> {
+pub(super) fn orient_like(k: &Kernel, arc: &Curve, old: &Slot) -> Result<OrientType> {
     let tangent = |c: &Curve| -> Result<Vec3> {
         let ivl = c.natural_interval();
         c.evaluate(k, ivl.evaluate(0.5), 1, true, true)?
@@ -200,7 +203,7 @@ fn carried_to_plane(k: &Kernel, c: &Curve, on: Point3, n: Vec3) -> Result<Curve>
     )?))
 }
 
-fn flip(o: OrientType) -> OrientType {
+pub(super) fn flip(o: OrientType) -> OrientType {
     if o == OrientType::Same {
         OrientType::Opposite
     } else {
@@ -669,7 +672,7 @@ impl OffsetExecutive {
     }
 
     /// The one offset face of `original`'s face `f`.
-    fn offset_face_of(&self, original: &Brep, f: FaceId) -> Result<FaceId> {
+    pub(super) fn offset_face_of(&self, original: &Brep, f: FaceId) -> Result<FaceId> {
         let (same, opposite) = face2::faceuses(original, f)?;
         let mut found = Vec::new();
         for fu in [same, opposite].into_iter().flatten() {
@@ -687,7 +690,7 @@ impl OffsetExecutive {
 
     /// The loops of offset face `g` as they stand, each edge use a slot with the source
     /// edge it is the offset of (`None` for an edge of no source).
-    fn offset_loops(
+    pub(super) fn offset_loops(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
@@ -773,21 +776,54 @@ impl OffsetExecutive {
 
     /// Replaces offset face `old` by a face on its surface with `loops`, which takes its
     /// places in the maps; `old` goes with its edges.
-    fn replace_offset_face(
+    pub(super) fn replace_offset_face(
         &mut self,
         kernel: &mut Kernel,
         old: FaceId,
         loops: Vec<Vec<Slot>>,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
+        self.replace_offset_face_on(kernel, old, None, loops, notifications)
+    }
+
+    /// [`Self::replace_offset_face`] on `on`, a surface and its parameters' domain, where
+    /// given, in place of the old face's (solidcraft#18252: a recess's wall rebuilt on its
+    /// whole cylinder, past the extension the old face was given).
+    pub(super) fn replace_offset_face_on(
+        &mut self,
+        kernel: &mut Kernel,
+        old: FaceId,
+        on: Option<(Surface, Extent2d)>,
+        loops: Vec<Vec<Slot>>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| missing("no offset B-rep"))?;
-        let r = rebuild_face_in(kernel, &mut b, old, loops, notifications);
+        let r = rebuild_face_in(kernel, &mut b, old, on, loops, notifications);
         self.set_offset_brep(b);
         let (new_face, owned) = r?;
 
-        // the new face takes the old one's places
+        // the new face takes the old one's attributes (a draft's mark of a moved face, the
+        // names the caller gave it) and its places
+        let key_of = notifications.result_key_of;
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of,
+        };
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |_, env| {
+            topology::notify(
+                env.records,
+                env.attributes,
+                env.context.as_deref_mut(),
+                NotifyOperation::Copy,
+                key_of(EntityRef::Face(old)),
+                Some(key_of(EntityRef::Face(new_face))),
+                None,
+                None,
+            )
+        })?;
         for source in self.faceuse_to_faces.firsts(old) {
             self.faceuse_to_faces.remove_pair(source, old)?;
             self.faceuse_to_faces.relate_pair(source, new_face)?;
@@ -807,11 +843,39 @@ impl OffsetExecutive {
         for e in crate::topology::face::p4::edges(b, old, None, false, None)? {
             gone.extend(edge::edgeuses(b, e, None, None)?);
         }
-        let mut new_uses = Vec::new();
+        // each source was related to an old edge use on one side of the face (its first
+        // face use, or the other): it is related to the new edge use on that same side
+        let old_first = b.face(old)?.faceuse;
+        let mut gone_sides = Vec::new();
+        for &u in &gone {
+            if eu::face(b, u)? == Some(old) {
+                gone_sides.push((u, side_of(b, u)? == old_first));
+            }
+        }
+        let new_first = b.face(new_face)?.faceuse;
+        let mut new_sides = Vec::new();
         for (edge_id, sources) in owned {
             for nu in edge::edgeuses(b, edge_id, None, None)? {
                 if eu::face(b, nu)? == Some(new_face) {
-                    new_uses.push((sources.clone(), nu));
+                    new_sides.push((nu, sources.clone(), side_of(b, nu)? == new_first));
+                }
+            }
+        }
+        let mut on_first: BTreeMap<EdgeuseId, bool> = BTreeMap::new();
+        for (u, side) in gone_sides {
+            for source in self.edgeuse_to_edgeuses.firsts(u) {
+                on_first.insert(source, side);
+            }
+        }
+        let mut new_uses = Vec::new();
+        for (nu, sources, first) in new_sides {
+            for src in sources {
+                let side = on_first
+                    .get(&src)
+                    .copied()
+                    .ok_or_else(|| missing("a rebuilt edge's source had no offset on the face"))?;
+                if side == first {
+                    new_uses.push((src, nu));
                 }
             }
         }
@@ -820,10 +884,8 @@ impl OffsetExecutive {
                 self.edgeuse_to_edgeuses.remove_pair(source, u)?;
             }
         }
-        for (sources, nu) in new_uses {
-            for src in sources {
-                self.edgeuse_to_edgeuses.relate_pair(src, nu)?;
-            }
+        for (src, nu) in new_uses {
+            self.edgeuse_to_edgeuses.relate_pair(src, nu)?;
         }
         let mut b = self
             .take_offset_brep()
@@ -853,6 +915,14 @@ impl OffsetExecutive {
         self.set_offset_brep(b);
         r?;
         Ok(())
+    }
+}
+
+/// The face use edge use `u` of `b` lies in.
+fn side_of(b: &Brep, u: EdgeuseId) -> Result<Option<crate::topology::FaceuseId>> {
+    match eu::loopuse(b, u)? {
+        Some(lu) => crate::topology::loopuse::faceuse(b, lu),
+        None => Ok(None),
     }
 }
 
@@ -1044,23 +1114,28 @@ fn gap_between(
     Ok(Curve::from(BSplineCurve::create_line_segment(3, pa, pb)?))
 }
 
-/// Builds in `b` the face on `old`'s surface with `loops`, dropping onto that surface
-/// each slot's curve that has no UV curve; the face, and each edge made with the
-/// source edge uses it stands for.
+/// Builds in `b` the face on `old`'s surface (or on `on`'s surface and domain, where given)
+/// with `loops`, dropping onto that surface each slot's curve that has no UV curve; the
+/// face, and each edge made with the source edge uses it stands for.
 fn rebuild_face_in(
     kernel: &mut Kernel,
     b: &mut Brep,
     old: FaceId,
+    on: Option<(Surface, Extent2d)>,
     loops: Vec<Vec<Slot>>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<(FaceId, EdgeSources)> {
-    let surface = b
-        .face(old)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| missing("offset face without surface"))?
-        .copy(kernel)?;
-    let uv_domain = b.face(old)?.uv_domain;
+    let (surface, uv_domain) = match on {
+        Some(on) => on,
+        None => (
+            b.face(old)?
+                .surface
+                .as_ref()
+                .ok_or_else(|| missing("offset face without surface"))?
+                .copy(kernel)?,
+            b.face(old)?.uv_domain,
+        ),
+    };
     let tol = b.tolerance();
     let mut input = FaceCurvesInput::default();
     let mut curves_3d = Vec::new();
@@ -1128,7 +1203,7 @@ fn rebuild_face_in(
 
 /// Orients each slot of `slots` marked `chain` (a lens's arc put in a loop) so that it
 /// starts where the slot before it ends.
-fn chain_orientations(k: &Kernel, slots: &mut [Slot]) -> Result<()> {
+pub(super) fn chain_orientations(k: &Kernel, slots: &mut [Slot]) -> Result<()> {
     let count = slots.len();
     for i in 0..count {
         if !slots.get(i).is_some_and(|s| s.chain) {
@@ -1159,7 +1234,7 @@ fn chain_orientations(k: &Kernel, slots: &mut [Slot]) -> Result<()> {
 
 /// Starts each closed curve of `slots` where the slot before it ends (a whole circle put in
 /// a loop between other edges): split there into two arcs when it starts elsewhere.
-fn start_closed_curves_at_neighbours(k: &Kernel, slots: &mut Vec<Slot>) -> Result<()> {
+pub(super) fn start_closed_curves_at_neighbours(k: &Kernel, slots: &mut Vec<Slot>) -> Result<()> {
     let count = slots.len();
     if count < 2 {
         return Ok(());

@@ -359,6 +359,21 @@ mod tests {
         assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "{cmds:?}");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn title_bar_double_click_starts_again_after_focus_loss() {
+        let mut w = Win::new(1600.0);
+        w.app.custom_titlebar = false;
+        w.app.integrated_titlebar = true;
+        w.frame(vec![]);
+        let maximize = ViewportCommand::Maximized(true);
+        assert!(!w.click(BARE).contains(&maximize));
+        w.frame(vec![Event::WindowFocused(false)]);
+        w.frame(vec![Event::WindowFocused(true)]);
+        assert!(!w.click(BARE).contains(&maximize), "the first click after focus returns");
+        assert!(w.click(BARE).contains(&maximize), "the second click after focus returns");
+    }
+
     /// A drag that starts on a tab or an application bar button belongs to that control, in the
     /// custom title bar (Windows, Linux) and the integrated one (macOS) alike: it never asks the OS
     /// to move the window, whatever its direction and however many tabs there are. Empty bar space

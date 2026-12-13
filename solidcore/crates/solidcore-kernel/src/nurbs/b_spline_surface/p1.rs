@@ -139,7 +139,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::NotifyOperation;
-use crate::geom::polar_box::{PolarBox, PolarBoxState};
+use crate::geom::polar_box::{AddMemo, PolarBox, PolarBoxState};
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::tol::are_same;
@@ -472,6 +472,8 @@ pub(crate) struct NurbData {
     /// Whether the NURB is stored compactly with knots [`fixup_knot_vector`] leaves as they
     /// are, so that [`BSplineSurface::copy`] would make it value for value (read once).
     copies_as_is: OnceLock<bool>,
+    /// Content of this immutable NURB, independent of the surface that owns it.
+    content_id: OnceLock<Option<crate::geom::content::ContentId>>,
 }
 
 // Surface diagnostics describe the NURB itself, regardless of whether a query has built the index.
@@ -488,6 +490,7 @@ impl Clone for NurbData {
             value: self.value.clone(),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }
     }
 }
@@ -532,6 +535,7 @@ impl NurbSlot {
         let data = Arc::make_mut(&mut self.0);
         data.cells.take();
         data.copies_as_is.take();
+        data.content_id.take();
         data
     }
 
@@ -546,6 +550,14 @@ impl NurbSlot {
         }
         let index = build()?.map(Box::new);
         Ok(self.0.cells.get_or_init(|| index).as_deref())
+    }
+
+    fn content_id(&self) -> Option<crate::geom::content::ContentId> {
+        let surface = self.as_ref()?;
+        *self
+            .0
+            .content_id
+            .get_or_init(|| crate::geom::content::content_id(surface))
     }
 
     /// Whether there is no NURB.
@@ -600,6 +612,7 @@ impl From<Option<Surface>> for NurbSlot {
             value: nurb.map_or_else(OnceLock::new, OnceLock::from),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }))
     }
 }
@@ -934,6 +947,11 @@ impl BSplineSurface {
             nurb: Some(nurb).into(),
             ..Self::new()
         }
+    }
+
+    /// Whether the copy constructor leaves all inputs to the geometric queries unchanged.
+    pub(crate) fn copies_as_is_for_queries(&self) -> bool {
+        self.nurb.copies_as_is() && !self.continues_past_domain()
     }
 
     /// A copy (copy constructor, `Copy`): out-of-bounds flag, knot type and form are
@@ -1686,6 +1704,7 @@ impl BSplineSurface {
 
         // iter over the BSpline SurfaceNet ControlPoints
         let net_polar = polar_box.is_some() && !analytic;
+        let (mut pol_memo, mut trial_memo) = (AddMemo::default(), AddMemo::default());
         if normal_box.is_some() || pseudo_box.is_some() || net_polar {
             for i in 0..=n {
                 for j in 0..=m {
@@ -1707,11 +1726,16 @@ impl BSplineSurface {
                         }
                     }
                     if let (Some(pol), true) = (polar_box.as_mut(), net_polar) {
-                        // get control net tangent vectors
+                        // get control net tangent vectors (not upstream: through the
+                        // memo of each box's region, the same boxes bit for bit)
                         let mut add = |cross: Vec3, pol: &mut PolarBox| {
-                            pol.add_vector(cross, None);
+                            pol.add_vector_memo(cross, None, &mut pol_memo);
                             if polar_guess.is_some() {
-                                trial_polar_box.add_vector(cross, guess_basis);
+                                trial_polar_box.add_vector_memo(
+                                    cross,
+                                    guess_basis,
+                                    &mut trial_memo,
+                                );
                             }
                         };
                         let dv0 = if j > 1 {
@@ -2658,11 +2682,25 @@ fn polar_guess_basis(g: &PolarBox) -> Vec3 {
     }
 }
 
-/// Not upstream: the content digest ([`crate::geom::content`]). The NURB is written when
-/// present. Whether it is borrowed decides no evaluation, and the two out-of-bounds flags
-/// are a solve's scope on a shared surface, not the surface: they are left out.
-impl crate::geom::content::Content for BSplineSurface {
-    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+impl BSplineSurface {
+    /// Evaluation identity for point drops and edge gap checks. Evaluation copies
+    /// share the digest of the immutable NURB. Each copy contributes its own
+    /// surface form and knot type.
+    pub(crate) fn write_evaluation_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+    ) -> Option<()> {
+        self.write_content(d, |slot, _, d| {
+            d.hashed(&slot.content_id()?);
+            Some(())
+        })
+    }
+
+    fn write_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+        write_nurb: impl FnOnce(&NurbSlot, &Surface, &mut crate::geom::content::Digest) -> Option<()>,
+    ) -> Option<()> {
         let Self {
             nurb,
             nurb_is_borrowed: _,
@@ -2675,13 +2713,23 @@ impl crate::geom::content::Content for BSplineSurface {
         match nurb.as_ref() {
             Some(n) => {
                 d.bool(true);
-                n.content(d)?;
+                write_nurb(nurb, n, d)?;
             }
             None => d.bool(false),
         }
         d.hashed(knot_type);
         d.hashed(form);
         Some(())
+    }
+}
+
+/// The ordinary content digest writes the NURB directly. Borrowing and the two
+/// out-of-bounds flags describe how a solve uses the surface.
+impl crate::geom::content::Content for BSplineSurface {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        self.write_content(d, |_, nurb, d| {
+            crate::geom::content::Content::content(nurb, d)
+        })
     }
 }
 
@@ -2703,6 +2751,29 @@ mod tests {
             Point3::new(10.0, 10.0, 0.0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn evaluation_content_tracks_edits_to_a_shared_or_unique_nurb() {
+        use crate::geom::content::Digest;
+
+        let evaluation_id = |s: &BSplineSurface| {
+            let mut d = Digest::new();
+            s.write_evaluation_content(&mut d).unwrap();
+            d.finish()
+        };
+        let original = bilinear();
+        let mut edited = original.copy();
+        let before = evaluation_id(&original);
+        assert_eq!(evaluation_id(&edited), before);
+        assert!(edited.nurb.is_cell(&original.nurb.cell()));
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&original), before);
+        assert_ne!(evaluation_id(&edited), before);
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&edited), before);
     }
 
     /// A point 10 off the plane has no foot within the tolerance: the inversion names

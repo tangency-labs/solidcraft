@@ -388,6 +388,66 @@ fn a_revolution_form_validates_its_angle_without_limiting_its_profile_parameter(
     }
 }
 
+/// A revolution placed far from the world origin keeps its form on its axis (#27204): a half
+/// ellipse (10 across, 12.5 along) turned about the axis k = (0.768, -0.576, 0.28) through the
+/// centre C = (1e5, -2e5, 5e4). The record's origin is the foot of the world origin on that
+/// axis, C - (C·k) k with C·k = 76 800 + 115 200 + 14 000 = 206 000, so (-58 208, -81 344,
+/// -7 680), 206 000 mm along the axis from the profile. Every ring of the form's net is the
+/// profile turned about the axis: the pole control points of every ring are the poles
+/// C ∓ 12.5 k, and each equator arc's end points lie 10 from C, to the rounding of
+/// coordinates near 2.2e5 (an ulp is 2.9e-11), not to the 1e-12 lean of the frame's x axis
+/// times that 206 000 mm.
+#[test]
+fn a_revolution_far_from_the_origin_keeps_its_poles_on_its_axis() {
+    let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);
+    let k = Vec3::new(0.768, -0.576, 0.28);
+    // Square to k: 0.6 · 0.768 - 0.8 · 0.576 = 0.
+    let x0 = Vec3::new(0.6, 0.8, 0.0);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (k * 12.5, x0 * 10.0);
+    let points = [
+        (c - a, 1.0),
+        (c - a + b, w),
+        (c + b, 1.0),
+        (c + a + b, w),
+        (c + a, 1.0),
+    ];
+    let s = Surface::PlacedRevolution {
+        profile: Box::new(Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            homogeneous: points
+                .iter()
+                .map(|(p, w)| [p.x * w, p.y * w, p.z * w, *w])
+                .collect(),
+        }),
+        origin: [-58_208.0, -81_344.0, -7_680.0],
+        axis: [0.768, -0.576, 0.28],
+        matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        forward: false,
+    };
+    let (made, _) = form::surface(&s, [[0.0, TAU], [0.0, 1.0]]).unwrap();
+    let Surface::RationalSpline { homogeneous, .. } = &made else {
+        panic!("a rational form: {made:?}");
+    };
+    let at = |h: [f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    for (i, ring) in homogeneous.iter().enumerate() {
+        assert_eq!(ring.len(), 5, "ring {i}");
+        for (j, pole) in [(0, c - a), (4, c + a)] {
+            let off = at(ring[j]).dist(pole);
+            assert!(off <= 1e-9, "ring {i}, pole {j}: {off:e} off");
+        }
+        if i % 2 == 0 {
+            let r = at(ring[2]).dist(c);
+            assert!((r - 10.0).abs() <= 1e-9, "ring {i}: equator radius {r}");
+        }
+    }
+}
+
 /// An exact form's points are its label's at the same angles: the form parameter of angle θ is
 /// `form::param(θ)`, and `form::angle` maps it back.
 #[test]
@@ -2084,6 +2144,101 @@ fn a_whole_turn_a_rounding_short_of_a_quarter_line_has_its_form_from_it() {
     }
 }
 
+/// A cone face whose height range ends a rounding past its apex or short of it (as a file's apex
+/// vertex projects, solidcore#3510) has its form end on the apex, low end or high end, and that
+/// end's row is the apex point itself, every control point exactly on the axis. An end farther
+/// than the tolerance from the apex, a range clear of it and no tolerance keep the range as given.
+#[test]
+fn a_cone_face_ending_within_tolerance_of_its_apex_has_its_form_end_on_the_apex_point() {
+    let tolerance = 1e-6;
+    let form_of = |s: &Surface, v: [f64; 2], tolerance: f64| {
+        let (nurbs, domain) = form::surface_within(s, [[0.3, 2.1], v], tolerance).unwrap();
+        let Surface::RationalSpline {
+            v_knots,
+            homogeneous,
+            ..
+        } = nurbs
+        else {
+            panic!("not a NURBS: {nurbs:?}")
+        };
+        assert_eq!(
+            v_knots,
+            vec![domain[1][0], domain[1][0], domain[1][1], domain[1][1]]
+        );
+        (domain[1], homogeneous)
+    };
+    // (radius at the origin, half angle): opening up the axis (apex below, the low end) and down
+    // it (a negative half angle, apex above, the high end), at the half angles of a drill point,
+    // a countersink and a steep and a flat cone.
+    for (r0, half_angle) in [
+        (0.61475, 1.0297442575),
+        (15.189, 0.8684),
+        (3.3, std::f64::consts::FRAC_PI_4),
+        (7.25, 0.2),
+        (2.0, 1.45),
+        (5.0, -0.5),
+        (12.7, -1.0297442575),
+        (0.4, -0.15),
+    ] {
+        let cone = Surface::Cone {
+            frame: Frame {
+                origin: [0.; 3],
+                x_axis: [1., 0., 0.],
+                y_axis: [0., 1., 0.],
+            },
+            radius_at_origin: r0,
+            half_angle,
+        };
+        let apex = -r0 / det::tan(half_angle);
+        let low = half_angle > 0.0;
+        let range = |end: f64| {
+            if low {
+                [end, apex + 4.0]
+            } else {
+                [apex - 4.0, end]
+            }
+        };
+        let row = |net: &[Vec<[f64; 4]>]| -> Vec<[f64; 4]> {
+            net.iter()
+                .map(|ring| if low { ring[0] } else { ring[1] })
+                .collect()
+        };
+        for off in [-1e-9, 1e-9] {
+            let (v, net) = form_of(&cone, range(apex + off), tolerance);
+            assert_eq!(v, range(apex), "{r0}, {half_angle}, {off}");
+            for [x, y, z, w] in row(&net) {
+                assert_eq!(
+                    [x, y],
+                    [0.0, 0.0],
+                    "{r0}, {half_angle}, {off}: the row is the apex"
+                );
+                assert!(
+                    (z / w - apex).abs() <= 1e-12 * apex.abs().max(1.0),
+                    "{r0}, {half_angle}"
+                );
+            }
+        }
+        for v in [range(apex + 2e-6), range(apex - 2e-6), range(apex + 1.0)] {
+            assert_eq!(
+                form_of(&cone, v, tolerance).0,
+                v,
+                "{r0}, {half_angle}: {v:?} as given"
+            );
+        }
+        let near = range(apex + 1e-9);
+        assert_eq!(
+            form_of(&cone, near, 0.0).0,
+            near,
+            "{r0}, {half_angle}: no tolerance"
+        );
+        assert_eq!(
+            form::surface_within(&cone, [[0.3, 2.1], near], 0.0),
+            form::surface(&cone, [[0.3, 2.1], near]),
+            "{r0}, {half_angle}: no tolerance is `surface`"
+        );
+    }
+}
+
 /// A narrow lune between two meridians, up one to a pole and down the other to the opposite
 /// pole, keeps its width round the axis wherever the loop starts and wherever the lune lies,
 /// including across angle 0: the point found afresh past each pole is moved onto the branch of
@@ -2384,4 +2539,63 @@ fn a_half_sphere_lune_is_the_half_on_its_loops_left() {
             );
         }
     }
+}
+
+/// A parameter line on an open spline has the end span's derivatives at the corner, the
+/// partials combined along its direction (`d1 = S_u u' + S_v v'`, `d2` and `d3` by the binomial
+/// expansion); an interior knot is left to the caller, and an analytic surface has none.
+#[test]
+fn a_spline_parameter_line_has_its_end_span_derivatives_and_other_kinds_none() {
+    let spline = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: (0..4)
+            .map(|i| {
+                (0..2)
+                    .map(|j| [i as f64, j as f64, (i * i + j) as f64 * 0.25])
+                    .collect()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (uv, [a, b]) = ([0.0, 0.0], [1.0, -1.0]);
+    let d = spline.partials(uv[0], uv[1]).unwrap();
+    let want = [
+        d[1][0] * a + d[0][1] * b,
+        d[2][0] * (a * a) + d[1][1] * (2.0 * a * b) + d[0][2] * (b * b),
+        d[3][0] * (a * a * a)
+            + d[2][1] * (3.0 * a * a * b)
+            + d[1][2] * (3.0 * a * b * b)
+            + d[0][3] * (b * b * b),
+    ];
+    assert_eq!(spline.spline_line_derivatives(uv, [a, b]), Some(want));
+    assert_eq!(spline.spline_line_derivatives([0.5, 0.3], [a, b]), None);
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    assert_eq!(cylinder.spline_line_derivatives([0.3, 0.5], [a, b]), None);
+}
+
+/// A parameter line on a spline runs on the end span's derivatives up to and at the corner, and
+/// on each span's own inside it: the bilinear sheet `(x(u), v, 0)`, `x` running from -1 to 0 over
+/// `u` in [-1, 0] and from 0 to 2 over [0, 1], has the line `(u, v) + t (1, -1)` moving at
+/// `(x', -1, 0)` (1 on the first span, 2 on the second) with no second or third derivative. At
+/// the interior knot `u = 0` the spans disagree, so the caller chooses a side.
+#[test]
+fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller() {
+    let s = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .map(|x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .to_vec(),
+    })
+    .unwrap();
+    for (u, speed) in [(-1.0, 1.0), (-0.25, 1.0), (0.25, 2.0), (1.0, 2.0)] {
+        let d = s.spline_line_derivatives([u, 0.0], [1.0, -1.0]).unwrap();
+        assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
+    }
+    assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
 }

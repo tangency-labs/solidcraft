@@ -44,6 +44,21 @@ pub enum BlendRefusal {
         /// Why.
         reason: NotBlendable,
     },
+    /// A variable round of a closed edge whose law has a corner where the edge closes: its
+    /// slope along the edge at the edge's start differs from its slope at the edge's end
+    /// (as a law through points rising from its start and falling back to it does), as
+    /// [`crate::blend::fillet_law::FilletLaw::corner_parameters`] tells a corner inside the
+    /// edge. The round's two ends there are two touch circles of the one ball at the
+    /// edge's vertex, and a round closing on itself is joined there in one section, which
+    /// builds only where they nearly coincide (`blend_refusal::law_corner_where_it_closes`).
+    LawCornerWhereItCloses {
+        /// The closed edge.
+        edge: EdgeId,
+        /// The law's radius per unit length along the edge at its start.
+        start_slope: f64,
+        /// The law's radius per unit length along the edge at its end.
+        end_slope: f64,
+    },
     /// A variable round of a closed edge whose law ends at another radius than it starts at,
     /// by more than the body's intersection tolerance: the edge's two ends are one vertex,
     /// and the round's balls there, one of each radius, are not one ball within `tolerance`,
@@ -143,10 +158,12 @@ pub enum SetbackTooShortWhy {
     /// at the least scale of it, on a grid of thousandths, at which the fill is certified
     /// convex; with its ease it lies within the corner's rooms.
     ConvexFill,
-    /// It stops short of where the rails of the rounds beside one of the corner's edges cross
-    /// the edge ([`crate::blend::blend_setback::distances`]). `least` is the farthest they
-    /// cross it from the vertex. A setback of `least` passes this test only: the corner's
-    /// later tests may still refuse it.
+    /// It does not reach past where the rails of the rounds beside one of the corner's edges
+    /// cross the edge ([`crate::blend::blend_setback::distances`]; between planar faces one
+    /// at the crossing, to a millionth of it, is refused too: the rails would cross at their
+    /// ends). `least` is the farthest they cross it from the vertex, which a setback must be
+    /// more than. One just past it ([`crate::blend::blend_setback::past_crossing`]) passes
+    /// this test only: the corner's later tests may still refuse it.
     RailsCross,
 }
 
@@ -206,6 +223,7 @@ impl BlendRefusal {
             Self::ChamferAngleTooLarge { edge, .. } => EntityRef::Edge(edge),
             Self::ContinuesInto { edge, .. } => EntityRef::Edge(edge),
             Self::EdgeNotBlendable { edge, .. } => EntityRef::Edge(edge),
+            Self::LawCornerWhereItCloses { edge, .. } => EntityRef::Edge(edge),
             Self::LawEndsApart { edge, .. } => EntityRef::Edge(edge),
             Self::RoundTooSmall { edge, .. } => EntityRef::Edge(edge),
             Self::SetbackTooLong { vertex, .. } => EntityRef::Vertex(vertex),
