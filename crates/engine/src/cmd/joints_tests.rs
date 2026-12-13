@@ -705,6 +705,29 @@ fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
     assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
 }
 
+/// A trace of a joint whose picked face is gone stood still and said nothing of why, where Drive
+/// Joints and Play give the reason and Sweep refuses with it. Its reply now lists the joint and
+/// why, as Play's `unmoved` does, and Keep Motion Trace names it when it refuses. A trace that
+/// moves lists nothing.
+#[test]
+fn a_trace_of_a_joint_whose_face_is_gone_says_why_the_point_stands_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let p = json!({"occurrence": "B", "point": [30, 10, 0], "joint": "Hinge", "from": 0, "to": 90, "samples": 3});
+    let moving = run(&mut s, "motion.trace", p.clone());
+    assert!(moving.get("unmoved").is_none(), "{moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let traced = run(&mut s, "motion.trace", p.clone());
+    assert_eq!(traced["unmoved"][0]["name"], "Hinge", "{traced}");
+    assert!(traced["unmoved"][0]["reason"].as_str().is_some_and(|r| r.contains("no longer exists")), "{traced}");
+    let refused = s.execute("motion.trace.keep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not move (Hinge: joint origin: the face") && refused.contains("no longer exists"), "{refused}");
+}
+
 #[test]
 fn unground_reports_the_solved_placement_and_moves() {
     let mut s = two_cubes();
@@ -5484,6 +5507,27 @@ fn a_changed_joint_type_keeps_only_its_own_slots() {
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 2);
     assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 1);
+}
+
+/// Effort, velocity, damping and friction are kept per value in N or N m, m/s or rad/s. A type
+/// change that turns a value's angle into a distance drops them, as it drops the value's limit: a
+/// hinge's 2 rad/s kept as a slider's 2 m/s went on to URDF, SDF, MJCF and the simulator.
+#[test]
+fn a_type_change_drops_the_dynamics_of_a_value_that_changes_unit() {
+    let mut s = sleeve();
+    let set = json!({"joint": "Sleeve", "effort": 4.0, "velocity": 2.0, "damping": 0.5, "friction": 0.1});
+    assert!(s.execute("joint.dynamics", &set).is_ok());
+    let velocity = |s: &Session| s.doc.assembly.joints[0].dynamics.first().copied().flatten().and_then(|d| d.velocity);
+    // A revolute's value is the sleeve's angle too: its dynamics stay.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
+    assert_eq!(velocity(&s), Some(2.0));
+    // A slider's is a distance: they go, and the list shows none.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "slider"})).is_ok());
+    assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none), "{:?}", s.doc.assembly.joints[0].dynamics);
+    let list = run(&mut s, "joint.list", json!({}));
+    let value = &list["joints"][0]["values"][0];
+    assert_eq!(value["name"], "distance", "{list}");
+    assert!(value["dynamics"].is_null(), "{list}");
 }
 
 #[test]
