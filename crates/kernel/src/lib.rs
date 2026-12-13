@@ -39,6 +39,13 @@
 /// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
+/// The stub build's STEP and IGES export, under the solidcore build's names: kernel-api's values,
+/// every write refused.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::step_export::{
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 // The geometry-making operations the line above would re-export unmarked: each marks its family.
@@ -58,6 +65,11 @@ pub use stub::body::*;
 /// its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
+#[cfg(not(feature = "solidcore"))]
+pub use stub::export::{
+    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export_bodies, step_export_bodies_with_pmi,
+    step_export_products,
+};
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::hlr;

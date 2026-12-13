@@ -14,6 +14,8 @@ pub mod body;
 pub(crate) mod dxf;
 /// The stub build's exact face and edge reads, each refused.
 pub mod eval_geometry;
+/// The stub build's STEP and IGES export: kernel-api's values, every write refused.
+pub mod export;
 /// The stub build's Forms maths, each call refused or unanswered.
 pub mod form_services;
 /// The stub build's hidden lines: kernel-api's values, every drawing refused.

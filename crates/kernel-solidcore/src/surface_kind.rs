@@ -497,9 +497,9 @@ pub fn revolution_axis(b: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
     Ok(solidcore_ops::axial_section::whole_revolution(&faces, !b.is_surface(), tol))
 }
 
-/// A whole round hole or boss of a body: solidcore's
+/// A whole round hole or boss of a body: kernel-api's plain value of solidcore's
 /// [`solidcore_ops::like_features::RoundFeature`], its faces the body's face indices.
-pub use solidcore_ops::like_features::RoundFeature;
+pub use solidcraft_kernel_api::step_export::RoundFeature;
 
 /// The whole round holes and bosses of `b`, grouped into like features (same way, radius and
 /// length within the body's tolerance): solidcore's [`solidcore_ops::like_features::like_features`],
@@ -513,7 +513,15 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
     if b.is_mesh() {
         return Err(KernelError::Failed("like features: a mesh body".into()));
     }
-    solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))
+    let groups = solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))?;
+    Ok(groups
+        .into_iter()
+        .map(|g| {
+            g.into_iter()
+                .map(|f| RoundFeature { faces: f.faces, origin: f.origin, axis: f.axis, radius: f.radius, length: f.length, inward: f.inward })
+                .collect()
+        })
+        .collect())
 }
 
 /// A face's analytic surface as ops' surface of revolution (a plane included).
