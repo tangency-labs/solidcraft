@@ -4510,6 +4510,57 @@ mod tests {
         }
     }
 
+    /// A design saved by SolidCraft 0.62.0 (its `solidcraft-cli run --save`), opened in a window
+    /// as the rebuild beside the window sees it.
+    fn opened_0_62_0(name: &str) -> Session {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+        assert!(s.rechecking());
+        s
+    }
+
+    /// #30989's saved designs: a Surface Extend saved by 0.62.0 rebuilds once when a window
+    /// opens it. That release numbered no result of the extension (its saved tag names no
+    /// family), so only the feature's fingerprint, salted since, tells this build it may make
+    /// another result; the extension is numbered with the offset family now. The half cylinder
+    /// (radius 10) of `surface-extend-grown-0.62.0.sc`, 20 high, its top (a whole side of its
+    /// box) extended 5: π · 10 · 25 = 250π. The rebuild evaluates it again and it comes out the
+    /// same (nothing said), its result this build's, tagged with the offset family; kept as
+    /// 0.62.0 saved it, its tag would name none.
+    #[test]
+    fn a_surface_extend_saved_by_0_62_0_rebuilds_once_when_opened() {
+        let want = 250.0 * std::f64::consts::PI;
+        let mut s = opened_0_62_0("surface-extend-grown-0.62.0.sc");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+        assert!(tag.iter().any(|(family, _)| *family == "offset"), "the saved result kept: {tag:?}");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!((area(&s, "Half") - want).abs() < want * 1e-6, "{}", area(&s, "Half"));
+    }
+
+    /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
+    /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
+    /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has
+    /// no tag, so the rebuild tries it again; it extends the trimmed top now (π · 10 · 20 = 200π),
+    /// and the body that came out differently is kept as saved (π · 10 · 15 = 150π) and said, as
+    /// for any result another build made.
+    #[test]
+    fn a_trimmed_extension_0_62_0_refused_is_tried_again_when_opened() {
+        let pi = std::f64::consts::PI;
+        let mut s = opened_0_62_0("surface-extend-refused-0.62.0.sc");
+        let grow = s.doc.find_feature("Grow").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert!(error(&s).is_some_and(|e| e.contains("trimmed edge")), "{:?}", error(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Half"), "{said}");
+        assert_eq!(error(&s), None, "extended by this build");
+        assert!(s.doc.find_feature("Half Saved Model").is_some(), "{said}");
+        assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "kept as saved: {}", area(&s, "Half"));
+    }
+
     /// #30989 on a spline wall (a B-spline surface, no analytic kind): a fit-point spline
     /// extruded 20 (one wall), cut flat at z = 15 and its top extended 5. The wall is the spline
     /// swept straight up, so its area is the spline's length times the height: the extended
