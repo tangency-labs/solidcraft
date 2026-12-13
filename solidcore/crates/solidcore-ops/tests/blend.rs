@@ -23313,11 +23313,20 @@ fn issue_31631_round_foot_of_one_overlapping_boss() {
     };
 
     let cases: &[(f64, f64, f64, &[f64])] = &[
-        (9.0, 4.5, 13.0, &[0.5, 0.7, 0.8, 0.9, 1.0, 1.2]),
-        (8.0, 8.0, 15.0, &[1.5, 1.8, 2.0]),
-        (10.0, 5.0, 14.9, &[1.2, 1.5, 2.0]),
+        (
+            9.0,
+            4.5,
+            13.0,
+            &[0.3, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.5, 2.0, 3.0],
+        ),
+        (10.0, 5.5, 14.5, &[0.4, 0.5, 0.6, 0.7]),
+        (10.0, 5.0, 14.0, &[0.3, 0.4, 0.5]),
+        (10.0, 5.0, 14.9, &[1.1, 1.19, 1.2, 1.5, 2.0, 2.5]),
+        (8.0, 8.0, 15.0, &[1.5, 1.8, 2.0, 2.5]),
+        (6.0, 6.0, 11.0, &[1.0, 1.1, 1.2, 1.5]),
     ];
 
+    let mut failures = Vec::new();
     for all_on in [true, false] {
         if all_on {
             all_fixes();
@@ -23359,10 +23368,12 @@ fn issue_31631_round_foot_of_one_overlapping_boss() {
                     Corners::Filled,
                     options,
                 );
-                assert!(
-                    res.is_ok(),
-                    "R1={r1} R2={r2} D={d} r={r} all_on={all_on} must succeed: {res:?}"
-                );
+                if let Err(e) = res {
+                    failures.push(format!(
+                        "R1={r1} R2={r2} D={d} r={r} all_on={all_on}: {e:?}"
+                    ));
+                    continue;
+                }
                 let check = body.check(CheckLevel::All).unwrap();
                 assert!(
                     check.is_valid(),
@@ -23387,4 +23398,10 @@ fn issue_31631_round_foot_of_one_overlapping_boss() {
         }
     }
     all_fixes();
+    assert!(
+        failures.is_empty(),
+        "failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
