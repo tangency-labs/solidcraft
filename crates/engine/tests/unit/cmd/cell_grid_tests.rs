@@ -272,6 +272,15 @@ fn a_grid_over_the_warning_size_says_it_is_slow() {
     run(&mut s, "sketch.finish", json!({}));
     let r = cut(&mut s, json!({"through_all": true, "size": 8, "web": 4, "anchor": [6, 6, 0]})).unwrap();
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("cells") && w.contains(&solidcraft_doc::SLOW_CUT_CELLS.to_string())), "{r}");
+    // The command says it; the feature keeps no warning for it, which would stay on the timeline
+    // with nothing the user could put right (#32143).
+    let id = r["feature"].as_u64().unwrap();
+    assert_eq!(s.model.result(id).unwrap().warning, None);
+    let listed = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    assert!(!listed.to_string().contains("takes a while"), "{listed}");
+    // An edit of the grid leaves no warning behind either.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"web": 3}}));
+    assert_eq!(s.model.result(id).unwrap().warning, None);
 }
 
 #[test]
