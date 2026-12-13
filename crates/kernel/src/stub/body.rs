@@ -1422,6 +1422,14 @@ pub fn union_all(_bodies: &[&Body]) -> Result<Body> {
     refused("union")
 }
 
+/// A mesh body from triangles (`positions` in mm).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mesh_body(_positions: &[Vec3], _triangles: &[[u32; 3]]) -> Result<Body> {
+    refused("mesh body")
+}
+
 /// The box with corners `a` and `b`.
 ///
 /// # Errors

@@ -16,8 +16,13 @@ use solidcore_record::brep::Brep;
 use crate::import::{ImportIssue, StepNode};
 use crate::look::Paint;
 
+/// Deepest assembly nesting an import follows.
+pub const MAX_ASSEMBLY_DEPTH: usize = 32;
 /// Most body instances in one import.
 pub const MAX_BODIES: usize = 10_000;
+/// Most product occurrences and mapped representations an import visits (a shared sub-assembly
+/// used twice at every level would otherwise grow exponentially).
+pub const MAX_VISITS: usize = 100_000;
 
 /// Hash, serialised byte length and SHA-256 digest of [`ImportRecords`], computed once by the
 /// kernel ([`ImportRecords::digest_with`]).

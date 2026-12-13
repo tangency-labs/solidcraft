@@ -64,9 +64,9 @@ pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
-    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, records_digest, records_from_bodies, records_import, records_import_shared,
-    records_import_shared_with_workers, records_noted, records_text, step_import, step_import_selection_shared, step_import_shared,
-    step_import_shared_with_workers, step_import_unchecked,
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, iges_native_system_bytes, import_trims, records_digest, records_from_bodies,
+    records_import, records_import_shared, records_import_shared_with_workers, records_noted, records_text, step_import,
+    step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -115,11 +115,16 @@ pub mod curves;
 pub mod datum;
 pub mod developables;
 pub mod evaluate;
-#[cfg(feature = "solidcore")]
 mod exchange;
 pub mod failure;
 #[cfg(feature = "solidcore")]
-pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
+pub use exchange::decode_native_body;
+pub use exchange::{step_brep_with_forms, step_string};
+/// An import's limits, which every reader of an assembly applies alike, in every build: the
+/// deepest nesting followed, the most bodies, and the most occurrences visited.
+pub use solidcraft_kernel_api::import_records::{
+    MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH, MAX_BODIES as IMPORT_MAX_BODIES, MAX_VISITS as IMPORT_MAX_VISITS,
+};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
 /// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.

@@ -291,3 +291,21 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
 pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
     unread("records import")
 }
+
+/// What [`import_trims`] lends a reader of exact bodies: the stub makes no trim curves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoTrims;
+
+/// The trim curves an importer's exact bodies are made with: none in the stub build, which reads
+/// no exact body.
+#[must_use]
+pub fn import_trims() -> &'static NoTrims {
+    &NoTrims
+}
+
+/// The native system an IGES global section names: unknown (empty) in the stub build, which
+/// reads no IGES file.
+#[must_use]
+pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> String {
+    super::unanswered("iges_native_system_bytes", String::new())
+}

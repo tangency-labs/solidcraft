@@ -5,27 +5,45 @@
 //! (cadmpeg's neutral CAD model) is not the kernel's: `crates/cadmpeg` reads and writes it
 //! through `solidcore-cadir` (RFC 0021).
 
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Exchange;
 use solidcraft_kernel_api::record::brep::{Brep, Surface};
-use solidcraft_kernel_api::{Exchange, OpKind, StepRefused};
+use solidcraft_kernel_api::{OpKind, StepRefused};
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
-/// `text` as a STEP string literal, quoted and escaped.
+/// `text` as a STEP string literal, quoted and escaped. The stub build has no kernel to write
+/// STEP and answers the empty literal, `''`.
 #[must_use]
 pub fn step_string(text: &str) -> String {
     match which(OpKind::Exchange) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.step_string(text),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = text;
+            unanswered("step_string", "''".to_owned())
+        }
     }
 }
 
 /// A record as native STEP geometry, substituting parameter forms for selected analytic surfaces.
 ///
 /// # Errors
-/// The kernel's refusal of a record it cannot write.
+/// The kernel's refusal of a record it cannot write; always in the stub build.
 pub fn step_brep_with_forms(record: &Brep, name: &str, use_form: fn(&Surface) -> bool) -> Result<String, StepRefused> {
     match which(OpKind::Exchange) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.step_brep_with_forms(record, name, use_form),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (record, name, use_form);
+            Err(StepRefused(format!("STEP export: {NO_KERNEL}")))
+        }
     }
 }
 
@@ -35,11 +53,34 @@ pub fn step_brep_with_forms(record: &Brep, name: &str, use_form: fn(&Surface) ->
 ///
 /// # Errors
 /// Bytes that are not a stored body, or a body no kernel here reads back.
+#[cfg(feature = "solidcore")]
 pub fn decode_native_body(bytes: &[u8]) -> crate::Result<crate::Body> {
     solidcraft_kernel_solidcore::decode_native_body_with(bytes, &crate::held_kernel::restore)
 }
 
-#[cfg(test)]
+/// The stub build has no kernel to write STEP.
+#[cfg(all(test, not(feature = "solidcore")))]
+mod stub_tests {
+    use super::*;
+
+    #[test]
+    fn the_stub_writes_no_step() {
+        assert_eq!(step_string("it's"), "''");
+        let empty = Brep {
+            version: solidcraft_kernel_api::record::brep::VERSION,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: Vec::new(),
+        };
+        let refused = step_brep_with_forms(&empty, "part", |_| false);
+        assert!(refused.is_err_and(|e| e.0.contains(NO_KERNEL)));
+    }
+}
+
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 
