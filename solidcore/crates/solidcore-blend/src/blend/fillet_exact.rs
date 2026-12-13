@@ -784,17 +784,16 @@ pub fn ball_zone_state(
         // the collapsed offset as it is at this end: (solidcore #2652) a focal curve read again
         // at the end's own foot, (solidcraft #23594) or where the ball touches the face there
         let here = if let Some((off, _, base, ends)) = focal.as_ref() {
-            let at = match ends.get(end).copied().flatten() {
-                Some(uv) => uv,
-                None => {
-                    let domain = base.natural_uv_domain_with_nurb(k)?;
-                    let dropped =
-                        base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
-                    if !dropped.success {
-                        return Ok(CollapsedBallZone::Unclassified);
-                    }
-                    dropped.result_uv
+            let at = if let Some(uv) = ends.get(end).copied().flatten() {
+                uv
+            } else {
+                let domain = base.natural_uv_domain_with_nurb(k)?;
+                let dropped =
+                    base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
+                if !dropped.success {
+                    return Ok(CollapsedBallZone::Unclassified);
                 }
+                dropped.result_uv
             };
             let Some(at_end) = focal_offset(k, base, at, *off, tol)? else {
                 return Ok(CollapsedBallZone::Unclassified);
