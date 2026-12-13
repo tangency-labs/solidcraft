@@ -567,6 +567,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
