@@ -1077,7 +1077,13 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
-            out.angle_deg = Some(json!(cos.clamp(-1.0, 1.0).det_acos().to_degrees()));
+            let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
+            // A face's, a plane's or a profile's direction is its normal, an edge's or a line's
+            // runs along it: a line and a plane meet at the angle between the line and the plane,
+            // which is what is left of a right angle after the angle to the normal.
+            let normal = |sel: Option<&Sel>| matches!(sel, Some(Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. }));
+            let angle = if normal(sels.first()) == normal(sels.get(1)) { to_normal } else { 90.0 - to_normal };
+            out.angle_deg = Some(json!(angle));
         }
     }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
