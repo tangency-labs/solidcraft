@@ -3657,6 +3657,15 @@ mod tests {
     /// line so it uses the tangent from the arriving side at both ends.
     #[test]
     fn a_crossing_step_lands_on_a_smooth_surface_knot() {
+        trace_across_a_smooth_surface_knot(false);
+    }
+
+    #[test]
+    fn a_through_point_on_a_smooth_knot_preserves_the_incoming_trim() {
+        trace_across_a_smooth_surface_knot(true);
+    }
+
+    fn trace_across_a_smooth_surface_knot(snap: bool) {
         use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
@@ -3681,15 +3690,22 @@ mod tests {
             .expect("surface"),
         );
         let diagonal = std::f64::consts::FRAC_1_SQRT_2;
-        let cutter = plane([0.0, 0.0, -0.5], [diagonal, diagonal, 0.0], [0.0, 0.0, 1.0]);
+        let z = if snap { -1.0 } else { 1.0 };
+        let cutter = plane(
+            [0.0, 0.0, -0.5 * z],
+            [diagonal, diagonal, 0.0],
+            [0.0, 0.0, z],
+        );
         let mut si = intersector(&k, &surface, &cutter);
         si.this_approx_tol_3d = 1e-5;
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 1.0, 0.0);
         let mut start = TsectPnt::new();
         si.compute_point_values(
             &k,
             [Point2::new(0.2, 0.4), Point2::new(0.2 / diagonal, 0.5)],
             &mut start,
-            None,
+            Some(&direction),
             None,
         )
         .expect("start");
@@ -3710,8 +3726,23 @@ mod tests {
         let arriving = end.uv_deriv(SrfIndex::First);
         assert!((arriving.y - 2.0 * arriving.x).abs() < 1e-12);
 
+        let through = snap.then(|| {
+            let mut point = TsectPnt::new();
+            si.compute_point_values(&k, exactly_on_knot, &mut point, None, None)
+                .expect("through point");
+            assert!(point.crv_deriv().x < 0.0);
+            let id = si.alloc_point(point);
+            si.add_through_point(id).expect("register through point");
+            id
+        });
         si.trace_curve(&k, prev, &[])
             .expect("trace across the line");
+        if let Some(id) = through {
+            assert!(
+                !si.through_points.contains(&id),
+                "trace must snap to the through point"
+            );
+        }
         let mut curves = TsectCurves::default();
         si.flush_curve(&k, &mut curves).expect("flush the trace");
         assert_eq!(curves.curves_3d.len(), 1);
@@ -3721,7 +3752,8 @@ mod tests {
         };
         let (knots, _) = spline.knots(None).expect("trim knots");
         let stations: Vec<_> = knots
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&t| {
                 uv.evaluate_point(&k, t)
                     .expect("trim point")
@@ -3732,6 +3764,17 @@ mod tests {
         let [station] = stations.as_slice() else {
             panic!("expected one knot station, got {stations:?}");
         };
+        let before_knot = knots.iter().rev().copied().find(|t| t < station).unwrap();
+        let t = (before_knot + station) / 2.0;
+        let trim = uv.evaluate_point(&k, t).unwrap();
+        let image = surface
+            .evaluate_point(&k, Point2::new(trim.x, trim.y))
+            .unwrap();
+        let error = image.distance(curves.curves_3d[0].evaluate_point(&k, t).unwrap());
+        assert!(
+            error <= si.this_approx_tol_3d,
+            "incoming trim error {error}"
+        );
         let before = uv.evaluate(&k, *station, 1, false, false).unwrap()[1];
         let after = uv.evaluate(&k, *station, 1, true, false).unwrap()[1];
         assert!(before.x > 0.0 && after.x > 0.0);
