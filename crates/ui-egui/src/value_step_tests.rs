@@ -71,6 +71,9 @@ fn anything_but_a_plain_number_is_left_as_typed() {
 /// than the window, with value stepping on (`Field::new`) or off as by default (`Field::off`).
 struct Field {
     on: bool,
+    hover_on: bool,
+    increment: f64,
+    widget_enabled: bool,
     ctx: egui::Context,
     app: SolveApp,
     text: String,
@@ -82,20 +85,40 @@ struct Field {
 
 impl Field {
     fn new(text: &str) -> Self {
-        Self::with(text, true)
+        Self::with_options(text, true, false, 1.0, true)
     }
 
     fn off(text: &str) -> Self {
-        Self::with(text, false)
+        Self::with_options(text, false, false, 1.0, true)
     }
 
-    fn with(text: &str, on: bool) -> Self {
+    fn hover(text: &str, hover_on: bool, increment: f64) -> Self {
+        let mut f = Self::with_options(text, false, hover_on, increment, false);
+        f.frame(Vec::new());
+        f
+    }
+
+    fn with_options(text: &str, on: bool, hover_on: bool, increment: f64, focus: bool) -> Self {
         let ctx = egui::Context::default();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         crate::params_dialog::publish(&mut app, &ctx);
         let id = egui::Id::unique("value_step_test_field");
-        let mut f = Self { on, ctx, app, text: text.into(), id, changed: false, rect: egui::Rect::NOTHING, scroll: egui::Id::NULL };
-        f.ctx.memory_mut(|m| m.request_focus(id));
+        let mut f = Self {
+            on,
+            hover_on,
+            increment,
+            widget_enabled: true,
+            ctx,
+            app,
+            text: text.into(),
+            id,
+            changed: false,
+            rect: egui::Rect::NOTHING,
+            scroll: egui::Id::NULL,
+        };
+        if focus {
+            f.ctx.memory_mut(|m| m.request_focus(id));
+        }
         f.frame(Vec::new());
         f.frame(Vec::new());
         f
@@ -107,13 +130,17 @@ impl Field {
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
                 set_enabled(ui.ctx(), self.on);
+                set_hover_enabled(ui.ctx(), self.hover_on);
+                set_increment(ui.ctx(), self.increment);
                 crate::params_dialog::publish(&mut self.app, ui.ctx());
                 self.scroll = egui::ScrollArea::vertical()
                     .max_height(200.0)
                     .show(ui, |ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
-                        self.changed = crate::params_dialog::complete(ui, &r, &mut self.text);
-                        self.rect = r.rect;
+                        ui.add_enabled_ui(self.widget_enabled, |ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
+                            self.changed = crate::params_dialog::complete(ui, &r, &mut self.text);
+                            self.rect = r.rect;
+                        });
                         ui.add_space(1000.0);
                     })
                     .id;
@@ -359,24 +386,129 @@ fn off_by_default_the_keys_and_the_wheel_do_what_they_did() {
 #[test]
 fn the_preference_is_on_the_design_page() {
     let mut h = Harness::new();
-    crate::prefs::set(&mut h.app, &json!({"step_values": true})).unwrap();
+    assert!(!crate::prefs::Prefs::default().step_values_on_hover);
+    assert_eq!(crate::prefs::Prefs::default().value_step_increment, 1.0);
+    let empty: crate::prefs::Prefs = serde_json::from_value(json!({})).unwrap();
+    assert!(!empty.step_values_on_hover);
+    assert_eq!(empty.value_step_increment, 1.0);
+
+    crate::prefs::set(&mut h.app, &json!({"step_values": true, "step_values_on_hover": true, "value_step_increment": 2.5})).unwrap();
     assert!(h.app.preferences.step_values);
-    crate::prefs::set(&mut h.app, &json!({"step_values": false})).unwrap();
+    assert!(h.app.preferences.step_values_on_hover);
+    assert_eq!(h.app.preferences.value_step_increment, 2.5);
+    assert!(crate::prefs::set(&mut h.app, &json!({"value_step_increment": 0.0})).is_err());
+    assert!(crate::prefs::set(&mut h.app, &json!({"value_step_increment": -1.0})).is_err());
+    assert!(crate::prefs::set(&mut h.app, &json!({"value_step_increment": 1001.0})).is_err());
+
+    crate::prefs::set(&mut h.app, &json!({"step_values": false, "step_values_on_hover": false, "value_step_increment": 1.0})).unwrap();
     h.call("ui.prefs", json!({"open": "Design"}));
     h.frames(3);
-    // The row can be below the page's fold: scroll the page to it, as a user would, a little at a
-    // time so the page's length doesn't matter.
-    for _ in 0..40 {
-        let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_prefs"))).unwrap();
-        let row = crate::scenario::handle_at("prefs:step_values").expect("the Design page shows the row");
-        if window.shrink(60.0).contains(row) {
-            break;
+    let scroll_to = |h: &mut Harness, handle: &str| {
+        for _ in 0..40 {
+            let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_prefs"))).unwrap();
+            let row = crate::scenario::handle_at(handle).expect("the Design page shows the row");
+            if window.shrink(60.0).contains(row) {
+                break;
+            }
+            let delta = if row.y > window.center().y { -60.0 } else { 60.0 };
+            h.call("ui.scroll", json!({"x": window.center().x, "y": window.center().y, "delta": delta}));
+            h.frames(10);
         }
-        let delta = if row.y > window.center().y { -60.0 } else { 60.0 };
-        h.call("ui.scroll", json!({"x": window.center().x, "y": window.center().y, "delta": delta}));
-        h.frames(10);
-    }
+    };
+    scroll_to(&mut h, "prefs:step_values");
     h.step(&json!({"click": {"handle": "prefs:step_values"}})).unwrap();
     h.frames(2);
     assert!(h.app.preferences.step_values, "the Design page's checkbox turns it on");
+
+    scroll_to(&mut h, "prefs:step_values_on_hover");
+    h.step(&json!({"click": {"handle": "prefs:step_values_on_hover"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.step_values_on_hover, "the hover checkbox turns on");
+
+    scroll_to(&mut h, "prefs:value_step_increment");
+    assert!(crate::scenario::handle_at("prefs:value_step_increment").is_some(), "the increment field is published");
+}
+
+#[test]
+fn stepped_by_uses_configured_increment() {
+    for (text, tenths, increment, want) in [
+        ("20 mm", 10, 0.5, Some("20.5 mm")),
+        ("20 mm", -10, 0.25, Some("19.75 mm")),
+        ("20", 10, 5.0, Some("25")),
+        ("20.0 mm", 10, 5.0, Some("25.0 mm")),
+        ("10 in", 10, 0.125, Some("10.125 in")),
+        ("45 deg", 100, 0.5, Some("50 deg")),
+        ("45°", 1, 0.5, Some("45.05°")),
+        ("2,5 mm", 10, 0.25, Some("2,75 mm")),
+        ("width / 2", 10, 2.5, None),
+        ("10 mm", 10, 0.0, None),
+        ("10 mm", 10, -1.0, None),
+        ("10 mm", 10, f64::NAN, None),
+        ("10 mm", 10, f64::INFINITY, None),
+    ] {
+        assert_eq!(stepped_by(text, tenths, increment).as_deref(), want, "{text:?} by {tenths} tenths * {increment}");
+    }
+    assert!(stepped_by("1", i64::MAX, 2.5).is_some());
+    assert!(stepped_by("1", i64::MIN, 2.5).is_some());
+}
+
+#[test]
+fn hover_wheel_steps_unfocused_field_only_when_opted_in() {
+    let mut off = Field::hover("20 mm", false, 2.5);
+    let over_off = off.rect.center();
+    off.wheel(over_off, MouseWheelUnit::Line, -3.0);
+    for _ in 0..30 {
+        off.frame(vec![Event::PointerMoved(over_off)]);
+    }
+    assert_eq!(off.text, "20 mm", "unfocused field does not step when hover opt-in is off");
+    assert!(off.scrolled() > 0.0, "panel scrolls instead when hover opt-in is off");
+
+    let mut on = Field::hover("20 mm", true, 2.5);
+    let over = on.rect.center();
+    assert!(!on.ctx.memory(|m| m.has_focus(on.id)), "starts unfocused");
+    on.wheel(over, MouseWheelUnit::Line, 1.0);
+    assert_eq!(on.text, "22.5 mm", "hover wheel steps by configured increment without focus");
+    assert!(!on.ctx.memory(|m| m.has_focus(on.id)), "hover stepping does not steal focus");
+    on.wheel(over, MouseWheelUnit::Line, -2.0);
+    assert_eq!(on.text, "17.5 mm", "hover wheel down steps down by 2x increment");
+    for _ in 0..30 {
+        on.frame(vec![Event::PointerMoved(over)]);
+    }
+    assert_eq!(on.scrolled(), 0.0, "panel does not scroll while hover-stepping");
+
+    // Disabled fields are ignored.
+    on.widget_enabled = false;
+    on.frame(vec![Event::PointerMoved(over)]);
+    on.wheel(over, MouseWheelUnit::Line, 1.0);
+    assert_eq!(on.text, "17.5 mm", "disabled field does not step");
+
+    // Expressions stay untouched.
+    let mut expr = Field::hover("width / 2", true, 2.5);
+    let over_expr = expr.rect.center();
+    expr.wheel(over_expr, MouseWheelUnit::Line, 1.0);
+    assert_eq!(expr.text, "width / 2");
+}
+
+#[test]
+fn flange_height_hover_scrolls_with_custom_increment_without_focus() {
+    let mut h = edge_flange(false);
+    h.app.preferences.step_values_on_hover = true;
+    h.app.preferences.value_step_increment = 2.5;
+    h.frames(2);
+    let id = egui::Id::unique("sc_canvas_value");
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.frames(2);
+    assert!(!h.ctx.memory(|m| m.has_focus(id)), "Height box starts unfocused");
+    h.call("ui.camera", json!({"target": [50, 0, 15], "distance": 40}));
+    h.frames(4);
+    let rect = h.ctx.read_response(id).unwrap().rect;
+    let cam = h.app.cam;
+    h.call("ui.scroll", json!({"x": rect.center().x, "y": rect.center().y, "delta": 40.0}));
+    h.frames(2);
+    assert_eq!(flange(&h).1, "12.5 mm", "hover notch up adds 2.5 mm without clicking");
+    assert_eq!(h.app.cam, cam, "camera does not zoom");
+    assert!(!h.ctx.memory(|m| m.has_focus(id)), "hover scroll does not steal focus");
+    h.call("ui.scroll", json!({"x": rect.center().x, "y": rect.center().y, "delta": -80.0}));
+    h.frames(2);
+    assert_eq!(flange(&h).1, "7.5 mm", "two hover notches down step by 5.0 mm");
 }

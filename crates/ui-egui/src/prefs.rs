@@ -1070,6 +1070,9 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// The amount each arrow press or wheel notch adds to a plain number in its unit (Preferences › Design).
+pub const VALUE_STEP_INCREMENT: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
@@ -5399,6 +5402,9 @@ fn prepare_preferences(
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
     }
+    if !accepted::value_step_increment(&new) {
+        return Err("`value_step_increment` must be 0.001…1000".into());
+    }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};
         return Err(format!("`max_sketch_points` must be {DEFAULT_POINTS}…{CEILING_POINTS}"));
@@ -8477,7 +8483,9 @@ mod tests {
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("step_values_on_hover", json!(true), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
+            ("value_step_increment", json!(2.5), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
             ("stand_up_unknown", json!("ask"), PAGE_DESIGN),

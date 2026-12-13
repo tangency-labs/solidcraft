@@ -70,7 +70,7 @@ pub(crate) fn add_number<'a>(
         });
     // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
     if let Some(host) = crate::expressions(ui.ctx()) {
-        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
+        let hovered = hovered_number(ui, id);
         let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
         let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
         ui.ctx().input_mut(|i| {
@@ -97,6 +97,23 @@ pub(crate) fn add_number<'a>(
 pub(crate) fn add_plain_number<'a>(ui: &mut egui::Ui, drag: egui::DragValue<'a>, parse: impl 'a + Fn(&str) -> Option<f64>) -> egui::Response {
     let formatter = ui.style().number_formatter.clone();
     add_number(ui, drag, move |value, decimals| formatter.format(value, decimals), parse)
+}
+
+/// Whether the next `DragValue` to be added in `ui` (identified by `id`) is hovered, clipped to
+/// `ui.clip_rect()`, and not covered by another layer.
+fn hovered_number(ui: &egui::Ui, id: egui::Id) -> bool {
+    ui.is_enabled()
+        && ui.ctx().read_response(id).is_some_and(|last| {
+            ui.input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| last.rect.intersect(ui.clip_rect()).contains(p) && ui.ctx().layer_id_at(p).is_none_or(|top| top == last.layer_id))
+        })
+}
+
+/// Read and claim any unfocused hover-scroll delta for the next `DragValue` in `ui`.
+pub(crate) fn take_hover_wheel_delta(ui: &egui::Ui) -> f64 {
+    let Some(host) = crate::expressions(ui.ctx()) else { return 0.0 };
+    let id = ui.next_auto_id();
+    host.hover_wheel_delta(ui, id, hovered_number(ui, id))
 }
 
 /// Record a numeric editor's text without changing its editing or completion contract.

@@ -14,6 +14,14 @@ fn enabled_id() -> egui::Id {
     egui::Id::unique("value_step_enabled")
 }
 
+fn hover_enabled_id() -> egui::Id {
+    egui::Id::unique("value_step_hover_enabled")
+}
+
+fn increment_id() -> egui::Id {
+    egui::Id::unique("value_step_increment")
+}
+
 /// Turn stepping on or off for this frame, from the preference (the app calls this every frame).
 pub(crate) fn set_enabled(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(enabled_id(), on));
@@ -24,42 +32,74 @@ pub(crate) fn enabled(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(enabled_id())).unwrap_or(false)
 }
 
+/// Turn hover-only wheel stepping on or off for this frame, from the preference.
+pub(crate) fn set_hover_enabled(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(hover_enabled_id(), on));
+}
+
+/// Whether hovering a value field without focus steps it on the mouse wheel.
+pub(crate) fn hover_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(hover_enabled_id())).unwrap_or(false)
+}
+
+/// Whether the mouse wheel may step a value field this frame (either focused or on hover).
+pub(crate) fn wheel_enabled(ctx: &egui::Context) -> bool {
+    enabled(ctx) || hover_enabled(ctx)
+}
+
+/// Set the step increment for plain-number value fields this frame, from the preference.
+pub(crate) fn set_increment(ctx: &egui::Context, increment: f64) {
+    ctx.data_mut(|d| d.insert_temp(increment_id(), increment));
+}
+
+/// The step increment for plain-number value fields this frame (defaults to 1.0 if unset or invalid).
+pub(crate) fn increment(ctx: &egui::Context) -> f64 {
+    ctx.data(|d| d.get_temp::<f64>(increment_id())).filter(|v| v.is_finite() && crate::prefs::VALUE_STEP_INCREMENT.contains(v)).unwrap_or(1.0)
+}
+
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
 const MAX_NOTCHES: f32 = 100.0;
 
-/// Step the number in `text` for this frame's Up/Down presses and, with the pointer over the
-/// field, its wheel input, while `resp`'s field has the keyboard. The wheel over such a field
-/// steps it instead of scrolling the panel under it. Returns whether the text changed; the whole
-/// new text is then selected, so typing replaces it, as after a pick.
+/// Step the number in `text` for this frame's Up/Down presses (while focused and `step_values` is
+/// on) and wheel input (while hovered and either `step_values_on_hover` is on or the field is
+/// focused with `step_values` on). Returns whether the text changed; when focused, the whole new
+/// text is selected, so typing replaces it, as after a pick.
 pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let wheel_key = resp.id.with("value_step_wheel");
-    let hovered = resp.hovered();
+    let hovered = ui.is_enabled() && resp.hovered();
     if !hovered {
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
     }
-    if !enabled(ui.ctx()) || !resp.has_focus() || plain(text).is_none() {
+    let focused = resp.has_focus();
+    let allow_keys = ui.is_enabled() && enabled(ui.ctx()) && focused;
+    let allow_wheel = hovered && (hover_enabled(ui.ctx()) || (enabled(ui.ctx()) && focused));
+    if (!allow_keys && !allow_wheel) || plain(text).is_none() {
         return false;
     }
-    let mut tenths = ui.input(key_tenths);
-    if hovered {
+    let mut tenths = if allow_keys { ui.input(key_tenths) } else { 0 };
+    if allow_wheel {
         tenths = tenths.saturating_add(wheel_tenths(ui, wheel_key));
         crate::navigation::claim_wheel(ui.ctx());
     }
     if tenths == 0 {
         return false;
     }
-    let Some(new) = stepped(text, tenths) else { return false };
+    let Some(new) = stepped_by(text, tenths, increment(ui.ctx())) else { return false };
     // Nothing after the field acts on these keys as well.
-    ui.ctx().input_mut(|i| {
-        i.events.retain(
-            |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
-        );
-    });
+    if allow_keys {
+        ui.ctx().input_mut(|i| {
+            i.events.retain(
+                |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
+            );
+        });
+    }
     *text = new;
-    let n = text.chars().count();
-    let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-    state.store(ui.ctx(), resp.id);
+    if focused {
+        let n = text.chars().count();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+        state.store(ui.ctx(), resp.id);
+    }
     // The field was drawn with the old text this frame.
     ui.ctx().request_repaint();
     true
@@ -72,17 +112,40 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
 /// keyboard, or the pointer off it.
 pub(crate) fn drag_notches(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
     let wheel_key = id.with("value_step_wheel");
-    if !hovered {
+    if !ui.is_enabled() || !hovered {
         ui.data_mut(|d| d.remove::<f32>(wheel_key));
         return 0;
     }
-    if !enabled(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
+    if !ui.memory(|m| m.has_focus(id)) {
+        return 0;
+    }
+    if !wheel_enabled(ui.ctx()) {
         return 0;
     }
     // Read the wheel before claiming it: the claim takes the events.
     let tenths = wheel_tenths(ui, wheel_key);
     crate::navigation::claim_wheel(ui.ctx());
     tenths / 10
+}
+
+/// The wheel delta for an unfocused drag-or-type number field when `step_values_on_hover` is on,
+/// scaled by the configured increment (`value_step_increment`). Focused fields are handled by
+/// [`drag_notches`]. Claims the wheel so the panel or camera under the field does not scroll.
+pub(crate) fn hover_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
+    let wheel_key = id.with("value_step_wheel");
+    if !ui.is_enabled() || !hovered {
+        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+        return 0.0;
+    }
+    if ui.memory(|m| m.has_focus(id)) || !hover_enabled(ui.ctx()) {
+        return 0.0;
+    }
+    let tenths = wheel_tenths(ui, wheel_key);
+    crate::navigation::claim_wheel(ui.ctx());
+    if tenths == 0 {
+        return 0.0;
+    }
+    (tenths as f64 / 10.0) * increment(ui.ctx())
 }
 
 /// One step in tenths for these modifiers: 10 (one), 100 with Shift, 1 with Alt. `None` with Ctrl
@@ -181,13 +244,32 @@ fn plain(text: &str) -> Option<Plain> {
     Some(Plain { start, end: start + len, value, places, comma: mark == Some(',') })
 }
 
+/// The fewest decimal places, at most six, that write `amount` as it is.
+fn places(amount: f64) -> usize {
+    const POW10: [f64; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
+    let a = amount.abs();
+    POW10.iter().position(|&scale| ((a * scale).round() / scale - a).abs() <= a * 1e-9).unwrap_or(6)
+}
+
+/// `text` with its plain number moved by `tenths` tenths of `increment`, preserving at least its
+/// existing decimal places (and adding as many as `delta` needs). `None` when `text` is not a
+/// plain number or `increment` is invalid.
+pub(crate) fn stepped_by(text: &str, tenths: i64, increment: f64) -> Option<String> {
+    if !increment.is_finite() || increment <= 0.0 {
+        return None;
+    }
+    let p = plain(text)?;
+    let delta = (tenths as f64 / 10.0) * increment;
+    let places = places(delta).max(p.places);
+    rewritten(text, &p, p.value + delta, places)
+}
+
 /// `text` with its plain number moved by `tenths` tenths, in the places it was written with (one
 /// more for a tenth step on a whole number): "20 mm" up one is "21 mm", "2.5" up a tenth "2.6".
 /// `None` when `text` is not a plain number.
+#[cfg(test)]
 fn stepped(text: &str, tenths: i64) -> Option<String> {
-    let p = plain(text)?;
-    let places = if tenths % 10 == 0 { p.places } else { p.places.max(1) };
-    rewritten(text, &p, p.value + tenths as f64 / 10.0, places)
+    stepped_by(text, tenths, 1.0)
 }
 
 /// `text` with its plain number moved by what `by` answers for the unit it is written in (the

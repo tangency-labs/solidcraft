@@ -2083,6 +2083,10 @@ impl ui_kit::Expressions for DocExpressions {
         crate::value_step::drag_notches(ui, id, hovered)
     }
 
+    fn hover_wheel_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
+        crate::value_step::hover_delta(ui, id, hovered)
+    }
+
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
         crate::prefs::unit_scale(units)
     }
