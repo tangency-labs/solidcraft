@@ -622,3 +622,194 @@ fn weld_interactions_timing() {
         }
     }
 }
+
+/// pg2 group 8 (#24180 W6, 13 Dec): each weld type's preview (tell, groove, closed, build, mesh;
+/// cold, then warm) next to its floor, the least the result itself costs: its beads made from
+/// their finished records (no geometry worked out at all) and meshed for the view as the preview
+/// meshes them. Any build of these beads costs at least that, so where the warm preview is under
+/// 100 times the floor, 100x is impossible for that weld. `WT_ONLY` keeps the cases whose name
+/// holds it. Run with
+/// `cargo test -p solidcraft-engine --test weld_timing weld_floor_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing probe on the playground model: run by hand"]
+fn weld_floor_timing() {
+    solidcraft_engine_app::install();
+    use solidcraft_doc::kernel::MeshTolerance;
+    use solidcraft_doc::weld::WeldSpans;
+    use solidcraft_engine::weld_beads::build_weld_preview_saving;
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
+    let path = std::env::var("WT_MODEL_A")
+        .unwrap_or_else(|_| r"F:\Solidcraft Fork\claude-code-kit\weld-playground-models\sc\all-weld-types-with-pipes.sc".into());
+    if !std::path::Path::new(&path).is_file() {
+        println!("WF MODEL {path}: not found");
+        return;
+    }
+    let open = || {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path.as_str()})).unwrap();
+        s.world_state().unwrap()
+    };
+    let tolerance = |b: &Body| MeshTolerance::chord((b.size() * 2e-3).max(1e-3));
+    // one preview as the panel runs it: its ms and its beads
+    let preview = |w: &WeldSettings, world: &ModelState| -> (f64, Result<Vec<Body>, String>) {
+        let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let clicks: Vec<(&str, usize, bool, [f64; 3])> =
+            w.picks.values().flatten().filter_map(|p| Some((p.body.as_deref()?, p.index?, p.edge.is_some(), p.edge.or(p.face)?))).collect();
+        let start = Instant::now();
+        let _ = solidcraft_doc::weld_build::weld_type_for(&parts, &clicks);
+        let _ = weld_groove_shape(w, world);
+        let _ = weld_runs_closed(w, world);
+        let built = build_weld_preview_saving(&mut w.clone(), world).map(|p| p.beads);
+        if let Ok(beads) = &built {
+            for b in beads {
+                let _ = b.mesh(&tolerance(b));
+            }
+        }
+        (ms(start), built)
+    };
+    let joint = |weld_type: &'static str, size: &'static [(&'static str, f64)]| {
+        move |w: &mut WeldSettings| {
+            w.weld_type = weld_type.into();
+            w.size = size.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
+            w.face = "flat".into();
+            w.tack_mode = "count".into();
+        }
+    };
+    let on = |world: &ModelState, set: &str, edit: &dyn Fn(&mut WeldSettings)| {
+        let mut template = WeldSettings::default();
+        edit(&mut template);
+        on_first_joint(world, set, &template)
+    };
+    // a seam on lapped sheets: two points along x over the lap on the upper sheet, the lower
+    // sheet's top as the area
+    let seam = |world: &ModelState, set: &str, process: Option<&str>, w: f64| -> Option<WeldSettings> {
+        let (un, ub, (umin, umax)) = part_of(world, set, "upper sheet")?;
+        let (ln, lb, (lmin, lmax)) = part_of(world, set, "lower sheet")?;
+        let y = 0.5 * (umin[1].max(lmin[1]) + umax[1].min(lmax[1]));
+        let (x0, x1) = (umin[0].max(lmin[0]) + 20.0, umax[0].min(lmax[0]) - 20.0);
+        let line = vec![face_hit(un, ub, [x0, y, umax[2] + 10.0], [0.0, 0.0, -1.0])?, face_hit(un, ub, [x1, y, umax[2] + 10.0], [0.0, 0.0, -1.0])?];
+        let area = vec![face_hit(ln, lb, [0.5 * (lmin[0] + lmax[0]), lmin[1] + 5.0, lmax[2] + 10.0], [0.0, 0.0, -1.0])?];
+        Some(weld("seam", &[("w", w)], vec![("line", line), ("area", area)], |s| s.process = process.map(Into::into)))
+    };
+    let cases: Vec<(&str, Box<dyn Fn(&ModelState) -> Option<WeldSettings>>)> = vec![
+        ("fillet a3, Fillet T web foot", Box::new(|w: &ModelState| foot_fillet(w, "Fillet T", "web", |_| ()))),
+        ("fillet a3 on joint, Box section", Box::new(move |w: &ModelState| on(w, "Box section on plate", &joint("fillet", &[("a", 3.0)])))),
+        (
+            "fillet all around, box section",
+            Box::new(|w: &ModelState| foot_fillet(w, "Box section on plate", "tube 60x40x5", |s| s.all_around = true)),
+        ),
+        ("fillet all around, tube", Box::new(|w: &ModelState| foot_fillet(w, "Tube on plate", "tube 60x4", |s| s.all_around = true))),
+        ("fillet From/To 5..40, Fillet T", Box::new(|w: &ModelState| foot_fillet(w, "Fillet T", "web", |s| s.extent = Some([5.0, 40.0])))),
+        (
+            "fillet intermittent 3x12/40, Fillet T",
+            Box::new(|w: &ModelState| foot_fillet(w, "Fillet T", "web", |s| s.spans = Some(WeldSpans { count: 3, length_mm: 12.0, pitch_mm: 40.0 }))),
+        ),
+        ("butt h1, Groove 1 Square", Box::new(move |w: &ModelState| on(w, "Groove 1 Square", &joint("butt", &[("h", 1.0)])))),
+        ("butt h1, Butt V plates 2 mm gap", Box::new(move |w: &ModelState| on(w, "Butt V plates 2 mm gap", &joint("butt", &[("h", 1.0)])))),
+        ("butt passes 1,2,3, thick butt", Box::new(|w: &ModelState| butt_on(w, "Passes thick butt", vec![1, 2, 3]))),
+        ("edge w6, Edge flanged sheets", Box::new(move |w: &ModelState| on(w, "Edge flanged sheets", &joint("edge", &[("w", 6.0)])))),
+        ("tack l10 n3, Fillet T", Box::new(move |w: &ModelState| on(w, "Fillet T", &joint("tack", &[("l", 10.0), ("n", 3.0)])))),
+        ("tack l10 n3, Groove 1 Square", Box::new(move |w: &ModelState| on(w, "Groove 1 Square", &joint("tack", &[("l", 10.0), ("n", 3.0)])))),
+        ("spot d5 flat, 1 click", Box::new(|w: &ModelState| spots(w, "Spot lap sheets", 1))),
+        ("spot d5 curved, 1 click", Box::new(|w: &ModelState| spots(w, "Sheets on a curve", 1))),
+        ("spot d5 curved, 3 clicks", Box::new(|w: &ModelState| spots(w, "Sheets on a curve", 3))),
+        ("seam w5, lap sheets", Box::new(move |w: &ModelState| seam(w, "Seam lap sheets", None, 5.0))),
+        ("seam 52 w3, fusion lap sheets", Box::new(move |w: &ModelState| seam(w, "Fusion lap sheets", Some("52"), 3.0))),
+        (
+            "plug h8, plate with hole",
+            Box::new(|w: &ModelState| {
+                let (tn, tb, (tmin, tmax)) = part_of(w, "Plug plate with hole", "top plate")?;
+                let mid = [0.5 * (tmin[0] + tmax[0]), 0.5 * (tmin[1] + tmax[1]), 0.5 * (tmin[2] + tmax[2])];
+                Some(weld("plug", &[("h", 8.0)], vec![("hole", vec![face_hit(tn, tb, mid, [0.0, 1.0, 0.0])?])], |s| s.face = "flat".into()))
+            }),
+        ),
+        (
+            "stud d10, plate",
+            Box::new(|w: &ModelState| {
+                let (pn, pb, (pmin, pmax)) = part_of(w, "Stud on plate", ": plate")?;
+                let (sn, sb, (smin, smax)) = part_of(w, "Stud on plate", "stud M10")?;
+                let ring = face_hit(sn, sb, [smax[0] + 50.0, 0.5 * (smin[1] + smax[1]), 0.5 * (smin[2] + smax[2])], [-1.0, 0.0, 0.0])?;
+                let point = face_hit(pn, pb, [pmin[0] + 10.0, pmin[1] + 10.0, pmax[2] + 10.0], [0.0, 0.0, -1.0])?;
+                Some(weld("stud", &[("d", 10.0)], vec![("ring", vec![ring]), ("point", vec![point])], |_| ()))
+            }),
+        ),
+        (
+            "surfacing t2, plate",
+            Box::new(|w: &ModelState| {
+                let (pn, pb, (pmin, pmax)) = part_of(w, "Surfacing plate", ": plate")?;
+                let area = face_hit(pn, pb, [0.5 * (pmin[0] + pmax[0]), 0.5 * (pmin[1] + pmax[1]), pmax[2] + 10.0], [0.0, 0.0, -1.0])?;
+                Some(weld("surfacing", &[("t", 2.0)], vec![("area", vec![area])], |_| ()))
+            }),
+        ),
+        (
+            "butt h1 round two pipes",
+            Box::new(|w: &ModelState| {
+                let mut tubes: Vec<(&str, &Body, Box3)> = w
+                    .bodies
+                    .iter()
+                    .filter(|b| b.name.starts_with("Pipe"))
+                    .filter_map(|b| {
+                        let a = b.body.exact_bounds().ok()?;
+                        Some((b.name.as_str(), &b.body, ([a.min.x, a.min.y, a.min.z], [a.max.x, a.max.y, a.max.z])))
+                    })
+                    .collect();
+                let set = tubes.first()?.0.split_once(": ")?.0.to_owned();
+                tubes.retain(|t| t.0.starts_with(set.as_str()));
+                tubes.sort_by(|a, b| a.2.0[0].total_cmp(&b.2.0[0]));
+                let [(an, ab, (amin, amax)), (bn, bb, (bmin, bmax))] = [*tubes.first()?, *tubes.get(1)?];
+                let (g, cy, cz) = (0.5 * (amax[0] + bmin[0]), 0.5 * (amin[1] + amax[1]), 0.5 * (amin[2] + amax[2]));
+                let r = 0.5 * (amax[2] - amin[2]).min(bmax[2] - bmin[2]) - 0.5;
+                let groove = vec![face_hit(an, ab, [g, cy, cz + r], [-1.0, 0.0, 0.0])?, face_hit(bn, bb, [g, cy, cz + r], [1.0, 0.0, 0.0])?];
+                let area = vec![
+                    face_hit(an, ab, [0.5 * (amin[0] + amax[0]), cy, amax[2] + 50.0], [0.0, 0.0, -1.0])?,
+                    face_hit(bn, bb, [0.5 * (bmin[0] + bmax[0]), cy, bmax[2] + 50.0], [0.0, 0.0, -1.0])?,
+                ];
+                Some(weld("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into()))
+            }),
+        ),
+    ];
+    for (name, case) in &cases {
+        if std::env::var("WT_ONLY").is_ok_and(|only| !name.contains(only.as_str())) {
+            continue;
+        }
+        let world = open();
+        let Some(w) = case(&world) else {
+            println!("WF | {name} | parts, faces or joint not found |");
+            continue;
+        };
+        let (cold, built) = preview(&w, &world);
+        let (warm, _) = preview(&w, &world);
+        let beads = match built {
+            Ok(beads) if !beads.is_empty() => beads,
+            Ok(_) => {
+                println!("WF | {name} | cold {cold:.1} | warm {warm:.1} | no beads |");
+                continue;
+            }
+            Err(why) => {
+                println!("WF | {name} | cold {cold:.1} | warm {warm:.1} | REFUSED: {} |", why.chars().take(120).collect::<String>());
+                continue;
+            }
+        };
+        // the floor: the finished beads' records (taken outside the timing) made into bodies,
+        // then meshed as the preview meshes them; the least of 3 tries
+        let records: Vec<_> = beads.iter().filter_map(|b| solidcraft_kernel::brep_record(b).ok()).collect();
+        let (mut make, mut mesh) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..3 {
+            let start = Instant::now();
+            let made: Vec<Body> = records.iter().filter_map(|r| Body::from_record(r.clone()).ok()).collect();
+            make = make.min(ms(start));
+            let start = Instant::now();
+            let meshed = made.iter().filter(|b| b.mesh(&tolerance(b)).is_ok()).count();
+            mesh = mesh.min(ms(start));
+            assert_eq!((made.len(), meshed), (beads.len(), beads.len()), "{name}: every bead made again from its record and meshed");
+        }
+        let floor = make + mesh;
+        let verdict = if warm < 100.0 * floor { "100x impossible" } else { "100x not ruled out" };
+        println!(
+            "WF | {name} | cold {cold:.1} | warm {warm:.1} | floor {floor:.2} (make {make:.2} + mesh {mesh:.2}) | warm {:.0}x the floor: {verdict} | {} beads, faces {} |",
+            warm / floor,
+            beads.len(),
+            face_kinds(&beads)
+        );
+    }
+}

@@ -47,7 +47,7 @@ use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroo
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints};
-use crate::weld_passes::{PassRefusal, weld_passes};
+use crate::weld_passes::{PassRefusal, prism_weld_passes, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
 use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site_as_found, seam_weld_fitted};
@@ -2863,6 +2863,14 @@ fn butt_bead(
     // the whole section's corners bulges far out of the groove)
     if wants_passes(s) && s.passes.iter().sum::<u32>() > 1 {
         let layout: &[u32] = &s.passes;
+        // a weld that is its fill extruded straight, clear of the parts: the passes worked in its
+        // section and each extruded once: the same passes as the body booleans below, which cost
+        // about 100 ms each on the passes' spline walls
+        if let Some((section, along)) = g.prism()
+            && let Ok(passes) = prism_weld_passes(&g.body, section, along, &g.frame, &touching, layout)?
+        {
+            return Ok(BuiltWeld { bodies: passes.into_iter().map(|p| p.body).collect(), notices });
+        }
         // each pass kept to the bead itself: no bulge under the root, over the plates or past the ends
         let mut bodies = Vec::new();
         for pass in weld_passes(&g.body, &g.frame, &touching, layout)? {
@@ -3047,10 +3055,16 @@ fn distance(body: &Body, p: [f64; 3]) -> f64 {
 /// lies farther from `p` than `reach` (each part of a large model asked for its exact distance
 /// was most of an edge pick's time).
 fn distance_within(body: &Body, p: [f64; 3], reach: f64) -> f64 {
-    if body.exact_bounds().is_ok_and(|b| !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], p, reach)) {
+    if box_beyond(body, p, reach) {
         return f64::INFINITY;
     }
     distance(body, p)
+}
+
+/// Whether the box of `body` lies farther than `reach` from `p` along some axis, so the body
+/// itself does too: a part no exact distance need be asked of.
+fn box_beyond(body: &Body, p: [f64; 3], reach: f64) -> bool {
+    body.exact_bounds().is_ok_and(|b| !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], p, reach))
 }
 
 /// The mean distance of `points` from `body`; infinite for none.
@@ -4189,7 +4203,7 @@ fn looks_across(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3])
     let step = |t: f64| [at[0] + n.x * t, at[1] + n.y * t, at[2] + n.z * t];
     let stepped = (0..parts.len()).filter(|&o| o != part).any(|o| {
         let other = parts[o].1;
-        let here = distance(other, at);
+        let here = distance_within(other, at, NEIGHBOUR_REACH);
         here > TOUCH && here <= NEIGHBOUR_REACH && distance(other, step(1.0)) - distance(other, step(-1.0)) < -1.2
     });
     if stepped {
@@ -4201,6 +4215,9 @@ fn looks_across(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3])
     let n = [n.x, n.y, n.z];
     let looks = (0..parts.len()).filter(|&o| o != part).any(|o| {
         let other = parts[o].1;
+        if box_beyond(other, at, NEIGHBOUR_REACH) {
+            return false;
+        }
         let Some((d, g)) = other.nearest_face(at.into()) else { return false };
         if d <= TOUCH || d > NEIGHBOUR_REACH {
             return false;
@@ -4230,6 +4247,9 @@ fn web_under(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3]) ->
     let under = hits.iter().find(|h| h.distance > 0.01 + TOUCH)?.point;
     (0..parts.len()).filter(|&o| o != part).find(|&o| {
         let web = parts[o].1;
+        if box_beyond(web, under, WEB_REACH) {
+            return false;
+        }
         let Some((d, near)) = web.nearest_face(under.into()) else { return false };
         if d > WEB_REACH {
             return false;
