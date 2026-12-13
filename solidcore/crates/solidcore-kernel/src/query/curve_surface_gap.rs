@@ -30,6 +30,7 @@
 //! enclosed.
 
 use crate::math::det;
+use cad_geom::interval::{next_down, next_up};
 use core::cell::{Cell, RefCell};
 use std::collections::{btree_map::Entry, BTreeMap};
 
@@ -64,6 +65,7 @@ use crate::{Result, SolidError};
 
 mod cone_residual;
 pub(crate) mod polynomial_pieces;
+mod screw_cylinder_section;
 
 /// A direction's knot samples (parameter, spacing, span index) and its slack.
 /// A direction's pieces of a box, its overshoot, and the part past a knot line taken as an
@@ -3430,6 +3432,19 @@ pub fn curve_face_gap_bound_within_counted(
     Ok((gap, pieces.get()))
 }
 
+/// Encloses a retained cubic screw rail's gap to the extended cylinder.
+fn cubic_rail_cylinder_gap(
+    k: &Kernel,
+    cone: &crate::surface::cone::Cone,
+    curve: &BSplineCurve,
+) -> Result<Option<f64>> {
+    let interval = curve.natural_interval();
+    let Ok(curve) = NurbsCurve::of(curve) else {
+        return Ok(None);
+    };
+    cone_residual::cone_curve_gap_bound(k, cone, &curve, [interval.min(), interval.max()])
+}
+
 /// Not upstream (tangency-labs/solidcraft#21215 review): [`curve_face_gap_bound_within`]
 /// against a surface held by no face, `surface` with its nearest points dropped in `domain`
 /// (a face's surface as extended past its boundary, which no B-rep face carries yet): the
@@ -4789,13 +4804,19 @@ fn composed_piece_bound(
     };
     let composed = r.checked_mul(p + q)?;
     let mut h = vec![vec![Ivl::from(0.0); composed + 1]; 4];
+    // The v polynomials depend only on k. Reuse exactly the same interval
+    // coefficients for each u basis product on this knot cell.
+    let mut v_polynomials = Vec::new();
+    v_polynomials.try_reserve_exact(q.checked_add(1)?).ok()?;
+    for k in 0..=q {
+        v_polynomials.push(bernstein_product(pe.get(k)?, pf.get(q - k)?)?);
+    }
     for i in 0..=p {
         let bu = bernstein_product(pa.get(i)?, pb.get(p - i)?)?;
         let cu = Ivl::from(binomial(p, i)?);
-        for k in 0..=q {
-            let bv = bernstein_product(pe.get(k)?, pf.get(q - k)?)?;
+        for (k, bv) in v_polynomials.iter().enumerate() {
             let c = cu * Ivl::from(binomial(q, k)?);
-            let basis = bernstein_product(&bu, &bv)?;
+            let basis = bernstein_product(&bu, bv)?;
             let at = (a * p + i).checked_mul(net.nv)?.checked_add(b * q + k)?;
             let point = moved_point(homogeneous(&net.pw, at)?.map(Ivl::from));
             for (hd, &coord) in h.iter_mut().zip(point.iter()) {
@@ -5167,11 +5188,25 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 /// theirs, enclosed: `c_m = Σ_{i+k=m} C(a, i) C(b, k) / C(a + b, m) x_i y_k`.
 pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
-    let mut out = vec![Ivl::from(0.0); a + b + 1];
+    let degree = a.checked_add(b)?;
+    if degree > COMPOSED_MAX_DEGREE {
+        return None;
+    }
+    let mut out = vec![Ivl::from(0.0); degree + 1];
     for (i, &xi) in x.iter().enumerate() {
-        let ci = Ivl::from(binomial(a, i)?);
+        let ci = binomial(a, i)?;
         for (k, &yk) in y.iter().enumerate() {
-            let c = ci * Ivl::from(binomial(b, k)?) / Ivl::from(binomial(a + b, i + k)?);
+            let denominator = binomial(degree, i + k)?;
+            // Each positive integer product is at most its denominator by
+            // Vandermonde's identity. All these integers are below 2^53,
+            // so the multiplication is exact. Enclose the rounded quotient.
+            let numerator = ci * binomial(b, k)?;
+            let c = if numerator == denominator {
+                Ivl::from(1.0)
+            } else {
+                let fraction = numerator / denominator;
+                Ivl::new(next_down(fraction), next_up(fraction))
+            };
             let slot = out.get_mut(i + k)?;
             *slot = *slot + c * xi * yk;
         }
