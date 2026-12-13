@@ -1785,7 +1785,7 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
-            let (vals, _) = s.doc.param_values();
+            let vals = s.doc.evaluation_values();
             let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
             resolved.y.z > 1e-9
         }
@@ -1818,7 +1818,7 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     }
     solidcraft_doc::capture_sketch_plane_placement(&s.design_document(), &mut plane, s.active_component, &s.active_component_frame())?;
     // Validate the plane resolves.
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     let name = str_(p, "name");
     let mut kind = FeatureKind::Sketch { plane, sketch: Sketch::new() };

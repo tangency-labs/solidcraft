@@ -795,7 +795,7 @@ pub(super) fn wire_context(
     named: &[&str],
 ) -> Option<(std::collections::BTreeMap<String, solidcraft_doc::expr::Value>, solidcraft_doc::ModelState, Plane, (u64, solidcraft_doc::Mat))> {
     let doc = placed_candidate(s, &s.doc);
-    let (vals, _) = doc.param_values();
+    let vals = doc.evaluation_values();
     let before = s.model.state_before(id);
     let mut bodies = super::sketch_store::read(&doc, id).ok()?.linked_bodies();
     bodies.extend_from_slice(named);
@@ -949,7 +949,7 @@ pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) 
     if !matches!(src, LinkSource::Axis { .. } | LinkSource::ConstructionAxis { .. }) {
         return Err(bad(cmd, "the mirror line must be a straight sketch curve or an axis"));
     }
-    let (vals, _) = doc.param_values();
+    let vals = doc.evaluation_values();
     // In the sketch's frame, as every projection resolves (a sketch of a placed part).
     let frame = sketch_frame(s, &doc, id);
     let r = resolve_at(&doc, &vals, &st, &plane, LinkKind::Project, &src, frame.as_ref())?;

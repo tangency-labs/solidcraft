@@ -59,7 +59,7 @@ pub fn is_reflection(m: &Mat) -> bool {
 
 /// The mirror plane of `m` in world coordinates.
 pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64) -> Result<Plane> {
-    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame), &doc.param_values().0)
+    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame), &doc.evaluation_values())
 }
 
 /// [`world_plane`], given where component `frame` is placed in the world (`f`) and the values of
@@ -141,10 +141,11 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// [`Document::param_values`].
+    /// [`Document::evaluation_values`]: a plane's offset or origin like `1 - w` reads its bare
+    /// number in the design's unit, as the features read it (#31221).
     fn values(&mut self) -> &BTreeMap<String, Value> {
         let doc = self.doc;
-        self.vals.get_or_insert_with(|| doc.param_values().0)
+        self.vals.get_or_insert_with(|| doc.evaluation_values())
     }
 
     /// [`mid_plane`] of what `component` shows, square to `axis`.
@@ -187,6 +188,55 @@ fn placed_by(lookup: &mut Lookup, st: Option<&ModelState>, m: &OccurrenceMirror)
         return Err(DocError::Invalid("the mirrored placement is not a rigid move".into()));
     }
     Ok(local)
+}
+
+/// Where `doc`, a design as it was read, has its mirrored occurrences, for
+/// [`moved_on_open`]. Empty for a design no plane reading can move: one in millimetres, or
+/// without a plane offset or origin like `1 - w`.
+pub fn saved_placements(doc: &Document) -> HashMap<u64, Mat> {
+    let in_millimetres = crate::expr::unit_info(doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
+    if in_millimetres || doc.assembly.mirrors.is_empty() {
+        return HashMap::new();
+    }
+    let reads = |json: serde_json::Result<String>| json.is_ok_and(|json| crate::eval::plane_length_in_design_unit(&json));
+    if !doc.assembly.mirrors.iter().any(|m| reads(serde_json::to_string(&m.plane)))
+        && !doc.features.iter().any(|f| reads(serde_json::to_string(&f.kind)))
+    {
+        return HashMap::new();
+    }
+    let mirrored: std::collections::HashSet<u64> = doc.assembly.mirrors.iter().take(MAX_MIRRORS).map(|m| m.occurrence).collect();
+    doc.occurrences.iter().filter(|o| mirrored.contains(&o.id)).map(|o| (o.id, o.transform)).collect()
+}
+
+/// What an open says of the mirrored occurrences it placed elsewhere than `saved`
+/// ([`saved_placements`]) has them: a design saved before #31221 placed them by the millimetre
+/// reading of such a plane, and they must not move without a word.
+pub fn moved_on_open(saved: &HashMap<u64, Mat>, now: &Document) -> Vec<String> {
+    /// The most occurrences named one by one.
+    const NAMED: usize = 20;
+    if saved.is_empty() {
+        return Vec::new();
+    }
+    let moved: Vec<&Occurrence> = now
+        .occurrences
+        .iter()
+        .filter(|o| saved.get(&o.id).is_some_and(|was| was.iter().flatten().zip(o.transform.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6)))
+        .collect();
+    let mut said: Vec<String> = moved
+        .iter()
+        .take(NAMED)
+        .map(|o| {
+            format!(
+                "{} moved when this version of SolidCraft opened the design: a plane offset or origin like `1 - w` now reads its bare number in the design's unit ({}). It is shown where it is mirrored now",
+                o.name,
+                now.units.trim()
+            )
+        })
+        .collect();
+    if moved.len() > NAMED {
+        said.push(format!("{} more mirrored occurrences moved the same way", moved.len() - NAMED));
+    }
+    said
 }
 
 /// The occurrences whose placement the design's mirror relations change, with where they go,

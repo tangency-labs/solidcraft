@@ -4190,7 +4190,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
 /// is an expression, not a plain number (`1 - w`): one [`val`] reads in the design's unit, as
 /// [`Document::resolve_plane_in`] does. A placed plane's origin, an offset plane's distance and a
 /// plane at an angle's fixed axis origin (one without a `line`), at any depth.
-fn plane_length_in_design_unit(json: &str) -> bool {
+pub(crate) fn plane_length_in_design_unit(json: &str) -> bool {
     use serde_json::Value as Json;
     fn holds(v: &Json) -> bool {
         match v {
