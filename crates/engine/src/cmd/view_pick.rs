@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
          cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays), \
          sketch?: id (each point-cloud hit also gets sketch_point [x, y], where it projects straight onto that sketch's plane, and off_plane mm) → frame: \"rays\", \
          hits: one per ray, null where it meets nothing, else for a body {pixel (the ray, echoed as the app echoes it), body, face, point, normal, depth} with edge or vertex (record index) where \
-         the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them; without all, a body behind a ray's nearest hit is not tried, so its failure does not warn); decided on exact geometry, the same \
+         the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a section's cut face {pixel, body, face: null, section_cap: true, section_plane: the plane's id, point, normal: the plane's, depth} (under a Section Analysis a ray passes over what the section cuts away, as the viewport draws it), or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them; without all, a body behind a ray's nearest hit is not tried, so its failure does not warn); decided on exact geometry, the same \
          answer headless as with the app. pixels, frame, width, height, edges, edge_px, point_px, include_ghosted: answered only by the running app",
     )];
 
@@ -98,10 +98,11 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         clouds.iter().map(|c| (inputs.len() > 1 && c.len() > 512).then(|| solidcraft_geom::PointCloudIndex::new(c.points.values()))).collect();
     // Every ray against every shown body at once, in the kernel (#24499): bodies a ray cannot meet
     // left out by their exact boxes, a body's rays fired together, bodies side by side. When only
-    // the nearest body counts (no `all`, and no section deciding which body hides a cloud point
-    // by what it keeps), the bodies behind a ray's nearest hit are not fired at: the nearest
-    // hit, and the first body at its depth, stay those of every body.
-    let nearest = !all && (clouds.is_empty() || s.section.is_empty());
+    // the nearest body counts (no `all`, and no section deciding what each body shows), the
+    // bodies behind a ray's nearest hit are not fired at: the nearest hit, and the first body at
+    // its depth, stay those of every body.
+    let cuts = s.section_cuts();
+    let nearest = !all && cuts.is_empty();
     let bodies: Vec<&solidcraft_kernel::Body> = shown.iter().map(|b| &b.body).collect();
     let fired = solidcraft_kernel::fire_rays_at(&bodies, &inputs.iter().map(|&(_, o, d)| (o, d)).collect::<Vec<_>>(), nearest);
     let mut warned: BTreeSet<&str> = BTreeSet::new();
@@ -110,8 +111,8 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     for ((raw, o, d), answers) in inputs.into_iter().zip(fired) {
         let mut found: Vec<Value> = Vec::new();
         let mut depths: Vec<f64> = Vec::new();
-        // What hides a cloud point: the nearest body crossing the section keeps. A crossing the
-        // section cuts away shows nothing, so it hides nothing.
+        // What hides a cloud point: the nearest thing a body shows. A crossing the section cuts
+        // away shows nothing, so it hides nothing.
         let mut cover: Option<f64> = None;
         // The bodies the ray meets (or that failed), in the shown bodies' order.
         for answer in answers {
@@ -125,58 +126,78 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
             };
-            let mut j = json!({
-                "pixel": raw,
-                "body": b.name,
-                "face": h.face,
-                "point": [h.point.x, h.point.y, h.point.z],
-                "normal": [h.normal.x, h.normal.y, h.normal.z],
-                "depth": h.depth,
-            });
-            if let Some(e) = h.edge {
-                j["edge"] = json!({"index": e});
-            }
-            if let Some(v) = h.vertex {
-                j["vertex"] = json!({"index": v});
-            }
-            // A placed body's component is the one its placement places (every placement's world
-            // name differs); a body that is not placed is named by the component that owns it.
-            let mut component = comps.get(&b.name).map(String::as_str);
-            if let Some((path, name, id)) = occ.get(&b.name) {
-                j["occurrence"] = json!(path);
-                j["occurrence_name"] = json!(name);
-                component = names.get(id).copied().or(component);
-            }
-            if let Some(name) = component {
-                j["component"] = json!(name);
-            }
-            if !clouds.is_empty() {
-                let shown_from = if s.section.is_empty() {
-                    Some(h.depth)
-                } else {
-                    match kept_material_from(&b.body, o, d, h.depth, &s.section_cuts()) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if warned.insert(b.name.as_str()) {
-                                warnings.push(format!("body {}: {e}", b.name));
-                            }
-                            continue;
+            let first = Shown::Face { face: h.face, edge: h.edge, vertex: h.vertex, point: h.point, normal: h.normal, depth: h.depth };
+            // Under a Section Analysis the ray shows what the section keeps, as the viewport draws
+            // it: a face it cuts away is passed over, and where the cut crosses the body its cut
+            // face answers, as the app's pick answers it.
+            let shown_hit = if cuts.is_empty() {
+                first
+            } else {
+                match kept_material_from(&b.body, b.is_closed(), o, d, first, &cuts) {
+                    Ok(Some(k)) => k,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        if warned.insert(b.name.as_str()) {
+                            warnings.push(format!("body {}: {e}", b.name));
                         }
+                        continue;
                     }
-                };
-                if let Some(t) = shown_from {
-                    cover = Some(cover.map_or(t, |c: f64| c.min(t)));
                 }
-            }
-            let at = depths.partition_point(|x| *x <= h.depth);
-            depths.insert(at, h.depth);
+            };
+            let depth = shown_hit.depth();
+            let j = match shown_hit {
+                Shown::Cap { point: p, depth, plane } => {
+                    json!({
+                        "pixel": raw,
+                        "body": b.name,
+                        "face": null,
+                        "section_cap": true,
+                        "section_plane": plane.id,
+                        "point": [p.x, p.y, p.z],
+                        "normal": [plane.normal.x, plane.normal.y, plane.normal.z],
+                        "depth": depth,
+                    })
+                }
+                Shown::Face { face, edge, vertex, point, normal, depth } => {
+                    let mut j = json!({
+                        "pixel": raw,
+                        "body": b.name,
+                        "face": face,
+                        "point": [point.x, point.y, point.z],
+                        "normal": [normal.x, normal.y, normal.z],
+                        "depth": depth,
+                    });
+                    if let Some(e) = edge {
+                        j["edge"] = json!({"index": e});
+                    }
+                    if let Some(v) = vertex {
+                        j["vertex"] = json!({"index": v});
+                    }
+                    // A placed body's component is the one its placement places (every
+                    // placement's world name differs); a body that is not placed is named by the
+                    // component that owns it.
+                    let mut component = comps.get(&b.name).map(String::as_str);
+                    if let Some((path, name, id)) = occ.get(&b.name) {
+                        j["occurrence"] = json!(path);
+                        j["occurrence_name"] = json!(name);
+                        component = names.get(id).copied().or(component);
+                    }
+                    if let Some(name) = component {
+                        j["component"] = json!(name);
+                    }
+                    j
+                }
+            };
+            cover = Some(cover.map_or(depth, |c: f64| c.min(depth)));
+            let at = depths.partition_point(|x| *x <= depth);
+            depths.insert(at, depth);
             found.insert(at, j);
         }
         let max_depth = if all { None } else { cover };
         // The nearest cloud point no kept body stands in front of.
         let mut front_cloud: Option<(f64, Value)> = None;
         for (c, index) in clouds.iter().zip(&cloud_indexes) {
-            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section_cuts()) else {
+            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &cuts) else {
                 continue;
             };
             let mut j = json!({
@@ -219,24 +240,45 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
 /// How far past a crossing the next ray starts, so it does not meet the same face again.
 const CROSSING_STEP: f64 = 1e-6;
 
-/// Where along the ray `(o, d)` (unit `d`) the body first shows under a Section Analysis: the
-/// first surface crossing the section keeps, or a section plane crossed inside the material (its
-/// cut face), whichever is nearer. `None` where the section removes every bit of the body the ray
-/// passes through. `first` is the depth (distance) of the ray's first crossing of the body.
+/// What a ray shows of one body under a Section Analysis.
+#[derive(Clone, Copy)]
+enum Shown {
+    /// A face the section keeps: the ray's crossing of it.
+    Face { face: usize, edge: Option<usize>, vertex: Option<usize>, point: Vec3, normal: Vec3, depth: f64 },
+    /// The cut face of `plane`, where the ray comes into what the section keeps inside the body.
+    Cap { point: Vec3, depth: f64, plane: crate::SectionPlane },
+}
+
+impl Shown {
+    fn depth(&self) -> f64 {
+        match *self {
+            Shown::Face { depth, .. } | Shown::Cap { depth, .. } => depth,
+        }
+    }
+}
+
+/// What the body first shows along the ray `(o, d)` under a Section Analysis (its cuts,
+/// `section`): the first surface crossing the section keeps, or a section plane crossed inside
+/// the material (its cut face, only a closed body has one), whichever is nearer. `None` where the
+/// section removes every bit of the body the ray passes through. `first` is the ray's first
+/// crossing of the body, its depth a distance.
 fn kept_material_from(
     body: &solidcraft_kernel::Body,
+    closed: bool,
     o: Vec3,
     d: Vec3,
-    first: f64,
+    first: Shown,
     section: &[crate::SectionPlane],
-) -> std::result::Result<Option<f64>, String> {
+) -> std::result::Result<Option<Shown>, String> {
     use solidcraft_geom::prelude::*;
     let Some(d) = d.normalized() else { return Ok(Some(first)) };
     // Clip the forward ray `t >= 0` against every section half-space `n · (p - origin) <= 0` to
-    // obtain the retained interval `[t_lo, t_hi]`. Jumping straight to `t_lo` avoids stepping
-    // through arbitrarily many cut-away crossings on comb-shaped bodies.
+    // obtain the retained interval `[t_lo, t_hi]`, and the plane it comes in through. Jumping
+    // straight to `t_lo` avoids stepping through arbitrarily many cut-away crossings on
+    // comb-shaped bodies.
     let mut t_lo = 0.0f64;
     let mut t_hi = f64::INFINITY;
+    let mut through = None;
     for plane in section {
         let along = plane.normal.dot(d);
         let rhs = plane.normal.dot(plane.origin - o);
@@ -246,8 +288,8 @@ fn kept_material_from(
             }
         } else if along > 0.0 {
             t_hi = t_hi.min(rhs / along);
-        } else {
-            t_lo = t_lo.max(rhs / along);
+        } else if rhs / along > t_lo {
+            (t_lo, through) = (rhs / along, Some(*plane));
         }
     }
     if !t_lo.is_finite() || t_lo > t_hi + 1e-6 {
@@ -257,8 +299,9 @@ fn kept_material_from(
     let keeps = |p: Vec3| crate::point_cloud_pick::section_keeps(section, p);
     // If the ray enters the kept interval through a section plane (`t_lo > 0`) inside the body,
     // that cut face is the nearest kept material — including when the ray starts inside the
-    // removed half of the body (`t_lo < first`).
-    if t_lo > 0.0 {
+    // removed half of the body (`t_lo < first`). Two opposed planes at one place keep nothing
+    // between them, so there is no cut face there (`t_lo < t_hi`), as the app has it.
+    if let Some(plane) = through.filter(|_| closed && t_lo > 0.0 && t_lo < t_hi) {
         let p = o + d * t_lo;
         let aabb = body.outline_bounds();
         let pad = 1e-3;
@@ -270,25 +313,26 @@ fn kept_material_from(
             && p.z >= aabb.min.z - pad
             && p.z <= aabb.max.z + pad;
         if in_box && keeps(p) && matches!(body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside)) {
-            return Ok(Some(t_lo));
+            return Ok(Some(Shown::Cap { point: p, depth: t_lo, plane }));
         }
     }
 
     // Otherwise find the first kept surface crossing in `[t_lo, t_hi]`.
-    if keeps(o + d * first) {
+    let first_t = first.depth();
+    if keeps(o + d * first_t) {
         return Ok(Some(first));
     }
-    if first > t_hi + 1e-6 {
+    if first_t > t_hi + 1e-6 {
         return Ok(None);
     }
-    let mut start = (t_lo - 1e-7).max(first + CROSSING_STEP);
+    let mut start = (t_lo - 1e-7).max(first_t + CROSSING_STEP);
     for _ in 0..2 {
         let Some(h) = body.fire_ray(o + d * start, d).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         let hit_t = start + h.depth;
         if keeps(o + d * hit_t) {
-            return Ok(Some(hit_t));
+            return Ok(Some(Shown::Face { face: h.face, edge: h.edge, vertex: h.vertex, point: h.point, normal: h.normal, depth: hit_t }));
         }
         if hit_t > t_hi + 1e-6 {
             return Ok(None);
@@ -852,5 +896,52 @@ pub(crate) mod tests {
         assert!((depth(&mut s) - 70.0).abs() < 1e-9);
         run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": 5}}));
         assert!((depth(&mut s) - 95.0).abs() < 1e-9);
+    }
+
+    /// A Section Analysis hides what it cuts away, and a pick answers what the viewport shows, as
+    /// the app's pick does: a ray straight down onto a 10 mm cube cut at z = 5 meets the cut face
+    /// there (depth 45 from z = 50), not the top face at z = 10 that the section removed, and
+    /// `all` lists the cut face alone. A plate whose top (z = 2) the section keeps answers with
+    /// that face. Flipped, the section keeps the cube's top half: its top face answers again, and
+    /// a ray up from below meets the cut face at z = 5.
+    #[test]
+    fn a_section_hides_what_it_cuts_away_from_a_pick() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "operation": "new", "body_name": "Plate"}));
+        run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}}));
+        let down = |x: f64| json!({"origin": [x, 5, 50], "dir": [0, 0, -1]});
+        let depth = |h: &Value| h["depth"].as_f64().unwrap_or(f64::NAN);
+        let r = run(&mut s, "view.pick", json!({"rays": [down(5.0), down(25.0)]}));
+        let cap = &r["hits"][0];
+        assert_eq!(
+            (&cap["body"], &cap["face"], &cap["section_cap"], &cap["section_plane"]),
+            (&json!("Cube"), &Value::Null, &json!(true), &json!(1)),
+            "{r}"
+        );
+        assert_eq!(xyz(&cap["point"]), [5.0, 5.0, 5.0], "{r}");
+        assert_eq!(xyz(&cap["normal"]), [0.0, 0.0, 1.0], "{r}");
+        assert!((depth(cap) - 45.0).abs() < 1e-9, "{r}");
+        let plate = &r["hits"][1];
+        assert_eq!(plate["body"], "Plate", "{r}");
+        assert!(plate["face"].is_u64() && (xyz(&plate["point"])[2] - 2.0).abs() < 1e-9 && (depth(plate) - 48.0).abs() < 1e-9, "{r}");
+        let r = run(&mut s, "view.pick", json!({"rays": [down(5.0)], "all": true}));
+        let list = r["hits"][0].as_array().cloned().unwrap_or_default();
+        assert_eq!(list.len(), 1, "{r}");
+        assert_eq!(list[0]["section_cap"], true, "{r}");
+        // Flipped: the top half is kept.
+        run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "flip": true}));
+        let r = run(&mut s, "view.pick", json!({"rays": [down(5.0), {"origin": [5, 5, -50], "dir": [0, 0, 1]}]}));
+        let top = &r["hits"][0];
+        assert!(top["face"].is_u64() && top.get("section_cap").is_none() && (xyz(&top["point"])[2] - 10.0).abs() < 1e-9, "{r}");
+        let under = &r["hits"][1];
+        assert_eq!((&under["body"], &under["section_cap"]), (&json!("Cube"), &json!(true)), "{r}");
+        assert!((depth(under) - 55.0).abs() < 1e-9 && (xyz(&under["point"])[2] - 5.0).abs() < 1e-9, "{r}");
+        assert_eq!(xyz(&under["normal"]), [0.0, 0.0, -1.0], "{r}");
+        // With the opposed plane added at the same height, the section keeps nothing of either
+        // body: no cut face, no face.
+        run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "add": true}));
+        let r = run(&mut s, "view.pick", json!({"rays": [down(5.0), down(25.0)]}));
+        assert_eq!(r["hits"], json!([null, null]), "{r}");
     }
 }
