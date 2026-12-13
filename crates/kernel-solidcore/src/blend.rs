@@ -3126,6 +3126,18 @@ mod tests {
         }
     }
 
+    /// On the boss's base edge the distance is along the plate and the angle is from it:
+    /// the chamfer's line leaves the plate's foot at the angle to the plate and meets the boss's
+    /// circle where [`boss_chamfer_angle_section`] says (a line steeper than the circle's
+    /// tangent from the foot, as 60° at 5, never meets it and is refused); 5 at 30°, which fits, is
+    /// SMLib's body and that section.
+    /// At 45°, 5.70 is the largest that fits the plate's face (the face ends 5.7031 from the edge)
+    /// and is SMLib's; 5.72 SMLib fails as an operation, and from 5.75 it refuses as too large, naming
+    /// the part of the sizes that fits. Carried on they build, the chamfer growing with its
+    /// distance through there, each its section over the boss's 24 mm less the part past the
+    /// corner's arc; 8 at 45° has its contact line on the plate ending on the arc, its top edge
+    /// meeting the corner at x 32.5, and its contact on the boss. 15 at 30° has its contact on the boss behind the edge's line and is whole there. One face,
+    /// one shell.
     #[test]
     fn a_distance_and_angle_chamfer_runs_on_past_where_its_face_turns_into_a_round() {
         let body = boss_on_rounded_plate();
