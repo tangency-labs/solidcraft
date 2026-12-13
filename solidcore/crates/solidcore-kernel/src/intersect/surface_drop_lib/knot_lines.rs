@@ -113,6 +113,12 @@ impl KnotLine {
         }
     }
 
+    /// Fraction of a straight step before reaching a line between `from` and `to`.
+    pub(crate) fn fraction(&self, from: Point2, to: Point2) -> f64 {
+        let a = self.offset(from);
+        a / (a - self.offset(to))
+    }
+
     /// `uv` with its parameter in this line's direction put on the knot.
     #[must_use]
     pub fn put_on(&self, uv: Point2) -> Point2 {
@@ -328,23 +334,31 @@ impl KnotLines {
     /// on neither side of it).
     #[must_use]
     pub fn crossed(&self, a: Point2, b: Point2) -> Option<KnotLine> {
-        let mut first: Option<(f64, KnotLine)> = None;
-        for (direction, knots, from, to) in [
+        self.crossed_lines(a, b)
+            .min_by(|x, y| x.fraction(a, b).total_cmp(&y.fraction(a, b)))
+    }
+
+    /// Lines strictly inside a UV step. Search the sorted knot lists so the size of the
+    /// unvisited domain does not bound the work of a short step.
+    pub(crate) fn crossed_lines(
+        &self,
+        a: Point2,
+        b: Point2,
+    ) -> impl Iterator<Item = KnotLine> + '_ {
+        [
             (SurfParamType::U, &self.u, a.x, b.x),
             (SurfParamType::V, &self.v, a.y, b.y),
-        ] {
-            for &knot in knots {
-                let separates = (from < knot && knot < to) || (to < knot && knot < from);
-                if !separates {
-                    continue;
-                }
-                let fraction = (knot - from) / (to - from);
-                if first.is_none_or(|(least, _)| fraction < least) {
-                    first = Some((fraction, KnotLine { direction, knot }));
-                }
-            }
-        }
-        first.map(|(_, line)| line)
+        ]
+        .into_iter()
+        .flat_map(|(direction, knots, from, to)| {
+            let lo = knots.partition_point(|&x| x <= from.min(to));
+            let hi = knots.partition_point(|&x| x < from.max(to));
+            knots
+                .get(lo..hi)
+                .unwrap_or_default()
+                .iter()
+                .map(move |&knot| KnotLine { direction, knot })
+        })
     }
 
     /// The line within the parameter zero of `from` ([`KnotLines::is_within_zero`]) that a

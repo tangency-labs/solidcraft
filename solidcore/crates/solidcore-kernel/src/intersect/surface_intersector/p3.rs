@@ -1622,70 +1622,112 @@ impl SurfaceIntersector<'_> {
         }
         let surfaces = [SrfIndex::First, SrfIndex::Second];
         let from = surfaces.map(|s| prev.uv_pos(s));
-        let crossed = surfaces
-            .into_iter()
-            .zip(&self.trace_knot_lines)
-            .zip(from)
-            .zip(next_uvs)
-            .filter_map(|(((surface, lines), a), b)| {
-                let line = lines.crossed(a, b)?;
-                let start = line.offset(a);
-                let fraction = start / (start - line.offset(b));
-                Some((surface, line, fraction))
-            });
-        let Some((surface, line, fraction)) = crossed.min_by(|a, b| a.2.total_cmp(&b.2)) else {
-            return Ok(None);
-        };
+        let mut first: Option<(f64, TsectPnt, TsectPnt)> = None;
+        for surface in surfaces {
+            let a = *at(&from, surface);
+            let b = *at(&next_uvs, surface);
+            for line in at(&self.trace_knot_lines, surface).crossed_lines(a, b) {
+                k.check_cancelled(OP_NEXT)?;
+                if let Some((arriving, departing)) =
+                    self.smooth_knot_station(k, prev, next_uvs, surface, line, line.fraction(a, b))?
+                {
+                    let distance = arriving.crv_pos().distance(prev.crv_pos());
+                    if first.as_ref().is_none_or(|(best, ..)| distance < *best) {
+                        first = Some((distance, arriving, departing));
+                    }
+                }
+            }
+        }
+        Ok(first.map(|(_, arriving, departing)| (arriving, departing)))
+    }
+
+    fn smooth_knot_station(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        next_uvs: [Point2; 2],
+        surface: SrfIndex,
+        line: KnotLine,
+        fraction: f64,
+    ) -> Result<Option<(TsectPnt, TsectPnt)>> {
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let from = surfaces.map(|s| prev.uv_pos(s));
         let guesses = [
             from[0] + (next_uvs[0] - from[0]) * fraction,
             from[1] + (next_uvs[1] - from[1]) * fraction,
         ];
-        let Some(uvs) = self.solve_on_knot(k, surface, line, guesses, prev.crv_pos())? else {
+        let Some(mut uvs) = self.solve_on_knot(k, surface, line, guesses, prev.crv_pos())? else {
             return Ok(None);
         };
-        let constant_u = line.direction == SurfParamType::U;
-        let (_, smooth) = at(&self.trace_knot_lines, surface).settle(
-            k,
-            self.surface(surface),
-            *at(&uvs, surface),
-        )?;
-        if smooth != [constant_u, !constant_u] {
+        let mut arriving_sides = [(Side::Left, Side::Left); 2];
+        let mut departing_sides = arriving_sides;
+        for s in surfaces {
+            let uv = at_mut(&mut uvs, s);
+            let (on, [smooth_u, smooth_v]) =
+                at(&self.trace_knot_lines, s).settle(k, self.surface(s), *uv)?;
+            let (a, b) = (*at(&from, s), *at(&next_uvs, s));
+            let sides = |a, b, knot, smooth| {
+                if smooth && a < knot && knot < b {
+                    (Side::Right, Side::Left)
+                } else if smooth && b < knot && knot < a {
+                    (Side::Left, Side::Right)
+                } else {
+                    (Side::Left, Side::Left)
+                }
+            };
+            let ((u0, u1), (v0, v1)) = (
+                sides(a.x, b.x, on.x, smooth_u),
+                sides(a.y, b.y, on.y, smooth_v),
+            );
+            if u0 != u1 {
+                uv.x = on.x;
+            }
+            if v0 != v1 {
+                uv.y = on.y;
+            }
+            *at_mut(&mut arriving_sides, s) = (u0, v0);
+            *at_mut(&mut departing_sides, s) = (u1, v1);
+        }
+        let (a, b) = (
+            *at(&arriving_sides, surface),
+            *at(&departing_sides, surface),
+        );
+        let crosses = if line.direction == SurfParamType::U {
+            a.0 != b.0
+        } else {
+            a.1 != b.1
+        };
+        if !crosses {
             return Ok(None);
         }
 
-        let toward_high = line.offset(*at(&from, surface)) < 0.0;
-        let (before, after) = if toward_high {
-            (Side::Right, Side::Left)
-        } else {
-            (Side::Left, Side::Right)
-        };
-        let evaluate = |previous: &TsectPnt, side| -> Result<Option<TsectPnt>> {
-            let mut sides = [(Side::Left, Side::Left); 2];
-            *at_mut(&mut sides, surface) = if constant_u {
-                (side, Side::Left)
-            } else {
-                (Side::Left, side)
-            };
+        let evaluate = |previous: &TsectPnt, sides| -> Result<Option<TsectPnt>> {
             let mut p = TsectPnt::new();
             if ignored(self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides))?
                 .is_none()
             {
                 return Ok(None);
             }
-            let d = p.uv_deriv(surface);
-            let across = if constant_u { d.x } else { d.y };
-            let directed = if toward_high {
-                across > 0.0
-            } else {
-                across < 0.0
-            };
+            let directed =
+                |d, a, b| a == b || (a == Side::Right && d > 0.0) || (a == Side::Left && d < 0.0);
+            let goes_across = surfaces
+                .into_iter()
+                .zip(arriving_sides)
+                .zip(departing_sides)
+                .all(|((s, (u0, v0)), (u1, v1))| {
+                    let d = p.uv_deriv(s);
+                    directed(d.x, u0, u1) && directed(d.y, v0, v1)
+                });
             let kept = surfaces
                 .into_iter()
                 .zip(uvs)
                 .all(|(s, uv)| p.uv_pos(s) == uv);
-            Ok((directed && kept && p.point_type == IntersectionPointType::Crossing).then_some(p))
+            Ok(
+                (goes_across && kept && p.point_type == IntersectionPointType::Crossing)
+                    .then_some(p),
+            )
         };
-        let Some(arriving) = evaluate(prev, before)? else {
+        let Some(arriving) = evaluate(prev, arriving_sides)? else {
             return Ok(None);
         };
         let Some(end) = ignored(
@@ -1702,9 +1744,14 @@ impl SurfaceIntersector<'_> {
         {
             return Ok(None);
         }
-        let Some(mut departing) = evaluate(&arriving, after)? else {
+        let Some(mut departing) = evaluate(&arriving, departing_sides)? else {
             return Ok(None);
         };
+        let tolerance =
+            (EFF_ZERO * (1.0 + prev.crv_pos().max_dimension())).min(self.this_approx_tol_3d);
+        if arriving.deviation.max(departing.deviation) > tolerance {
+            return Ok(None);
+        }
         departing.curve_pv[0] = arriving.crv_pos();
         departing.corner = true;
         Ok(Some((arriving, departing)))
