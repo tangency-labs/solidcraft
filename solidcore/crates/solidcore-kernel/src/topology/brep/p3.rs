@@ -3595,8 +3595,49 @@ pub(crate) fn delete_faces_batch(
         return Ok((Vec::new(), Vec::new()));
     }
     with_caller_identities(k, b, env, None, |k, b, env| {
-        delete_faces_batch_in(k, b, env, faces, keep_wires)
+        delete_faces_batch_in(k, b, env, faces, keep_wires, None)
     })
+}
+
+/// [`delete_faces_batch`] notifying under an explicitly issued B-rep identity `body`, as
+/// [`delete_face_with_body_identity`] does for one face: the fillet's insertion deletes its
+/// faces this way, in one pass, where deleting them one by one walked what was left of the
+/// shell after each face (#6478).
+///
+/// # Errors
+/// Those of [`delete_faces_batch`].
+pub fn delete_faces_batch_with_body_identity(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    faces: &[FaceId],
+    keep_wires: Option<&[EdgeId]>,
+    body: ObjectRef,
+) -> Result<(Vec<EdgeId>, Vec<VertexId>)> {
+    if faces.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    with_caller_identities(k, b, env, None, |k, b, env| {
+        delete_faces_batch_in(k, b, env, faces, keep_wires, Some(body))
+    })
+}
+
+/// `SmBrep::Notify` of this B-rep in a batch edit: under the caller's issued identity `body`
+/// where there is one, which then also stands for the B-rep among the arguments, as the
+/// per-face edit names it (`delete_face_in`).
+fn batch_brep_notify(
+    b: &Brep,
+    env: &mut NotifyEnv<'_>,
+    operation: NotifyOperation,
+    data: [Option<NotifyArg>; 3],
+    body: Option<ObjectRef>,
+) -> Result<()> {
+    let own = brep_arg(b);
+    let data = data.map(|d| match body {
+        Some(body) if d == own => Some(NotifyArg::Object(body)),
+        _ => d,
+    });
+    brep_notify_with_identity(b, env, operation, data, body)
 }
 
 fn resolve_merged_shell(
@@ -3621,6 +3662,7 @@ fn delete_faces_batch_in(
     env: &mut NotifyEnv<'_>,
     faces: &[FaceId],
     keep_wires: Option<&[EdgeId]>,
+    body: Option<ObjectRef>,
 ) -> Result<(Vec<EdgeId>, Vec<VertexId>)> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -3678,11 +3720,12 @@ fn delete_faces_batch_in(
                 }
             }
 
-            ignore_soft(brep_notify(
+            ignore_soft(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::PreEdit,
                 [brep_arg(b), None, None],
+                body,
             ))?;
             ignore_soft(face_notify(
                 b,
@@ -3691,11 +3734,12 @@ fn delete_faces_batch_in(
                 NotifyOperation::PreEdit,
                 [arg(EntityRef::Face(f)), None, None],
             ))?;
-            ignore_soft(brep_notify(
+            ignore_soft(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::RmFromBrep,
                 [arg(EntityRef::Face(f)), brep_arg(b), None],
+                body,
             ))?;
 
             let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| broken_link(FACE_NO_UP_FU))?;
@@ -3759,7 +3803,7 @@ fn delete_faces_batch_in(
                     region_set_is_void(b, surviving, TRUE)?;
                 }
 
-                ignore_soft(brep_notify(
+                ignore_soft(batch_brep_notify(
                     b,
                     env,
                     NotifyOperation::MergeInBrep,
@@ -3768,6 +3812,7 @@ fn delete_faces_batch_in(
                         arg(EntityRef::Region(del_region)),
                         brep_arg(b),
                     ],
+                    body,
                 ))?;
 
                 b.remove_region_from_list(del_region)?;
@@ -3893,11 +3938,12 @@ fn delete_faces_batch_in(
             if keep_wire_set.contains(&e) || !edge::is_wire(b, e)? {
                 continue;
             }
-            ignore_status(brep_notify(
+            ignore_status(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::PreEdit,
                 [brep_arg(b), None, None],
+                body,
             ))?;
             {
                 let this = (env.key_of)(EntityRef::Edge(e));
@@ -3915,11 +3961,12 @@ fn delete_faces_batch_in(
                     [Some(this), None, None],
                 ))?;
             }
-            ignore_status(brep_notify(
+            ignore_status(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::RmFromBrep,
                 [arg(EntityRef::Edge(e)), brep_arg(b), None],
+                body,
             ))?;
 
             let eu = eu1::primary_edgeuse(b, e)?.ok_or(null_deref("wire edge without edge use"))?;
@@ -3987,11 +4034,12 @@ fn delete_faces_batch_in(
             if !vertex::is_shell_vertex(b, v)? {
                 continue;
             }
-            ignore_status(brep_notify(
+            ignore_status(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::PreEdit,
                 [brep_arg(b), None, None],
+                body,
             ))?;
             {
                 let this = (env.key_of)(EntityRef::Vertex(v));
@@ -4008,11 +4056,12 @@ fn delete_faces_batch_in(
                     &|vu| key_of(EntityRef::Vertexuse(vu)),
                 ))?;
             }
-            ignore_status(brep_notify(
+            ignore_status(batch_brep_notify(
                 b,
                 env,
                 NotifyOperation::RmFromBrep,
                 [arg(EntityRef::Vertex(v)), brep_arg(b), None],
+                body,
             ))?;
 
             let vertexuses = vertex::vertexuses(b, v)?;
