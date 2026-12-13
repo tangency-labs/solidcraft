@@ -667,15 +667,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
     if matches!(d.kind, Kind::Move { .. }) {
-        let mut dragging = false;
+        // A handle dragged, or clicked with no drag, this frame.
+        let mut handled = false;
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
                 crate::dialogs_move::drag(app, &mut d, g);
-                dragging = true;
+                handled = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                // A click on a handle, with no drag, still shows the value it drives.
-                crate::dialogs_move::show_handle_value(&mut d, handle);
+                // A click on a handle, with no drag, still shows the value it drives. A click on
+                // the ball or a plane square shows no value of its own, so leaves the keyboard.
+                handled = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -683,13 +685,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        dragging |= rotation.is_some_and(|(_, changed)| changed);
-        // The press on a handle queued giving the keyboard back to the field that had it before
-        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
-        // value instead, so a number typed straight after the drag edits that axis.
-        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
-            d.restore_value_focus = false;
-        }
+        handled |= rotation.is_some_and(|(_, changed)| changed);
+        box_takes_keyboard(ui.ctx(), &mut d, handled);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -711,7 +708,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             // beside the centre would cover the handles the user is reaching for.
             let off = if triad.is_some() { vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0) } else { vec2(16.0, -30.0) };
             let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
-            value_box_with(ui, label, value, box_at, focus || dragging, true, place);
+            value_box_with(ui, label, value, box_at, focus || handled, true, place);
         }
         app.dialog = Some(d);
         return;
@@ -736,7 +733,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && !app.preferences.sketch_move_classic
         && let Some((pivot, _)) = anchor(app, &d)
     {
-        let mut dragging = false;
+        // A handle dragged, or clicked with no drag, this frame.
+        let mut handled = false;
         // Picking comes first: a click picks sketch geometry even under a handle of the triad.
         let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         let unpicked = match &app.viewport.hover {
@@ -749,12 +747,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         if let Some(t) = sketch_move_triad(app, &d, pivot) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
                 sketch_move_drag(app, &mut d, &t, g);
-                dragging = true;
+                handled = true;
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                crate::dialogs_move::show_handle_value(&mut d, handle);
+                handled = crate::dialogs_move::show_handle_value(&mut d, handle);
             }
         }
         crate::gizmo::give_way(false);
+        box_takes_keyboard(ui.ctx(), &mut d, handled);
         let triad = sketch_move_triad(app, &d, pivot);
         let at = triad.as_ref().map_or(pivot, |t| t.center);
         let mut place = box_place(app, proj);
@@ -764,7 +763,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         if let Some(bs) = proj.to_screen(at)
             && let Some((label, _, value)) = d.primary()
         {
-            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || dragging, true, place);
+            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || handled, true, place);
         }
         app.dialog = Some(d);
         return;
@@ -811,6 +810,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // Frame Member's section and its hot points at the first line's start.
     crate::place_gizmo::frame_anchor::show(app, ui, painter, proj);
     crate::hole_place::marks(app, painter, proj);
+}
+
+/// A move's box keeps the keyboard for the value of the handle dragged or clicked (`handled`), so
+/// a number typed straight after edits that axis (#31989). The press on the handle queued giving
+/// the keyboard back to the field that had it before (X after a pick) once the pointer is idle:
+/// that is dropped. Without boxes in this view the form's field still gets it.
+fn box_takes_keyboard(ctx: &egui::Context, d: &mut Dialog, handled: bool) {
+    if handled && boxes_shown(ctx) && TOOL_WINDOW.get() {
+        d.restore_value_focus = false;
+    }
 }
 
 /// Tab and Shift+Tab in a move's box show the next or previous value (Y after X; #4776),

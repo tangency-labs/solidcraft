@@ -2344,6 +2344,69 @@ fn a_click_on_an_arrow_puts_the_box_on_its_axis() {
     }
 }
 
+/// After a body picked in the view, a click on an arrow gives the canvas box the keyboard for
+/// that arrow's distance: a number typed straight after moves along it, as after a drag (#31989).
+#[test]
+fn a_click_on_an_arrow_gives_the_box_the_keyboard_for_its_distance() {
+    // The press and the release in frames of their own after the pointer came to rest on the
+    // arrow, as a hand clicks; both in one frame; and both in one frame with no frame of the
+    // pointer over the arrow first (input queued while the window is busy, #8265).
+    for (handle, axis, one_frame, hover) in
+        [("y", 1, false, true), ("z", 2, false, true), ("x", 0, false, true), ("y", 1, true, true), ("y", 1, true, false), ("z", 2, true, false)]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.run(&json!([
+            {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 20, "width": 30, "height": 10}}},
+            {"call": "ui.view", "params": {"view": "iso"}},
+            {"start": "solid.move"},
+            {"click": {"world": [10, 15, 10]}}
+        ]))
+        .unwrap();
+        h.frames(4);
+        let at = h.at(&json!({"gizmo": handle})).unwrap();
+        if hover {
+            h.frame_with(vec![pointer_at(at)]);
+        }
+        if one_frame {
+            h.frame_with(vec![pointer_at(at), pointer_button(at, true), pointer_button(at, false)]);
+        } else {
+            h.frame_with(vec![pointer_button(at, true)]);
+            h.frame_with(vec![pointer_button(at, false)]);
+        }
+        h.frames(4);
+        let case = format!("the {handle} arrow (one frame: {one_frame}, hover: {hover})");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard after a click on {case}");
+        h.step(&json!({"text": "15 mm"})).unwrap();
+        h.frames(4);
+        let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("not a move") };
+        let mut want = ["0 mm"; 3];
+        want[axis] = "15 mm";
+        assert_eq!([x.as_str(), y.as_str(), z.as_str()], want, "typed after a click on {case}");
+    }
+}
+
+/// A click on the ball, which drives no one value, leaves the keyboard where it was.
+#[test]
+fn a_click_on_the_ball_leaves_the_keyboard_where_it_was() {
+    let mut h = crate::scenario::Harness::new();
+    h.run(&json!([
+        {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 20, "width": 30, "height": 10}}},
+        {"call": "ui.view", "params": {"view": "iso"}},
+        {"start": "solid.move"},
+        {"click": {"world": [10, 15, 10]}},
+        {"click": {"handle": "dialog:Z Distance"}}
+    ]))
+    .unwrap();
+    h.frames(4);
+    let field = h.ctx.memory(|m| m.focused());
+    assert!(field.is_some() && field != Some(egui::Id::unique("sc_canvas_value")), "Z Distance has the keyboard: {field:?}");
+    let at = h.at(&json!({"gizmo": "ball"})).unwrap();
+    h.frame_with(vec![pointer_at(at)]);
+    h.frame_with(vec![pointer_at(at), pointer_button(at, true), pointer_button(at, false)]);
+    h.frames(4);
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the ball's click keeps Z Distance's keyboard");
+}
+
 /// Reopening a Move with a parametric origin keeps the origin's expressions and the angle.
 #[test]
 fn editing_a_move_keeps_its_parametric_origin() {
