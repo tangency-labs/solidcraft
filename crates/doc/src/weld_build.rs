@@ -1590,7 +1590,16 @@ fn fillet_side(
     // the other side: the corner on the far side of the standing part, where the parts make
     // one; else the kernel's own other side (a T of sheets: the second corner at one edge)
     let mut other_side = far;
-    if far && let Some(across) = picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() {
+    if far && let Some(mut across) = picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() {
+        // all around: the whole loop behind the wall, a box section's rounded inside corners too
+        // (pg2: only the walls opposite the outside's sides were welded, the corners left open)
+        if wrapped && let Some(inside) = across.first().and_then(|p| around_foot(p, parts)) {
+            // bends too tight for the bead to wrap: mitred ([`mitred_folds`])
+            if let Some(bead) = mitred_folds(&inside, parts, size, face) {
+                return Ok((BuiltWeld { bodies: vec![bead], notices: Vec::new() }, None));
+            }
+            across = inside;
+        }
         picks = across;
         other_side = false;
     }
@@ -2201,6 +2210,171 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
     Some(Ring { n, centre, radius, out, y, z })
 }
 
+/// A fillet's prism along a straight corner of two flat faces, before it is made: its section
+/// (`region` in `frame`, whose origin is on the root) and how far along `along` from there both
+/// faces reach (`from`, `to`). `None` as [`quick_fillet`]'s.
+struct StraightCorner {
+    frame: Plane,
+    region: Region2,
+    root: [f64; 3],
+    along: [f64; 3],
+    from: f64,
+    to: f64,
+}
+
+/// [`quick_fillet`]'s straight corner of two flat faces, named by `pair` on the faces `on`.
+fn straight_corner(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<StraightCorner> {
+    let body = |i: usize| parts[on[i].0].1;
+    let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
+    let dip = match face {
+        FilletFace::Concave { depth } => depth,
+        _ => 0.0,
+    };
+    let (na, nb) = (on[0].2, on[1].2);
+    let along = vunit(cross(na, nb))?;
+    let ta = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
+    let tb = vunit(vsub(na, vscale(nb, dot(na, nb))))?;
+    let slope = dot(ta, nb);
+    if slope < 1e-6 {
+        return None;
+    }
+    let root = vadd(pair[0], vscale(ta, dot(vsub(pair[1], pair[0]), nb) / slope));
+    let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
+    let [z1, z2] = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(_) if half < 1e-6 => return None,
+        FilletSize::Throat(a) => [(a + dip) / half; 2],
+    };
+    // how far along the corner each face has an edge lying in it
+    let span = |i: usize| -> Option<(f64, f64)> {
+        let face = on[i].1 as u32;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (faces, points) in body(i).edge_faces_and_points() {
+            if !faces.contains(&face) || points.len() < 2 {
+                continue;
+            }
+            let places: Vec<(f64, f64)> = points
+                .iter()
+                .map(|p| {
+                    let v = vsub([p.x, p.y, p.z], root);
+                    let t = dot(v, along);
+                    let off = vsub(v, vscale(along, t));
+                    (t, dot(off, off).sqrt())
+                })
+                .collect();
+            if places.iter().all(|(_, off)| *off <= TOUCH) {
+                for (t, _) in places {
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+            }
+        }
+        (hi - lo > 0.1).then_some((lo, hi))
+    };
+    // the corner is as long as both faces reach along it (a face the corner crosses the
+    // middle of, a plate's top under a standing plate, has no edge there)
+    let (from, to) = match (span(0), span(1)) {
+        (Some(a), Some(b)) => (a.0.max(b.0), a.1.min(b.1)),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => return None,
+    };
+    if to - from <= 0.1 {
+        return None;
+    }
+    // the faces meet, and each leg lies on its part, at both ends and in the middle
+    for t in [from + 0.05, (from + to) / 2.0, to - 0.05] {
+        let at = vadd(root, vscale(along, t));
+        let on_both = touches(0, vadd(at, vscale(ta, 0.02))) && touches(1, vadd(at, vscale(tb, 0.02)));
+        if !on_both || !touches(0, vadd(at, vscale(ta, z1 * 0.98))) || !touches(1, vadd(at, vscale(tb, z2 * 0.98))) {
+            return None;
+        }
+    }
+    // the section: x up the first face from the corner
+    let y = cross(along, ta);
+    let toes = [Vec2::new(z1, 0.0), Vec2::new(z2 * dot(tb, ta), z2 * dot(tb, y))];
+    let region = straight_section(Vec2::new(0.0, 0.0), toes, face)?;
+    let frame = Plane { origin: Vec3::from(root), x: Vec3::from(ta), y: Vec3::from(y) };
+    Some(StraightCorner { frame, region, root, along, from, to })
+}
+
+/// pg2 fold rule: the joints all around the inside of a hollow (a box section's) where every bend
+/// turns towards the bead more tightly than the bead reaches into it. A bead swept round a bend
+/// folds where 1 − κ·x ≤ 0, κ the bend's curvature (1 / its radius) and x how far the section
+/// reaches towards its centre (`Weld Bead Geometry.md`, "Sweep derivatives and a local folding
+/// criterion": det DF = 1 − κᵤx − κᵥy; a research write-up, not a standard). So each straight
+/// wall's bead runs on to the next wall's plane each way, where the beads meet mitred, and the
+/// part's own round is cut out of them. `None` where a bend wraps (the general builder sweeps
+/// round it), there is no bend, or a joint is neither a straight corner nor such a bend.
+/// shortcut: every bend of the loop must fold (one that wraps leaves the whole loop to the
+/// general builder); upgrade to a mitre per bend if a loop with mixed radii is asked for.
+fn mitred_folds(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<Body> {
+    // how far the section reaches from the wall across the floor (its longer leg)
+    let reach = match size {
+        FilletSize::Legs([z1, z2]) => z1.max(z2),
+        FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
+    };
+    let mut walls = Vec::new();
+    let mut standing = None;
+    for pick in picks {
+        let (pair, on) = joint_faces(pick, parts)?;
+        let (first, second) = (face_surface(parts[on[0].0].1, on[0].1)?, face_surface(parts[on[1].0].1, on[1].1)?);
+        match (first, second) {
+            (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => walls.push(straight_corner(pair, on, parts, size, face)?),
+            (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius })
+            | (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Plane { .. }) => {
+                let round = usize::from(matches!(first, FaceSurface::Plane { .. }));
+                let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
+                // the bend turns towards the bead: its round face looks towards its axis
+                let off = vsub(pair[round], o);
+                let to_axis = vsub(vscale(a, dot(off, a)), off);
+                if dot(on[round].2, to_axis) <= 0.0 || 1.0 - reach / radius > 0.0 {
+                    return None;
+                }
+                standing = Some(on[round].0);
+            }
+            _ => return None,
+        }
+    }
+    let standing = standing?;
+    if walls.len() < 2 {
+        return None;
+    }
+    // each wall's prism from the nearest other wall's line before its start to the nearest after
+    // its end (lines across the floor; parallel walls never meet)
+    let mut bead: Option<Body> = None;
+    for (i, c) in walls.iter().enumerate() {
+        let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (j, d) in walls.iter().enumerate() {
+            let w = cross(c.along, d.along);
+            let ww = dot(w, w);
+            if i == j || ww < 1e-12 {
+                continue;
+            }
+            let t = dot(cross(vsub(d.root, c.root), d.along), w) / ww;
+            if t >= c.to - 1e-6 {
+                to = to.min(t);
+            } else if t <= c.from + 1e-6 {
+                from = from.max(t);
+            }
+        }
+        if !(from.is_finite() && to.is_finite()) {
+            return None;
+        }
+        let prism = extrude_planar_regions(&c.frame, std::slice::from_ref(&c.region), from, to).ok()?;
+        bead = Some(match bead {
+            None => prism,
+            Some(so_far) => solidcraft_kernel::boolean(&so_far, &prism, BoolOp::Union).ok()??,
+        });
+    }
+    solidcraft_kernel::boolean(&bead?, parts[standing].1, BoolOp::Cut).ok()?
+}
+
 /// A fillet made directly, where its joint is simple enough to need no blend: a prism along a
 /// straight corner of two flat faces, a ring round a cylinder standing square on a flat face (a
 /// tube or a round bar on a plate, a pin in a hole's mouth), a prism along the straight corner
@@ -2223,71 +2397,8 @@ fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, fa
     let (first, second) = (face_surface(body(0), on[0].1)?, face_surface(body(1), on[1].1)?);
     match (first, second) {
         (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => {
-            let (na, nb) = (on[0].2, on[1].2);
-            let along = vunit(cross(na, nb))?;
-            let ta = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
-            let tb = vunit(vsub(na, vscale(nb, dot(na, nb))))?;
-            let slope = dot(ta, nb);
-            if slope < 1e-6 {
-                return None;
-            }
-            let root = vadd(pair[0], vscale(ta, dot(vsub(pair[1], pair[0]), nb) / slope));
-            let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
-            let [z1, z2] = match size {
-                FilletSize::Legs(legs) => legs,
-                FilletSize::Throat(_) if half < 1e-6 => return None,
-                FilletSize::Throat(a) => [(a + dip) / half; 2],
-            };
-            // how far along the corner each face has an edge lying in it
-            let span = |i: usize| -> Option<(f64, f64)> {
-                let face = on[i].1 as u32;
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for (faces, points) in body(i).edge_faces_and_points() {
-                    if !faces.contains(&face) || points.len() < 2 {
-                        continue;
-                    }
-                    let places: Vec<(f64, f64)> = points
-                        .iter()
-                        .map(|p| {
-                            let v = vsub([p.x, p.y, p.z], root);
-                            let t = dot(v, along);
-                            let off = vsub(v, vscale(along, t));
-                            (t, dot(off, off).sqrt())
-                        })
-                        .collect();
-                    if places.iter().all(|(_, off)| *off <= TOUCH) {
-                        for (t, _) in places {
-                            lo = lo.min(t);
-                            hi = hi.max(t);
-                        }
-                    }
-                }
-                (hi - lo > 0.1).then_some((lo, hi))
-            };
-            // the corner is as long as both faces reach along it (a face the corner crosses the
-            // middle of, a plate's top under a standing plate, has no edge there)
-            let (from, to) = match (span(0), span(1)) {
-                (Some(a), Some(b)) => (a.0.max(b.0), a.1.min(b.1)),
-                (Some(one), None) | (None, Some(one)) => one,
-                (None, None) => return None,
-            };
-            if to - from <= 0.1 {
-                return None;
-            }
-            // the faces meet, and each leg lies on its part, at both ends and in the middle
-            for t in [from + 0.05, (from + to) / 2.0, to - 0.05] {
-                let at = vadd(root, vscale(along, t));
-                let on_both = touches(0, vadd(at, vscale(ta, 0.02))) && touches(1, vadd(at, vscale(tb, 0.02)));
-                if !on_both || !touches(0, vadd(at, vscale(ta, z1 * 0.98))) || !touches(1, vadd(at, vscale(tb, z2 * 0.98))) {
-                    return None;
-                }
-            }
-            // the section: x up the first face from the corner
-            let y = cross(along, ta);
-            let toes = [Vec2::new(z1, 0.0), Vec2::new(z2 * dot(tb, ta), z2 * dot(tb, y))];
-            let region = straight_section(Vec2::new(0.0, 0.0), toes, face)?;
-            let frame = Plane { origin: Vec3::from(root), x: Vec3::from(ta), y: Vec3::from(y) };
-            extrude_planar_regions(&frame, &[region], from, to).ok()
+            let c = straight_corner(pair, on, parts, size, face)?;
+            extrude_planar_regions(&c.frame, std::slice::from_ref(&c.region), c.from, c.to).ok()
         }
         (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius })
         | (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Plane { .. }) => {

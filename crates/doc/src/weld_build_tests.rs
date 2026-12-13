@@ -1238,6 +1238,39 @@ fn a_fillet_all_around_a_tube_or_box_section_keeps_its_side_the_other_being_insi
     assert!((volume(&both_ways) - v_out - v_in).abs() < 1e-6 * v_out, "box both: {} against {v_out} + {v_in}", volume(&both_ways));
 }
 
+/// pg2: the inside of a box section whose inner corners are rounded (r 2), all around on the
+/// other side, welded round its bends too (they were left open). A leg of 1.5 wraps them
+/// (1 − x/r > 0); a leg of 4 reaches past their centres (1 − 4/2 ≤ 0), where a swept bead folds
+/// (`Weld Bead Geometry.md`, "Sweep derivatives and a local folding criterion"): mitred, at its
+/// full leg (it was cut down to 2 all round).
+#[test]
+fn a_fillet_inside_a_box_section_wraps_wide_bends_and_mitres_bends_tighter_than_its_leg() {
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    let fuse = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let mut hollow = fuse(&block([-17.0, -15.0, -1.0], [17.0, 15.0, 41.0]), &block([-15.0, -17.0, -1.0], [15.0, 17.0, 41.0]));
+    for (x, y) in [(15.0, 15.0), (-15.0, 15.0), (-15.0, -15.0), (15.0, -15.0)] {
+        hollow = fuse(&hollow, &solidcraft_kernel::cylinder([x, y, -1.0].into(), UP.into(), 2.0, 42.0).unwrap());
+    }
+    let section = solidcraft_kernel::boolean(&block([-20.0, -20.0, 0.0], [20.0, 20.0, 40.0]), &hollow, BoolOp::Cut).unwrap().unwrap();
+    let p = [30.0, 0.0, 0.0];
+    // wrapped (Pappus): 4 sides of 30 and 4 quarter turns of the triangle (z²/2) about the bends'
+    // axes, its centroid z/3 off the wall, so (2 − z/3) from the axis: 145.603 at 1.5
+    let wrapped = |z: f64| 4.0 * 30.0 * z * z / 2.0 + 4.0 * (z * z / 2.0) * (2.0 - z / 3.0) * std::f64::consts::FRAC_PI_2;
+    // mitred at 4: the sharp 34 x 34 loop (4 prisms of 34 less 4 corner overlaps of z³/3,
+    // 1002.667) less the part's round in each corner under the bead, ∫ (z − min(a, b)) over the
+    // corner outside the r 2 circle (3.278912 each, numerically)
+    let mitred = 4.0 * 34.0 * 8.0 - 4.0 * 64.0 / 3.0 - 4.0 * 3.278_912;
+    for (z, want) in [(1.5, wrapped(1.5)), (4.0, mitred)] {
+        let line = vec![pick_by_ray("section", &section, [100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+        let s = saved("fillet", &[("z", z)], vec![("line", line)], |s| (s.face, s.all_around, s.side) = ("flat".into(), true, "other".into()));
+        let got = build_weld(&s, &[("section", &section), ("plate", &plate)]).unwrap_or_else(|e| panic!("leg {z}: {e}")).bodies;
+        let v: f64 = got.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!(got.len() == 1 && (v - want).abs() < 1e-3 * want, "leg {z}: {} bodies, {v} against {want}", got.len());
+        let bb = got[0].exact_bounds().unwrap();
+        assert!(bb.min.x > -17.0 - 1e-3 && bb.max.x < 17.0 + 1e-3 && (bb.max.z - z).abs() < 1e-3, "leg {z}: {bb:?}");
+    }
+}
+
 #[test]
 fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thickness() {
     // two sheets of 2 bent round the x axis, the upper on the lower; the upper stops at the
