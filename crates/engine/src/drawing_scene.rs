@@ -3908,6 +3908,7 @@ struct Inputs {
     dimensions: Vec<(u64, u64)>,
     marks: Vec<Arc<solidcraft_doc::drawing::centre_mark::CentreMark>>,
     lines: Vec<Arc<solidcraft_doc::drawing::centre_line::CentreLine>>,
+    circles: Vec<Arc<solidcraft_doc::drawing::centre_circle::CentreCircle>>,
     /// The GD&T frames and datum features in the views, and the standard they are drawn in.
     frames: Vec<Arc<solidcraft_doc::drawing::gdt::FeatureFrame>>,
     datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
@@ -4107,6 +4108,7 @@ impl Cache {
         let ids: BTreeSet<_> = on.iter().map(|(id, _, _)| *id).collect();
         let marks = d.centre_marks.iter().filter(|mark| ids.contains(&mark.view)).cloned().collect();
         let lines = d.centre_lines.iter().filter(|line| ids.contains(&line.view)).cloned().collect();
+        let circles = d.centre_circles.iter().filter(|circle| ids.contains(&circle.view)).cloned().collect();
         let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
         let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
         let automatic =
@@ -4133,6 +4135,7 @@ impl Cache {
             symbols: symbols_on(d, record.id),
             marks,
             lines,
+            circles,
             frames,
             datums,
             gdt_standard: d.gdt_standard_in_use(),
@@ -4334,6 +4337,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let revision = s.revision;
     let has_marks = !d.centre_marks.is_empty()
         || !d.centre_lines.is_empty()
+        || !d.centre_circles.is_empty()
         || !d.feature_frames.is_empty()
         || !d.datum_features.is_empty()
         || d.views.iter().any(|v| v.centre_marks.is_some());
@@ -4546,6 +4550,7 @@ fn provider_marks(
         d.centre_mark(object)
             .map(|m| m.view)
             .or_else(|| d.centre_line(object).map(|l| l.view))
+            .or_else(|| d.centre_circle(object).map(|c| c.view))
             .or_else(|| d.feature_frame(object).map(|f| f.view))
             .or_else(|| d.datum_feature(object).map(|x| x.view))
             .or_else(|| d.view(object).map(|view| view.id))

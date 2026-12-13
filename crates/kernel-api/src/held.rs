@@ -150,6 +150,22 @@ pub enum HeldSurface {
     Other,
 }
 
+/// A hole's run-on column ([`HeldBody::faces_clear_of_run_on`]): the cylinder of `radius` about
+/// the axis from `origin` along the unit `normal` up to `top`, the part of it more than
+/// `plane_limit` along `normal`, within the box from `column_min` to `column_max`; each face's
+/// bound is grown by `margin` and the face's own tolerance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOnColumn {
+    pub origin: [f64; 3],
+    pub normal: [f64; 3],
+    pub radius: f64,
+    pub top: f64,
+    pub column_min: [f64; 3],
+    pub column_max: [f64; 3],
+    pub plane_limit: f64,
+    pub margin: f64,
+}
+
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
@@ -478,6 +494,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldBody::point_class`] of each of `points` (two or more), in order, in one call, so the
+    /// kernel can make what it searches the body with once for all of them. The first point it
+    /// cannot classify fails them all. `None`: the router asks the record.
+    fn point_classes(&self, _points: &[[f64; 3]]) -> Option<Result<Vec<crate::body_values::PointClass>, BackendError>> {
+        None
+    }
+
     /// The point of face `face` (its [`HeldTopology`] id) nearest `point`, when `point` lies on
     /// that face itself within `tolerance` (mm), on its exact surface and trim; `Ok(None)` when it
     /// does not. What snapping a hole's start onto the face it lies on asks. `None`: the router
@@ -490,6 +513,23 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// the face (the mouth of a bore) but not past its edge. What a hole started over the mouth
     /// of a bore asks. `None`: the router reads the record's.
     fn point_within_face_outline(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Whether every face of the body is proved to lie clear of `column`: disjoint from its box,
+    /// wholly at or below its plane limit, or radially clear of its cylinder. `Ok(false)` for any
+    /// doubt. What a hole's run-on check asks before cutting the body with the column (#2974).
+    /// `None`: the router proves it on the record.
+    fn faces_clear_of_run_on(&self, _column: &RunOnColumn) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
+    /// The unit normal of face `face` (its [`HeldTopology`] id) at `point`, a point of that face,
+    /// pointing out of the material (for a face of a sheet, to the side its surface faces), on the
+    /// exact face; `Ok(None)` for a point off the face. `Err(Invalid)` where the face has no normal
+    /// there (a pole, an apex) or no side that faces out. What a hole's direction from the face it
+    /// starts on asks. `None`: the router reads the record's.
+    fn face_normal_at(&self, _face: u64, _point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
         None
     }
 
