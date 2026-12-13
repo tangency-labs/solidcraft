@@ -111,6 +111,7 @@ pub mod dxf;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 pub mod form_maths;
+pub mod form_services;
 pub mod forms_view;
 pub mod hatch;
 pub mod held_kernel;
