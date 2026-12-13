@@ -2100,6 +2100,16 @@ impl Dialog {
                 inp.items.push(whole_sketch);
                 continue;
             }
+            // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
+            // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
+            // takes it: a circle is no axis.
+            let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
+                .then(|| match sel {
+                    Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
+                    _ => None,
+                })
+                .flatten();
+            let sel = as_curve.as_ref().unwrap_or(sel);
             // Planar-only inputs take planar faces only.
             let planar_ok = match sel {
                 Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
@@ -2108,6 +2118,7 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
+                    && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty())
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
