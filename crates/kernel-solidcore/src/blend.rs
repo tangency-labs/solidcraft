@@ -2676,7 +2676,8 @@ mod tests {
     /// Blends of [`walled_plate`]'s inside edge through where they run past the top's end at
     /// x 30. A chamfer `d` is the triangle of its two sides, `d^2 sin(wedge) / 2`, and past the
     /// end it loses its tip there, `d - 10` long and as high as its line stands off the top at
-    /// x 30. Up to 10 it is SMLib's; past it SMLib refuses it and carrying the top on builds it.
+    /// x 30. It is SMLib's at every size: past 10 the chamfer is wider than the top, which it
+    /// fills up to the top's end continued (the same body carrying the top on builds).
     /// A round whose contacts are `c` from the edge (radius `c tan(wedge / 2)`) is the kite of
     /// the edge, its contacts and its centre less its sector, and loses what stands past x 30:
     /// `r - sqrt(r^2 - w^2)` off the top, `w` from 0 to `c - 10` short of its contact. With its
@@ -2693,10 +2694,7 @@ mod tests {
             let plain = chamfer(&body, &[WALL_EDGE], d);
             let out = chamfer_carrying_face(&body, &[WALL_EDGE], d).unwrap_or_else(|e| panic!("{wedge}°, {d}: {e}"));
             match plain {
-                Ok(plain) if d < 10.0 => {
-                    assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, {d}")
-                }
-                Err(KernelError::TooLarge(_)) if d > 10.0 => {}
+                Ok(plain) => assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, {d}"),
                 other => panic!("{wedge}°, {d}: SMLib gave {:?}", other.map(|_| ())),
             }
             let tip = (d - 10.0).max(0.0);
@@ -3037,10 +3035,11 @@ mod tests {
     /// By a wall the first distance is along the wall's side, and with `flip` along the plate's
     /// top: the wall and the top both stand upright, so they lean alike along up and `flip`
     /// swaps the two distances. 5 along the wall and
-    /// 15 along the plate's top runs 5 past the top's end at x 30, which SMLib refuses; carried
-    /// on it is the triangle of its two sides less its tip past x 30, 5 long and as high as its
-    /// line stands off the top there, also where the wall leans back and the chamfer stands over
-    /// its foot (a wedge of 120°). One face, one shell.
+    /// 15 along the plate's top runs 5 past the top's end at x 30: wider than the top, it fills
+    /// the top up to the top's end continued, and SMLib builds it (the same body carrying the top
+    /// on builds). It is the triangle of its two sides less its tip past x 30, 5 long and as high
+    /// as its line stands off the top there, also where the wall leans back and the chamfer
+    /// stands over its foot (a wedge of 120°). One face, one shell.
     #[test]
     fn a_two_distance_chamfer_by_a_wall_runs_on_past_the_tops_end() {
         for wedge in [90.0_f64, 120.0] {
@@ -3059,8 +3058,9 @@ mod tests {
                 let flip = false;
                 let first = first_face_normal(&body, WALL_EDGE, flip).expect("the first face");
                 assert!(first.dist(Vec3::new(sin, -cos, 0.0)) < 1e-12, "{wedge}° flip {flip}: {first:?}");
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip), Err(KernelError::TooLarge(_))), "{wedge}°");
+                let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: SMLib: {e}"));
                 let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: {e}"));
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}° flip {flip}");
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{wedge}° flip {flip}: added {} of {full}", m.volume - before);
                 assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{wedge}° flip {flip}");
@@ -3073,8 +3073,9 @@ mod tests {
     /// the faces): the chamfer's contact on the plate's top is `d sin(angle) / sin(wedge + angle)`
     /// from the edge. 8 at 60° and 5 at 80° by an upright wall (13.86 and 28.36 along the top),
     /// and 8 at 45° by a wall leaning back 30° (21.86, the chamfer standing over the wall's
-    /// foot), run past the top's end at x 30, which SMLib refuses. Carried on, each is the
-    /// triangle of its two sides less its tip past x 30, its contact line on the wall is the
+    /// foot), run past the top's end at x 30: wider than the top, each fills the top up to the
+    /// top's end continued, and SMLib builds it (the same body carrying the top on builds). Each is
+    /// the triangle of its two sides less its tip past x 30, its contact line on the wall is the
     /// distance up it, and its line meets the plane of the top's end as high as the tip is. With
     /// the angle taken from the top instead, 8 at 60° would reach 4.62 along the top and fit.
     /// One face, one shell.
@@ -3106,8 +3107,9 @@ mod tests {
                 let flip = false;
                 let what = format!("{wedge}°, {d} at {degrees}°, flip {flip}");
                 let side = ChamferSide::Angle(angle);
-                assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], d, side, flip), Err(KernelError::TooLarge(_))), "{what}");
+                let plain = chamfer_sides(&body, &[WALL_EDGE], d, side, flip).unwrap_or_else(|e| panic!("{what}: SMLib: {e}"));
                 let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], d, side, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{what}");
                 let m = crate::measure(&out).unwrap();
                 assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{what}: added {} of {full}", m.volume - before);
                 for z in [0.0, 20.0] {
@@ -3120,27 +3122,30 @@ mod tests {
         }
     }
 
-    /// The top is carried on as a slab that reaches four times the body's size and the distance
-    /// from the edge. By an upright wall, 5 at 88.6° reaches 204.59 along the top, short of the
-    /// slab's end (207.62), and builds: the triangle of its two sides less its tip past x 30.
-    /// At 88.7° it would reach 220.33, past the slab: it runs off the slab's end as it ran off
-    /// the top's, and SMLib's refusal stands.
+    /// The top would be carried on as a slab that reaches four times the body's size and the
+    /// distance from the edge. By an upright wall, 5 at 88.6° reaches 204.59 along the top, short of
+    /// the slab's end (207.62), and 5 at 88.7° 220.33, past it. Both are wider than the top, which
+    /// each fills up to the top's end continued, and SMLib builds both: carrying the top on does
+    /// not run, so the slab's reach does not bound them. Each is the triangle of its two sides less
+    /// its tip past x 30, one face, one shell.
     #[test]
-    fn a_distance_and_angle_chamfer_reaching_past_the_carried_on_slab_keeps_smlibs_refusal() {
+    fn a_distance_and_angle_chamfer_reaching_past_the_carried_on_slab_is_smlibs() {
         let body = walled_plate(90.0);
         let before = crate::measure(&body).unwrap().volume;
         let slab = 4.0 * (body.size() + 5.0);
         let (short, past) = (88.6_f64.to_radians(), 88.7_f64.to_radians());
         assert!(5.0 * short.det_tan() < slab && slab < 5.0 * past.det_tan(), "the slab reaches {slab}");
-        let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(short), false).unwrap();
-        let along_top = 5.0 * short.det_tan();
-        let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).det_powi(2) * 5.0 / along_top);
-        let m = crate::measure(&out).unwrap();
-        assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "added {} of {full}", m.volume - before);
-        let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
-        assert!(matches!(plain, KernelError::TooLarge(_)), "{plain}");
-        let kept = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
-        assert_eq!(kept.to_string(), plain.to_string());
+        for angle in [short, past] {
+            let side = ChamferSide::Angle(angle);
+            let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, side, false).unwrap_or_else(|e| panic!("{angle}: SMLib: {e}"));
+            let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, false).unwrap();
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{angle}");
+            let along_top = 5.0 * angle.det_tan();
+            let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).det_powi(2) * 5.0 / along_top);
+            let m = crate::measure(&out).unwrap();
+            assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "{angle}: added {} of {full}", m.volume - before);
+            assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{angle}");
+        }
     }
 
     /// On the boss's base edge the distance is along the plate and the angle is from it:
