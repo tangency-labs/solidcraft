@@ -3312,10 +3312,10 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
-/// A product named by a placeholder (Onshape names every product `'0'` and writes the part's
+/// A product named by a bare number (Onshape names every product `'0'` and writes the part's
 /// own name on its shape representation) takes its shape representation's name, written as a
-/// simple or a complex instance. A product's own name stays, and so does a placeholder when the
-/// representation has no name.
+/// simple or a complex instance. A product's own name stays, another placeholder such as
+/// `(unnamed)` too, and so does a number when the representation has no name.
 #[test]
 fn a_placeholder_product_takes_its_shape_representations_name() {
     let usual = two_instance_assembly();
@@ -3341,7 +3341,7 @@ fn a_placeholder_product_takes_its_shape_representations_name() {
     for (text, expected) in [
         (named_shape(product_named("0")), "Hinge leaf"),
         (complex_named_shape(product_named("0")), "Hinge leaf"),
-        (named_shape(product_named("")), "Hinge leaf"),
+        (named_shape(product_named("(unnamed)")), "(unnamed)"),
         (named_shape(usual.clone()), "Block"),
         (product_named("0"), "0"),
         (product_named("31082"), "31082"),

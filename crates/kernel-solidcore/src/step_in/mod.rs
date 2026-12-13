@@ -1629,9 +1629,10 @@ impl Reader {
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
-    /// gives neither. A placeholder (an empty name, or a bare number such as the `'0'` Onshape
-    /// gives every product) gives way to the name of the product's shape representation, where
-    /// the file names it: Onshape writes each part's and sub-assembly's own name there.
+    /// gives neither. A bare number (the `'0'` Onshape gives every product) gives way to the
+    /// name of the product's shape representation, where the file names it: Onshape writes each
+    /// part's and sub-assembly's own name there. Any other name, a placeholder such as
+    /// `(unnamed)` included, is the product's as the file gives it.
     fn given_product_name(&self, pd: u64) -> Option<String> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
@@ -1644,8 +1645,8 @@ impl Reader {
             .map(str::trim)
             .filter(|n| !n.is_empty());
         match given {
-            Some(n) if !placeholder_name(n) => Some(n.to_string()),
-            given => self.shape_name(pd).or_else(|| given.map(str::to_string)),
+            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
+            given => given.map(str::to_string),
         }
     }
 
@@ -2028,6 +2029,13 @@ fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
     };
     let (side_1, side_2) = (only(item_1), only(item_2));
     (side_1 == Some(2) && side_2 != Some(2)) || (side_2 == Some(1) && side_1 != Some(1))
+}
+
+/// A number and nothing else: digits, with only `.`, `-`, `_` and spaces between them (`0`,
+/// `12-34`).
+fn bare_number(n: &str) -> bool {
+    let n = n.trim();
+    n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
