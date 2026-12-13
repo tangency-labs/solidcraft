@@ -2,6 +2,7 @@
 use super::{ImageMethod, RenderSelection, cpu, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{CpuJob, GpuJob, RenderJob, RenderSetup, SkyEnvironment};
 use solidcraft_engine::geom::prelude::*;
@@ -546,11 +547,17 @@ pub(super) fn preview(app: &SolveApp) -> Result<Vec<[f32; 16]>, String> {
         }
         let (axis, inner, outer, scale, minimum) = match light.geometry {
             Geometry::Point { reference_distance_mm, minimum_distance_mm, .. } => {
-                ([0.0; 3], 0.0, 0.0, reference_distance_mm.powi(2), minimum_distance_mm)
+                ([0.0; 3], 0.0, 0.0, reference_distance_mm.det_powi(2), minimum_distance_mm)
             }
             Geometry::Spot {
                 emitted_axis, inner_half_angle_radians, outer_half_angle_radians, reference_distance_mm, minimum_distance_mm, ..
-            } => (emitted_axis, inner_half_angle_radians.cos(), outer_half_angle_radians.cos(), reference_distance_mm.powi(2), minimum_distance_mm),
+            } => (
+                emitted_axis,
+                inner_half_angle_radians.det_cos(),
+                outer_half_angle_radians.det_cos(),
+                reference_distance_mm.det_powi(2),
+                minimum_distance_mm,
+            ),
             Geometry::Area { edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz], .. } => {
                 let normal = cad_values::Vec3::new(ux, uy, uz).cross(cad_values::Vec3::new(vx, vy, vz));
                 let area = normal.len();
@@ -903,9 +910,9 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
     let blocked = app.render_workspace.view.method == ImageMethod::Raster;
     let finite_sun = matches!(light.geometry, Geometry::Directional { angular_radius_rad: Some(_), .. });
     let maximum_ev = if gpu && kind == "area" {
-        1e6_f64.log2()
+        1e6_f64.det_log2()
     } else if finite_sun {
-        1e8_f64.log2()
+        1e8_f64.det_log2()
     } else {
         6.0
     };
@@ -948,7 +955,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
         app.render_workspace.view.lights.draft.take().filter(|draft| draft.id == id && draft.revision == app.session.revision).unwrap_or(Draft {
             id: id.into(),
             revision: app.session.revision,
-            ev: bounded(light.intensity.max(2.0_f64.powi(-20)).log2(), -20.0, maximum_ev),
+            ev: bounded(light.intensity.max(2.0_f64.det_powi(-20)).det_log2(), -20.0, maximum_ev),
             temperature: solidcraft_engine::render_lights::colour_temperature(light.colour),
             softness: bounded(softness, 0.0, if kind == "directional" { 90.0 } else { 1.0 }),
             azimuth,
@@ -1232,7 +1239,7 @@ fn bounded(value: f64, low: f64, high: f64) -> f64 {
     if value.is_finite() { value.clamp(low, high) } else { low }
 }
 fn length([x, y, z]: [f64; 3]) -> f64 {
-    x.hypot(y).hypot(z)
+    x.det_hypot(y).det_hypot(z)
 }
 fn subject_size(app: &SolveApp) -> f64 {
     bounded(solidcraft_engine::view::product_bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY).diagonal(), 1.0, 1e6)

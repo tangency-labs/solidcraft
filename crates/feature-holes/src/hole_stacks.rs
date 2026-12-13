@@ -30,6 +30,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -596,7 +597,7 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
     }
     let angle = |p: Vec3| {
         let d = p - point;
-        d.dot(y).atan2(d.dot(x))
+        d.dot(y).det_atan2(d.dot(x))
     };
     // Every side's angle, a side split into collinear pieces counted once: a partial wall has
     // exactly two sides, and any other count is not one this reads.
@@ -678,7 +679,9 @@ pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
 /// rectangle around the loops, and a body rebuilt later in a design's timeline can hold it
 /// looser than the face's own boundary, so the loops' pcurves' control points bound it too
 /// (a spline or rational spline lies within its control points' `v`, held inside the domain):
-/// the tighter of the two holds. A face with no loops takes its domain.
+/// the tighter of the two holds. A face with no loops takes its domain. On a face held on a NURBS
+/// form the span is in the form's `v`, and the extent is the heights of its two ends along the
+/// label's axis ([`form_heights`]).
 fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     let (d0, d1) = (f.domain[1][0], f.domain[1][1]);
     if !(d0.is_finite() && d1.is_finite() && d0 < d1) {
@@ -721,7 +724,33 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     // No loops at all, or one the hull cannot bound: the domain is all the face says about
     // its extent.
     let (lo, hi) = if whole && lo < hi { (d0.max(lo), d1.min(hi)) } else { (d0, d1) };
-    (lo < hi).then_some([lo, hi])
+    let [lo, hi] = (lo < hi).then_some([lo, hi])?;
+    Some(form_heights(f, [lo, hi]).unwrap_or([lo, hi]))
+}
+
+/// The heights along the axis of a cylinder or cone face's label (from its frame's origin, as
+/// [`frame_axis`] gives them) of the face's NURBS form at `v` = `vs[0]` and `vs[1]`, low to high.
+/// The form's `v` runs along the axis, but from its own start and either way along it: a body
+/// mirror reflects the form, and the label it comes back with may run the other way from another
+/// origin, so the form's `v` read as the label's height puts the wall off the body. `None` without
+/// a form, on another label, where the form does not evaluate, or where its points at the two `v`
+/// lie at one height (a form with the angle round the axis in `v`): the `v` then stand as read.
+fn form_heights(f: &Face, vs: [f64; 2]) -> Option<[f64; 2]> {
+    let form = f.nurbs.as_ref()?;
+    let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &f.surface else {
+        return None;
+    };
+    let (point, axis) = frame_axis(frame)?;
+    // Any angle will do: every point of the form at one `v` is at one height.
+    let u = 0.5 * (f.domain[0][0] + f.domain[0][1]);
+    let height = |v: f64| {
+        let p = solidcraft_kernel::evaluate::surface_at(form, [u, v]).ok()??;
+        // A point is a box of no size: both ends of its span are its height.
+        let [h, _] = cad_geom::vec_geom::span_along(p, p, point, axis);
+        h.is_finite().then_some(h)
+    };
+    let [a, b] = [height(vs[0])?, height(vs[1])?];
+    ((b - a).abs() > NEAR).then_some([a.min(b), a.max(b)])
 }
 
 /// Whether two partial walls are two halves of one cylinder: one axis line, one radius, one
@@ -782,7 +811,7 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
             let (lo, hi) = (m0.min(m1), m0.max(m1));
             let radius_at = |t: f64| {
                 let s = (w.point + w.axis * t - c.point).dot(c.axis);
-                c.radius_at_origin + s * c.half_angle.tan()
+                c.radius_at_origin + s * c.half_angle.det_tan()
             };
             let rim = NEAR.max(w.radius * 2e-3);
             // A countersink or chamfer opens out: the cone's far end is no narrower than its

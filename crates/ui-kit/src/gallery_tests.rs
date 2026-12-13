@@ -2153,6 +2153,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("checkbox_row", "sketch_palette:toggle:gallery", Some("sketch_palette:toggle:gallery"), |ui, _| {
         checkbox_row(ui, "gallery", "Option", true);
     }),
+    element!("checkbox_row_with_help", "sketch_palette:toggle:gallery_help", Some("sketch_palette:toggle:gallery_help"), |ui, _| {
+        checkbox_row_with_help(ui, "gallery_help", "Option", false, "What the option does");
+    }),
     element!("checkbox_grid", "dialog:checkbox:First", Some("dialog:First"), |ui, s| {
         checkbox_grid(ui, &mut [("First", &mut s.checked), ("Second", &mut false)], 2);
     }),
@@ -2704,7 +2707,8 @@ fn gallery_covers_every_inline_element() {
                 // Inherited labels, state keys and accessors, parsers and size measurements do not render elements.
                 if !matches!(
                     name.as_str(),
-                    "dimension"
+                    "cell_font"
+                        | "dimension"
                         | "eye_drag_id"
                         | "expressions"
                         | "icon_label_width"

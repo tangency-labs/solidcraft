@@ -46,6 +46,7 @@
 //! with no notice (Q199 asks for one): shortcut: no check of a piece's length against its
 //! corners' overlap, add one if such a path turns up.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
@@ -298,7 +299,7 @@ fn fill_section(section: &FloatSection, options: &FillOptions) -> Result<Channel
             let lift = if flip_up { -1.0 } else { 1.0 };
             let root = Vec2::ZERO;
             let toe_1 = Vec2::new(side * z1, 0.0);
-            let toe_2 = Vec2::new(side * z2 * angle.cos(), lift * z2 * angle.sin());
+            let toe_2 = Vec2::new(side * z2 * angle.det_cos(), lift * z2 * angle.det_sin());
             // the second leg's wall on the left seen from the face (as the 26 Nov probe built it);
             // one flip mirrors the section, which swaps them
             let (left, right) = (vec![Seg2::Line { a: toe_2, b: root }], vec![Seg2::Line { a: toe_1, b: root }]);

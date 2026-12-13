@@ -18,19 +18,19 @@ mod tessellated;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use solidcore_step::read::R;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 pub use checks::HealedBody;
-pub use checks::ImportCheckProgress;
-pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
-pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
+/// What an import brought in and its warnings, as values: kernel-api's, so a build without
+/// solidcore names them too.
+pub use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -40,6 +40,23 @@ const UNLISTED: u64 = u64::MAX;
 /// unlisted topology ([`UNLISTED`]) a shell or face on its own too.
 fn body_item(rep: u64, name: &str) -> bool {
     solidcore_step::topology::is_solid_item(name) || tessellated::is_name(name) || (rep == UNLISTED && solidcore_step::topology::is_body_item(name))
+}
+
+/// Whether the file declares `item` a surface: a surface model read as its open shells (a model
+/// with closed shells beside open ones is read as one item per shell, and its open part is the
+/// model item), an open shell, or a face on its own. Such an item is open by definition, so its
+/// open body is no defect. A solid, a closed shell, and a model of closed shells only are
+/// declared closed, and an open body made of one is.
+fn declared_open(ex: &Exchange, item: u64) -> bool {
+    let open_shell = |id: u64| ex.get(id).is_some_and(|e| matches!(e.name(), "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
+    let Some(e) = ex.get(item) else { return false };
+    match e.name() {
+        "SHELL_BASED_SURFACE_MODEL" => {
+            e.params().get(1).and_then(Param::as_list).is_some_and(|shells| shells.iter().filter_map(Param::as_ref_id).any(open_shell))
+        }
+        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
+        _ => false,
+    }
 }
 
 /// Deepest assembly nesting followed.
@@ -55,41 +72,10 @@ const MAX_WINDOW: usize = 64;
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
 
-/// A body read from a STEP file.
-#[derive(Clone, Debug)]
-pub struct ImportedBody {
-    /// Immutable STEP source item, scoped to its embedded payload.
-    pub source_item: u64,
-    /// Original STEP face entity of each kernel face, including seam pieces.
-    pub face_origin: Vec<u64>,
-    /// Solid name (the brep's label), else the product name.
-    pub name: String,
-    /// Original face label shared by every imported face, when meaningful and unambiguous.
-    /// Kept separately so callers can still choose the source solid name.
-    pub common_face_name: Option<String>,
-    pub body: Body,
-    /// Surface colour (linear-ish RGB 0..1) from the file's presentation styles.
-    pub color: Option<[f32; 3]>,
-    /// Product names from the root to the part that holds the body (the last is the part's own
-    /// name; empty for a solid outside any product).
-    pub path: Vec<String>,
-    /// The name of the assembly occurrence (instance) that holds the body: the usage's name in
-    /// the file, else its id. `None` for a body of a root product or outside any product.
-    pub instance: Option<String>,
-    /// The body is a closed solid (false: faces were left out, or the file had a surface model).
-    pub closed: bool,
-    /// Faces read from the file (each body face is one of them: `face_origin`).
-    pub file_faces: usize,
-    /// No B-rep could be made of the whole solid, and this is why (the import's warnings say so
-    /// too, naming each face left out): `body` is an open surface body of the solid's exact faces
-    /// but those.
-    pub refused: Option<String>,
-    /// The file marks the body invisible (`INVISIBILITY`), so the design starts with it hidden.
-    pub hidden: bool,
-    /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
-    /// its name; `None` when it is on none.
-    pub layer: Option<String>,
-}
+/// A body read from a STEP file (kernel-api's, over this adapter's body).
+pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
+/// A physical material as a STEP file states it (kernel-api's).
+pub use solidcraft_kernel_api::import::FileMaterial;
 
 /// Most free properties a product keeps, and the longest text and name, matching
 /// `solidcraft_doc::metadata`'s limits (the kernel cannot depend on the design crate).
@@ -114,229 +100,26 @@ const METADATA_KNOWN: &[&str] = &[
     "virtual",
 ];
 
-/// Product metadata read from a STEP file: the product definition's own fields and its
-/// `PROPERTY_DEFINITION`s, already checked and mapped to SolidCraft's names.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepMetadata {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub part_number: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub revision: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub material: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub finish: String,
-    /// Free properties, by name, including `drawing_number`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub properties: BTreeMap<String, String>,
-}
+/// Result of [`step_import`] (kernel-api's, over this adapter's body and its check of the parts).
+pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
 
-impl StepMetadata {
-    pub fn is_empty(&self) -> bool {
-        self.part_number.is_empty()
-            && self.description.is_empty()
-            && self.revision.is_empty()
-            && self.material.is_empty()
-            && self.finish.is_empty()
-            && self.properties.is_empty()
+/// The import once SMLib's check of its parts has ended (waiting for it): what it found is in
+/// `warnings` and `report.issues`, after the read's own, and no check is left running. A token
+/// that stopped a check stops the import ("STEP import cancelled").
+fn settled(mut imp: StepImport) -> Result<StepImport> {
+    let report = imp.report.settled().ok_or_else(|| crate::watch::cancelled_error("STEP import"))?;
+    if let Some(heals) = imp.report.checks.wait_heals() {
+        heals.apply(&mut imp.bodies);
     }
+    imp.warnings.extend(report.issues.iter().skip(imp.report.issues.len()).map(|i| i.detail.clone()));
+    imp.report = report;
+    Ok(imp)
 }
 
-/// One product occurrence in the file's assembly tree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StepNode {
-    pub name: String,
-    /// Placement in the parent (column-major 4×4, millimetres).
-    pub transform: [[f64; 4]; 4],
-    /// Product metadata the file gives this product (part number, description, revision, free
-    /// properties); empty when it gives none.
-    #[serde(default, skip_serializing_if = "StepMetadata::is_empty")]
-    pub metadata: StepMetadata,
-    /// Indices into [`StepImport::bodies`] of this product's own bodies.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bodies: Vec<usize>,
-    /// The STEP item (solid entity id) each of `bodies` was read from: which solid of the file
-    /// a body is, whatever number a reader gives it. Empty in designs saved before it was kept.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<u64>,
-    /// This product's solids that were not imported (the reader could not read them), each at
-    /// its place among the product's solids in file order: a body index is never reused for
-    /// the solid after one that failed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left_out: Vec<LeftOut>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<StepNode>,
-}
-
-/// A solid of a product that was not imported: its place among the product's solids in file
-/// order (the imported ones are `bodies`, in that order, around it), and its STEP item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeftOut {
-    pub at: usize,
-    pub item: u64,
-}
-
-/// Result of [`step_import`].
-#[derive(Clone, Debug)]
-pub struct StepImport {
-    pub bodies: Vec<ImportedBody>,
-    /// Root products (an assembly tree; a plain part is a single root).
-    pub tree: Vec<StepNode>,
-    /// What could not be read (unsupported entities, faces left out…).
-    pub warnings: Vec<String>,
-    /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
-    pub report: ImportReport,
-    /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
-    pub schema: String,
-    /// FILE_NAME originating system.
-    pub system: String,
-    /// FILE_NAME preprocessor version.
-    pub preprocessor: String,
-    /// FILE_DESCRIPTION text.
-    pub description: String,
-    /// FILE_NAME author(s), joined with `"; "`.
-    pub author: String,
-    /// FILE_NAME organization(s), joined with `"; "`.
-    pub organization: String,
-    /// FILE_NAME authors, as written.
-    pub authors: Vec<String>,
-    /// FILE_NAME organizations, as written.
-    pub organizations: Vec<String>,
-    /// FILE_NAME name.
-    pub file_name: String,
-    /// FILE_NAME time stamp.
-    pub time_stamp: String,
-    /// FILE_NAME authorization.
-    pub authorization: String,
-}
-
-impl StepImport {
-    /// The import once SMLib's check of its parts has ended (waiting for it): what it found is in
-    /// `warnings` and `report.issues`, after the read's own, and no check is left running. A
-    /// token that stopped a check stops the import ("STEP import cancelled").
-    fn settled(mut self) -> Result<StepImport> {
-        let report = self.report.settled().ok_or_else(|| crate::watch::cancelled_error("STEP import"))?;
-        if let Some(heals) = self.report.checks.wait_heals() {
-            heals.apply(&mut self.bodies);
-        }
-        self.warnings.extend(report.issues.iter().skip(self.report.issues.len()).map(|i| i.detail.clone()));
-        self.report = report;
-        Ok(self)
-    }
-}
-
-/// What an import warning is about, so a window can word a summary of them (the warning's
-/// text is the detail).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IssueKind {
-    /// The part could not be read from the file: it is not in the design.
-    NotImported,
-    /// The kernel refuses the part's B-rep, its faces' too: it is not in the design, and the
-    /// warning gives the kernel's reason.
-    Refused,
-    /// No solid could be made of the part: it came in as surfaces of its faces.
-    ImportedAsSurfaces,
-    /// A face of the part could not be read or made, and is left out.
-    FaceLeftOut,
-    /// The part's shell is not closed: it came in as an open body.
-    OpenBody,
-    /// Faces of the part could not be meshed and are not shown.
-    FacesNotShown,
-    /// SMLib refuses the part, or takes it but its check fails it: modelling operations on it
-    /// fail until it is repaired.
-    NeedsRepair,
-    /// Something was repaired on the way (edges split at a pole, faces turned, gaps covered).
-    Repaired,
-    /// The file as a whole: its assembly structure, its limits, its entity ids.
-    File,
-}
-
-/// One import warning: what it is about and the part it concerns.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ImportIssue {
-    pub kind: IssueKind,
-    /// The STEP item of the part (`None`: the file as a whole).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<u64>,
-    /// The part's name in the file (empty: it has none).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub part: String,
-    /// For each place the file puts the part, the product names from the root to the product
-    /// that holds it, as [`ImportedBody::path`]: where a part that was not imported would have
-    /// been (empty: the file as a whole, or a solid outside any product).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<Vec<String>>,
-    /// Faces it concerns: one for a face left out, the count for faces not shown, else 0.
-    #[serde(default)]
-    pub faces: usize,
-    /// How many times it came (a part not imported says so at each of its instances).
-    pub times: usize,
-    /// The warning as [`StepImport::warnings`] words it.
-    pub detail: String,
-}
-
-/// What an import made of the file's parts, and its warnings by kind and part.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ImportReport {
-    /// Parts (distinct solid items) the file places.
-    pub parts: usize,
-    /// Parts that came in as closed solids.
-    pub solids: usize,
-    /// In the order of [`StepImport::warnings`].
-    pub issues: Vec<ImportIssue>,
-    /// The file has one root product (the import's own component): the first name of every
-    /// [`ImportIssue::paths`] entry is that root. Otherwise each root is a product below it.
-    #[serde(default)]
-    pub single_root: bool,
-    /// Edges that more than two faces of a surface model use, each counted once: the first two
-    /// uses keep it and every further use has a copy of its own, so the model is one open body.
-    #[serde(default)]
-    pub split_edges: usize,
-    /// SMLib's check of the parts, which may still be running after the import
-    /// ([`step_import_shared`]): what it finds follows `issues` ([`Self::current`]). Not saved:
-    /// a saved report holds what the checks found in `issues` ([`Self::settled`]).
-    #[serde(skip)]
-    pub checks: ImportChecks,
-}
-
-impl ImportReport {
-    /// The report with what the checks have found so far: all of it once they have ended, none
-    /// of it while they run (so it never shows a part list that depends on which thread was
-    /// first).
-    pub fn current(&self) -> std::borrow::Cow<'_, ImportReport> {
-        match self.checks.issues() {
-            Some(found) if !found.is_empty() => std::borrow::Cow::Owned(self.with_checks(&found)),
-            _ => std::borrow::Cow::Borrowed(self),
-        }
-    }
-
-    /// The report once the checks have ended (waiting for them), their issues after the import's
-    /// own, with no checks left to run. `None` when a token stopped a check.
-    pub fn settled(&self) -> Option<ImportReport> {
-        self.checks.wait().map(|found| self.with_checks(&found))
-    }
-
-    /// The checks are still running.
-    pub fn checking(&self) -> bool {
-        self.checks.is_running()
-    }
-
-    fn with_checks(&self, found: &[ImportIssue]) -> ImportReport {
-        let mut issues = self.issues.clone();
-        issues.extend(found.iter().cloned());
-        ImportReport {
-            parts: self.parts,
-            solids: self.solids,
-            issues,
-            single_root: self.single_root,
-            split_edges: self.split_edges,
-            checks: ImportChecks::default(),
-        }
-    }
-}
+/// What an import made of the file's parts, and its warnings by kind and part (kernel-api's),
+/// with SMLib's check of the parts ([`ImportChecks`]), which may still be running after the
+/// import ([`step_import_shared`]).
+pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 
 /// A warning kept by [`Reader::note`]: what it is about and how often it came.
 struct Noted {
@@ -359,6 +142,9 @@ struct Batch {
     path: Vec<String>,
     product: String,
     instance: Option<String>,
+    /// The product definition whose shape the walk was reading ([`Reader::walk_owner`]): the
+    /// part whose material its bodies get.
+    owner: Option<u64>,
 }
 
 /// The units of a representation context (GLOBAL_UNIT_ASSIGNED_CONTEXT) and its distance
@@ -374,16 +160,23 @@ fn context_units(ex: &Exchange, ctx: Option<u64>, cache: &mut HashMap<u64, Units
 
 /// Items and context of a representation entity.
 fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
-    let p = if e.is_complex() {
-        e.record("REPRESENTATION")
-            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
-    } else if e.name().ends_with("REPRESENTATION") {
-        e.params()
-    } else {
-        return None;
-    };
+    let p = representation_params(e)?;
     let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
     Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// The attributes (name, items, context) of a representation entity: its own, or in a complex
+/// instance those of its `REPRESENTATION` record, which holds them whatever its subtypes are;
+/// `None` for anything else.
+fn representation_params(e: &Entity) -> Option<&[Param]> {
+    if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))
+    } else if e.name().ends_with("REPRESENTATION") {
+        Some(e.params())
+    } else {
+        None
+    }
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
@@ -544,6 +337,20 @@ struct Reader {
     /// Item → the layer its body is on (the first layer that names it), after resolving the
     /// targets above.
     layers: HashMap<u64, String>,
+    /// Product definition → the physical material the file states for the part
+    /// ([`Reader::read_materials`]).
+    part_materials: HashMap<u64, FileMaterial>,
+    /// (Product definition, item) → the material a shape aspect of that part states for the item:
+    /// it wins over the part's, where that part holds the item.
+    aspect_materials: HashMap<(u64, u64), FileMaterial>,
+    /// Representation → the product definitions whose own shape it is (one of their shape
+    /// representations, or one linked to them), in id order; filled only when the file states a
+    /// material.
+    rep_owner: HashMap<u64, Vec<u64>>,
+    /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
+    /// mapped item whose representation is another part's own shape (a mapped-item assembly)
+    /// while that is read; `None` outside every product.
+    walk_owner: Option<u64>,
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
@@ -568,7 +375,7 @@ struct Reader {
     visits: usize,
     /// Items whose meshing was checked.
     unmeshed_checked: HashSet<u64>,
-    /// Edges split for sheet faces ([`ImportReport::split_edges`]), over the parts read.
+    /// Edges split for sheet faces (`ImportReport::split_edges`), over the parts read.
     split_edges: usize,
     /// Items sent into SMLib as an operation would send them, to say which need repair: each
     /// once per class of the placements of its instances ([`check_class`]).
@@ -632,6 +439,10 @@ impl Reader {
             invisible: HashSet::new(),
             layer_targets: Vec::new(),
             layers: HashMap::new(),
+            part_materials: HashMap::new(),
+            aspect_materials: HashMap::new(),
+            rep_owner: HashMap::new(),
+            walk_owner: None,
             unreadable: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -701,6 +512,8 @@ impl Reader {
         self.ex.get(item).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or("").trim().to_string()
     }
 
+    /// Indexes what the read needs from the file's entities, in id order, and counts its solid
+    /// items for progress.
     fn index(&mut self) {
         let ex = self.ex.clone();
         let ex = &*ex;
@@ -717,10 +530,12 @@ impl Reader {
         // True as soon as the file can walk a product definition twice: every occurrence of a
         // component makes the reader convert the component's items again.
         let mut repeated = false;
-        let mut ids: Vec<&u64> = ex.entities.keys().collect();
-        ids.sort();
-        for &id in ids {
-            let Some(e) = ex.get(id) else { continue };
+        let mut solid_items = 0;
+        // The entity map is ordered by id: one walk visits each entity once, in id order.
+        for (&id, e) in &ex.entities {
+            if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+                solid_items += 1;
+            }
             if let Some(r) = representation(e) {
                 for item in &r.0 {
                     *item_reps.entry(*item).or_default() += 1;
@@ -803,6 +618,7 @@ impl Reader {
                 _ => {}
             }
         }
+        self.solid_items = solid_items;
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
@@ -855,6 +671,11 @@ impl Reader {
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
         for (property, (name, description, definition)) in property_defs {
+            // A material property (its name and density, the CAx-IF practice) is the body's
+            // physical material, read by `solidcore_step::material`, not a text property.
+            if name.eq_ignore_ascii_case("material property") {
+                continue;
+            }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
             let Some(value) = self.property_value(representation) else {
                 if !name.eq_ignore_ascii_case("geometric validation property") {
@@ -1074,6 +895,50 @@ impl Reader {
         Ok(frame_matrix(&reader.frame(item)?))
     }
 
+    /// The physical materials the file states ([`solidcore_step::material::read`]): each part's,
+    /// by its product definition, and each shape aspect's, by its part and item. A body takes its
+    /// part's material where the walk reads it ([`Batch::owner`]), so a solid two parts share
+    /// comes in with each part's own, and a solid a mapped item places with the part that maps
+    /// it.
+    fn read_materials(&mut self) {
+        use solidcore_step::material::{Target, read};
+        let stated = read(&self.ex);
+        if stated.is_empty() {
+            return;
+        }
+        for s in stated {
+            let material = FileMaterial { name: s.name, density: s.density };
+            match s.target {
+                Target::Definition(pd) => {
+                    self.part_materials.entry(pd).or_insert(material);
+                }
+                Target::Items { definition: Some(pd), items } => {
+                    for item in items {
+                        self.aspect_materials.entry((pd, item)).or_insert_with(|| material.clone());
+                    }
+                }
+                Target::Items { definition: None, .. } => {}
+            }
+        }
+        let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
+        owned.sort();
+        for (pd, reps) in owned {
+            for r in self.rep_closure(&reps) {
+                let owners = self.rep_owner.entry(r).or_default();
+                if !owners.contains(&pd) {
+                    owners.push(pd);
+                }
+            }
+        }
+    }
+
+    /// The material the file states for planned solid `item` of `batch`: its part's shape
+    /// aspect's, else its part's.
+    fn material_of(&self, item: u64, batch: &Batch) -> Option<FileMaterial> {
+        let pd = batch.owner?;
+        self.aspect_materials.get(&(pd, item)).or_else(|| self.part_materials.get(&pd)).cloned()
+    }
+
     /// Representations of a product (its own shape representations and those linked to them).
     fn rep_closure(&self, roots: &[u64]) -> Vec<u64> {
         let mut seen: Vec<u64> = Vec::new();
@@ -1252,7 +1117,13 @@ impl Reader {
                         }
                     }
                     let id = self.batches.len();
-                    self.batches.push(Batch { m: *m, path: path.to_vec(), product: product.to_string(), instance: instance.map(str::to_string) });
+                    self.batches.push(Batch {
+                        m: *m,
+                        path: path.to_vec(),
+                        product: product.to_string(),
+                        instance: instance.map(str::to_string),
+                        owner: self.walk_owner,
+                    });
                     for item in batch {
                         self.used_items.insert(item);
                         if self.node_items.contains(&item) {
@@ -1286,6 +1157,12 @@ impl Reader {
                                 if let Some(o) = self.opacity.get(&item).copied() {
                                     self.opacity.entry(piece).or_insert(o);
                                 }
+                                // A shape aspect's material for the model is its pieces' too.
+                                if let Some(pd) = self.walk_owner
+                                    && let Some(m) = self.aspect_materials.get(&(pd, item)).cloned()
+                                {
+                                    self.aspect_materials.entry((pd, piece)).or_insert(m);
+                                }
                             }
                             out.push(self.plan.len());
                             self.plan.push(Planned { item: piece, units: u, batch: id });
@@ -1297,9 +1174,19 @@ impl Reader {
                     let Some(map) = self.mapped_item(item) else { continue };
                     match self.mapped_placement(&map, u, m) {
                         Ok(mm) => {
+                            // Another part's own shape, mapped here, is read as that part's (the
+                            // first by id, of several); one this part owns too stays this part's,
+                            // whichever has the lower id (#25169 review, raised by CodeRabbit).
+                            let outer = self.walk_owner;
+                            if let Some(owners) = self.rep_owner.get(&map.rep)
+                                && !outer.is_some_and(|pd| owners.contains(&pd))
+                            {
+                                self.walk_owner = owners.first().copied();
+                            }
                             for r in self.rep_closure(&[map.rep]) {
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
                             }
+                            self.walk_owner = outer;
                         }
                         Err(e) => self.warn(format!("mapped item #{item}: {e}")),
                     }
@@ -1403,6 +1290,7 @@ impl Reader {
             let Some(e) = ex.get(item) else { continue };
             let Some(batch) = self.plan.get(i).and_then(|p| self.batches.get(p.batch)) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
+            let material = self.material_of(item, batch);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
                     // What the read of the item found, reported once.
@@ -1419,7 +1307,9 @@ impl Reader {
                             };
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
-                        if !part.closed && part.refused.is_none() {
+                        // A declared surface is open by definition; the note is for a solid or a
+                        // closed shell whose faces do not close.
+                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) {
                             self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
                         }
                     }
@@ -1509,6 +1399,7 @@ impl Reader {
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
+                        material,
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
@@ -1585,11 +1476,11 @@ impl Reader {
         }
     }
 
-    /// The name of an assembly occurrence: the usage's name, else its id.
+    /// The usage's name, or a meaningful usage ID when the name is a placeholder.
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
         let p = self.ex.get(nauo)?.params();
-        let name = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(name.trim().to_string()).filter(|n| !n.is_empty())
+        let label = |index| p.get(index).and_then(Param::as_str).map(str::trim).filter(|n| !placeholder_occurrence(n));
+        label(1).or_else(|| label(0).filter(|id| !generated_usage_id(id))).map(str::to_string)
     }
 
     fn product_name(&self, pd: u64) -> String {
@@ -1597,13 +1488,33 @@ impl Reader {
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
-    /// gives neither.
+    /// gives neither. A bare number (the `'0'` Onshape gives every product) gives way to the
+    /// name of the product's shape representation, where the file names it: Onshape writes each
+    /// part's and sub-assembly's own name there. Any other name, a placeholder such as
+    /// `(unnamed)` included, is the product's as the file gives it.
     fn given_product_name(&self, pd: u64) -> Option<String> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
         let p = prod.params();
-        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+        let given = p
+            .get(1)
+            .and_then(Param::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p.first().and_then(Param::as_str))
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        match given {
+            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
+            given => given.map(str::to_string),
+        }
+    }
+
+    /// The name of the first of `pd`'s shape representations that has a usable one.
+    fn shape_name(&self, pd: u64) -> Option<String> {
+        self.pd_reps.get(&pd)?.iter().find_map(|rep| {
+            let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
+            usable_identifier(name).then(|| name.to_string())
+        })
     }
 
     /// The text of the first descriptive item in representation `rep` (`None`: no text item).
@@ -1850,11 +1761,13 @@ impl Reader {
                 // item_1 normally goes with rep_1 and item_2 with rep_2, but some writers
                 // cross them (rep_1 the component, item_1 the assembly's placement). Where an
                 // item is listed says whose it is: swap only when the lists say so plainly
-                // (both items listed in the assembly is the usual order).
+                // (both items listed in the assembly is the usual order). An item listed on
+                // both sides says nothing: HOOPS Exchange (Onshape's exports) lists one
+                // identity placement in every representation, the component's origin and the
+                // assembly's own, so only the other item tells the order.
                 let (side1, side2) = (self.rep_closure(&[r1]), self.rep_closure(&[r2]));
                 let lists = |side: &[u64], item: u64| side.iter().any(|r| self.reps.get(r).is_some_and(|rep| rep.0.contains(&item)));
-                let (i1_in_1, i1_in_2, i2_in_1, i2_in_2) = (lists(&side1, i1), lists(&side2, i1), lists(&side1, i2), lists(&side2, i2));
-                if (i1_in_2 && !i1_in_1 && !i2_in_2) || (i2_in_1 && !i2_in_2 && !i1_in_1) {
+                if items_crossed([lists(&side1, i1), lists(&side2, i1)], [lists(&side1, i2), lists(&side2, i2)]) {
                     std::mem::swap(&mut i1, &mut i2);
                 }
                 let m1 = self.placement_matrix(i1, u1)?;
@@ -1879,6 +1792,7 @@ impl Reader {
         let name = self.product_name(pd);
         let mut node = StepNode {
             name: name.clone(),
+            occurrence: instance.map(str::to_string),
             transform: local,
             metadata: StepMetadata::default(),
             bodies: Vec::new(),
@@ -1907,9 +1821,11 @@ impl Reader {
         let mut bodies = Vec::new();
         self.node_items.clear();
         self.node_placed.clear();
+        self.walk_owner = Some(pd);
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
+        self.walk_owner = None;
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         if !self.stated.is_empty() {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
@@ -1961,6 +1877,28 @@ fn normalize_property_name(name: &str) -> String {
     }
 }
 
+/// Whether an `ITEM_DEFINED_TRANSFORMATION` lists its items the other way round from its
+/// relationship's representations. Each item says whether `rep_1`'s side and `rep_2`'s side list
+/// it. Only an item listed on one side alone says whose it is: it is crossed when `item_1` is
+/// listed in `rep_2` alone, or `item_2` in `rep_1` alone, and the other item does not say the
+/// opposite.
+fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
+    let only = |[in_1, in_2]: [bool; 2]| match (in_1, in_2) {
+        (true, false) => Some(1),
+        (false, true) => Some(2),
+        _ => None,
+    };
+    let (side_1, side_2) = (only(item_1), only(item_2));
+    (side_1 == Some(2) && side_2 != Some(2)) || (side_2 == Some(1) && side_1 != Some(1))
+}
+
+/// A number and nothing else: digits, with only `.`, `-`, `_` and spaces between them (`0`,
+/// `12-34`).
+fn bare_number(n: &str) -> bool {
+    let n = n.trim();
+    n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
+}
+
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
 /// number (the same rule `solidcraft_io` uses, kept here because the kernel cannot depend on it).
 fn placeholder_name(n: &str) -> bool {
@@ -1984,6 +1922,26 @@ fn generic_name(n: &str) -> bool {
                 && n.get(prefix.len()..)
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
         })
+}
+
+/// An occurrence name that says nothing about the occurrence: a [`placeholder_name`], or a label a
+/// writer makes from the place of the occurrence in its own document (`=>[0:1:1:9]`, which board
+/// tools' exports give inner occurrences).
+fn placeholder_occurrence(n: &str) -> bool {
+    placeholder_name(n) || writer_label(n)
+}
+
+/// Some STEP writers number their usage IDs `NAUO1`, `NAUO2`, and so on.
+fn generated_usage_id(id: &str) -> bool {
+    id.strip_prefix("NAUO").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `=>[` and `]` around numbers joined by `:`.
+fn writer_label(n: &str) -> bool {
+    n.trim()
+        .strip_prefix("=>[")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|tag| tag.split(':').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn usable(text: &str) -> bool {
@@ -2124,8 +2082,8 @@ const KEEP_SMALL_BYTES: usize = 1 << 20;
 /// while the same text is still to be read elsewhere (in the timeline): that read reuses it.
 ///
 /// It returns once the parts are read: SMLib's check of them runs on after it, on worker
-/// threads, and what it finds is in [`ImportReport::current`] once every check has ended
-/// ([`ImportReport::checks`]). [`step_import`] waits for them instead.
+/// threads, and what it finds is in `ImportReport::current` once every check has ended
+/// (`ImportReport::checks`). [`step_import`] waits for them instead.
 pub fn step_import_shared(text: &str) -> Result<std::sync::Arc<StepImport>> {
     step_import_shared_with_workers(text, parallel::workers())
 }
@@ -2192,6 +2150,8 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
     let stored = store::find(pinned.as_ref(), body_index, heal);
+    // The pinned copy is for the keys alone: let go of it before the file is read.
+    drop(pinned);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2199,7 +2159,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, stored)?.finish_shared()
+    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2315,9 +2275,9 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
-        return imp.settled();
+        return settled(imp);
     }
-    LiveReading::with_selection_mode(text, workers, workers <= 1, None, stored)?.finish()
+    LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, stored)?.finish()
 }
 
 /// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
@@ -2326,7 +2286,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let workers = parallel::workers();
-    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)?;
+    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, None)?;
     reading.rd.check_parts = false;
     reading.finish()
 }
@@ -2354,7 +2314,9 @@ struct LiveReading {
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
     body_index: Option<usize>,
-    key: ImportKey,
+    /// The key [`Self::finish_shared`] remembers the import under; none for a read that is not
+    /// cached ([`step_import`]).
+    key: Option<ImportKey>,
     small: bool,
     /// One solid per step (no worker threads to share a batch between).
     single: bool,
@@ -2372,7 +2334,7 @@ impl StepReading {
 
     #[cfg(test)]
     fn with_workers(text: &str, workers: usize) -> Result<LiveReading> {
-        LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)
+        LiveReading::with_selection_mode(text, workers, workers <= 1, None, Some(text_key(pinned_text(text).as_ref(), None)), None)
     }
 
     /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
@@ -2387,6 +2349,8 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
         let stored = store::find(pinned.as_ref(), body_index, heal);
+        // The pinned copy is for the keys alone: let go of it before the file is read.
+        drop(pinned);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
@@ -2395,7 +2359,9 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
         let workers = parallel::workers();
-        Ok(StepReading { state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, stored)?)) })
+        Ok(StepReading {
+            state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, Some(key), stored)?)),
+        })
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the
@@ -2425,13 +2391,13 @@ impl StepReading {
     /// done: what the check found is in its warnings, after the read's own.
     pub fn finish(self) -> Result<StepImport> {
         match self.state {
-            ReadingState::Cached(imp) => (*imp).clone().settled(),
+            ReadingState::Cached(imp) => settled((*imp).clone()),
             ReadingState::Live(live) => live.finish(),
         }
     }
 
     /// The import, cached for the next read of the same text, with SMLib's check of its parts
-    /// still running ([`ImportReport::checks`]; in the steps before, with no worker threads).
+    /// still running (`ImportReport::checks`; in the steps before, with no worker threads).
     pub fn finish_shared(self) -> Result<Arc<StepImport>> {
         match self.state {
             ReadingState::Cached(imp) => Ok(imp),
@@ -2446,10 +2412,10 @@ impl LiveReading {
         workers: usize,
         single: bool,
         body_index: Option<usize>,
+        key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
@@ -2459,7 +2425,6 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        rd.solid_items = ex.entities.values().filter(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)).count();
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
@@ -2467,6 +2432,7 @@ impl LiveReading {
         if body_index.is_none() {
             rd.stated = solidcore_step::validation::read(&ex);
         }
+        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2494,11 +2460,13 @@ impl LiveReading {
             let mut bodies = Vec::new();
             rd.node_items = rd.used_items.clone();
             rd.visits = 0;
+            rd.walk_owner = None;
             for r in loose {
                 rd.rep_bodies(r, &identity, &[], "Import", None, &mut bodies, 0);
             }
             tree.push(StepNode {
                 name: "Import".into(),
+                occurrence: None,
                 transform: identity,
                 metadata: StepMetadata::default(),
                 bodies,
@@ -2525,6 +2493,7 @@ impl LiveReading {
                 rd.rep_bodies(UNLISTED, &identity, &[], "Import", None, &mut bodies, 0);
                 tree.push(StepNode {
                     name: "Import".into(),
+                    occurrence: None,
                     transform: identity,
                     metadata: StepMetadata::default(),
                     bodies,
@@ -2595,11 +2564,11 @@ impl LiveReading {
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }
-        imp.settled()
+        settled(imp)
     }
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
-    /// started (under `over` too, when given): [`ImportReport::checks`].
+    /// started (under `over` too, when given): `ImportReport::checks`.
     fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
         // Explicit frame-by-frame reads keep their original step size. A desktop caller
         // finishing the whole read can start independent parts across the next window boundary.
@@ -2671,7 +2640,18 @@ impl LiveReading {
             checks::ImportChecks::start(jobs, heals, rd.workers, over)
         };
         if rd.bodies.is_empty() {
-            let why = warnings.first().cloned().unwrap_or_else(|| "the file has no solids".into());
+            // Warnings are sorted by text, so a property note can precede every failed solid.
+            let failures: Vec<_> = report
+                .issues
+                .iter()
+                .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
+                .map(|issue| issue.detail.as_str())
+                .collect();
+            let why = if failures.is_empty() {
+                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+            } else {
+                failures.join("; ")
+            };
             return Err(KernelError::Failed(match self.body_index {
                 Some(index) => format!("STEP body_index {index} could not be imported ({why})"),
                 None => format!("STEP import: no bodies ({why})"),
@@ -2698,11 +2678,13 @@ impl LiveReading {
     }
 
     /// The import, cached for the next read of the same text, with SMLib's check of its parts
-    /// still running ([`ImportReport::checks`]; in the steps before, with no worker threads).
+    /// still running (`ImportReport::checks`; in the steps before, with no worker threads).
     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
-        remember(key, heal, &imp, small);
+        if let Some(key) = key {
+            remember(key, heal, &imp, small);
+        }
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }

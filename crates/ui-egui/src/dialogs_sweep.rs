@@ -340,7 +340,7 @@ pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Se
         1 => p["orientation"] = json!("parallel"),
         _ => {
             let d = match (picked, o.direction) {
-                (Some(x), _) => crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
+                (Some(x), _) => crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
                 (None, Some(d)) => d,
                 (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) for the profile to follow".into()),
             };

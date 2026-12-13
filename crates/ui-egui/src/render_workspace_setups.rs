@@ -512,6 +512,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         point_clouds,
         param_comments,
         materials,
+        file_materials,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -536,6 +537,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         bend_notes,
         visibility,
         plugin_data,
+        plugin_data_omissions,
     )
 }
 

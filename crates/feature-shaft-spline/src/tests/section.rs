@@ -2,6 +2,7 @@
 //! the whole cross-section of a space of any width, and a chamfer's section and its plane, each
 //! against what it must be, and hostile numbers refused as data or answered plainly, never a
 //! panic.
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::common::plane_of;
@@ -65,7 +66,7 @@ fn ends(s: &Seg2) -> (Vec2, Vec2) {
         Seg2::Line { a, b } | Seg2::Conic { a, b, .. } => (a, b),
         Seg2::Arc { center, radius, start, sweep } => {
             let at = |angle: f64| {
-                let (s, c) = angle.sin_cos();
+                let (s, c) = angle.det_sin_cos();
                 Vec2::new(center.x + radius * c, center.y + radius * s)
             };
             (at(start), at(start + sweep))
@@ -255,7 +256,7 @@ fn a_cutter_section_follows_the_space_and_keeps_its_arcs() {
     assert!(near(lines[0].1, Vec2::new(after[0], after[1])));
     // The middle line lies between the corners; the corners lie mirrored about it.
     assert!((cut.from[1] + cut.to[1]).abs() < 1e-9, "{:?} {:?}", cut.from, cut.to);
-    let (s, c) = cut.middle.sin_cos();
+    let (s, c) = cut.middle.det_sin_cos();
     assert!(near(cut.axis_at, Vec2::new((root + 5.0) * c, (root + 5.0) * s)));
     assert!(near(cut.axis_dir, Vec2::new(-s, c)));
 }
@@ -266,8 +267,8 @@ fn a_cutter_section_follows_the_space_and_keeps_its_arcs() {
 fn a_space_too_wide_for_one_cutter_ends_square() {
     // The corners 2 x (pi/2 + 0.6) apart, wider than one cutter's section reaches round.
     const { assert!(PI + 1.2 > MOST_SPACE) };
-    let after = [(PI / 2.0 + 0.6).cos() * 10.0, (PI / 2.0 + 0.6).sin() * 10.0];
-    let before = [(-PI / 2.0 - 0.6).cos() * 10.0, (-PI / 2.0 - 0.6).sin() * 10.0];
+    let after = [(PI / 2.0 + 0.6).det_cos() * 10.0, (PI / 2.0 + 0.6).det_sin() * 10.0];
+    let before = [(-PI / 2.0 - 0.6).det_cos() * 10.0, (-PI / 2.0 - 0.6).det_sin() * 10.0];
     let none = cutter_section(&[], after, before, 8.0, 5.0, 11.0, 1e-3).expect("no refusal");
     assert_eq!(none, None);
     // The floor here is the circle of radius 10 across the space, clockwise from the corner after
@@ -286,8 +287,8 @@ fn a_space_too_wide_for_one_cutter_ends_square() {
     let (out, _) = ends(&region.segs[3]);
     assert!(near(out, Vec2::new(after[0] * 1.1, after[1] * 1.1)), "{out:?}");
     // Nearly a full turn: still a region.
-    let wide_after = [10.0 * 0.05_f64.cos(), 10.0 * 0.05_f64.sin()];
-    let wide_before = [10.0 * 0.1_f64.cos(), 10.0 * 0.1_f64.sin()];
+    let wide_after = [10.0 * 0.05_f64.det_cos(), 10.0 * 0.05_f64.det_sin()];
+    let wide_before = [10.0 * 0.1_f64.det_cos(), 10.0 * 0.1_f64.det_sin()];
     let nearly = space_region(&[], wide_after, wide_before, 12.0, 1e-3).expect("a wide region");
     let Seg2::Arc { sweep, .. } = nearly.segs[1] else {
         panic!("the arc of the circle: {:?}", nearly.segs[1]);

@@ -1,0 +1,1 @@
+| assets/locales/pending/ca-commands-diagnostics.json | Ehuntabi | Original Catalan translation of 130 messages, written with Claude Code from the meaning of each English string; not yet reviewed by a speaker with CAD vocabulary; no commercial CAD text used | MIT OR Apache-2.0 |

@@ -124,7 +124,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
     let header = "id,number,label,side,side_count,weld_type,size_a_mm,size_z_mm,size_z1_mm,size_z2_mm,size_h_mm,size_s_mm,size_d_mm,\
                   size_w_mm,size_t_mm,size_l_mm,size_e_mm,size_c_mm,size_n,spans_count,spans_length_mm,spans_pitch_mm,joint_length_mm,\
                   deposited_length_mm,passes,layer_count,pass_total,process,position,wps,execution_class,quality,ndt_vt_percent,\
-                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason";
+                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason,size_h2_mm";
     let rows = records(text);
     assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
@@ -302,11 +302,74 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
 #[test]
 fn every_size_key_and_ndt_method_has_a_column_and_the_first_columns_stay() {
     for key in solidcraft_doc::weld::SIZE_KEYS {
-        assert!(SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
+        assert!(SIZE_COLUMNS.contains(key) || LATER_SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
     }
     for method in solidcraft_doc::weld::NDT_METHODS {
         assert!(NDT_COLUMNS.contains(method), "NDT method `{method}` has no CSV column: add it after the last column");
     }
     assert_eq!(NDT_COLUMNS[..5], ["VT", "PT", "MT", "UT", "RT"]);
     assert_eq!(SIZE_COLUMNS[..13], ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"]);
+    assert_eq!(LATER_SIZE_COLUMNS[..1], ["h2"]);
+}
+
+/// W54: asked for, the list fills each weld's status as weld.status gives it, and `statuses` keeps
+/// only welds that stand so; left out, those columns stay empty and nothing is built.
+#[test]
+fn the_status_is_filled_when_asked_for_and_filters_the_list() {
+    let mut s = Session::default();
+    run_command(&mut s, "solid.box", json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"}));
+    run_command(&mut s, "solid.box", json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"}));
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let built = run_command(
+        &mut s,
+        "weld.create",
+        json!({"weld_type":"fillet","size":{"z":4},"process":"135","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    // A weld with no picks, which weld.status cannot find on any part.
+    weld(&mut s, 99, 7, spot());
+    let statuses = run_command(&mut s, "weld.status", json!({}));
+    let expected = |id: u64| statuses["welds"].as_array().unwrap().iter().find(|w| w["id"] == id).cloned().unwrap();
+    assert_eq!(expected(built)["status"], "built", "{statuses}");
+    let other = expected(99);
+    assert_ne!(other["status"], "built", "{statuses}");
+
+    let before = s.doc.clone();
+    let plain = run(&mut s, json!({}));
+    let list: Value = serde_json::from_str(plain["text"].as_str().unwrap()).unwrap();
+    assert!(list["welds"].as_array().unwrap().iter().all(|w| w["status"].is_null() && w["status_reason"].is_null()), "{list}");
+
+    let filled = run(&mut s, json!({"with_status": true}));
+    let list: Value = serde_json::from_str(filled["text"].as_str().unwrap()).unwrap();
+    let welds = list["welds"].as_array().unwrap();
+    assert_eq!(welds.len(), 2, "{list}");
+    let of = |id: u64| welds.iter().find(|w| w["id"] == id).unwrap();
+    assert_eq!(of(built)["status"], "built");
+    assert!(of(built)["status_reason"].is_null(), "{list}");
+    assert_eq!(of(99)["status"], other["status"]);
+    assert_eq!(of(99)["status_reason"], other["why"]);
+    assert_eq!(s.doc, before, "nothing saved");
+
+    let only_built = run(&mut s, json!({"statuses": ["built"], "format": "csv"}));
+    assert_eq!(only_built["welds"], 1, "{only_built}");
+    let rows = records(only_built["text"].as_str().unwrap());
+    let column = rows[0].iter().position(|name| name == "status").unwrap();
+    assert_eq!(rows[1][column], "built");
+    assert_eq!(rows[1][0], built.to_string());
+    let rest = run(&mut s, json!({"statuses": [other["status"]], "numbers": [7]}));
+    assert_eq!(rest["welds"], 1, "{rest}");
+    assert_eq!(run(&mut s, json!({"statuses": [other["status"]], "ids": [built]}))["welds"], 0);
+    assert!(refused(&mut s, json!({"statuses": ["mended"]})).contains("mended"));
+    assert_eq!(s.doc, before, "nothing saved");
+}
+
+fn run_command(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }

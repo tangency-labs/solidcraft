@@ -143,6 +143,9 @@ fn reply_field(reply: &str, field: &str) -> Value {
 /// read once for each link that changed.
 #[test]
 fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
+    // The counts and the "nothing changed" verdict below rest on the process-global READS
+    // cache keeping this test's entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("many-plates");
     let links = 9;
     let (mut old_session, mut parts, files) = many_plates(&dir, links);
@@ -177,6 +180,9 @@ fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
 /// a copy.
 #[test]
 fn a_shared_source_goes_to_its_last_link() {
+    // The clone counts below rest on the process-global READS cache keeping this test's
+    // entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("shared-source");
     let (plate_file, block_file) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
     save_box(&plate_file, 30.0);
@@ -1161,4 +1167,60 @@ fn the_next_command_pins_dropped_link_names_and_leaves_other_sketches_alone() {
     let links = &s.doc.sketch(linked).unwrap().links;
     assert!(links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
     assert_eq!(&s.doc.sketch(plain).unwrap().clone(), &plain_before);
+}
+
+/// A joint on a linked part's hole (a hashed `F<fid>:link:<digest>` face) whose face Update Links
+/// brings back with another radius is named in the reply: the linked design may have given the
+/// hole's name to another round face, and the joint would move the assembly onto it unsaid.
+#[test]
+fn update_links_warns_when_a_jointed_linked_hole_comes_back_with_another_radius() {
+    let dir = scratch("round-radius");
+    let path = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "D", "expression": "6 mm"}));
+    run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [-30, -20, 0], "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"diameter": "D", "height": 7, "base": [10, 0, -1], "operation": "cut", "name": "Hole"}));
+    run(&mut part, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    pin_plate(&mut s, &path, 0);
+
+    run(&mut part, "parameters.change", json!({"name": "D", "expression": "8 mm"}));
+    run(&mut part, "file.save", json!({}));
+    let update = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(update["updated"], json!(["Plate0"]), "{update}");
+    let warnings: Vec<&str> = update["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("joint PinInHole0") && w.contains("radius 4.00 mm instead of 3.00 mm")),
+        "the hole's new size is not named: {update}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A circle origin that names the plate's face round a hole instead of the hole's wall (as
+/// builds before origins were found by their round face saved a pick on the rim) still takes the
+/// hole there: a named face that is not round is not refused.
+#[test]
+fn a_circle_origin_named_after_the_face_round_its_hole_still_takes_the_hole() {
+    let dir = scratch("rim-face");
+    let path = dir.join("plate.solidcraft");
+    let _part = plate(&path);
+    let mut s = Session::default();
+    pin_plate(&mut s, &path, 0);
+    let comp = *s.doc.links.keys().next().unwrap();
+    let top = {
+        let st = s.model.state();
+        solidcraft_doc::joints::face_name_at(&s.doc, &st, comp, cad_values::Vec3::new(-20.0, 10.0, 5.0), false).unwrap()
+    };
+    let solidcraft_doc::joints::Snap::CircleCenter { face, .. } = &mut s.doc_mut().assembly.joints[0].a.snap else {
+        panic!("the pin's joint is on a circle of the plate")
+    };
+    *face = Some(top);
+    s.refresh();
+
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["errors"], json!([]), "{list}");
+    let o = &list["joints"][0]["frame_a"]["origin"];
+    let at = [0, 1, 2].map(|i| o[i].as_f64().unwrap_or(f64::NAN));
+    assert!((at[0] - 10.0).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 5.0).abs() < 1e-6, "the joint is at {at:?}, not on the hole");
+    let _ = std::fs::remove_dir_all(&dir);
 }

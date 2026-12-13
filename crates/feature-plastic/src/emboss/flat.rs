@@ -3,9 +3,10 @@
 //! wall coordinates (arc length round the wall from the sketch's radial, height along the axis)
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::Curve;
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_math::prelude::*;
@@ -26,7 +27,7 @@ pub(super) struct Axes {
 impl Axes {
     /// The direction from the axis at angle `theta`, and the direction round the wall there.
     fn at(&self, theta: f64) -> (Vec3, Vec3) {
-        let (s, c) = theta.sin_cos();
+        let (s, c) = theta.det_sin_cos();
         (self.radial * c + self.tangent * s, self.tangent * c - self.radial * s)
     }
 }

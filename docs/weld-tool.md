@@ -151,6 +151,12 @@ weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
 `clear: true` removes it, and without either it is read. Only the class name is
 saved; the app derives no requirements from it.
 
+`weld.edit` sets or clears these fields (`process`, `position`, `quality`,
+`wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
+(a null removes a field) and `clear` (field names). Every weld is checked as
+`weld.create` checks it, and they all change or none does, in one undo step. A
+symbol built from a weld's settings follows them; one given its own stays.
+
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
@@ -159,8 +165,9 @@ renumbering gives W1…Wn in creation order and keeps labels.
 `{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
 (`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
 reads the records only: nothing is built, measured or changed, and a weld that does not build is
-listed like any other. Welds come in number order. `ids`, `numbers`, `process` and `weld_type`
-narrow the list (a weld must pass every filter given). `"bom": true` puts a UTF-8 byte order
+listed like any other, unless the status is asked for (below). Welds come in number order. `ids`,
+`numbers`, `process`, `weld_type` and `statuses` narrow the list (a weld must pass every filter
+given). `"bom": true` puts a UTF-8 byte order
 mark before a CSV for Excel; the default is none.
 
 The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
@@ -179,8 +186,12 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   not give the length, and for a continuous weld, which may cover only part of its joint.
 - `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
   `pass_total`; all three are `null` / empty for a weld with no pass layout.
-- `execution_class`, `status` and `status_reason` are reserved and always `null` / empty: no
-  record holds an execution class, and status needs each weld's geometry followed.
+- `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
+  given. Then each listed weld is found again on its parts and built on a copy of the design, as
+  `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
+  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`) and `status_reason` its `why`.
+  `statuses: ["built"]` lists only the welds that build. Nothing is saved.
+- `execution_class` is reserved and always `null` / empty: no record holds an execution class.
 - Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it

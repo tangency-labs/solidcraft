@@ -13,6 +13,7 @@
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
 //! spot wherever it is placed.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -74,8 +75,8 @@ fn one(path: &[PathSeg], section: &FloatSection, options: &FillOptions) -> (Body
 /// A circle's segment over chord `c` at sagitta `h`.
 fn segment(c: f64, h: f64) -> f64 {
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    let theta = 4.0 * (2.0 * h / c).atan();
-    r * r / 2.0 * (theta - theta.sin())
+    let theta = 4.0 * (2.0 * h / c).det_atan();
+    r * r / 2.0 * (theta - theta.det_sin())
 }
 
 #[test]
@@ -109,7 +110,7 @@ fn legs_at_120_degrees_and_unequal_legs_have_their_triangle_s_area() {
     let angle = 120f64.to_radians();
     let section = FloatSection::Fillet { legs: [4.0, 8.0], angle, flip_side: false, flip_up: false };
     let (body, _) = one(&path, &section, &flat());
-    close(volume(&body), 0.5 * 4.0 * 8.0 * angle.sin() * 100.0, "120 degrees");
+    close(volume(&body), 0.5 * 4.0 * 8.0 * angle.det_sin() * 100.0, "120 degrees");
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn a_concave_face_too_deep_is_refused_with_the_depth_that_builds() {
     let got = float_weld(&path, UP, &fillet(), &deep).unwrap_err();
     let FloatRefusal::Fill { fit: Some(fit), .. } = got else { panic!("{got:?}") };
     // the arc tangent to the legs at the toes: (c / 2) tan(45° / 2)
-    let touch = LEG * 2f64.sqrt() / 2.0 * (PI / 8.0).tan();
+    let touch = LEG * 2f64.sqrt() / 2.0 * (PI / 8.0).det_tan();
     assert!(fit < touch && fit > touch - 0.01, "fit {fit} against {touch}");
     let fits = FillOptions { face: Contour::Concave { depth: fit }, ..flat() };
     one(&path, &fillet(), &fits);
@@ -256,7 +257,7 @@ const S_CUBIC: Seg2 = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(10.0,
 /// circle, so the weld is the arc's: Pappus, 18 · 48 · π / 2.
 #[test]
 fn along_a_sketch_conic_that_is_a_circle_the_weld_is_the_arc_s() {
-    let quarter = Seg2::Conic { a: Vec2::new(50.0, 0.0), apex: Vec2::new(50.0, 50.0), b: Vec2::new(0.0, 50.0), w: FRAC_PI_4.cos() };
+    let quarter = Seg2::Conic { a: Vec2::new(50.0, 0.0), apex: Vec2::new(50.0, 50.0), b: Vec2::new(0.0, 50.0), w: FRAC_PI_4.det_cos() };
     let (body, notes) = one(&[PathSeg::Curve { plane: Plane::XY, seg: quarter }], &fillet(), &flat());
     assert!(notes.is_empty(), "{notes:?}");
     close(volume(&body), AREA * 48.0 * FRAC_PI_2, "a conic quarter circle");
@@ -374,8 +375,8 @@ fn a_spot_from_a_sketch_point_and_normal_is_the_same_spot_wherever_it_is() {
 /// the turns add to nothing and the weld is the section's area times the arcs' length.
 #[test]
 fn along_a_long_wiggly_spline_the_weld_is_one_body() {
-    let f = |x: f64| Vec2::new(x, 10.0 * (2.0 * PI * x / 80.0).sin());
-    let d = |x: f64| Vec2::new(1.0, 10.0 * 2.0 * PI / 80.0 * (2.0 * PI * x / 80.0).cos());
+    let f = |x: f64| Vec2::new(x, 10.0 * (2.0 * PI * x / 80.0).det_sin());
+    let d = |x: f64| Vec2::new(1.0, 10.0 * 2.0 * PI / 80.0 * (2.0 * PI * x / 80.0).det_cos());
     let h = 20.0;
     let path: Vec<PathSeg> = (0..20)
         .map(|i| {
