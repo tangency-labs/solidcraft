@@ -1167,6 +1167,16 @@ impl HeldBody for Loopback {
         Some(self.body.face_normal_at(face, at).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
     }
 
+    fn material_sides_at(
+        &self,
+        point: [f64; 3],
+        normal: [f64; 3],
+    ) -> Option<Result<solidcraft_kernel_api::body_values::MaterialSides, BackendError>> {
+        // solidcore's sides on its own body.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.material_sides_at(v(point), v(normal)).map_err(BackendError::from))
+    }
+
     fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
@@ -1716,6 +1726,28 @@ mod tests {
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
         }
         assert!(normals > 0, "normals found ({normals}; {refused} refused alike)");
+    }
+
+    /// Which sides of a plane through a point enter a held body's material is its kernel's answer
+    /// ([`HeldBody::material_sides_at`]), the same as solidcore's on its own body, with no record
+    /// made: on the faces of a drilled box, in it, outside it and at the hole's wall.
+    #[test]
+    fn a_held_bodys_material_sides_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for p in
+            [Vec3::new(5.0, 15.0, 30.0), Vec3::new(5.0, 15.0, 0.0), Vec3::new(1.0, 15.0, 15.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(8.0, 5.0, 15.0)]
+        {
+            for n in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)] {
+                let want = drilled.material_sides_at(p, n).unwrap();
+                seen.insert((want.negative, want.positive));
+                assert_eq!(held.material_sides_at(p, n).unwrap(), want, "{p:?} along {n:?}");
+            }
+        }
+        assert!(seen.len() >= 3, "material on neither, one and both sides: {seen:?}");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
