@@ -446,7 +446,7 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
 #[test]
 fn a_round_fill_with_mixed_boundary_orders_keeps_the_exact_rim() {
     let edges = circle_quarters(6.0, 8.0);
-    let sphere = SurfaceEval::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
+    let sphere = ExactSurface::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
     let mut across = |k: usize, ts: &[f64]| {
         ts.iter()
             .map(|&t| {
@@ -458,7 +458,7 @@ fn a_round_fill_with_mixed_boundary_orders_keeps_the_exact_rim() {
                 let (_, su, sv) = sphere.derivs(uv[0], uv[1]).unwrap();
                 let normal = su.cross(sv).normalized().unwrap();
                 let leave = sv.normalized().unwrap();
-                let jet = (k > 1).then(|| surface_jet(&sphere, uv, normal, leave, 2).unwrap());
+                let jet = (k > 1).then(|| surface_jet(&Exact(&sphere), uv, normal, leave, 2).unwrap());
                 Ok(Some(Across { normal, leave, bend: None, jet }))
             })
             .collect()
