@@ -5357,6 +5357,29 @@ fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
     assert!(hardware(&h, id), "Cancel keeps the tick");
 }
 
+/// The card's Renumber numbers its list again, as the list's own menu does: the gaps close, in one
+/// undo step, and the card stays open (#3874).
+#[test]
+fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    h.frames(3);
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(7)], "a gap to close");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:renumber"}})).unwrap();
+    h.frames(3);
+    assert_eq!(items(&mut h), [json!(1), json!(2)], "numbered again with no gap");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+    assert!(table_of(&h, id).id == id && crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card stays open");
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]
