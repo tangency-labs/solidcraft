@@ -6214,6 +6214,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "cad-values",
  "rayon",
  "serde",
  "solidcore-failure",
@@ -6487,6 +6488,7 @@ version = "0.63.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "dhat",
  "getrandom 0.2.17",
  "log",
  "serde",

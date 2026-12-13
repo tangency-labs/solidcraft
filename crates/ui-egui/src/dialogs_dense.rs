@@ -1530,7 +1530,7 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps

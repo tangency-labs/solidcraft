@@ -699,7 +699,7 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool) -> Resu
     let points = if cut.is_empty() { Vec::new() } else { crate::surface_untrim::face_points(body)? };
     for &f in &cut {
         let was = origin.get(f).copied().ok_or_else(|| failed("cut back", format!("face {f} comes from no face")))?;
-        let inside = points.get(was).copied().flatten().ok_or_else(|| failed("cut back", format!("face {was} has no point inside")))?;
+        let inside = points.get(was).copied().ok_or_else(|| failed("cut back", format!("face {was} has no point inside")))?;
         let piece = split
             .faces_within(inside, reach)?
             .into_iter()
@@ -788,8 +788,7 @@ fn reach_of(body: &Body, at: &[Vec3], target: &Body) -> Result<f64> {
 /// A point inside each face of `body`, in face order, read once for all faces
 /// ([`crate::surface_untrim::face_points`]).
 fn inside_points(body: &Body) -> Result<Vec<Vec3>> {
-    let points = crate::surface_untrim::face_points(body)?;
-    points.into_iter().enumerate().map(|(f, p)| p.ok_or_else(|| KernelError::Failed(format!("untrim: face {f} has no internal point")))).collect()
+    crate::surface_untrim::face_points(body)
 }
 
 /// The faces extended past the target body and cut where they first run into it, keeping the

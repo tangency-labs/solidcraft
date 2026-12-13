@@ -771,6 +771,30 @@ impl CopiedModel {
     }
 }
 
+/// What the copied bodies `names` of `session` are made of and look like, in a design holding
+/// nothing else: each one's material (a material the design defines with its definition) and its
+/// look, its own or else its component's. A pasted body is made of and looks like that.
+fn copied_body_properties(session: &Session, names: &[String]) -> Document {
+    let mut doc = Document::new(&session.doc.name);
+    let state = session.model.state();
+    for name in names {
+        if let Some(material) = session.doc.resolved_body_material(name) {
+            if let Some(defined) = session.doc.user_material(material)
+                && !doc.user_materials.iter().any(|m| m.name == defined.name)
+            {
+                doc.user_materials.push(defined.clone());
+            }
+            doc.materials.insert(name.clone(), material.to_string());
+        }
+        let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
+        let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
+        if let Some(look) = look {
+            doc.appearances.bodies.insert(name.clone(), look.clone());
+        }
+    }
+    doc
+}
+
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
 /// only the minimal copied bodies/features and component state needed on paste,
 /// so the copy is what was copied without retaining the source tab's full `EvalCache` or unrelated
@@ -827,7 +851,7 @@ impl ForeignCopy {
         };
         let model = CopiedModel::of(session, &placed);
         let (doc, pending_moves) = if placed.is_empty() {
-            (Arc::new(Document::new(&session.doc.name)), std::collections::BTreeMap::new())
+            (Arc::new(copied_body_properties(session, &names)), std::collections::BTreeMap::new())
         } else {
             (session.doc.clone(), session.pending_moves.clone())
         };
@@ -4583,9 +4607,11 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            // An Endplate Connector keeps its names by end, past the ends it skipped.
+            // An Endplate Connector keeps its names by end, past the ends it skipped, and a Mirror of
+            // bodies by body, past the bodies it left out.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
-                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. });
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })
+                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;
@@ -5698,13 +5724,19 @@ impl Session {
                         }
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
+                        // A save evaluates nothing once its file is written: what it changed (the
+                        // names it pinned, the design's name, a rebuild it waited for) needs no
+                        // evaluation, as a command's own pins need none. A refresh here could
+                        // change the design again (prune the browser, solve the joints) after it
+                        // was marked saved: the design left unsaved, the file without the change.
+                        None if is_save => self.revision += 1,
                         // The next command that reads the model evaluates the design, as after
                         // a finished sketch.
                         None if leaves_evaluation => {
                             self.sketch_finish_pending = true;
                             self.revision += 1;
                         }
-                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
+                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo")),
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
                     // whose unshared footprint exceeds the byte budget (#29271).

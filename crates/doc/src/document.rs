@@ -6175,6 +6175,18 @@ define_default_feature_kinds!(
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
 
+/// The `participants` entry that stands for every body of one component, as the evaluator finds
+/// them each time the feature runs: `*component:<id>`. A cut or intersect sketched on a part's
+/// face from an assembly's top level takes part in that part's bodies, those added to it later
+/// included, and never in another part's (T-6296). See [`Feature::part_scope`].
+pub const PART_SCOPE: &str = "*component:";
+
+/// The `participants` of a feature that takes part in every body of `component`
+/// ([`PART_SCOPE`]).
+pub fn part_scope_participants(component: u64) -> Vec<String> {
+    vec![format!("{PART_SCOPE}{component}")]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -6323,6 +6335,15 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// The component whose bodies the feature takes part in when its `participants` are a part
+    /// scope ([`PART_SCOPE`]); `None` otherwise.
+    pub fn part_scope(&self) -> Option<u64> {
+        match self.participants.as_slice() {
+            [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);
@@ -6355,11 +6376,12 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names.
+    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6386,8 +6408,9 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let len =
-            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+        let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -9152,10 +9175,29 @@ impl Document {
     pub fn eval(&self, e: &str, kind: Kind) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values, and evaluating every parameter of a large design for
-        // each of them made every new feature cost more than the last.
-        let vals: std::cell::OnceCell<std::collections::BTreeMap<String, expr::Value>> = std::cell::OnceCell::new();
+        // each of them made every new feature cost more than the last. Then only the ones it
+        // reads are: a field that names a parameter is evaluated on every frame, and evaluating
+        // them all took milliseconds each time in a large design.
+        let read: std::cell::RefCell<Option<std::collections::BTreeMap<String, Option<expr::Value>>>> = std::cell::RefCell::new(None);
         expr::eval_with(e, &|n| {
-            vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+            let known = read.borrow().as_ref().and_then(|read| read.get(n).copied());
+            let value = match known {
+                Some(value) => value,
+                None => {
+                    // All the names the expression reads at once, the first time.
+                    let mut names = if read.borrow().is_none() { expr::references(e) } else { Vec::new() };
+                    names.push(n.to_string());
+                    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let vals = self.param_values_of(&wanted);
+                    let mut read = read.borrow_mut();
+                    let read = read.get_or_insert_with(Default::default);
+                    for name in &names {
+                        read.insert(name.clone(), vals.get(name).copied());
+                    }
+                    vals.get(n).copied()
+                }
+            };
+            value.ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
         })?
         .to_kind(kind)
     }
