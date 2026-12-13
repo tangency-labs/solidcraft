@@ -440,7 +440,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // is an end the two share: a box round two of three joined lines takes it with them, and
     // deleting it would take the third line, which nobody picked (#31717). It stays, with that
     // curve; a point picked alone still takes its curves.
-    if let Some(sk) = s.active_sketch.and_then(|id| s.model.state().sketch(id).map(|ss| ss.sketch.clone())) {
+    if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok().cloned()) {
         let picked: std::collections::BTreeSet<usize> = entities.iter().filter_map(|id| sk.curve_index(id)).collect();
         let ends_picked = |q: usize| picked.iter().any(|&c| sk.curves.get(c).is_some_and(|c| c.kind.uses(q)));
         let used_elsewhere = |q: usize| sk.curves.iter().enumerate().any(|(c, curve)| !picked.contains(&c) && curve.kind.uses(q));
