@@ -169,6 +169,81 @@ fn a_parts_own_body_pattern_leaves_its_count() {
     }
 }
 
+/// A mirrored copy given a different material from its seed is not physically the same part: the
+/// copies stay as bodies so the bill of materials and `total_mass_g` report every body's real mass.
+#[test]
+fn a_mirrored_copy_with_another_material_keeps_its_own_mass() {
+    let (mut s, bolt, component) = bolted();
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    let real_mass = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0).sum() };
+    let bolt_real_mass = |s: &Session| -> f64 {
+        let state = s.model.state();
+        state
+            .bodies
+            .iter()
+            .zip(s.doc.model_body_components(&state))
+            .filter(|(_, owner)| *owner == component)
+            .map(|(b, _)| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0)
+            .sum()
+    };
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+
+    let same = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&same), bolts_and_plates(2), "{same}");
+    let two_same_mass = total(&same);
+
+    // Give one mirror image another material: the copies are no longer identical to the seed.
+    run(&mut s, "material.assign", json!({"bodies": [images[0].as_str()], "material": "Aluminum"}));
+    let expected_total = real_mass(&s);
+    let expected_bolt = bolt_real_mass(&s);
+    assert!((expected_total - two_same_mass).abs() > 1e-3, "aluminum must change the real mass");
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+        assert_eq!(summary(&r), bolts_and_plates(1), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 2, "{levels}: {r}");
+        assert!((total(&r) - expected_total).abs() <= 1e-6 * expected_total, "{levels}: expected {expected_total}, got {r}");
+        let row_mass = r["rows"][0]["mass_g"].as_f64().unwrap();
+        assert!((row_mass - expected_bolt).abs() <= 1e-6 * expected_bolt, "{levels}: expected bolt {expected_bolt}, got {r}");
+        let material = r["rows"][0]["material"].as_str().unwrap();
+        assert!(material.contains("Aluminum") && material.contains("Default"), "{levels}: {r}");
+    }
+
+    // Matching the seed's material to the mirror images makes them identical parts again.
+    run(&mut s, "material.assign", json!({"bodies": ["Head", "Shank", images[0].as_str(), images[1].as_str()], "material": "Aluminum"}));
+    let matched_total = real_mass(&s);
+    let matched = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&matched), bolts_and_plates(2), "{matched}");
+    assert_eq!(matched["total_occurrences"], 3, "{matched}");
+    assert!((total(&matched) - matched_total).abs() <= 1e-6 * matched_total, "expected {matched_total}, got {matched}");
+}
+
+/// A mirrored copy given its own body appearance is no longer identical to its seed and stays as a
+/// body; clearing the override or giving the same appearance to seed and copy counts them again.
+#[test]
+fn a_mirrored_copy_with_another_appearance_stays_as_bodies() {
+    let (mut s, bolt, _) = bolted();
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
+
+    run(&mut s, "appearance.assign", json!({"bodies": [images[0].as_str()], "color": "#cc3300"}));
+    let overridden = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&overridden), bolts_and_plates(1), "{overridden}");
+    assert_eq!(overridden["total_occurrences"], 2, "{overridden}");
+
+    run(&mut s, "appearance.assign", json!({"bodies": [images[0].as_str()]}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
+
+    // Painting the seed propagates to its mirror image, so both still match.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Head"], "color": "#2255aa"}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
+}
+
 #[test]
 fn equal_part_numbers_share_a_row_unless_grouped_by_definition() {
     let mut s = assembly();

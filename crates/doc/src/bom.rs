@@ -469,20 +469,101 @@ struct Placed {
 /// `None` when a body in it can't be measured, or measures inside out.
 type Weighed = Option<(f64, usize)>;
 
+type FaceOverrides<'a> = HashMap<&'a str, Vec<&'a crate::appearance::FaceLook>>;
+
+/// Whether `copy` is physically and visually the same part as `seed` for bill-of-materials
+/// counting: same material (and therefore density), same body and face appearance overrides, same
+/// body-offset volume scale, and same sheet perforations and press-in hardware.
+fn same_copy_as_seed<'a>(
+    doc: &'a Document,
+    creators: &crate::document::BodyCreators<'a>,
+    face_overrides: &std::cell::OnceCell<FaceOverrides<'a>>,
+    sheets: &[crate::SurfaceSheet],
+    copy: &ModelBody,
+    seed: &ModelBody,
+) -> bool {
+    // Material determines both the listed material name and `Document::density`.
+    if doc.body_material_with(&copy.name, creators) != doc.body_material_with(&seed.name, creators) {
+        return false;
+    }
+    if doc.appearances.bodies.get(&copy.name) != doc.appearances.bodies.get(&seed.name) {
+        return false;
+    }
+    let scale = |body: &ModelBody| doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+    if !same_mass(scale(copy), scale(seed)) {
+        return false;
+    }
+    if !doc.appearances.faces.is_empty() {
+        let by_body = face_overrides.get_or_init(|| doc.face_overrides_by_body());
+        if by_body.contains_key(copy.definition_name()) || by_body.contains_key(seed.definition_name()) {
+            let copy_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(copy).into_iter().map(|(_, look)| look).collect();
+            let mut seed_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(seed).into_iter().map(|(_, look)| look).collect();
+            if copy_looks.len() != seed_looks.len() {
+                return false;
+            }
+            for look in &copy_looks {
+                let Some(pos) = seed_looks.iter().position(|other| other == look) else {
+                    return false;
+                };
+                seed_looks.swap_remove(pos);
+            }
+        }
+    }
+    if !sheets.is_empty() {
+        let perforation_volume = |name: &str| {
+            sheets
+                .iter()
+                .find(|sheet| sheet.body == name && !sheet.perforations.is_empty())
+                .map(|sheet| crate::sheet_surface_perforation::hole_masses(sheet).ok().map(|holes| holes.iter().map(|h| h.volume).sum::<f64>()))
+        };
+        let same_perforations = match (perforation_volume(&copy.name), perforation_volume(&seed.name)) {
+            (None, None) => true,
+            (Some(Some(a)), Some(Some(b))) => same_mass(a, b),
+            _ => false,
+        };
+        if !same_perforations {
+            return false;
+        }
+        let hardware = |name: &str| {
+            let mut out = Vec::new();
+            for sheet in sheets.iter().filter(|s| s.body == name) {
+                for h in sheet.hardware_holes() {
+                    let one = HardwareCount { kind: h.kind, thread: h.thread.clone(), length: h.length, part: h.part.clone(), count: 1 };
+                    HardwareCount::add(&mut out, &one, 1);
+                }
+            }
+            out.sort_by(HardwareCount::order);
+            out
+        };
+        if hardware(&copy.name) != hardware(&seed.name) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The parts that body patterns and mirrors in an assembly around them copied through a placement,
 /// each copy joining the part itself (it does when the part and what holds it are placed once): a
 /// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
-/// are, every one of its own bodies copied that often; those copies come off `bodies`, so one of the
-/// part weighs and is made of what one part is. Left as they are: a part whose bodies were copied
-/// unevenly, copies the part's own features made (a part of several bodies), copies that joined
-/// another component, and components that place others.
-fn copied_parts<'a>(doc: &'a Document, children: &HashMap<u64, Vec<Placed>>, bodies: &mut HashMap<u64, Vec<&'a ModelBody>>) -> HashMap<u64, usize> {
+/// are, every one of its own bodies copied that often and matching its seed physically and visually
+/// ([`same_copy_as_seed`]); those copies come off `bodies`, so one of the part weighs and is made of
+/// what one part is. Left as they are: a part whose bodies were copied unevenly or given a per-copy
+/// override (material, appearance, offset scale, or sheet extras), copies the part's own features
+/// made (a part of several bodies), copies that joined another component, and components that place
+/// others.
+fn copied_parts<'a>(
+    doc: &'a Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &mut HashMap<u64, Vec<&'a ModelBody>>,
+    sheets: &[crate::SurfaceSheet],
+) -> HashMap<u64, usize> {
     let mut copies = HashMap::new();
     // A copy that joined another component than its feature's is transferred there.
     if !bodies.values().flatten().any(|b| b.transferred) {
         return copies;
     }
     let creators = crate::document::BodyCreators::indexed(doc);
+    let face_overrides = std::cell::OnceCell::new();
     // The component an occurrence path from the root leads to.
     let leads_to = |path: &[u64]| {
         let step = |at: u64, id: &u64| children.get(&at)?.iter().find(|p| p.occurrence == *id).map(|p| p.member.component);
@@ -505,6 +586,7 @@ fn copied_parts<'a>(doc: &'a Document, children: &HashMap<u64, Vec<Placed>>, bod
         if seeds.is_empty() {
             continue;
         }
+        let by_name: HashMap<&'a str, &'a ModelBody> = own.iter().copied().map(|b| (b.name.as_str(), b)).collect();
         // How many copies each of its own bodies has: a copy of a copy is one of the body first copied.
         let mut per_body: HashMap<&'a str, usize> =
             own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(*n)).map(|n| (n, 0)).collect();
@@ -517,13 +599,15 @@ fn copied_parts<'a>(doc: &'a Document, children: &HashMap<u64, Vec<Placed>>, bod
                     None => break,
                 }
             }
-            match per_body.get_mut(from) {
-                Some(n) => *n += 1,
-                None => {
-                    whole = false;
-                    break;
-                }
+            let (Some(n), Some(&copy_body), Some(&seed_body)) = (per_body.get_mut(from), by_name.get(copy), by_name.get(from)) else {
+                whole = false;
+                break;
+            };
+            if !same_copy_as_seed(doc, &creators, &face_overrides, sheets, copy_body, seed_body) {
+                whole = false;
+                break;
             }
+            *n += 1;
         }
         let mut counts = per_body.values().copied();
         let Some(n) = counts.next() else { continue };
@@ -554,7 +638,7 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
-        let copies = copied_parts(doc, &children, &mut bodies);
+        let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
         let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
