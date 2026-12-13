@@ -1573,8 +1573,11 @@ impl SurfaceIntersector<'_> {
             self.crossing_at_smooth_knot(k, &prev_tsp, next_uvs)?
         {
             res.clipped = true;
-            let step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
+            let knot_deviation = arriving.deviation;
+            let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
             if step.found_good_point {
+                step.deviation_found =
+                    Some(step.deviation_found.unwrap_or_default().max(knot_deviation));
                 departing.curve_parameter = self.point(next)?.curve_parameter;
                 self.knot_departure = Some((next, departing));
             }
@@ -1656,7 +1659,20 @@ impl SurfaceIntersector<'_> {
             from[0] + (next_uvs[0] - from[0]) * fraction,
             from[1] + (next_uvs[1] - from[1]) * fraction,
         ];
-        let Some(mut uvs) = self.solve_on_knot(k, surface, line, guesses, prev.crv_pos())? else {
+        let Some(end) = ignored(
+            self.surface(surface)
+                .evaluate_point(k, *at(&next_uvs, surface)),
+        )?
+        else {
+            return Ok(None);
+        };
+        let reach = end.distance(prev.crv_pos());
+        if !reach.is_finite() {
+            return Ok(None);
+        }
+        // Use the step's length to size the root residual in the local frame.
+        let tolerance = (EFF_ZERO * (1.0 + reach)).min(self.this_approx_tol_3d);
+        let Some(mut uvs) = self.solve_on_knot(k, surface, line, guesses, tolerance)? else {
             return Ok(None);
         };
         let mut arriving_sides = [(Side::Left, Side::Left); 2];
@@ -1727,31 +1743,30 @@ impl SurfaceIntersector<'_> {
                     .then_some(p),
             )
         };
-        let Some(arriving) = evaluate(prev, arriving_sides)? else {
+        let Some(mut arriving) = evaluate(prev, arriving_sides)? else {
             return Ok(None);
         };
-        let Some(end) = ignored(
-            self.surface(surface)
-                .evaluate_point(k, *at(&next_uvs, surface)),
-        )?
-        else {
-            return Ok(None);
-        };
-        let span = end - prev.crv_pos();
         let to_knot = arriving.crv_pos() - prev.crv_pos();
-        if !(to_knot.dot(prev.crv_deriv()) > 0.0
-            && to_knot.length() <= span.length() + self.this_approx_tol_3d)
+        let forward = to_knot.dot(prev.crv_deriv());
+        if !(forward.is_finite()
+            && forward > 0.0
+            && to_knot.length() <= reach + self.this_approx_tol_3d)
         {
             return Ok(None);
         }
         let Some(mut departing) = evaluate(&arriving, departing_sides)? else {
             return Ok(None);
         };
-        let tolerance =
-            (EFF_ZERO * (1.0 + prev.crv_pos().max_dimension())).min(self.this_approx_tol_3d);
-        if arriving.deviation.max(departing.deviation) > tolerance {
+        let gap = |p: &TsectPnt| {
+            p.srf_pos(SrfIndex::First)
+                .distance(p.srf_pos(SrfIndex::Second))
+        };
+        let (before_gap, after_gap) = (gap(&arriving), gap(&departing));
+        if !(before_gap <= tolerance && after_gap <= tolerance) {
             return Ok(None);
         }
+        arriving.deviation = before_gap.max(after_gap);
+        departing.deviation = arriving.deviation;
         departing.curve_pv[0] = arriving.crv_pos();
         departing.corner = true;
         Ok(Some((arriving, departing)))
@@ -1763,13 +1778,12 @@ impl SurfaceIntersector<'_> {
         surface: SrfIndex,
         line: KnotLine,
         mut uv: [Point2; 2],
-        previous: Vec3,
+        tolerance: f64,
     ) -> Result<Option<[Point2; 2]>> {
         let other = match surface {
             SrfIndex::First => SrfIndex::Second,
             SrfIndex::Second => SrfIndex::First,
         };
-        let tolerance = (EFF_ZERO * (1.0 + previous.max_dimension())).min(self.this_approx_tol_3d);
         let Some(iso) = ignored(self.surface(surface).create_iso_parametric_curve(
             k,
             line.direction,
