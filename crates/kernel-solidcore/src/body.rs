@@ -692,6 +692,9 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
+/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
+pub use solidcore_tess::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+
 /// A physical material as a STEP file states it (the CAx-IF practice for material identification
 /// and density): its name and its density in g/cm³.
 #[derive(Clone, Debug, PartialEq)]
@@ -704,8 +707,6 @@ pub struct PhysicalMaterial {
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
-/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -3651,15 +3652,17 @@ impl Body {
         self.export_mesh_with(spec, PlanarFaces::Shaped)
     }
 
-    /// [`Body::export_mesh`], with the faces on a plane meshed as `planar` says
-    /// ([`PlanarFaces::Compact`]: from their boundary alone, a box as 12 triangles; #24520).
-    pub fn export_mesh_with(&self, spec: &MeshSpec, planar: PlanarFaces) -> Result<(Mesh, PlanStats)> {
+    /// [`Body::export_mesh`], with the faces on a plane and the curved faces meshed as `faces`
+    /// says ([`PlanarFaces::Compact`]: flat faces from their boundary alone, a box as 12
+    /// triangles, #24520; [`CurvedFaces::Chord`]: curved faces to the chord alone, #25950).
+    pub fn export_mesh_with(&self, spec: &MeshSpec, faces: impl Into<FaceModes>) -> Result<(Mesh, PlanStats)> {
+        let faces = faces.into();
         crate::profile::timed(crate::profile::Kind::Tessellate, "export_mesh", || {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
             let (plan, stats) =
-                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, planar, self.size(), None).map_err(crate::tess_error))?;
+                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, faces, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
@@ -5305,15 +5308,27 @@ impl Body {
     }
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
-    pub fn meets(&self, other: &Body) -> Result<bool> {
+    /// `other` is a body, or a pair of a [`ContactMeshes`] ([`ContactMeshes::meets`]): the two
+    /// meshes are then the ones it keeps for the pairs among its bodies, made here when it has
+    /// none yet.
+    pub fn meets<'b>(&self, other: impl Into<MeetsWith<'b>>) -> Result<bool> {
+        let MeetsWith { other, shared } = other.into();
         self.require_brep("contact test")?;
         other.require_brep("contact test")?;
-        let tol = (self.size().max(other.size()) * 1e-4).max(1e-6);
+        let tol = contact_tolerance(self, other);
         let gap = 2.0 * tol;
         if exact_boxes_separate(self, other, gap, tol) {
             return Ok(false);
         }
-        let (a, b) = (self.mesh(&MeshTolerance::chord(tol))?, other.mesh(&MeshTolerance::chord(tol))?);
+        let t = MeshTolerance::chord(tol);
+        let mesh = |of_other: bool| {
+            let body = if of_other { other } else { self };
+            match shared {
+                Some((contact, i, j)) => contact.mesh(if of_other { j } else { i }, &t, || body.mesh(&t)),
+                None => body.mesh(&t).map(std::sync::Arc::new),
+            }
+        };
+        let (a, b) = (mesh(false)?, mesh(true)?);
         shell_groups::meshes_meet(&a, &b, gap)
     }
 
@@ -5348,6 +5363,129 @@ impl Body {
         }
         Ok(contacts)
     }
+}
+
+/// The chord of the meshes [`Body::meets`] tests `a` and `b` with: a ten-thousandth of the larger.
+fn contact_tolerance(a: &Body, b: &Body) -> f64 {
+    (a.size().max(b.size()) * 1e-4).max(1e-6)
+}
+
+/// Meshes kept at most at once by [`ContactMeshes`], in bytes.
+const CONTACT_MESH_BYTES: usize = 256 << 20;
+
+/// What [`Body::meets`] tests a body against: another body, alone, or with the meshes a
+/// [`ContactMeshes`] keeps for the pair `i`, `j` of its bodies (the body tested and `other`).
+pub struct MeetsWith<'b> {
+    other: &'b Body,
+    shared: Option<(&'b ContactMeshes<'b>, usize, usize)>,
+}
+
+impl<'b> From<&'b Body> for MeetsWith<'b> {
+    fn from(other: &'b Body) -> Self {
+        MeetsWith { other, shared: None }
+    }
+}
+
+/// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes:
+/// each body is meshed once at each chord its pairs need, rather than once for every pair it is
+/// in, and its mesh is let go after the last pair listed for it. The answers are
+/// [`Body::meets`]'s, to the bit: the meshes are the ones it makes. At most
+/// [`CONTACT_MESH_BYTES`] of meshes are kept at once; past that, a mesh serves only the pairs
+/// testing with it at that moment.
+pub struct ContactMeshes<'a> {
+    bodies: Vec<&'a Body>,
+    kept: std::sync::Mutex<ContactKept>,
+}
+
+/// The meshes a [`ContactMeshes`] keeps, by body position and chord bits.
+#[derive(Default)]
+struct ContactKept {
+    slots: std::collections::HashMap<(usize, u64), ContactSlot>,
+    bytes: usize,
+}
+
+/// One body's mesh at one chord: the listed pairs still to test with it, and the mesh once made.
+#[derive(Default)]
+struct ContactSlot {
+    left: usize,
+    mesh: std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Mesh>>>>,
+    bytes: usize,
+}
+
+impl<'a> ContactMeshes<'a> {
+    /// For the contact tests of `pairs`, positions in `bodies`.
+    pub fn new(bodies: Vec<&'a Body>, pairs: &[(usize, usize)]) -> Self {
+        let mut kept = ContactKept::default();
+        for key in pairs.iter().filter_map(|&(i, j)| contact_keys(&bodies, i, j)).flatten() {
+            kept.slots.entry(key).or_default().left += 1;
+        }
+        ContactMeshes { bodies, kept: std::sync::Mutex::new(kept) }
+    }
+
+    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it. Each listed pair is
+    /// tested, or [`ContactMeshes::skip`]ped, once.
+    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
+        let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
+            return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
+        };
+        let r = a.meets(MeetsWith { other: b, shared: Some((self, i, j)) });
+        self.skip(i, j);
+        r
+    }
+
+    /// A listed pair done with, or not tested after all: its meshes are no longer kept for it.
+    pub fn skip(&self, i: usize, j: usize) {
+        let Some(keys) = contact_keys(&self.bodies, i, j) else { return };
+        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in keys {
+            let Some(slot) = kept.slots.get_mut(&key) else { continue };
+            slot.left = slot.left.saturating_sub(1);
+            if slot.left == 0
+                && let Some(gone) = kept.slots.remove(&key)
+            {
+                kept.bytes = kept.bytes.saturating_sub(gone.bytes);
+            }
+        }
+    }
+
+    /// Body `k`'s mesh at `t`: the one kept, else the one `make` makes ([`Body::meets`] meshes
+    /// the body), kept while within the budget.
+    fn mesh(&self, k: usize, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<std::sync::Arc<Mesh>> {
+        let key = (k, t.chord.to_bits());
+        let cell = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.get(&key).map(|s| s.mesh.clone());
+        let Some(cell) = cell else {
+            return make().map(std::sync::Arc::new);
+        };
+        cell.get_or_init(|| {
+            let made = make().map(std::sync::Arc::new);
+            if let Ok(m) = &made {
+                let bytes = crate::mesh_cache::bytes(m);
+                let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if kept.bytes.saturating_add(bytes) > CONTACT_MESH_BYTES {
+                    // Over the budget: the pairs testing with it now share it, later ones mesh afresh.
+                    kept.slots.remove(&key);
+                } else if let Some(slot) = kept.slots.get_mut(&key) {
+                    slot.bytes = bytes;
+                    kept.bytes = kept.bytes.saturating_add(bytes);
+                }
+            }
+            made
+        })
+        .clone()
+    }
+
+    /// The meshes kept now.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.values().filter(|s| s.mesh.get().is_some()).count()
+    }
+}
+
+/// The keys ([`ContactMeshes`]) of the two meshes the pair `i`, `j` of `bodies` is tested with.
+fn contact_keys(bodies: &[&Body], i: usize, j: usize) -> Option<[(usize, u64); 2]> {
+    let (a, b) = (bodies.get(i)?, bodies.get(j)?);
+    let chord = contact_tolerance(a, b).to_bits();
+    Some([(i, chord), (j, chord)])
 }
 
 /// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact
@@ -5689,6 +5827,10 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
+
+#[cfg(test)]
+#[path = "contact_meshes_tests.rs"]
+mod contact_meshes_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]

@@ -662,6 +662,17 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
 /// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
 /// start cap on the positive side and its end cap on the negative side.
 pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space`], the body's intersection with the box made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
@@ -676,7 +687,7 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
         kept.operands = 2;
         return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
-    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    Ok((intersect(body, &tool)?, tool))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -700,6 +711,17 @@ pub fn intersect_prism(
 /// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
 /// boolean. Also the region cut with (`None` when no plane cut).
 pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    behind_planes_with(body, planes, |body, region| boolean(body, region, BoolOp::Intersect))
+}
+
+/// [`behind_planes`], the body's intersection with the region made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it). The region's boxes are
+/// solidcore's, intersected with each other by solidcore.
+pub fn behind_planes_with(
+    body: &Body,
+    planes: &[solidcore_record::Plane],
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Option<Body>)> {
     let _span = solidcraft_profile::span("kernel", "behind_planes");
     let mut region: Option<Body> = None;
     for plane in planes {
@@ -716,7 +738,7 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
     }
     let Some(region) = region else { return Ok((Some(body.clone()), None)) };
     let region = region.with_face_sources(None);
-    Ok((boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+    Ok((intersect(body, &region)?, Some(region)))
 }
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
@@ -739,7 +761,13 @@ fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bo
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
-    body.require_brep("split")?;
+    // A body another kernel holds is checked without making its record: only its box is read
+    // here (its kernel's), and the boolean that cuts it asks for what else it needs.
+    if body.held_body().is_some() {
+        body.require_brep_query("split")?;
+    } else {
+        body.require_brep("split")?;
+    }
     let bb = body.exact_bounds()?;
     let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
     let c = plane.to_local(bb.center());
