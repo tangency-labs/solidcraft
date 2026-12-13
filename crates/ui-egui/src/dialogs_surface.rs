@@ -1811,7 +1811,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
             }
             let groups = edges.iter().zip(&continuity.groups).map(|(edge, &number)| (edge.0, number)).collect();
-            let k = Surf::Patch { continuity: continuity.all, edges: edge_settings, groups, splits: continuity.splits.clone(), single_face: *single_face };
+            let k = Surf::Patch {
+                continuity: continuity.all,
+                edges: edge_settings,
+                groups,
+                splits: continuity.splits.clone(),
+                single_face: *single_face,
+            };
             let mut ins = inputs(&k);
             let guides = crate::dialogs_sweep::rail_sels(rails, s.active_sketch);
             for (input, picks) in ins.iter_mut().zip([sels, through].into_iter().chain(guides)) {
