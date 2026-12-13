@@ -6251,6 +6251,8 @@ impl EvalKey {
         components: &ComponentDigests,
         feature_components: &FeatureComponents,
     ) -> EvalKey {
+        #[cfg(test)]
+        cost_tests::count_eval_key();
         // The set of another document would search this one's timeline for each body read: a
         // join reading many bodies would cost its timeline for each of them.
         let own;
