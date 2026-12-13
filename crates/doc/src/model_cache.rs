@@ -2034,8 +2034,13 @@ impl Model {
         let mut stepper = super::CaptureStepper::new(doc, &vals);
         let mut resolved_joints = std::collections::BTreeMap::new();
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
-        // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
-        let mut pass1_cache = Some(EvalCache::default());
+        // a second full timeline/capture-step walk when `unkept == 0 && !posed`. A record without
+        // its state (left out by a thinned file, or a failure saved without it) is a feature left
+        // unkept below, which drops this cache: then none is filled, the results being cached
+        // after the evaluation (or not at all when the final state alone is taken).
+        let any_unkept =
+            features.iter().any(|r| r.get("state").is_none() || (r.get("errored").and_then(Json::as_bool) == Some(true) && r.get("error").is_none()));
+        let mut pass1_cache = (!any_unkept).then(EvalCache::default);
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();

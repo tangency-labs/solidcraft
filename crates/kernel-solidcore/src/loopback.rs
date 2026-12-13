@@ -1539,6 +1539,28 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    /// The seams a continuity check is asked about, picked on a held body, are the ones solidcore
+    /// picks on its own ([`crate::continuity::pick_edges`]), found from the body's topology and
+    /// its kernel's edge curves, with no record made: every seam, points on a straight and a
+    /// round edge, an index, and a point near no edge.
+    #[test]
+    fn a_held_bodys_continuity_picks_are_solidcores_with_no_record() {
+        use crate::continuity::{EdgePick, pick_edges};
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let picks = [
+            vec![],
+            vec![EdgePick::Point(Vec3::new(0.0, 10.0, 0.0)), EdgePick::Point(Vec3::new(5.0, 0.0, 28.0))],
+            vec![EdgePick::Index(3), EdgePick::Point(Vec3::new(10.0, 20.0, 15.0))],
+        ];
+        for pick in &picks {
+            assert_eq!(pick_edges(&held, pick).unwrap(), pick_edges(&rounded, pick).unwrap(), "{pick:?}");
+        }
+        let far = [EdgePick::Point(Vec3::new(500.0, 500.0, 500.0))];
+        assert_eq!(pick_edges(&held, &far).unwrap_err().to_string(), pick_edges(&rounded, &far).unwrap_err().to_string());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     /// The model cache stores a held body in its kernel's own form, with no record made, and
     /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
     /// the build does not have, or of another version of it, is not read (the design replays).

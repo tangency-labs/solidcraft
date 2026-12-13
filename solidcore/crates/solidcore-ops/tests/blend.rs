@@ -5491,6 +5491,221 @@ fn a_chamfer_wider_than_half_the_slot_builds_on_the_arc_and_its_straight() {
     }
 }
 
+/// A round wall standing on a plate's top z = 0, by its section: a circle of radius `tube` about
+/// `(major, height)`, turned about z (a ring, or a ball at `major` 0). A chamfer is drawn in the
+/// half-plane through the axis, x out from it: the edge at `(edge_x, 0)`, the foot on the plate
+/// `d` out from there, and the foot on the wall the straight distance `d` from the edge.
+#[derive(Clone, Copy)]
+struct RoundWall {
+    major: f64,
+    tube: f64,
+    height: f64,
+}
+
+impl RoundWall {
+    /// The angle of the edge about the section's centre, from the outward level line.
+    fn edge_angle(self) -> f64 {
+        det::asin(-self.height / self.tube)
+    }
+
+    fn edge_x(self) -> f64 {
+        self.major + self.tube * det::cos(self.edge_angle())
+    }
+
+    /// The straight distance from the edge to the wall's top.
+    fn top_from_edge(self) -> f64 {
+        2.0 * self.tube * det::sin(0.5 * (0.5 * PI - self.edge_angle()))
+    }
+
+    /// What a chamfer `d` of the edge adds, by Pappus about z: the triangle of the edge and the
+    /// two feet, less the wall's circular segment between the edge and the foot on it.
+    fn chamfer_adds(self, d: f64) -> f64 {
+        let turn = 2.0 * det::asin(d / (2.0 * self.tube));
+        let foot = self.edge_angle() + turn;
+        let (x, z) = (
+            self.major + self.tube * det::cos(foot),
+            self.height + self.tube * det::sin(foot),
+        );
+        let triangle = 0.5 * d * z * (2.0 * self.edge_x() + d + x) / 3.0;
+        let segment = 0.5 * self.tube * self.tube * (turn - det::sin(turn));
+        let reach =
+            4.0 * self.tube * det::powi(det::sin(0.5 * turn), 3) / (3.0 * (turn - det::sin(turn)));
+        let middle = self.major + reach * det::cos(self.edge_angle() + 0.5 * turn);
+        2.0 * PI * (triangle - segment * middle)
+    }
+
+    /// The wall joined to a plate 70 x 70 x 30 under z = 0, and its outer edge there.
+    fn on_a_plate(self) -> (Body, usize) {
+        let centre = [0.0, 0.0, self.height];
+        let wall = if self.major > 0.0 {
+            solidcore_ops::make_torus(centre, self.major, self.tube)
+        } else {
+            solidcore_ops::make_sphere(centre, self.tube)
+        };
+        let plate = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 30.0]).unwrap();
+        let b =
+            solidcore_ops::boolean::boolean(plate, wall.unwrap(), solidcore_ops::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        let edge = edge_at(&b, [self.edge_x(), 0.0, 0.0]);
+        (b, edge)
+    }
+}
+
+/// #31445: a chamfer between a plate and a round wall on it (a ring, a ball) is refused at every
+/// size past the largest that fits, where the chamfer's line touches the wall at its foot on it.
+/// From the straight distance between the edge and the wall's top up, it built again with
+/// another size than the one asked (3.245 on the plate and less on the ring, asked for 5). Every
+/// size up to the largest adds its closed form ([`RoundWall::chamfer_adds`]). The largest sizes,
+/// from where the line from the plate's foot touches the circle, are 3 on the ring whose edge is
+/// level with its tube's centre, 2.0521 on the one sunk by half its tube's radius and 6.8404 on
+/// the ball (the same section at another scale); the tops are 4.243, 3 and 10 from the edge.
+#[test]
+fn a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size() {
+    all_fixes();
+    let ring = |major, tube, height| RoundWall {
+        major,
+        tube,
+        height,
+    };
+    for (wall, fit, too_large) in [
+        (
+            ring(17.0, 3.0, 0.0),
+            [1.0, 2.0, 3.0],
+            [3.01, 4.2, 4.25, 4.3, 5.0, 6.0, 7.0],
+        ),
+        (
+            ring(20.0, 3.0, -1.5),
+            [1.0, 2.0, 2.052],
+            [2.1, 2.9, 3.0, 3.1, 4.0, 5.0, 7.0],
+        ),
+        (
+            ring(0.0, 10.0, -5.0),
+            [1.0, 3.0, 6.84],
+            [6.85, 9.9, 10.0, 10.1, 12.0, 15.0, 21.0],
+        ),
+    ] {
+        let at = (wall.major, wall.height);
+        for d in fit {
+            let (b, edge) = wall.on_a_plate();
+            let before = volume(&b);
+            blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at:?}, {d}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at:?}, {d}");
+            let (added, want) = (volume(&b) - before, wall.chamfer_adds(d));
+            assert!(rel(added, want) < 1e-7, "{at:?}, {d}: {added} vs {want}");
+        }
+        let mut built = Vec::new();
+        for d in too_large {
+            let (b, edge) = wall.on_a_plate();
+            let before = volume(&b);
+            match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+                // short of the wall's top the solver finds no surface; past it there is no room
+                Err(Error::BlendFailed { .. }) if d < wall.top_from_edge() => {}
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {
+                    assert_eq!(volume(&b), before, "{at:?}, {d}: refused, yet changed");
+                }
+                other => built.push((d, other.map(|_| volume(&b) - before))),
+            }
+        }
+        assert!(
+            built.is_empty(),
+            "{at:?}: not refused as too large {built:?}"
+        );
+    }
+}
+
+/// As [`a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`], for a
+/// chamfer by its sides (either face first, and 5 at 45 degrees), and for a wall that slides
+/// along the edge instead of turning about an axis: a cylinder of radius 3 lying in the plate,
+/// its top 4.243 from the edge.
+#[test]
+fn a_chamfer_by_sides_or_along_a_lying_cylinder_wider_than_the_wall_is_refused() {
+    all_fixes();
+    let ring = RoundWall {
+        major: 17.0,
+        tube: 3.0,
+        height: 0.0,
+    };
+    let mut built = Vec::new();
+    for (name, second) in [
+        ("5 and 5", ChamferSecond::Distance(5.0)),
+        ("5 at 45 degrees", ChamferSecond::Angle(0.25 * PI)),
+    ] {
+        for first in [0, 1] {
+            let (b, edge) = ring.on_a_plate();
+            let before = volume(&b);
+            let face = edge_faces_along(&b, edge, [0.0, 0.0, 1.0]).unwrap()[first].0;
+            match chamfer_sides(&b, &[edge], &[face], 5.0, second) {
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                other => built.push((name, first, other.map(|()| volume(&b) - before))),
+            }
+        }
+    }
+    let lying = || {
+        let wall = make_cylinder([0.0, 0.0, -35.0], 3.0, 70.0).unwrap();
+        wall.transform(&turn_about(0, 90.0)).unwrap();
+        let plate = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 30.0]).unwrap();
+        solidcore_ops::boolean::boolean(plate, wall, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    for d in [1.0, 2.0, 3.0] {
+        let b = lying();
+        let before = volume(&b);
+        let edge = edge_at(&b, [3.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("cylinder, {d}: {e:?}"));
+        // the triangle of the edge and the feet less the circle's segment, 70 long
+        let turn = 2.0 * det::asin(d / 6.0);
+        let want = 70.0 * (0.5 * d * 3.0 * det::sin(turn) - 4.5 * (turn - det::sin(turn)));
+        let added = volume(&b) - before;
+        assert!(rel(added, want) < 1e-7, "cylinder, {d}: {added} vs {want}");
+    }
+    for d in [4.3, 5.0, 7.0] {
+        let b = lying();
+        let before = volume(&b);
+        let edge = edge_at(&b, [3.0, 0.0, 0.0]);
+        match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+            Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+            other => built.push(("cylinder", 0, other.map(|_| volume(&b) - before))),
+        }
+    }
+    assert!(built.is_empty(), "not refused as too large: {built:?}");
+}
+
+/// As [`a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`], for the
+/// ring cut off level at z = 2, short of where the line from 4.5 or 5 out would touch its tube
+/// (2.75 and 2.78 up): the chamfer built there still landed on the tube (1.875 up for 5), not at
+/// the size asked. One that clears the cut ring builds its closed form.
+#[test]
+fn a_chamfer_wider_than_a_cut_ring_beside_its_edge_is_refused() {
+    all_fixes();
+    let ring = RoundWall {
+        major: 17.0,
+        tube: 3.0,
+        height: 0.0,
+    };
+    for d in [1.5, 3.5, 4.5, 5.0, 6.5] {
+        let (b, _) = ring.on_a_plate();
+        let below = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 32.0]).unwrap();
+        let b = solidcore_ops::boolean::boolean(b, below, solidcore_ops::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let edge = edge_at(&b, [20.0, 0.0, 0.0]);
+        let made = blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled);
+        let added = volume(&b) - before;
+        if d < 2.0 {
+            made.unwrap();
+            let want = ring.chamfer_adds(d);
+            assert!(rel(added, want) < 1e-7, "{d}: {added} vs {want}");
+        } else {
+            assert!(made.is_err(), "{d}: built, adding {added}");
+        }
+    }
+}
+
 /// The slot's seam, where its straight side runs into its round end, has no blend: its faces
 /// meet tangentially all along it. Refused with its index, the body as it came in.
 #[test]

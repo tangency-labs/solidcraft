@@ -1,0 +1,1 @@
+make: skip the single-tangent-plane seam filter at surface singularities in find_vertex_sector so sweeps reaching make_edge_in_face at singular vertices find their vertex sectors (#31718)
