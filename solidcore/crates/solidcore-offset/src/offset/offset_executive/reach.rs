@@ -1229,48 +1229,92 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    curve_pieces(nurb, edge::interval(b, e)?, Vec3::ZERO)
+    curve_pieces(nurb, edge::interval(b, e)?, None)
 }
 
 fn curve_pieces(
     nurb: &NlCurve,
     interval: crate::geom::extent1d::Extent1d,
-    about: Vec3,
+    frame: Option<(&Kernel, Vec3)>,
 ) -> Result<Option<Vec<Piece>>> {
-    let control = |c: CPoint| {
-        let w = if c.w == NOW { 1.0 } else { c.w };
-        if about == Vec3::ZERO {
-            [c.x, c.y, c.z, w]
-        } else {
-            [
-                (-about.x).mul_add(w, c.x),
-                (-about.y).mul_add(w, c.y),
-                (-about.z).mul_add(w, c.z),
-                w,
-            ]
-        }
-    };
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
-    // every coefficient made from the curve's is a convex combination of them, so no
-    // larger: each combination rounds by `gamma_3` of this
-    let size = nurb
-        .cpts()
-        .iter()
-        .flat_map(|&c| control(c))
-        .fold(0.0_f64, |m, x| m.max(x.abs()));
-    // the Bézier extraction inserts up to `p + 1` knots into each span
-    #[allow(clippy::cast_precision_loss)] // a degree
-    let extraction = (nurb.degree() + 2) as f64 * certified::gamma(4) * size;
-    let translation = if about == Vec3::ZERO {
-        0.0
+    // Translate the homogeneous source before the first knot insertion. Each
+    // coordinate takes one rounding of the local value, even far from the origin.
+    let mut local;
+    let nurb = if let Some((k, about)) = frame {
+        // A ratio uses knots at most a degree apart. Adjacent spans can be
+        // finite even when the difference across the whole knot vector overflows.
+        let knots = nurb.knots();
+        let mut later = knots.iter().skip(nurb.degree().max(1));
+        let mut previous = f64::NEG_INFINITY;
+        for &knot in knots {
+            k.check_cancelled(LOCAL_OP)?;
+            if !knot.is_finite()
+                || knot < previous
+                || later.next().is_some_and(|last| !(last - knot).is_finite())
+            {
+                return Ok(None);
+            }
+            previous = knot;
+        }
+        local = nurb.clone();
+        for c in local.cpts_mut() {
+            k.check_cancelled(LOCAL_OP)?;
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            *c = CPoint::new(
+                (-about.x).mul_add(w, c.x),
+                (-about.y).mul_add(w, c.y),
+                (-about.z).mul_add(w, c.z),
+                c.w,
+            );
+            if c.z == NOZ {
+                return Ok(None);
+            }
+        }
+        &local
     } else {
-        certified::gamma(1) * size
+        nurb
+    };
+    let control = |c: &CPoint| [c.x, c.y, c.z, if c.w == NOW { 1.0 } else { c.w }];
+    let mut size = 0.0_f64;
+    for c in nurb.cpts() {
+        let cp = control(c);
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+            if cp.iter().any(|x| !x.is_finite()) {
+                return Ok(None);
+            }
+        }
+        size = cp.into_iter().fold(size, |m, x| m.max(x.abs()));
+    }
+
+    let segments = create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))?;
+    let degree = nurb.degree();
+    let err = if frame.is_some() {
+        // Extraction carries points between spans, through at most 1 + ... + (p - 1)
+        // insertion levels (the same chain as in implicit::off_surface_bound).
+        // Two de Casteljau trims add at most 2p levels. Each convex blend takes
+        // gamma_8. The fused translation, intermediate scale and bound itself add
+        // four roundings. Allow one subnormal step per rounding for underflow.
+        let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
+        let count = 8 * levels + 4;
+        #[allow(clippy::cast_precision_loss)] // bounded by the checked spline degree
+        let underflow = count as f64 * f64::from_bits(1);
+        let error = certified::gamma(count) * size + underflow;
+        Ivl::outward_ulp(error, error).hi
+    } else {
+        #[allow(clippy::cast_precision_loss)] // a degree
+        let extraction = (degree + 2) as f64 * certified::gamma(4) * size;
+        extraction + 2.0 * certified::gamma(3) * size
     };
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
-    for seg in create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))? {
+    for seg in segments {
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+        }
         let (Some(&k0), Some(&k1)) = (seg.knots().first(), seg.knots().last()) else {
             continue;
         };
@@ -1278,20 +1322,18 @@ fn curve_pieces(
         if !(a < c && k0 < k1) {
             continue;
         }
-        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(|&p| control(p)).collect();
-        let s0 = (a - k0) / (k1 - k0);
-        let s1 = (c - k0) / (k1 - k0);
-        let (_, right) = split_at(&cp, s0);
-        let cp = if s0 < 1.0 {
-            split_at(&right, (s1 - s0) / (1.0 - s0)).0
+        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(control).collect();
+        let start = (a - k0) / (k1 - k0);
+        let (_, right) = split_at(&cp, start);
+        let cp = if frame.is_some() {
+            split_at(&right, (c - a) / (k1 - a)).0
+        } else if start < 1.0 {
+            let end = (c - k0) / (k1 - k0);
+            split_at(&right, (end - start) / (1.0 - start)).0
         } else {
             right
         };
-        pieces.push(Piece {
-            cp,
-            err: translation + extraction + 2.0 * certified::gamma(3) * size,
-            depth: 0,
-        });
+        pieces.push(Piece { cp, err, depth: 0 });
     }
     Ok(Some(pieces))
 }
@@ -3126,7 +3168,7 @@ fn kept_rail_corner(
             if !implicit::curve_lies_on(&rail, support)? {
                 continue;
             }
-            let Some(pieces) = curve_pieces(nurb, interval, p)? else {
+            let Some(pieces) = curve_pieces(nurb, interval, Some((k, p)))? else {
                 continue;
             };
             for piece in pieces {
@@ -4755,6 +4797,38 @@ mod tests {
     use crate::surface::surface::SurfaceKind;
     use crate::topology::brep::p1 as bp1;
     use crate::topology::EdgeId;
+
+    #[test]
+    fn a_translated_rail_encloses_the_inserted_knot() {
+        // The middle knot is inserted halfway between the two inner controls.
+        let bump = det::powi(2.0, -33);
+        let expected = 0.375 + 0.5 * bump;
+        let interval = crate::geom::extent1d::Extent1d::from_raw(0.25, 0.75);
+        let kernel = Kernel::default();
+        for (height, weight) in [(0.0, 1.0), (1e6, 1.0), (1e6, 2.0)] {
+            let curve = NlCurve::new(
+                [0.0, 0.25, 0.5 + bump, 1.0]
+                    .into_iter()
+                    .zip([1.0, weight, weight, 1.0])
+                    .map(|(z, w)| CPoint::new(w, 0.0, w * (height + z), w))
+                    .collect(),
+                2,
+                vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let frame = Some((&kernel, Vec3::new(1.0, 0.0, height)));
+            let pieces = curve_pieces(&curve, interval, frame).unwrap().unwrap();
+            assert_eq!(pieces.len(), 2);
+            for (piece, knot) in [(&pieces[0], 2), (&pieces[1], 0)] {
+                assert_eq!(piece.cp.len(), 3);
+                assert_eq!(piece.cp[knot][3], weight);
+                let gap = (piece.cp[knot][2] - weight * expected).abs();
+                assert!(gap <= piece.err, "at {height}, {gap:e} > {:e}", piece.err);
+                // The enclosure must resolve the perturbation at the middle knot.
+                assert!(piece.err < 0.5 * weight * bump, "at {height}: {piece:?}");
+            }
+        }
+    }
 
     #[test]
     fn cancellation_stops_the_edge_hull_diagnostic() {
