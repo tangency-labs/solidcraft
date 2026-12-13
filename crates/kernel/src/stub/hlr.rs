@@ -52,6 +52,24 @@ impl Prepared {
     pub fn heap_bytes(&self) -> usize {
         match self.never {}
     }
+
+    /// Leave the named record edges out of the drawing.
+    pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
+        let _ = edges.into_iter();
+        match self.never {}
+    }
+
+    /// Draw only the given intervals of a straight edge; `false` where it can't.
+    pub fn restrict_line_edge(&mut self, index: usize, ranges: &[[f64; 2]]) -> bool {
+        match self.never {}
+    }
+}
+
+/// The same accuracy for a curve scaled by `factor`: unanswered in the stub build, which draws no
+/// curve, so a deviation no caller takes for one (NaN).
+#[must_use]
+pub fn scaled(accuracy: CurveAccuracy, factor: f64) -> CurveAccuracy {
+    unanswered("hlr::scaled", CurveAccuracy::Sampled { max_sample_deviation_mm: f64::NAN })
 }
 
 /// A coplanar strip in which a straight silhouette is suppressed: none in the stub build, which
