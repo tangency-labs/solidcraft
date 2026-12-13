@@ -2381,11 +2381,12 @@ fn a_click_on_an_arrow_gives_the_box_the_keyboard_for_its_distance() {
     }
 }
 
-/// A click on the ball, which drives no one value, leaves the keyboard where it was: with press and
-/// release in one frame, and in frames of their own, where the press starts a drag of the ball.
+/// A click on the ball or a plane square, which drive no one value, leaves the keyboard where it
+/// was: with press and release in one frame, and in frames of their own, where the press starts a
+/// drag of the handle.
 #[test]
-fn a_click_on_the_ball_leaves_the_keyboard_where_it_was() {
-    for one_frame in [true, false] {
+fn a_click_on_the_ball_or_a_plane_square_leaves_the_keyboard_where_it_was() {
+    for (handle, one_frame) in [("ball", true), ("ball", false), ("xy", true), ("xy", false)] {
         let mut h = crate::scenario::Harness::new();
         h.run(&json!([
             {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 20, "width": 30, "height": 10}}},
@@ -2398,7 +2399,7 @@ fn a_click_on_the_ball_leaves_the_keyboard_where_it_was() {
         h.frames(4);
         let field = h.ctx.memory(|m| m.focused());
         assert!(field.is_some() && field != Some(egui::Id::unique("sc_canvas_value")), "Z Distance has the keyboard: {field:?}");
-        let at = h.at(&json!({"gizmo": "ball"})).unwrap();
+        let at = h.at(&json!({"gizmo": handle})).unwrap();
         h.frame_with(vec![pointer_at(at)]);
         if one_frame {
             h.frame_with(vec![pointer_at(at), pointer_button(at, true), pointer_button(at, false)]);
@@ -2407,7 +2408,7 @@ fn a_click_on_the_ball_leaves_the_keyboard_where_it_was() {
             h.frame_with(vec![pointer_button(at, false)]);
         }
         h.frames(4);
-        assert_eq!(h.ctx.memory(|m| m.focused()), field, "the ball's click keeps Z Distance's keyboard (one frame: {one_frame})");
+        assert_eq!(h.ctx.memory(|m| m.focused()), field, "a click on {handle} keeps Z Distance's keyboard (one frame: {one_frame})");
     }
 }
 
