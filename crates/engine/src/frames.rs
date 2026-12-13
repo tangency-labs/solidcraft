@@ -2124,6 +2124,8 @@ fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'
         (Feature::Wedge { corner, .. }, "solid.wedge") => vec![("corner", point(corner))],
         (Feature::Cylinder { base, axis, .. }, "solid.cylinder") => vec![("base", point(base)), ("axis", point(axis))],
         (Feature::Coil { base, axis, .. }, "solid.coil") => vec![("base", point(base)), ("axis", point(axis))],
+        // A cell grid's anchor: a point of its component's space, as saved.
+        (Feature::CellGrid { anchor: Some(anchor), .. }, "solid.cell_grid") => vec![("anchor", point(anchor))],
         _ => Vec::new(),
     }
 }
@@ -2143,7 +2145,10 @@ fn saved_references<'a>(kind: &'a solidcraft_doc::FeatureKind, cmd: &str) -> &'a
 /// Do two coordinate lists hold the same values (`0` and `0.0` and `"0"` alike, expressions
 /// by their text)?
 fn same_coordinates(a: &Value, b: &Value) -> bool {
-    let number = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    // A bare number is millimetres, and a form shows it as `10 mm`: the same value.
+    let number = |v: &Value| {
+        v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().strip_suffix("mm").unwrap_or(s).trim().parse::<f64>().ok()))
+    };
     match (a.as_array(), b.as_array()) {
         (Some(a), Some(b)) => {
             a.len() == b.len()
