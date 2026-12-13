@@ -52,6 +52,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -332,15 +333,16 @@ impl UseChart {
 /// the axis, and elsewhere a cubic spline through the edge's points read within `sag` mm.
 fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) -> std::result::Result<(Region2, Vec<UseChart>), String> {
     let tau = std::f64::consts::TAU;
-    let face = q.record().faces.get(f).ok_or("a face the body does not have")?;
+    // The face's loops from the body's topology: no record made of a body another kernel holds.
+    let face = q.face_loops(f).ok_or("a face the body does not have")?;
     let mut loops: Vec<(Loop2, Vec<UseChart>)> = Vec::new();
-    for l in &face.loops {
-        let Bounds::Edges { edges } = l else { continue };
+    for l in &face {
+        let TopoLoop::Edges(edges) = l else { continue };
         let (mut segs, mut uses): (Vec<Seg2>, Vec<UseChart>) = (Vec::new(), Vec::new());
-        for oe in edges {
-            let e = oe.edge as usize;
+        for &(edge, forward) in edges {
+            let e = edge as usize;
             let mut read = q.edge_points(e, sag).ok_or("an edge of the face can't be read")?;
-            if !oe.forward {
+            if !forward {
                 read.reverse();
             }
             let (ts, points): (Vec<f64>, Vec<Vec3>) = read.into_iter().unzip();
@@ -362,7 +364,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let exact = exact_edge(b, shape, e, &chart, tol);
             let start = segs.len();
             segs.extend(if exact.is_empty() { curve_through(&chart) } else { exact });
-            uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward: oe.forward, ts, points, chart });
+            uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward, ts, points, chart });
         }
         let ends = uses.first().and_then(|u| u.chart.first()).zip(uses.last().and_then(|u| u.chart.last()));
         let Some((first, last)) = ends else { continue };
@@ -3809,12 +3811,12 @@ pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol:
 
 /// A point of face `f`: halfway along the first edge of its outer loop.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
-    let face = q.record().faces.get(f)?;
-    let first = face.loops.iter().find_map(|l| match l {
-        Bounds::Edges { edges } => edges.first(),
-        Bounds::Vertex { .. } => None,
+    let loops = q.face_loops(f)?;
+    let first = loops.iter().find_map(|l| match l {
+        TopoLoop::Edges(edges) => edges.first(),
+        TopoLoop::Vertex(_) => None,
     })?;
-    let e = first.edge as usize;
+    let e = first.0 as usize;
     let [t0, t1] = q.edge_interval(e)?;
     q.edge_at(e, 0.5 * (t0 + t1)).map(|d| d.0)
 }

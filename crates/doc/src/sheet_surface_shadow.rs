@@ -29,6 +29,7 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
 use solidcraft_kernel::{Body, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface};
@@ -343,36 +344,51 @@ pub(crate) fn same_surface(
 /// others are read at their inner points (a line at its middle), where a face it left holds them
 /// apart from its outline, which its loops draw only to their pcurves' rounding.
 pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
+    use solidcraft_kernel::api::topology::TopoLoop;
+    // Each body's loops, exact surfaces and queries through the router and Body::face_exact:
+    // no record is made of a body another kernel holds.
     let (qa, qb) = (Query::of(was), Query::of(now));
-    let (ra, rb) = (qa.record(), qb.record());
     let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(was).union(&bounds(now));
-    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+    let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
         loops
             .iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges),
-                _ => None,
+                TopoLoop::Edges(edges) => Some(edges),
+                TopoLoop::Vertex(_) => None,
             })
             .flatten()
-            .map(|oe| oe.edge as usize)
+            .map(|&(e, _)| e as usize)
             .collect()
     };
-    let old: Vec<((Option<FaceSurface>, &RecordFace), &[Bounds])> =
-        ra.faces.iter().enumerate().map(|(f, face)| ((face_surface(was, f), face), face.loops.as_slice())).collect();
-    rb.faces
-        .iter()
+    // A face's analytic surface, or its exact one when it has none (compared exactly).
+    let surfaces = |b: &Body| -> Vec<(Option<FaceSurface>, Option<FaceExact>)> {
+        (0..b.face_count())
+            .map(|f| match face_surface(b, f) {
+                Some(s) => (Some(s), None),
+                None => (None, b.face_exact(f)),
+            })
+            .collect()
+    };
+    let same = |a: &(Option<FaceSurface>, Option<FaceExact>), b: &(Option<FaceSurface>, Option<FaceExact>)| match (a, b) {
+        ((Some(x), _), (Some(y), _)) => solidcraft_kernel::same_surface(x, y, tol, &region),
+        ((None, Some(x)), (None, Some(y))) => solidcraft_kernel::same_exact_surface(x, y, tol),
+        _ => false,
+    };
+    let old: Vec<((Option<FaceSurface>, Option<FaceExact>), Vec<TopoLoop>)> =
+        surfaces(was).into_iter().enumerate().map(|(f, s)| (s, qa.face_loops(f).unwrap_or_default())).collect();
+    surfaces(now)
+        .into_iter()
         .enumerate()
-        .filter(|(f, face)| {
-            let here = (face_surface(now, *f), *face);
-            let under: Vec<(usize, &[Bounds])> =
-                old.iter().enumerate().filter(|(_, (o, _))| same_surface(here, *o, tol, &region)).map(|(o, (_, loops))| (o, *loops)).collect();
+        .filter(|(f, here)| {
+            let under: Vec<(usize, &[TopoLoop])> =
+                old.iter().enumerate().filter(|(_, (o, _))| same(here, o)).map(|(o, (_, loops))| (o, loops.as_slice())).collect();
             if under.is_empty() {
                 return true;
             }
             let outline: Vec<usize> = under.iter().flat_map(|(_, loops)| edges_of(loops)).collect();
-            edges_of(&face.loops).into_iter().any(|e| {
+            edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
                 let Some([t0, t1]) = qb.edge_interval(e) else { return false };
                 let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
                 if outline.iter().any(|o| qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)) {
