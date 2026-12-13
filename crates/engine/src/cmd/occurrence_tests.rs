@@ -4443,3 +4443,58 @@ mod visibility_cache {
         assert!(hidden_seen, "some body was hidden along the way");
     }
 }
+
+/// A plain number for `occurrence.move`'s angle is radians, where joints, patterns and
+/// `joint.drive` read degrees: the reply says so and gives the turn in degrees. An angle
+/// expression, a zero turn or a translation gets no note.
+#[test]
+fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
+    let mut s = Session::default();
+    let (_, occurrence) = created(&mut s, "Part");
+    let turned = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 90}));
+    let note = turned["angle_note"].as_str().unwrap();
+    assert!(note.contains("angle 90 was read as radians (5156.6202 deg)") && note.contains("\"90 deg\""), "{note}");
+    let pending = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 0.5, "capture": false}));
+    assert!(pending["angle_note"].as_str().unwrap().starts_with("angle 0.5 was read as radians"), "{pending}");
+    let placed = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "to": {"position": [0, 0, 0], "axis": [0, 0, 1], "angle": 1.5}}));
+    assert!(placed["angle_note"].as_str().unwrap().starts_with("to.angle 1.5 was read as radians"), "{placed}");
+    for quiet in [
+        json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}),
+        json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 0}),
+        json!({"occurrence": occurrence, "translate": [5, 0, 0]}),
+        json!({"occurrence": occurrence, "to": {"position": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}}),
+    ] {
+        let reply = run(&mut s, "occurrence.move", quiet);
+        assert!(reply.get("angle_note").is_none(), "{reply}");
+    }
+}
+
+/// `changed` counts the hide and show settings a call really changes, not the targets it
+/// names: showing bodies that already show changes nothing, and a body, placement or folder
+/// already hidden adds nothing when it is hidden again.
+#[test]
+fn visibility_changed_counts_only_the_states_that_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    let (_, first) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    let changed = |s: &mut Session, p: Value| run(s, "browser.visibility", p)["changed"].clone();
+
+    // Bodies: none is hidden, so showing them changes nothing.
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": true})), json!(0));
+    assert_eq!(changed(&mut s, json!({"items": ["A"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": false})), json!(1), "A was hidden already");
+    assert_eq!(s.visibility.hidden_bodies, ["A", "B"]);
+    // Placements.
+    assert_eq!(changed(&mut s, json!({"paths": [[first]], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"paths": [[first], [second]], "visible": false})), json!(1), "the first was hidden already");
+    // Browser folders.
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(0));
+    // Showing every body shows the two hidden bodies and the two hidden placements, once.
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(4));
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(0));
+    assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
+}

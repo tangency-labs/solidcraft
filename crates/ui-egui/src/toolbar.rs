@@ -2848,7 +2848,7 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
 #[cfg(test)]
 fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     if panel == "SELECT" {
-        return selection_filter_items(app);
+        return app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon);
     }
     let mut items = Vec::new();
     for part in menu_parts(app, tab, panel, commands) {
@@ -2874,7 +2874,7 @@ fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'stat
 impl Panel<'_> {
     fn menu_items(&self, app: &SolveApp, tab: &str, expanded: bool, visible: &[&str]) -> Vec<ui_kit::Item> {
         if self.panel == "SELECT" {
-            return selection_filter_items(app);
+            return app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon);
         }
         let sets = children(self.section);
         let sets = if expanded { sets.iter().find(|n| matches!(n.kind, NodeKind::Menu { .. })).map(children).unwrap_or(sets) } else { sets };
@@ -2990,17 +2990,8 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
         crate::plugin_menu::choose(app, id);
         return;
     }
-    if let Some(mode) = item.id.strip_prefix("selection_mode:") {
-        let mode = if mode == "bodies" { solidcraft_engine::PickMode::Bodies } else { solidcraft_engine::PickMode::Parts };
-        crate::selection_mode::set(app, if app.ui.pick_mode == mode { solidcraft_engine::PickMode::Faces } else { mode });
-    } else if let Some(filter) = item.id.strip_prefix("selection_filter:") {
-        if app.ui.pick_off.iter().any(|value| value == filter) {
-            app.ui.pick_off.retain(|value| value != filter);
-        } else {
-            app.ui.pick_off.push(filter.to_owned());
-        }
-    } else if item.id == "selection_lasso" {
-        app.ui.lasso_select = !app.ui.lasso_select;
+    if let Some(activation) = &item.activation {
+        activation.post(&app.ui_runtime.post());
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
         RibbonPlace::Menu.activate_at(app, command.id, rect);
     } else {
@@ -3269,39 +3260,6 @@ fn skip_on_ribbon(cmds: Vec<&'static solidcraft_engine::CommandSpec>, on_ribbon:
     if rest.is_empty() { cmds } else { rest }
 }
 
-fn selection_filter_items(app: &SolveApp) -> Vec<ui_kit::Item> {
-    let mut items = vec![ui_kit::Item::heading(solidcraft_ui_text::tr_label("Selection filter"))];
-    for (id, mode, label) in [
-        ("bodies", solidcraft_engine::PickMode::Bodies, app.tr_label("Select bodies (a face picks its body)")),
-        ("parts", solidcraft_engine::PickMode::Parts, tr!(app, "ui.select_components_by_face")),
-    ] {
-        let mut item = ui_kit::Item::action(&format!("selection_mode:{id}"), label, "");
-        item.checked = Some(app.ui.pick_mode == mode);
-        item.keep_open = true;
-        items.push(item);
-    }
-    for (filter, label) in [
-        ("faces", "Faces"),
-        ("edges", "Edges"),
-        ("vertices", "Vertices"),
-        ("sketch", "Sketch geometry and profiles"),
-        ("sketch_curves", "Sketch curves"),
-        ("sketch_points", "Sketch points"),
-        ("dimensions", "Sketch dimensions"),
-        ("constraints", "Sketch constraints"),
-    ] {
-        let mut item = ui_kit::Item::action(&format!("selection_filter:{filter}"), solidcraft_ui_text::tr_label(label), "");
-        item.checked = Some(!app.ui.pick_off.iter().any(|value| value == filter));
-        item.keep_open = true;
-        items.push(item);
-    }
-    let mut lasso = ui_kit::Item::action("selection_lasso", tr!(app, "ui.lasso_select"), "");
-    lasso.checked = Some(app.ui.lasso_select);
-    lasso.keep_open = true;
-    items.push(lasso);
-    items
-}
-
 #[cfg(test)]
 fn sketch_create_menu(
     app: &mut SolveApp,
@@ -3320,7 +3278,12 @@ fn sketch_create_menu(
 
 #[cfg(test)]
 pub(crate) fn selection_filter(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let output = ui_kit::Menu::items(ui, ui.scope_id().with("selection_filter"), &selection_filter_items(app), false);
+    let output = ui_kit::Menu::items(
+        ui,
+        ui.scope_id().with("selection_filter"),
+        &app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon),
+        false,
+    );
     if let Some(item) = output.picked {
         dispatch_command_menu(app, &item, None);
     }
@@ -4045,7 +4008,7 @@ mod header_report_tests {
     use super::*;
 
     #[test]
-    fn shared_select_bodies_row_tracks_and_toggles_the_mode() {
+    fn selection_filter_bodies_row_tracks_and_toggles_the_mode() {
         use solidcraft_engine::PickMode;
         let mut app = SolveApp::new(Default::default(), Default::default());
         for (from, to) in [
@@ -4055,11 +4018,46 @@ mod header_report_tests {
             (PickMode::Components, PickMode::Bodies),
         ] {
             crate::selection_mode::set(&mut app, from);
-            let item = selection_filter_items(&app).into_iter().find(|item| item.id == "selection_mode:bodies").unwrap();
+            let item = app
+                .selection_filter_rows(ui_kit::present::selection_filter::Placement::Ribbon)
+                .into_iter()
+                .find(|item| item.id == "selection_mode:bodies")
+                .unwrap();
             assert_eq!(item.checked, Some(from == PickMode::Bodies));
             dispatch_command_menu(&mut app, &item, None);
+            app.apply_module_intents(&egui::Context::default());
             assert_eq!(app.ui.pick_mode, to);
         }
+    }
+
+    #[test]
+    fn selection_filter_ribbon_change_updates_the_navigation_flyout() {
+        use crate::ui_intent::{ModuleId, TestHost};
+        use ui_kit::present::selection_filter::Placement;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let ribbon_row =
+            |app: &SolveApp| command_menu_items(app, "MODEL", "SELECT", &[]).into_iter().find(|row| row.id == "selection_filter:edges").unwrap();
+        let ribbon = ribbon_row(&h.app);
+        assert_eq!(ribbon.checked, Some(true));
+        dispatch_command_menu(&mut h.app, &ribbon, None);
+        let mut runtime = std::mem::take(&mut h.app.ui_runtime);
+        runtime.visible.insert(ModuleId::new("selection_filter").unwrap());
+        let mut host = TestHost::default();
+        assert_eq!(runtime.frame(&mut h.app, &mut host).handled, 1);
+        runtime.visible.remove("selection_filter");
+        h.app.ui_runtime = runtime;
+
+        let flyout = h.app.selection_filter_rows(Placement::Navigation).into_iter().find(|row| row.id == "pick_filters").unwrap();
+        let edges = flyout.children.iter().find(|row| row.id == "filter:edges").unwrap();
+        assert_eq!(edges.activation, ribbon.activation);
+        assert_eq!(edges.checked, Some(false));
+        assert_eq!(flyout.shortcut, solidcraft_ui_text::format("navbar.filters_off", &[("count", "1")]));
+        h.frames(2);
+        for handle in ["nav:slot:selection_mode", "nav:selection:pick_filters", "nav:filter:edges"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+        }
+        assert_eq!(ribbon_row(&h.app).checked, Some(true));
     }
 
     #[test]
