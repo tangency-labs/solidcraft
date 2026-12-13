@@ -118,6 +118,25 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
+/// A point inside each face of `body`, in face order, from SMLib's exact face internal points
+/// read once for all faces ([`face_point`] reads them all for one face): `None` for a face SMLib
+/// gives none.
+pub(crate) fn face_points(body: &Body) -> Result<Vec<Option<Vec3>>> {
+    let (sb, ob) = smlib_body_ordered(body)?;
+    let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
+    let count = body.face_count();
+    // Where each face is in SMLib's order: its first place there, else its own number.
+    let mut at: Vec<usize> = (0..count).collect();
+    if let Some(order) = ob.as_ref().filter(|o| !o.faces.is_empty()) {
+        for (i, &f) in order.faces.iter().enumerate().rev() {
+            if let Some(a) = at.get_mut(f) {
+                *a = i;
+            }
+        }
+    }
+    Ok(at.iter().map(|i| pts.get(*i).map(|p| Vec3::new(p[0], p[1], p[2]))).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
