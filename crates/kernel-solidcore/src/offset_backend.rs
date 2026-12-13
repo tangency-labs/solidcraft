@@ -620,11 +620,109 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
-    let r = tagged
+    let run = tagged
         .draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
-        .map_err(|e| refused(NAME, None, e))?;
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+        .map_err(|e| refused(NAME, None, e))
+        .and_then(|r| finish_run(NAME, b, &sb, order, r));
+    // (#30007) a draft refused where it leaves a face too thin to keep says so
+    let (r, h) = run.map_err(|e| sliver_left(b, &picked.input, neutral, pull, angle).unwrap_or(e))?;
     Ok(moved_faces(r, h, b, &picked.input))
+}
+
+/// The widest face (mm) a refused draft names as left too thin to keep ([`sliver_left`]). A width
+/// in mm, not a multiple of the body's tolerance: the narrowest top a draft keeps lies between
+/// 0.00004 and 0.00005 mm on a 60 × 40 × 25 block and on one a hundred times smaller alike
+/// (#30007), so the limit must name every refused width at any size. It only words a draft
+/// already refused, so a generous limit refuses nothing new.
+const SLIVER_WIDTH: f64 = 1e-4;
+
+/// (#30007) The refusal of a draft that leaves a face too thin to keep. A face of `b` parallel to
+/// the neutral plane, at the height `h` above it along the pull, between two picked faces that
+/// are flat, parallel to the pull, `d0` apart and facing away from each other, is left
+/// `d0 − 2·h·tan(angle)` wide by the draft, and the two drafted faces meet over it at
+/// `atan(d0 / 2h)`. The narrowest such face left under [`SLIVER_WIDTH`] is named, with that
+/// angle. It is not offered as one that builds: the faces meet in a ridge on most blocks, but on
+/// one all but square the ridge is itself too short. `None` where there is no such face, and the
+/// refusal stays as SMLib gave it. Asked only of
+/// a draft already refused: a draft that builds is never touched. Exact planes only
+/// ([`Body::planar_face`]), faces beside each other by the body's edges
+/// ([`Body::edge_faces_and_points`]).
+fn sliver_left(b: &Body, picked: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Option<KernelError> {
+    let pull = pull.normalized()?;
+    let normal = neutral.normal().normalized()?;
+    // heights along the pull are heights above the neutral plane only where it is square to it
+    let along = normal.dot(pull);
+    let up = if along >= 1.0 - 1e-9 {
+        normal
+    } else if along <= -(1.0 - 1e-9) {
+        normal * -1.0
+    } else {
+        return None;
+    };
+    let tan = cad_geom::det::tan(angle);
+    if !(tan.is_finite() && tan > 0.0) {
+        return None;
+    }
+    let edges: Vec<Vec<u32>> = b.edge_faces_and_points().into_iter().map(|(faces, _)| faces).collect();
+    let beside = |f: usize, g: usize| {
+        let (Ok(f), Ok(g)) = (u32::try_from(f), u32::try_from(g)) else { return false };
+        edges.iter().any(|faces| faces.contains(&f) && faces.contains(&g))
+    };
+    // (width left, the angle the two meet at, the face, its plane's origin)
+    let mut least: Option<(f64, f64, usize, Vec3)> = None;
+    for (n, &i) in picked.iter().enumerate() {
+        let Some(pi) = b.planar_face(i) else { continue };
+        let Some(ni) = pi.normal().normalized() else { continue };
+        for &j in picked.get(n + 1..).unwrap_or_default() {
+            let Some(pj) = b.planar_face(j) else { continue };
+            let Some(nj) = pj.normal().normalized() else { continue };
+            // two sides along the pull, facing away from each other, with the body between them
+            if ni.dot(pull).abs() > 1e-9 || ni.dot(nj) > -(1.0 - 1e-9) {
+                continue;
+            }
+            let d0 = (pj.origin - pi.origin).dot(nj);
+            if !(d0.is_finite() && d0 > 0.0) {
+                continue;
+            }
+            for f in 0..b.face_count() {
+                if picked.contains(&f) || !(beside(f, i) && beside(f, j)) {
+                    continue;
+                }
+                let Some(pf) = b.planar_face(f) else { continue };
+                let Some(nf) = pf.normal().normalized() else { continue };
+                if nf.dot(up).abs() < 1.0 - 1e-9 {
+                    continue;
+                }
+                let h = (pf.origin - neutral.origin).dot(up);
+                if !(h.is_finite() && h > 0.0) {
+                    continue;
+                }
+                let w = d0 - 2.0 * h * tan;
+                if !(w > 0.0 && w < SLIVER_WIDTH) || least.is_some_and(|(l, ..)| l <= w) {
+                    continue;
+                }
+                least = Some((w, cad_geom::det::atan(d0 / (2.0 * h)), f, pf.origin));
+            }
+        }
+    }
+    let (w, meet, f, origin) = least?;
+    // the face's centre where the kernel gives it, else a point of its plane
+    let at = b.face_centroid(f).ok().flatten().map_or(origin, |(_, c)| c);
+    let meet = crate::blend::trimmed_mm(meet.to_degrees());
+    Some(KernelError::Invalid(format!(
+        "draft: at this angle the face at ({}, {}, {}) is left {} mm wide, too thin to keep; \
+         the faces on both sides of it meet at {meet}°, so use a smaller angle",
+        crate::blend::trimmed_mm(at.x),
+        crate::blend::trimmed_mm(at.y),
+        crate::blend::trimmed_mm(at.z),
+        length_words(w),
+    )))
+}
+
+/// A length in mm in words: to the micrometre ([`crate::blend::trimmed_mm`]), or in scientific
+/// form below a micrometre, which six places would print as 0.
+fn length_words(v: f64) -> String {
+    if v.abs() >= 1e-6 { crate::blend::trimmed_mm(v) } else { format!("{v:.1e}") }
 }
 
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {
