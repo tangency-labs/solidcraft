@@ -4803,13 +4803,15 @@ mod tests {
         // The middle knot is inserted halfway between the two inner controls.
         let bump = 2.0_f64.powi(-33);
         let expected = 0.375 + 0.5 * bump;
-        let interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+        let interval = crate::geom::extent1d::Extent1d::from_raw(0.25, 0.75);
         let kernel = Kernel::default();
-        for height in [0.0, 1e6] {
+        for (height, weight) in [(0.0, 1.0), (1e6, 1.0), (1e6, 2.0)] {
             let curve = NlCurve::new(
                 [0.0, 0.25, 0.5 + bump, 1.0]
-                    .map(|z| CPoint::new(1.0, 0.0, height + z, 1.0))
-                    .to_vec(),
+                    .into_iter()
+                    .zip([1.0, weight, weight, 1.0])
+                    .map(|(z, w)| CPoint::new(w, 0.0, w * (height + z), w))
+                    .collect(),
                 2,
                 vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
             )
@@ -4819,8 +4821,11 @@ mod tests {
             assert_eq!(pieces.len(), 2);
             for (piece, knot) in [(&pieces[0], 2), (&pieces[1], 0)] {
                 assert_eq!(piece.cp.len(), 3);
-                let gap = (piece.cp[knot][2] - expected).abs();
+                assert_eq!(piece.cp[knot][3], weight);
+                let gap = (piece.cp[knot][2] - weight * expected).abs();
                 assert!(gap <= piece.err, "at {height}, {gap:e} > {:e}", piece.err);
+                // The enclosure must resolve the perturbation at the middle knot.
+                assert!(piece.err < 0.5 * weight * bump, "at {height}: {piece:?}");
             }
         }
     }
