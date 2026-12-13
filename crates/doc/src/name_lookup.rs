@@ -2166,7 +2166,12 @@ pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<F
             if distance <= tolerance {
                 return None;
             }
-            if b.body.face_normal_at(face, point).ok().flatten().is_some_and(|n| (p - point).cross(n).len() <= tolerance) {
+            if b.body
+                .face_normal_at(face, point)
+                .ok()
+                .flatten()
+                .is_some_and(|n| solidcraft_kernel::distance_to_line(point.into(), n.into(), p.into()) <= tolerance)
+            {
                 if under.is_some() {
                     return None;
                 }
