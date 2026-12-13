@@ -180,9 +180,8 @@ thread_local! {
 /// `(position, normal)` within `reach` of the axis.
 ///
 /// Only a face holding `position` within `tol` counts (each kind of face below checks it with
-/// `point_lies_on_face`), and a point further than `tol` from a face's box
-/// ([`Body::face_boxes`]) is further than `tol` from the face, so such faces are skipped before
-/// any exact test. Over the 8 calls of #11615's script (modelled threads, then holes) it
+/// `point_lies_on_face`), and the kernel names the faces whose boxes lie within `tol` of it
+/// ([`Body::faces_near`]): the others are skipped before any exact test. Over the 8 calls of #11615's script (modelled threads, then holes) it
 /// looks at 8 faces in all, one a call, instead of the 1,169 faces of the bodies it is given.
 #[must_use]
 pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, tol: f64) -> f64 {
@@ -197,9 +196,9 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
     }
     let mut best = 0.0_f64;
     // None (a body the kernel cannot box): every face is looked at, as before.
-    let boxes = body.face_boxes();
+    let near = body.faces_near(position, tol);
     for face in 0..body.face_count() {
-        if boxes.as_ref().and_then(|b| b.get(face)).is_some_and(|b| b.distance_to(position) > tol) {
+        if near.as_ref().and_then(|n| n.get(face)).is_some_and(|near| !near) {
             continue;
         }
         #[cfg(test)]

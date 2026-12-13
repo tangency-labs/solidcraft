@@ -2366,6 +2366,14 @@ impl Body {
         Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
+    /// For each face, in face order, whether its box ([`Body::face_boxes`]) lies within `tol` of
+    /// `p`: a face whose box is further is further than `tol` from `p`, so only the others can
+    /// hold it. `None` for a mesh body, or one the kernel can't take or box.
+    #[must_use]
+    pub fn faces_near(&self, p: Vec3, tol: f64) -> Option<Vec<bool>> {
+        Some(self.face_boxes()?.iter().map(|b| b.distance_to(p) <= tol).collect())
+    }
+
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
     /// trimmed faces, including their circular rims, never to display triangles. At a shared
     /// edge the nearest face wins, with record order breaking an exact tie. A point away from

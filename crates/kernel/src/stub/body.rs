@@ -710,6 +710,12 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
+    #[must_use]
+    pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
+        unanswered("Body::faces_near", None)
+    }
+
     /// The face within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {
