@@ -228,36 +228,60 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     })
 }
 
-/// The Emboss Direction icons (#25634), in the order of the dialog's index: Normal to sketch, the
-/// sketch's line over a cylinder's section with the profile pushed straight down from it; Normal
-/// to face, the section with lines out of its centre and the profile standing on them.
-fn emboss_direction_pictures() -> Vec<solidcraft_ui_intent::form::PictureOption> {
+/// The Emboss Direction icons (#25634), in the order of the dialog's index. Both show a quarter
+/// arc, the curved face seen in section, with the emboss's profile standing on its crown. Normal
+/// to sketch: the sketch's line above, and parallel guides straight down from it to the profile.
+/// Normal to face: guides along the arc's radii from its centre to the profile's two edges.
+pub(super) fn emboss_direction_pictures() -> Vec<solidcraft_ui_intent::form::PictureOption> {
     use solidcraft_ui_intent::form::{FigureMark, PictureOption};
-    // The section: centre (0, -0.35), radius 0.5; the emboss reaches radius 0.68.
-    let section = FigureMark::Circle { centre: [0.0, -0.35], radius: 0.5 };
-    let sketch = PictureOption {
-        key: "emboss-direction:normal_to_sketch".into(),
-        label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_sketch").into(),
-        help: tr!("ui.emboss_normal_to_sketch_help").into(),
-        figure: vec![
-            FigureMark::Line(vec![[-0.85, 0.75], [0.85, 0.75]]),
-            FigureMark::Guide(vec![[-0.15, 0.75], [-0.15, 0.127]]),
-            FigureMark::Guide(vec![[0.15, 0.75], [0.15, 0.127]]),
-            FigureMark::Fill(vec![[-0.15, 0.69], [0.15, 0.69], [0.15, 0.81], [-0.15, 0.81]]),
-            FigureMark::Fill(vec![[-0.15, 0.127], [0.15, 0.127], [0.15, 0.313], [0.0, 0.33], [-0.15, 0.313]]),
-            section.clone(),
-        ],
+    // The arc is centred on (0, -0.7), radius 0.9, from 45 to 135 degrees. The figure keeps within
+    // +-0.75 of the tile's centre so its strokes are not clipped by the tile.
+    const CENTRE: [f32; 2] = [0.0, -0.7];
+    const RADIUS: f32 = 0.9;
+    const RISE: f32 = 0.12;
+    const HALF_WIDTH: f32 = 0.33;
+    // The arc's unit direction at horizontal offset `x` from its crown, and the point `r` out along it.
+    let along = |x: f32, r: f32| {
+        let up = (RADIUS * RADIUS - x * x).sqrt();
+        [CENTRE[0] + x / RADIUS * r, CENTRE[1] + up / RADIUS * r]
     };
-    let face = PictureOption {
-        key: "emboss-direction:normal_to_face".into(),
-        label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_face").into(),
-        help: tr!("ui.emboss_normal_to_face_help").into(),
-        figure: vec![
-            FigureMark::Guide(vec![[0.0, -0.35], [0.262, 0.563]]),
-            FigureMark::Guide(vec![[0.0, -0.35], [-0.262, 0.563]]),
-            FigureMark::Fill(vec![[0.132, 0.111], [0.187, 0.304], [0.095, 0.323], [0.0, 0.33], [-0.095, 0.323], [-0.187, 0.304], [-0.132, 0.111]]),
-            section,
-        ],
+    // The 45 and 135 degree ends are at x = +-RADIUS / sqrt(2).
+    let end = RADIUS * std::f32::consts::FRAC_1_SQRT_2;
+    let arc = FigureMark::Line((0..=24).map(|i| along(end * (i as f32 / 12.0 - 1.0), RADIUS)).collect());
+    // Thin quads, each convex, so the curved patch fills exactly.
+    let patch = |point: &dyn Fn(f32, f32) -> [f32; 2]| -> Vec<FigureMark> {
+        (0..6)
+            .map(|i| {
+                let (a, b) = (-1.0 + i as f32 / 3.0, -1.0 + (i + 1) as f32 / 3.0);
+                FigureMark::Fill(vec![point(a, 0.0), point(b, 0.0), point(b, RISE), point(a, RISE)])
+            })
+            .collect()
     };
-    vec![sketch, face]
+    let sketch_top = 0.7;
+    let mut sketch_figure = vec![
+        FigureMark::Line(vec![[-0.75, sketch_top], [0.75, sketch_top]]),
+        FigureMark::Guide(vec![[-HALF_WIDTH, sketch_top], [-HALF_WIDTH, along(HALF_WIDTH, RADIUS)[1] + RISE]]),
+        FigureMark::Guide(vec![[HALF_WIDTH, sketch_top], [HALF_WIDTH, along(HALF_WIDTH, RADIUS)[1] + RISE]]),
+    ];
+    // The profile is pushed straight down: its crown is the arc raised by RISE.
+    sketch_figure.extend(patch(&|t, rise| [t * HALF_WIDTH, along(t * HALF_WIDTH, RADIUS)[1] + rise]));
+    sketch_figure.push(arc.clone());
+    let mut face_figure =
+        vec![FigureMark::Guide(vec![CENTRE, along(-HALF_WIDTH, RADIUS + RISE)]), FigureMark::Guide(vec![CENTRE, along(HALF_WIDTH, RADIUS + RISE)])];
+    face_figure.extend(patch(&|t, rise| along(t * HALF_WIDTH, RADIUS + rise)));
+    face_figure.push(arc);
+    vec![
+        PictureOption {
+            key: "emboss-direction:normal_to_sketch".into(),
+            label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_sketch").into(),
+            help: tr!("ui.emboss_normal_to_sketch_help").into(),
+            figure: sketch_figure,
+        },
+        PictureOption {
+            key: "emboss-direction:normal_to_face".into(),
+            label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_face").into(),
+            help: tr!("ui.emboss_normal_to_face_help").into(),
+            figure: face_figure,
+        },
+    ]
 }

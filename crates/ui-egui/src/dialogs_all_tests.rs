@@ -2060,6 +2060,39 @@ fn registry_dialog_inventory_has_no_unclassified_feature_forms() {
     }
 }
 
+/// The Emboss Direction icons keep clear of their tile's edge (#25634): the figure is painted at
+/// 0.58 of the tile's side per unit, and the tile clips what passes it, so strokes past about 0.8
+/// are cut. The first icons did, with a circle reaching -0.85; every kind of mark is bounded.
+#[test]
+fn emboss_direction_icons_stay_inside_the_tile() {
+    use solidcraft_ui_intent::form::FigureMark;
+    const MARGIN: f32 = 0.75;
+    let pictures = tool_definitions::emboss_direction_pictures();
+    assert_eq!(pictures.len(), 2);
+    let mut past = Vec::new();
+    for picture in &pictures {
+        let guides = picture.figure.iter().filter(|m| matches!(m, FigureMark::Guide(_))).count();
+        assert_eq!(guides, 2, "{}", picture.key);
+        for mark in &picture.figure {
+            match mark {
+                FigureMark::Line(points) | FigureMark::Guide(points) | FigureMark::Fill(points) => {
+                    for [x, y] in points {
+                        if x.abs() > MARGIN || y.abs() > MARGIN {
+                            past.push(format!("{}: point ({x}, {y})", picture.key));
+                        }
+                    }
+                }
+                FigureMark::Circle { centre, radius } => {
+                    if centre[0].abs() + radius > MARGIN || centre[1].abs() + radius > MARGIN {
+                        past.push(format!("{}: circle at {centre:?} of radius {radius}", picture.key));
+                    }
+                }
+            }
+        }
+    }
+    assert!(past.is_empty(), "past the tile's margin: {past:#?}");
+}
+
 /// Texts these dialogs draw themselves read in the user's language: the joints' Play button, the
 /// Motion Study's Loop, the Stitch tolerance hint, the Flange type and the Emboss note.
 #[test]
