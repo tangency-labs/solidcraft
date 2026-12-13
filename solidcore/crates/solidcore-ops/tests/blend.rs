@@ -23231,3 +23231,172 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
     }
     all_fixes();
 }
+
+/// #31668: chamfering two crossed pipes that touch on one side must stay on the constant-offset
+/// solver (not switch to station-wise equal-setback solving just because seams split the single
+/// face-pair intersection loop, or because the loop's two ends meet at the tangent-pinch corner),
+/// keeping refusal fast across all four pipe pairs and sizes; non-tangent crossed pipes split by
+/// cylinder seams must likewise stay seam-invariant on `ConstRadius`.
+#[test]
+fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_geom::p1::FilletSolverId;
+    use solidcore::blend::fillet_solver::p1::FilletSolverType;
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    use solidcore_ops::blend::{blend_ordered, BlendOptions, EdgeOverflow};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::tangent::edges_smooth_ordered;
+
+    const SEAM_ANGLE: f64 = 0.6131;
+    all_fixes();
+
+    let build_crossed_pipes = |r1: f64, r2: f64, dy: f64, split_z: bool| -> Body {
+        let cyl_z = if split_z {
+            let half1 = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + PI,
+            };
+            let half2 = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE + PI,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[half1, half2],
+                [0.0, 0.0, 1.0],
+                60.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        } else {
+            let circle = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                60.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let cyl_x = {
+            let circle = Curve::Arc {
+                center: [0.0, dy, 0.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: r2,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[circle],
+                [1.0, 0.0, 0.0],
+                40.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        boolean(cyl_z, cyl_x, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let intersection_edges = |body: &Body, r1: f64, r2: f64, dy: f64| -> (Order, Vec<usize>) {
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let all_idx: Vec<usize> = (0..order.edges.len()).collect();
+        let smooth = edges_smooth_ordered(body, &order, &all_idx, 0.01).unwrap();
+        let edges: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                smooth[e] == Some(false)
+                    && !s.is_empty()
+                    && s.iter().all(|p| {
+                        (p[0].hypot(p[1]) - r1).abs() < 1e-2
+                            && ((p[1] - dy).hypot(p[2]) - r2).abs() < 1e-2
+                    })
+            })
+            .collect();
+        assert!(
+            edges.len() >= 2,
+            "expected multi-edge intersection loop for r1={r1} r2={r2} dy={dy}, got {edges:?}"
+        );
+        (order, edges)
+    };
+
+    // All four touching pipe pairs from #31668, plus a two-half-cylinder touching pair (distinct
+    // face IDs on the Z pipe) and a non-tangent seam-split pair.
+    let cases = [
+        ("touching 19 & 18.5", 19.0, 18.5, 0.5, false),
+        ("touching 18.5 & 13", 18.5, 13.0, 5.5, false),
+        ("touching 16 & 15", 16.0, 15.0, 1.0, false),
+        ("touching 11.5 & 10.5", 11.5, 10.5, 1.0, false),
+        ("touching 19 & 18.5 split Z", 19.0, 18.5, 0.5, true),
+        ("non-tangent 19 & 18.5", 19.0, 18.5, 0.0, false),
+    ];
+
+    for (label, r1, r2, dy, split_z) in cases {
+        let body = build_crossed_pipes(r1, r2, dy, split_z);
+        let (_, edges) = intersection_edges(&body, r1, r2, dy);
+        let (mut k, mut brep) = kernel_copy(&body);
+        let chain: Vec<EdgeId> = edges.iter().map(|&i| brep.edge_list()[i]).collect();
+        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+        session
+            .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([2.0, 2.0])])
+            .unwrap();
+        for idx in 0..chain.len() {
+            let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
+            let kind = solver.solver_type().unwrap();
+            assert_eq!(
+                kind,
+                FilletSolverType::ConstRadius,
+                "{label}: edge {idx} switched to {kind:?} instead of staying ConstRadius"
+            );
+        }
+    }
+
+    // End-to-end refusal on the primary #31668 case in far-side pick order across large and
+    // small fit-search distances.
+    let body = build_crossed_pipes(19.0, 18.5, 0.5, false);
+    let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+    let shift = 2.min(edges.len().saturating_sub(1));
+    edges.rotate_left(shift);
+    for d in [2.0, 0.2, 0.005] {
+        let res = blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &[d],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                edge_overflow: EdgeOverflow::RollPast,
+                ..BlendOptions::default()
+            },
+        );
+        assert!(
+            res.is_err(),
+            "#31668 touching pipes at d={d} unexpectedly succeeded"
+        );
+    }
+}
