@@ -809,7 +809,7 @@ impl FilletSession<'_> {
     /// distances, a distance and an angle, or a chord. Each edge's sizes are converted to
     /// its two offsets at the wedge between its faces (the angle between the directions
     /// into them, [`ChamferDefinition::offsets`]); the edges of one size on a tangent chain
-    /// ([`chains_among`]) are one chamfer, measured at the wedge of its edges between planes
+    /// ([`crate::blend::blend_refusal::chains_among`]) are one chamfer, measured at the wedge of its edges between planes
     /// (at their middles), else at the narrowest of its edges' wedges: on a closed chain
     /// where each is narrowest along its edge ([`narrowest_wedge`], not where its vertices
     /// put its middle, #25530), on an open one at their middles; moved up to where no station
