@@ -150,6 +150,22 @@ pub enum HeldSurface {
     Other,
 }
 
+/// A hole's run-on column ([`HeldBody::faces_clear_of_run_on`]): the cylinder of `radius` about
+/// the axis from `origin` along the unit `normal` up to `top`, the part of it more than
+/// `plane_limit` along `normal`, within the box from `column_min` to `column_max`; each face's
+/// bound is grown by `margin` and the face's own tolerance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOnColumn {
+    pub origin: [f64; 3],
+    pub normal: [f64; 3],
+    pub radius: f64,
+    pub top: f64,
+    pub column_min: [f64; 3],
+    pub column_max: [f64; 3],
+    pub plane_limit: f64,
+    pub margin: f64,
+}
+
 /// The plane a flat face of a held body lies on ([`HeldBody::face_plane`]), with its frame: a
 /// point on it, and two unit directions in it at a right angle whose cross product points out
 /// of the material as the face is used.
@@ -490,6 +506,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// the face (the mouth of a bore) but not past its edge. What a hole started over the mouth
     /// of a bore asks. `None`: the router reads the record's.
     fn point_within_face_outline(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Whether every face of the body is proved to lie clear of `column`: disjoint from its box,
+    /// wholly at or below its plane limit, or radially clear of its cylinder. `Ok(false)` for any
+    /// doubt. What a hole's run-on check asks before cutting the body with the column (#2974).
+    /// `None`: the router proves it on the record.
+    fn faces_clear_of_run_on(&self, _column: &RunOnColumn) -> Option<Result<bool, BackendError>> {
         None
     }
 

@@ -1137,6 +1137,21 @@ impl HeldBody for Loopback {
         Some(self.body.point_within_face_outline(face, at, tolerance).map(|p| p.map(|p| [p.x, p.y, p.z])).map_err(BackendError::from))
     }
 
+    fn faces_clear_of_run_on(&self, column: &solidcraft_kernel_api::RunOnColumn) -> Option<Result<bool, BackendError>> {
+        // solidcore's proof on its own body.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        let column_box = solidcraft_geom::Aabb3 { min: v(column.column_min), max: v(column.column_max) };
+        Some(Ok(self.body.faces_clear_above_plane_in_box(
+            v(column.origin),
+            v(column.normal),
+            column.radius,
+            column.top,
+            column_box,
+            column.plane_limit,
+            column.margin,
+        )))
+    }
+
     fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
@@ -1628,6 +1643,25 @@ mod tests {
             }
         }
         assert!(on > 0 && within > on, "points on faces ({on}), and over the hole's mouth within its face's outline ({within})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether a hole's run-on column is clear of every face of a held body is its kernel's proof
+    /// ([`HeldBody::faces_clear_of_run_on`]), the same as solidcore's on its own body, with no
+    /// record made: a column standing on the box's top is clear, one rising through it is not.
+    #[test]
+    fn a_held_bodys_run_on_clearance_is_its_kernels_with_no_record() {
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let column =
+            |o: Vec3, top: f64| solidcraft_geom::Aabb3 { min: Vec3::new(o.x - 2.5, o.y - 2.5, o.z), max: Vec3::new(o.x + 2.5, o.y + 2.5, o.z + top) };
+        let cases = [(Vec3::new(5.0, 10.0, 30.0), 20.0, true), (Vec3::new(5.0, 10.0, 10.0), 30.0, false)];
+        for (o, top, clear) in cases {
+            let want = solid.faces_clear_above_plane_in_box(o, up, 2.0, top, column(o, top), 0.5, 1e-6);
+            assert_eq!(want, clear, "solidcore at {o:?}");
+            assert_eq!(held.faces_clear_above_plane_in_box(o, up, 2.0, top, column(o, top), 0.5, 1e-6), want, "{o:?}");
+        }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
