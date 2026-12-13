@@ -1223,8 +1223,8 @@ pub fn srf_piece_points(
 /// The blossom of the B-spline of degree `deg` with `knots` at the `deg` values `args`, all in
 /// the knot span `span` (`knots[span] < knots[span + 1]`), from the span's `deg + 1` homogeneous
 /// control points `pw` (those of indices `span - deg..=span`): de Boor's algorithm with the
-/// `r`-th argument at level `r`. `None` where an index leaves the arrays or a level's knot
-/// interval is empty.
+/// `r`-th argument at level `r`. `None` where an index leaves the arrays, a level's knot
+/// interval is empty, or a knot difference or ratio is not finite.
 fn blossom_cpts(
     pw: &[CPoint],
     knots: &[f64],
@@ -1241,10 +1241,16 @@ fn blossom_cpts(
         for i in (r..=deg).rev() {
             let lo = *knots.get(first + i)?;
             let hi = *knots.get(first + i + deg + 1 - r)?;
-            if hi <= lo {
+            // (#28777 review) `hi - lo` or `t - lo` overflows for knots near `f64::MAX`, and
+            // their ratio is then infinite or NaN
+            let width = hi - lo;
+            if hi <= lo || !width.is_finite() {
                 return None;
             }
-            let alpha = (t - lo) / (hi - lo);
+            let alpha = (t - lo) / width;
+            if !alpha.is_finite() {
+                return None;
+            }
             let prev = *d.get(i - 1)?;
             let cur = d.get_mut(i)?;
             *cur = CPoint::combine2(1.0 - alpha, prev, alpha, *cur);
@@ -1722,5 +1728,29 @@ mod tests {
         ] {
             assert!(srf_band_bezier(&s, a, b, dir).is_none(), "{dir:?} {a} {b}");
         }
+    }
+
+    /// #28777 (review): a knot span whose width or whose ratio to the band's offset overflows
+    /// gives no band, not control points of NaN.
+    #[test]
+    fn a_band_over_a_span_of_overflowing_width_is_none() {
+        let net = (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| CPoint::weighted(Vec3::new(f64::from(i), f64::from(j), 0.0), 1.0))
+                    .collect()
+            })
+            .collect();
+        let big = 1e308;
+        let s = Surface::new(
+            net,
+            1,
+            1,
+            vec![-big, -big, big, big],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert!(srf_band_bezier(&s, 0.0, big, Direction::U).is_none());
+        assert!(srf_band_bezier(&s, 0.0, 0.5, Direction::V).is_some());
     }
 }

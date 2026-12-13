@@ -49,7 +49,8 @@
 //! curvature on the displaced side.
 //!
 //! Deviations: not upstream. Bounds: at most [`MAX_ROUNDS`] refinement rounds and
-//! [`MAX_SPANS`] spans per direction for the offset's net (a turned net's patches at most
+//! [`MAX_SPANS`] spans added per direction by refinement to the offset's net (the base's own
+//! spans are the input's size and not counted; a turned net's patches at most
 //! [`MAX_REGULARITY_PATCHES`] in all as well); at most [`MAX_REGULARITY_PATCHES`]
 //! subdivided patches for the regularity test (a loop over an explicit stack, no
 //! recursion; the kernel's cancel token is polled per round, per row of patches and per
@@ -72,7 +73,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
-use crate::geom::nurbs_enclosure::{knot_cuts, nurbs_partials_over_piece_about};
+use crate::geom::nurbs_enclosure::{knot_cuts, partials_over_piece, Shift};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Vec3;
@@ -94,7 +95,9 @@ mod revolution;
 
 /// The most rounds of knot insertion [`certified_offset`] makes.
 pub const MAX_ROUNDS: usize = 14;
-/// The most spans in either direction of a certified offset.
+/// The most spans that refinement may add to either direction of a certified offset (`extra_u`,
+/// `extra_v`; #28777 review). It does not limit the spans the base brings: those are the input's
+/// size, and refusing on them would refuse bodies that build.
 pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines, and a turned net's offset may hold in all.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
@@ -956,7 +959,7 @@ fn smooth_pole_boundary(
     if align < 0.0 {
         n_hat = -n_hat;
     }
-    if !normal_turn_within(&turns, n_hat, d, tol) {
+    if !normal_turn_within(k, &turns, n_hat, d, tol)? {
         return Ok(None);
     }
     Ok(Some((pole, n_hat)))
@@ -970,37 +973,49 @@ fn smooth_pole_boundary(
 /// coefficient within `sqrt 3 err` of the exact one, so `|d| (max |e_k| + r) <= tol (min c_k -
 /// r)` proves it (`r` that distance, each side widened for the comparison's rounding). A
 /// polynomial that fails on its coefficients alone is halved, as far as `2^8` pieces each: the
-/// coefficients of the pieces close in on the polynomial's values.
-fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol: f64) -> bool {
+/// coefficients of the pieces close in on the polynomial's values. The cancel token is polled
+/// at each turn and each piece examined (#28777 review).
+///
+/// # Errors
+///
+/// A cancel, never reported as `false`.
+fn normal_turn_within(
+    k: &Kernel,
+    turns: &[([Bernstein2; 3], f64)],
+    n_hat: Vec3,
+    d: f64,
+    tol: f64,
+) -> Result<bool> {
     const DEPTH: usize = 8;
     let slack = 1.0 + 8.0 * f64::EPSILON;
-    let coefficient = |t: &[Bernstein2; 3], k: usize| -> Option<Vec3> {
+    let coefficient = |t: &[Bernstein2; 3], i: usize| -> Option<Vec3> {
         let [x, y, z] = t;
         Some(Vec3::new(
-            *x.coefficients().get(k)?,
-            *y.coefficients().get(k)?,
-            *z.coefficients().get(k)?,
+            *x.coefficients().get(i)?,
+            *y.coefficients().get(i)?,
+            *z.coefficients().get(i)?,
         ))
     };
     // the side of `n_hat` the turns lie on: that of their largest part along it
     let largest = turns
         .iter()
-        .flat_map(|(t, _)| (0..t[0].coefficients().len()).filter_map(move |k| coefficient(t, k)))
+        .flat_map(|(t, _)| (0..t[0].coefficients().len()).filter_map(move |i| coefficient(t, i)))
         .map(|n| n.dot(n_hat))
         .fold(0.0_f64, |m, c| if c.abs() > m.abs() { c } else { m });
     if !(largest.is_finite() && largest != 0.0) {
-        return false;
+        return Ok(false);
     }
     let sign = largest.signum();
     let mut stack: Vec<([Bernstein2; 3], f64, usize)> =
         turns.iter().map(|(t, err)| (t.clone(), *err, 0)).collect();
     while let Some((t, err, depth)) = stack.pop() {
+        k.check_cancelled(OP)?;
         let r = 3.0_f64.sqrt() * err * slack;
         let mut c_min = f64::INFINITY;
         let mut e_max = 0.0_f64;
-        for k in 0..t[0].coefficients().len() {
-            let Some(n) = coefficient(&t, k) else {
-                return false;
+        for i in 0..t[0].coefficients().len() {
+            let Some(n) = coefficient(&t, i) else {
+                return Ok(false);
             };
             let c = n.dot(n_hat);
             c_min = c_min.min(sign * c);
@@ -1008,13 +1023,13 @@ fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol
         }
         let (c_low, e_high) = ((c_min - r) / slack, (e_max + r) * slack);
         if !(c_low.is_finite() && e_high.is_finite()) {
-            return false;
+            return Ok(false);
         }
         if c_low > 0.0 && d.abs() * e_high * slack <= tol * c_low {
             continue;
         }
         if depth >= DEPTH {
-            return false;
+            return Ok(false);
         }
         // a split at 1/2: `deg` levels that halve exactly and add with one rounding each
         let deg = t[0].degrees().0;
@@ -1027,7 +1042,7 @@ fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol
         stack.push(([x0, y0, z0], err, depth + 1));
         stack.push(([x1, y1, z1], err, depth + 1));
     }
-    true
+    Ok(true)
 }
 
 /// (#28776) The strip of `s` along the side `side` of the parameter box `uv_box` (`[u0, u1,
@@ -4386,9 +4401,11 @@ pub(crate) fn proved_normal(
     };
     let ku = span(&net.u, net.p, net.nu, u, u_side)?;
     let kv = span(&net.v, net.q, net.nv, v, v_side)?;
-    let p =
-        nurbs_partials_over_piece_about(&net, ku, kv, u, u, v, v, 1, [about.x, about.y, about.z])
-            .ok()?;
+    // (#28777 review) each control point moved by `about` before the basis products are summed:
+    // moved after, the sums' rounding is the coordinates', and a boundary of `2^-48` beside
+    // coordinates of 1 proves nothing
+    let about = Shift::ControlAbout([about.x, about.y, about.z]);
+    let p = partials_over_piece(&net, ku, kv, u, u, v, v, 1, None, about).ok()?;
     let n = ivl_cross(p.at(1, 0), p.at(0, 1));
     if !(n.x.mig() > 0.0 || n.y.mig() > 0.0 || n.z.mig() > 0.0) {
         return None;
@@ -7063,6 +7080,25 @@ mod tests {
         assert!(collapsed_on_side(&cancelled, &s, uv_box, PoleSide::V0).is_err());
     }
 
+    /// #28777 (review): the normal-turn test polls the cancel token, and reports a cancel as an
+    /// error, never as a turn that is not within the angle. A turn that stays on `n_hat` is within
+    /// it on a live kernel; on a cancelled one the same call fails.
+    #[test]
+    fn the_normal_turn_test_stops_on_a_cancel_and_does_not_answer_false() {
+        use crate::kernel::CancelToken;
+        let turn =
+            |x: f64, y: f64, z: f64| [x, y, z].map(|c| Bernstein2::new(1, 0, vec![c, c]).unwrap());
+        let turns = vec![(turn(0.0, 0.0, 1.0), 0.0)];
+        let n_hat = Vec3::new(0.0, 0.0, 1.0);
+        assert!(normal_turn_within(&Kernel::default(), &turns, n_hat, 1.0, 1e-9).unwrap());
+        let mut cancelled = Kernel::default();
+        let token = CancelToken::new();
+        token.cancel();
+        cancelled.set_cancel_token(token);
+        let err = normal_turn_within(&cancelled, &turns, n_hat, 1.0, 1e-9).unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+    }
+
     /// #28775 (review): the recognition's tolerance is the shape's own, not its distance from
     /// the world origin's. A quarter ellipse with the axes `10` and `10.01`, extruded along its
     /// axis at `z = 1e8`, was within `1e-9 (1 + 1e8)` of a circle, and its turned net could not
@@ -7158,6 +7194,61 @@ mod tests {
             "{:?}",
             refused.map(|m| m.map(|m| m.bound))
         );
+    }
+
+    /// #28777 (review): the base's own spans and patches are counted from its knots before any
+    /// patch is decomposed. A four-arc cylinder whose straight meridian is split into 6,000
+    /// degree-one spans has 24,000 patches, past [`MAX_SPANS`] spans along the meridian and past
+    /// [`MAX_REGULARITY_PATCHES`] in all: it is refused with `iterations: 0`, as the check on the
+    /// net refuses it, and the same cylinder in 4 spans is certified.
+    #[test]
+    fn a_base_past_the_budget_is_refused_before_its_patches_are_decomposed() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let cylinder = |spans: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let at = |i: usize| i as f64 / spans as f64;
+            let profile: Vec<(f64, f64)> = (0..=spans).map(|i| (20.0 * at(i), 10.0)).collect();
+            let mut vk = vec![0.0; 2];
+            vk.extend((1..spans).map(at));
+            vk.extend([1.0; 2]);
+            turned_on(&profile, &vk, 2.0 * PI, 4)
+        };
+        let refused = revolution::revolution_offset(&k, &cylinder(6000), 0.5, 1e-6);
+        assert!(
+            matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
+            "{:?}",
+            refused.map(|m| m.map(|m| m.bound))
+        );
+        // the same cylinder in 4 spans is far under every count: certified
+        let made = revolution::revolution_offset(&k, &cylinder(4), 0.5, 1e-6);
+        assert!(
+            matches!(made, Ok(Some(_))),
+            "{:?}",
+            made.map(|m| m.map(|m| m.bound))
+        );
+    }
+
+    /// #28777 (review): a base over the budget that has a pole this construction cannot offset (a
+    /// cone whose meridian stands still at its apex: no common tangent plane, no regular meridian)
+    /// is still left to the general net, not refused by the count of its own spans.
+    #[test]
+    fn a_base_past_the_budget_with_a_pole_for_the_general_net_is_left_to_it() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let cone = turned(&[(0.0, 0.0), (0.0, 0.0), (5.0, 10.0)], 2.0 * PI, 4);
+        for spans in [1, MAX_SPANS] {
+            let budget = revolution::Budget {
+                rounds: MAX_ROUNDS,
+                spans,
+            };
+            let taken = revolution::revolution_offset_within(&k, &cone, 0.5, 1e-6, budget);
+            assert!(
+                matches!(taken, Ok(None)),
+                "{spans}: {:?}",
+                taken.map(|m| m.map(|m| m.bound))
+            );
+        }
     }
 
     /// The offset of a Bezier turned from a sharp pole (its first leg `(2, 4)` meets the axis at

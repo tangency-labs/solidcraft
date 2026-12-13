@@ -1790,8 +1790,12 @@ impl OffsetSurface {
         //    sign `s` (+1 at min, -1 at max);
         // 3. (#28776) the base's net proves that boundary one point
         //    (`sheets::collapsed_on_side`), so a short boundary that does not collapse keeps
-        //    the normal of its actual tangents; and
-        // 4. the first-order cross limit `N1` does not vanish.
+        //    the normal of its actual tangents;
+        // 4. the first-order cross limit `N1` does not vanish; and
+        // 5. (#28777 review) `|bu x bv|` is negligible beside it (`<= 10 * EFF_ZERO * |N1| *
+        //    inward_span`, the domain's length across the boundary), as the collapse test's
+        //    tolerance, relative to the coordinates, also passes a boundary that is merely very
+        //    short, whose normal is then that of its actual tangents.
         // (#28777 review) The limits hold whether the normal turns along the boundary or not
         // (a cone's apex, a fan whose leaving tangents leave a plane): its derivative along the
         // boundary is the exact `n'`, zero only where the normal is constant there. A pole of
@@ -1830,6 +1834,7 @@ impl OffsetSurface {
                 uv,
                 &eval_domain,
                 [bu, bv],
+                n0_len,
                 [base_u_side, base_v_side],
                 tol,
             );
@@ -4212,8 +4217,12 @@ fn proved_base_normal(
 /// one order-1 pole: (#28776) the evidence is the base's own net ([`collapsed_on_side`]: the
 /// boundary's control points coincide to rounding, so the boundary is one point and every
 /// derivative along it vanishes), not a tolerance on the derivatives (a short boundary that
-/// does not collapse passes those, its normal then flipped). The limit is `s N1 / |N1|`, `N1`
-/// the first-order cross limit, which must not vanish (a pole of higher order is `None`); it
+/// does not collapse passes those, its normal then flipped), and (#28777 review) the cross
+/// product `n0_len = |bu x bv|` there must be negligible beside `|N1|` over the domain's span
+/// across the boundary (`n0_len <= 10 EFF_ZERO |N1| span`), as the collapse test's tolerance,
+/// relative to the coordinates, also passes a boundary that is merely very short. The limit is
+/// `s N1 / |N1|`, `N1` the first-order cross limit, which must not vanish (a pole of higher
+/// order is `None`); it
 /// may turn along the boundary (#28777 review: its derivative there is the exact `n'`, not a
 /// zero a constant normal would give, so no proof that it is constant is asked, and the test
 /// is linear in the boundary's patches). `None` where any condition fails or where an
@@ -4231,6 +4240,7 @@ fn collapsed_pole_limit(
     uv: Point2,
     eval_domain: &Extent2d,
     [bu, bv]: [Vec3; 2],
+    n0_len: f64,
     [base_u_side, base_v_side]: [Side; 2],
     tol: f64,
 ) -> Result<Option<PoleLimit>> {
@@ -4240,20 +4250,20 @@ fn collapsed_pole_limit(
     let v_tol = 10.0 * EFF_ZERO * (1.0 + eval_domain.y_length());
     let boundary = if u_degen {
         if eval_domain.y_length() > 0.0 && (uv.y - eval_domain.v_min()).abs() <= v_tol {
-            Some((PoleSide::V0, 1.0_f64))
+            Some((PoleSide::V0, 1.0_f64, eval_domain.y_length()))
         } else if eval_domain.y_length() > 0.0 && (uv.y - eval_domain.v_max()).abs() <= v_tol {
-            Some((PoleSide::V1, -1.0_f64))
+            Some((PoleSide::V1, -1.0_f64, eval_domain.y_length()))
         } else {
             None
         }
     } else if eval_domain.x_length() > 0.0 && (uv.x - eval_domain.u_min()).abs() <= u_tol {
-        Some((PoleSide::U0, 1.0_f64))
+        Some((PoleSide::U0, 1.0_f64, eval_domain.x_length()))
     } else if eval_domain.x_length() > 0.0 && (uv.x - eval_domain.u_max()).abs() <= u_tol {
-        Some((PoleSide::U1, -1.0_f64))
+        Some((PoleSide::U1, -1.0_f64, eval_domain.x_length()))
     } else {
         None
     };
-    let Some((side, s)) = boundary else {
+    let Some((side, s, inward_span)) = boundary else {
         return Ok(None);
     };
     let Some(base) = evaluated_net(k, surface)? else {
@@ -4289,7 +4299,12 @@ fn collapsed_pole_limit(
     else {
         return Ok(None);
     };
-    PoleLimit::of(m3, [bu, bv], u_degen, s)
+    // (#28777 review) the limit holds only where `|bu x bv|` is negligible beside the first-order
+    // cross limit over the span across the boundary (`|N0| <= 10 EFF_ZERO |N1| span`, upstream's
+    // condition): a boundary that is merely very short passes the collapse test, yet its true
+    // normal is that of its actual tangents, and the limit may point the other way
+    Ok(PoleLimit::of(m3, [bu, bv], u_degen, s)?
+        .filter(|pole| n0_len <= 10.0 * EFF_ZERO * pole.n1_len * inward_span))
 }
 
 impl PoleLimit {
@@ -6446,6 +6461,69 @@ mod tests {
             assert!(
                 (point - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
                 "{how}: {point:?}"
+            );
+        }
+    }
+
+    /// #28777 review: a boundary that is merely very short is no pole, though its control points
+    /// coincide to the collapse test's tolerance (relative to the coordinates, about 1). On
+    /// `S(u, v) = (1 + u f(v), v, 0)`, `f(v) = 2^-48 - 2^-23 v + 4 v^2` (positive: its
+    /// discriminant `2^-46 - 2^-44` is negative, so the normal is `+Z` everywhere), `(u, 0)` has
+    /// `|S_u| = 2^-48` and `N0 = 2^-48 Z` beside the cross limit `N1 = -2^-23 Z`, `|N0|` far above
+    /// `10 EFF_ZERO |N1|` times the span across the boundary: the limit `s N1 / |N1|` is `-Z`, the
+    /// true normal `+Z`, so the offset by `+1` is at `z = +1`, not `-1`: in a plain evaluation,
+    /// which steps off the boundary, and in a `Simple` one, whose normal is the base's numerator,
+    /// proved nonzero from the net ([`proved_base_normal`]).
+    #[test]
+    fn a_very_short_boundary_is_no_pole_where_its_cross_product_is_not_negligible() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let (a, b, c) = (det::powi(2.0_f64, -48), -(det::powi(2.0_f64, -23)), 4.0);
+        // `f` and `y = v` as quadratic Bezier coefficients in v; S is linear in u
+        let f = [a, a + 0.5 * b, a + b + c];
+        let y = [0.0, 0.5, 1.0];
+        let net = vec![
+            (0..3).map(|j| CPoint::new(1.0, y[j], 0.0, NOW)).collect(),
+            (0..3)
+                .map(|j| CPoint::new(1.0 + f[j], y[j], 0.0, NOW))
+                .collect(),
+        ];
+        let base = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                2,
+                3,
+                5,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let off = Surface::from(OffsetSurface::new(&k, 1.0, base, true, SS_UNKNOWN).unwrap());
+        for u in [0.0, 0.5] {
+            let uv = Point2::new(u, 0.0);
+            let plain = off
+                .evaluate(&k, uv, 0, 0, EvaluateFlags::default())
+                .unwrap();
+            // the offset's side is the point of this test: `z = +1` at every `u`; a plain
+            // evaluation's step-off extrapolation is only second-order exact along the
+            // boundary, so the whole point is asserted at `u = 0` alone, where it is exact
+            let at = plain[0][0];
+            assert!((at.z - 1.0).abs() < 1e-9, "plain at u = {u}: {at:?}");
+            if u == 0.0 {
+                assert!((at - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-9, "{at:?}");
+            }
+            let simple = off
+                .evaluate_simple(&k, uv, 0, 0, EvaluateFlags::default())
+                .unwrap()[0][0];
+            assert!(
+                (simple - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-9,
+                "simple at u = {u}: {simple:?}"
             );
         }
     }

@@ -323,6 +323,19 @@ pub(super) fn revolution_offset_within(
         return Ok(None);
     };
     let b = Binomials::new();
+    // (#28777 review) the net's spans and patches are at least the base's own (it keeps every
+    // breakpoint of the base's and the circles' knots, refinement and holds only add), so a base
+    // that is over the budget alone is refused here, before its patches are decomposed. One with a
+    // pole is not yet: whether the pole has an offset here or the general net is built instead is
+    // read from its patches below, and the holds' count after it refuses before any net is built
+    let (p, q) = s.degrees();
+    let base_spans = |knots: &[f64], deg: usize| -> Result<usize> {
+        Ok(breakpoints(knots, deg)?.0.len().saturating_sub(1))
+    };
+    let (base_u, base_v) = (base_spans(s.u_knots(), p)?, base_spans(s.v_knots(), q)?);
+    if rev.poles == [false, false] && over_budget(base_u, base_v, budget) {
+        return Err(not_converged(0));
+    }
     let (ub, vb, ps) = patches(s)?;
     let evals = patch_evals(&ps);
     // the profile's parameter: the base's v, or its u where the circles run along v
@@ -427,6 +440,15 @@ pub(super) fn revolution_offset_within(
             })
         })
         .collect::<Result<_>>()?;
+    // (#28777 review) the holds' spans are mandatory too: the net's knots without any refinement
+    // are the base's with the knots each span's two joints need ([`profile_net_knots`]), and every
+    // later net holds them, so counted before the profile is interpolated and a net is built
+    let circle_spans = if rev.swapped { base_v } else { base_u };
+    let held_knots = profile_net_knots(&pb, &joints, net_deg, &[])?;
+    let held_spans = breakpoints(&held_knots, net_deg)?.0.len().saturating_sub(1);
+    if over_budget(circle_spans, held_spans, budget) {
+        return Err(not_converged(0));
+    }
     let mut extra_profile: Vec<f64> = Vec::new();
     let mut extra_circle: Vec<f64> = Vec::new();
     // The knots are first refined by sampling the exact offset on each patch
@@ -490,13 +512,11 @@ pub(super) fn revolution_offset_within(
         // product, the patches the net holds ([`MAX_REGULARITY_PATCHES`], as the regularity
         // test's): sampling past either starts the proofs from the base's own knots, the proofs
         // past it refuse
-        let patch_count = gub
-            .len()
-            .saturating_sub(1)
-            .saturating_mul(gvb.len().saturating_sub(1));
-        if gub.len().max(gvb.len()) > budget.spans.saturating_add(1)
-            || patch_count > MAX_REGULARITY_PATCHES
-        {
+        if over_budget(
+            gub.len().saturating_sub(1),
+            gvb.len().saturating_sub(1),
+            budget,
+        ) {
             if sampling {
                 sampling = false;
                 extra_profile.clear();
@@ -626,10 +646,22 @@ pub(super) fn revolution_offset_within(
     }
     // a recognised surface of revolution is offset as one: where its construction is not
     // certified, that is the answer, with its reason, not another construction's attempt
-    Err(SolidError::NotConverged {
+    Err(not_converged(proved_rounds))
+}
+
+/// Whether a net of `u_spans` by `v_spans` spans is over `budget`: either count is past its
+/// spans, or their product, the patches the net holds, past [`MAX_REGULARITY_PATCHES`] (as the
+/// regularity test's).
+fn over_budget(u_spans: usize, v_spans: usize, budget: Budget) -> bool {
+    u_spans.max(v_spans) > budget.spans || u_spans.saturating_mul(v_spans) > MAX_REGULARITY_PATCHES
+}
+
+/// The refusal after `proved_rounds` rounds of proofs.
+fn not_converged(proved_rounds: usize) -> SolidError {
+    SolidError::NotConverged {
         operation: OP,
         iterations: u32::try_from(proved_rounds).unwrap_or(u32::MAX),
-    })
+    }
 }
 
 /// An interior breakpoint of the profile, where the net is only `C0` in the profile's parameter
