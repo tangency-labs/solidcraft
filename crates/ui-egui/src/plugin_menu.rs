@@ -1161,16 +1161,31 @@ fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
     }
     let Some((p, group)) = ribbon_group(app, id) else { return Vec::new() };
     let Some(plugin) = app.plugin_menu.listed.get(p) else { return Vec::new() };
-    group
-        .entries
-        .iter()
-        .filter_map(|name| {
-            let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
-            let mut item = crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry));
-            item.tip = schema_text(entry, "description").map(str::to_owned);
-            Some(item)
-        })
-        .collect()
+    group_rows(group, |name| {
+        let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
+        let mut item = crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry));
+        item.tip = schema_text(entry, "description").map(str::to_owned);
+        Some(item)
+    })
+}
+
+/// A group's rows in declared order, `row` making each entry's (None leaves the entry out). A
+/// declared separator is drawn only between two rows that are shown, so leaving entries out never
+/// leaves a line first, last or doubled.
+fn group_rows(group: &solidcraft_engine::plugin::RibbonGroup, row: impl Fn(&String) -> Option<crate::ui_kit::Item>) -> Vec<crate::ui_kit::Item> {
+    let mut rows: Vec<crate::ui_kit::Item> = Vec::new();
+    let mut separate = false;
+    for name in &group.entries {
+        if name == solidcraft_engine::plugin::RibbonGroup::SEPARATOR {
+            separate = !rows.is_empty();
+        } else if let Some(item) = row(name) {
+            if std::mem::take(&mut separate) {
+                rows.push(crate::ui_kit::Item::sep());
+            }
+            rows.push(item);
+        }
+    }
+    rows
 }
 
 /// Clicking either half of a declared group button opens only that group's menu, below it.
@@ -1268,13 +1283,10 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         // group with its entries in the group's order; entries in no group follow, flat.
         let mut entries: Vec<Item> = Vec::new();
         for (g, group) in plugin.ribbon_groups.iter().enumerate() {
-            let children: Vec<Item> = group
-                .entries
-                .iter()
-                .filter_map(|name| plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name))
-                .filter(|(_, entry)| listed_in_menus(plugin, entry))
-                .map(|(e, entry)| row(e, entry))
-                .collect();
+            let children: Vec<Item> = group_rows(group, |name| {
+                let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
+                listed_in_menus(plugin, entry).then(|| row(e, entry))
+            });
             if !children.is_empty() {
                 entries.push(Item::submenu(&format!("plugin:{p}:group:{g}"), group.label.trim(), "", children));
             }
