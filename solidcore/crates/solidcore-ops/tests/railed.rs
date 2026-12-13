@@ -307,11 +307,22 @@ fn a_rail_through_the_sections_middles_moves_them_along_it() {
             [0.0, 0.0, 10.0, 1.0],
         ],
     };
-    let body = loft_rails(&sections, &[rail], &RailLoft::new(1e-6)).unwrap();
+    // Open sections make a sheet, which has nothing to cap.
+    let how = RailLoft {
+        cap: false,
+        ..RailLoft::new(1e-6)
+    };
+    let body = loft_rails(&sections, &[rail], &how).unwrap();
     let area = body.area(1e-10).unwrap();
     let want = 200.0 * (5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0);
     assert!((area - want).abs() <= 1e-5 * want, "{area} against {want}");
     // Through the middle of one section only is still refused.
     let leaving = line([0.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
-    assert!(loft_rails(&sections, &[leaving], &RailLoft::new(1e-6)).is_err());
+    let refused = loft_rails(&sections, &[leaving], &how)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("through the middle of the loft"),
+        "{refused}"
+    );
 }
