@@ -4775,6 +4775,50 @@ fn right_click_on_a_parts_list_renumbers_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
 }
 
+/// Renumber from a parts list's own menu says in the status line why it was refused; the menu's
+/// generic way of running a command drops a refusal, so the list's menu row has its own arm (#3874).
+/// Here a file makes the list name a linked design while its menu is open.
+#[test]
+fn right_click_renumber_on_a_refused_list_says_why() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(menu_labels(&h).first().map(String::as_str), Some("Renumber"), "the list's menu");
+
+    let mut d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_engine::doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    let index = d.tables.index_of(table).unwrap();
+    if let solidcraft_engine::doc::drawing::table::Kind::PartsList(list) = &mut Arc::make_mut(&mut d.tables[index]).kind {
+        list.of.source = linked;
+    }
+    h.app.session.doc_mut().put_drawing(Arc::new(d));
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+    assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("linked design")), "the refusal is shown: {status:?}");
+    assert_eq!(h.app.session.undo.len(), steps, "and nothing changed");
+}
+
 /// A right-click on a model line of a view offers Hide in This View (#22107): it leaves the line's
 /// body out of that view in one undo step, and Undo draws it again. Inside a face, or off the view,
 /// there is no line, and no such row.
