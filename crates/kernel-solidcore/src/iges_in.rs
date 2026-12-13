@@ -89,12 +89,21 @@ impl Xf {
         }
         Xf(m)
     }
+    fn det(&self) -> f64 {
+        let m = &self.0;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
     /// Scale of lengths (cube root of the determinant's size).
     fn scale(&self) -> f64 {
-        let m = &self.0;
-        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        det.abs().det_cbrt()
+        self.det().abs().det_cbrt()
+    }
+    /// The normal of a curve's definition plane once placed: the image of its Z axis, turned
+    /// over by a mirror (a matrix of negative determinant, form 1), so that the curve still runs
+    /// counter-clockwise about it as it does about Z in its own plane.
+    fn curve_normal(&self) -> Option<V3> {
+        let z = unit(self.dir([0.0, 0.0, 1.0]))?;
+        Some(if self.det() < 0.0 { mul(z, -1.0) } else { z })
     }
 }
 
@@ -707,7 +716,7 @@ impl<'a> Tr<'a> {
                 let Arc { c, rad, a0, a1 } = self.arc(seq)?;
                 let zt = c[2];
                 let at = |t: f64| x.point([c[0] + rad * t.det_cos(), c[1] + rad * t.det_sin(), zt]);
-                let z = unit(x.dir([0.0, 0.0, 1.0])).ok_or("degenerate arc frame")?;
+                let z = x.curve_normal().ok_or("degenerate arc frame")?;
                 let xa = unit(x.dir([1.0, 0.0, 0.0])).ok_or("degenerate arc frame")?;
                 let ax = self.o.placement(x.point(c), z, xa);
                 let cid = self.o.add(format!("CIRCLE('',#{ax},{})", r(rad * x.scale())));
@@ -760,7 +769,7 @@ impl<'a> Tr<'a> {
                     t1 += std::f64::consts::TAU;
                 }
                 let at = |t: f64| x.point([ra * t.det_cos(), rb * t.det_sin(), zt]);
-                let z = unit(x.dir([0.0, 0.0, 1.0])).ok_or("degenerate ellipse frame")?;
+                let z = x.curve_normal().ok_or("degenerate ellipse frame")?;
                 let xa = unit(x.dir([1.0, 0.0, 0.0])).ok_or("degenerate ellipse frame")?;
                 let ax = self.o.placement(x.point([0.0, 0.0, zt]), z, xa);
                 let k = x.scale();

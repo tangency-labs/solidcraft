@@ -1819,8 +1819,9 @@ pub struct ModelState {
     /// body.
     pub reserved_body_names: std::collections::BTreeSet<String>,
     /// Bodies converted to sheet metal (#6748): their flat patterns. Such a
-    /// body is the folded sheet.
-    pub surface_sheets: Vec<crate::SurfaceSheet>,
+    /// body is the folded sheet. Shared between states, as the sketches are: a feature that does
+    /// not change a sheet keeps it as it was.
+    pub surface_sheets: crate::SurfaceSheets,
     /// Construction planes, axes and points as evaluated (by feature).
     pub construct: Vec<crate::construct::Construct>,
     /// Frame members as made and trimmed so far (`frame.member`, `frame.trim`).
@@ -2129,6 +2130,8 @@ impl ModelState {
     /// A digest of everything later features can read: bodies (by content identity), sketches,
     /// the body counter, threads, sheet bodies and construction geometry.
     fn digest(&self) -> u64 {
+        #[cfg(test)]
+        cost_tests::count_state_digest();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for b in &self.bodies {
             b.name.hash(&mut h);
@@ -2427,6 +2430,8 @@ pub struct EvalCache {
     pub release_passes: usize,
     /// What each state stored keeps alive of the states before it, worked out once per state.
     ancestry: ancestry::Ancestry,
+    /// The digest of each state a feature's cache key started from, worked out once per state.
+    digests: StateDigests,
 }
 
 impl Default for EvalCache {
@@ -2440,8 +2445,53 @@ impl Default for EvalCache {
             built: 0,
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
+            digests: StateDigests::default(),
         }
     }
+}
+
+/// [`ModelState::digest`] of the states the cache keys of features started from, by the address
+/// of the state, next to a `Weak` to it. The digest serialises the state's threads, sheets and
+/// construction geometry: worked out again for every feature of every evaluation, an evaluation
+/// whose features all came from the cache (an edit set back) spent most of its time there on a
+/// design holding sheet metal. While the `Weak` lives the address is not given to another value,
+/// and a state with a `Weak` to it is never changed in place (`Arc::get_mut` refuses,
+/// `Arc::make_mut` moves it out), so the digest kept for an address is always that state's, as
+/// [`ancestry::Ancestry`] keeps its sets.
+#[derive(Debug, Default)]
+struct StateDigests {
+    by_address: std::collections::HashMap<usize, (std::sync::Weak<ModelState>, u64)>,
+    kept_after_prune: usize,
+}
+
+impl StateDigests {
+    fn get(&self, state: &Arc<ModelState>) -> Option<u64> {
+        self.by_address.get(&(Arc::as_ptr(state) as usize)).map(|&(_, digest)| digest)
+    }
+
+    /// Keeps `digest` for `state`, first dropping the states gone once there are twice as many
+    /// as last time.
+    fn keep(&mut self, state: &Arc<ModelState>, digest: u64) {
+        if self.by_address.len() > 2 * self.kept_after_prune + 1024 {
+            self.by_address.retain(|_, (s, _)| s.strong_count() > 0);
+            self.kept_after_prune = self.by_address.len();
+        }
+        self.by_address.insert(Arc::as_ptr(state) as usize, (Arc::downgrade(state), digest));
+    }
+}
+
+/// [`ModelState::digest`] of `state`, kept in `cache` for the evaluations to come: the same value,
+/// worked out once for each state.
+fn state_digest(cache: &std::sync::Mutex<EvalCache>, state: &Arc<ModelState>) -> u64 {
+    if let Some(digest) = cache.lock().ok().and_then(|c| c.digests.get(state)) {
+        return digest;
+    }
+    // Not held while it is worked out: copies of the model share the cache.
+    let digest = state.digest();
+    if let Ok(mut c) = cache.lock() {
+        c.digests.keep(state, digest);
+    }
+    digest
 }
 
 /// An import's change held for its feature ([`EvalCache::imports`]).
@@ -3473,11 +3523,13 @@ impl ModelState {
             self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
-        // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
-        // each is charged.
+        // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
+        // paid for.
+        let kept_sheets: std::collections::HashSet<*const crate::SurfaceSheet> = before.surface_sheets.shared().map(Arc::as_ptr).collect();
+        let sheets = self.surface_sheets.shared().filter(|s| !kept_sheets.contains(&Arc::as_ptr(s))).count();
         bodies
             + sketches
-            + self.surface_sheets.len() * 4096
+            + sheets * 4096
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
@@ -3921,6 +3973,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Emboss { face: None, .. }) {
+        // Saved embosses with no picked face predating their profiles meeting a body of another,
+        // moved component where it is shown rebuild once.
+        "emboss-tools-where-shown".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
         // Saved sheet-metal recognitions predating profile areas and centres summed about a
@@ -5681,13 +5738,14 @@ fn legacy_current(doc: &Document, f: &Feature, before: &ModelState, after: &Mode
 }
 
 /// The cache key of a feature evaluation: its own inputs, the document context and the state it
-/// starts from. Features that replay other features' definitions (patterns and mirrors of
-/// features) also take the chain fingerprint, which covers every earlier definition.
-fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: &ModelState) -> u64 {
+/// starts from (`state`, its [`ModelState::digest`]). Features that replay other features'
+/// definitions (patterns and mirrors of features) also take the chain fingerprint, which covers
+/// every earlier definition.
+fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     local.hash(&mut h);
     ctx.hash(&mut h);
-    state.digest().hash(&mut h);
+    state.hash(&mut h);
     f.id.hash(&mut h);
     let replays = match &f.kind {
         FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => !features.is_empty(),
@@ -6126,6 +6184,26 @@ impl EvalKey {
         components: &ComponentDigests,
         feature_components: &FeatureComponents,
     ) -> EvalKey {
+        Self::with_state_digest(doc, vals, f, fp, ctx, shared, st, st.digest(), steps, constructions, components, feature_components)
+    }
+
+    /// [`EvalKey::with_components`] with `st`'s [`ModelState::digest`] already worked out
+    /// ([`state_digest`]).
+    #[allow(clippy::too_many_arguments)]
+    fn with_state_digest(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        fp: u64,
+        ctx: u64,
+        shared: u64,
+        st: &ModelState,
+        st_digest: u64,
+        steps: &ImportDigests,
+        constructions: &[usize],
+        components: &ComponentDigests,
+        feature_components: &FeatureComponents,
+    ) -> EvalKey {
         // The set of another document would search this one's timeline for each body read: a
         // join reading many bodies would cost its timeline for each of them.
         let own;
@@ -6145,7 +6223,7 @@ impl EvalKey {
             ^ missing_sketches_digest(doc, f, st)
             ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
-        let whole = cache_key(f, fp, local, ctx ^ reached, st);
+        let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
         let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
         let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
@@ -8695,6 +8773,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
         }
+        // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
+        // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
+        FeatureKind::Emboss { sketch, face: None, targets, .. } => {
+            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            match st {
+                Some(st) => reads.targets(st, f, &crate::plain(targets)),
+                None => reads.all = true,
+            }
+        }
         FeatureKind::FramePlate { plane, .. } => {
             if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
                 if anchor.placement.is_some() {
@@ -10478,7 +10565,8 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let mut key = EvalKey::with_components(
+                let state_digest = state_digest(&self.cache, &state);
+                let mut key = EvalKey::with_state_digest(
                     eval_doc,
                     vals,
                     f,
@@ -10486,6 +10574,7 @@ impl Model {
                     ctx,
                     shared_ctx,
                     &state,
+                    state_digest,
                     &self.import_digests,
                     &constructions,
                     &component_digests,
@@ -10624,7 +10713,7 @@ impl Model {
                 {
                     None
                 } else {
-                    let input = state.digest();
+                    let input = state_digest;
                     primed_unchecked.iter().find_map(|p| {
                         let posed_there = pose.is_none_or(|pose| p.poses.get(&f.id) == Some(&pose));
                         let comp_ok = p.component_keys.get(&f.id) == Some(&key.reached);
@@ -10765,7 +10854,7 @@ impl Model {
                         &components,
                     );
                     prev_fp = fp;
-                    key = EvalKey::with_components(
+                    key = EvalKey::with_state_digest(
                         eval_doc,
                         vals,
                         f,
@@ -10773,6 +10862,7 @@ impl Model {
                         ctx,
                         shared_ctx,
                         &state,
+                        state_digest,
                         &self.import_digests,
                         &constructions,
                         &component_digests,
@@ -12907,9 +12997,7 @@ fn absorb_sheet_cuts(
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
-        if let Some(slot) = after.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        after.surface_sheets.set(i, sk);
     }
     note_press_in_hardware(doc, before, after, f, warning);
     Ok(())
@@ -12943,7 +13031,9 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
         }
     };
     let length = hardware.length.as_ref().and_then(|e| doc.eval(e, Kind::Length).ok());
-    for sk in after.surface_sheets.iter_mut() {
+    // Only a sheet the feature cut is changed (copied, when another state shares it).
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i) else { continue };
         let old = before.surface_sheets.iter().find(|b| b.body == sk.body);
         if old.is_some_and(|o| o.regions == sk.regions) {
             continue;
@@ -12952,7 +13042,9 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
             append_warning(warning, note);
         }
         let marks = crate::sheet_hardware::marks(old, sk, f.id, hardware, length);
-        sk.hardware.extend(marks);
+        if let Some(sk) = after.surface_sheets.get_mut(i) {
+            sk.hardware.extend(marks);
+        }
     }
 }
 
@@ -13006,10 +13098,15 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     ) {
         return;
     }
-    for sk in after.surface_sheets.iter_mut() {
+    // Every feature comes here: a sheet is changed (copied, when another state shares it) only
+    // when its mark is cleared.
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
+            && sk.altered_by.is_some()
+            && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
             append_warning(
@@ -31628,8 +31725,10 @@ fn eval_feature_kind(
                             thread.body.clone_from(name);
                         }
                     }
-                    for sheet in &mut st.surface_sheets {
-                        if let Some(name) = renamed.get(&sheet.body) {
+                    for i in 0..st.surface_sheets.len() {
+                        if let Some(name) = st.surface_sheets.get(i).and_then(|sheet| renamed.get(&sheet.body))
+                            && let Some(sheet) = st.surface_sheets.get_mut(i)
+                        {
                             sheet.body.clone_from(name);
                         }
                     }
@@ -33502,13 +33601,17 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 
 /// The component whose frame a feature's drawn tools are made in: its own for a feature with
 /// drawn tools (see [`drawn_tools_change_bodies`]), and its sketch's for a hole at sketch points,
-/// whose points are kept in that sketch's frame (#17623), and for a rib (#17655). `None` for every other feature: a hole
+/// whose points are kept in that sketch's frame (#17623), for a rib (#17655) and for an Emboss
+/// with no picked face. `None` for every other feature: a hole
 /// at a picked position is kept in the frame of the body it was picked on. A free position is in
 /// the hole feature's own frame.
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
         FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
+        // An Emboss with no picked face raises its profiles from its sketch's plane, in that
+        // sketch's frame; one on a picked face places them on the face itself.
+        FeatureKind::Emboss { sketch, face: None, .. } => doc.feature(sketch.0).map(|s| s.component),
         kind if drawn_tools_change_bodies(kind) => Some(f.component),
         _ => None,
     }
@@ -35275,6 +35378,45 @@ pub(crate) mod cost_tests;
 #[cfg(test)]
 #[path = "eval_key_components_tests.rs"]
 mod eval_key_components_tests;
+
+#[cfg(test)]
+mod state_digest_tests {
+    use super::*;
+
+    /// The digest the cache keeps for a state is the state's digest worked out afresh, bit for
+    /// bit: the cache keys are the ones the evaluation gave before it kept them.
+    #[test]
+    fn kept_digests_are_the_states_digests() {
+        let mut doc = Document::new("kept digests");
+        for k in 0..4 {
+            let block = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(15.0 * k as f64, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(block, None).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        for height in ["5", "4", "5"] {
+            if let FeatureKind::Box { height: h, .. } = &mut doc.features[1].kind {
+                *h = height.into();
+            }
+            model.evaluate(&doc);
+        }
+        assert_eq!(model.last_recomputed, 0, "set back, every feature comes from the cache");
+        let cache = model.cache.lock().unwrap();
+        let kept: Vec<(Arc<ModelState>, u64)> = cache.digests.by_address.values().filter_map(|(s, d)| s.upgrade().map(|s| (s, *d))).collect();
+        assert!(kept.len() >= 3, "{} digests kept", kept.len());
+        for (state, digest) in kept {
+            assert_eq!(state.digest(), digest);
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "eval_import_fingerprint_tests.rs"]
