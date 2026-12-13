@@ -4514,6 +4514,50 @@ mod tests {
         }
     }
 
+    /// #31359 (review): two flat walls patched from sketches, each a plane whose box its outline
+    /// fills, with sloping tops: wall A on x = 0, from (0, 0) to (20, 0) along y, its top from
+    /// (0, 0, 8) down to (0, 20, 2); wall B on y = 0, from (0, 0) to (20, 0) along x, its top from
+    /// (0, 0, 8) down to (20, 0, 4). Stitched along the edge from the origin to (0, 0, 8), both
+    /// tops extended 5 together. Neither top is a whole side of its plane's box, so each grows its
+    /// trim, and the corner is solved: alone A would carry the shared edge up to 8 + 5√1.09 and B
+    /// to 8 + 5√1.04, so A moves 5 and B moves on to meet it at (0, 0, 8 + 5√1.09), the sheet's
+    /// highest point. Each wall's area grows by its width times that rise: A from 100 (160 − 60)
+    /// to 100 + 100√1.09, B from 120 (160 − 40) to 120 + 100√1.09. One sheet of two faces, in
+    /// every mode.
+    #[test]
+    fn extend_both_sloping_tops_of_two_whole_box_flat_walls() {
+        let rise = 5.0 * 1.09f64.sqrt();
+        let areas = |s: &Session| -> Vec<f64> {
+            let st = s.world_state().unwrap();
+            let b = &st.body("WallA").unwrap().body;
+            (0..b.face_count()).map(|f| crate::cmd::measure_exact::face_area(b, f).unwrap()).collect()
+        };
+        let has = |areas: &[f64], want: f64| areas.iter().any(|a| (a - want).abs() < want * 1e-6);
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            // YZ: sketch (x, y) is world (y, z); XZ: sketch (x, y) is world (x, −z)
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "WA"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 2], [0, 8]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "WA", "body_name": "WallA"}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "WB"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, -4], [0, -8]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "WB", "body_name": "WallB"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["WallA", "WallB"], "allow_open": true}));
+            let before = areas(&s);
+            assert!(has(&before, 100.0) && has(&before, 120.0), "{mode}: {before:?}");
+            run(&mut s, "surface.extend", json!({"body": "WallA", "edges": [[0, 10, 5], [10, 0, 6]], "distance": 5, "mode": mode}));
+            assert_eq!(s.world_state().unwrap().body("WallA").unwrap().body.face_count(), 2, "{mode}");
+            let got = areas(&s);
+            for want in [100.0 + 20.0 * rise, 120.0 + 20.0 * rise] {
+                assert!(has(&got, want), "{mode}: no face of {want} in {got:?}");
+            }
+            let top = bbox(&s, "WallA").max.z;
+            assert!((top - (8.0 + rise)).abs() < 1e-6, "{mode}: the corner at {top}, not {}", 8.0 + rise);
+        }
+    }
+
     /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
     /// cylinder), up to the plane z = 30 (10 · π/2 · 30), and by tangent and curvature run-offs
     /// along a straight edge, 20 long: each SMLib's G1 or G2 extension of the surface, so the

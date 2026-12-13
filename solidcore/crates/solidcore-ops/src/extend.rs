@@ -747,7 +747,7 @@ pub fn extend_distances_at_corners(
                 return Ok(Err(Error::Argument));
             };
             picks.push((f, e));
-            trimmed.push(grows_its_trim(k, b, f, e)?);
+            trimmed.push(grows_its_trim(k, b, f, e, how, distance)?);
         }
         Ok(
             match corner_distances(k, b, &picks, &trimmed, distance, how) {
@@ -762,10 +762,21 @@ pub fn extend_distances_at_corners(
 
 /// Whether [`extend_sheet`] grows face `f` of `b` past its edge `picked` by its trim within its
 /// surface ([`trim_grown`], [`curved_trim_grown`]) rather than its surface past a side of its box
-/// ([`surface_grown`]): a face with holes or that is not its surface's whole box, or a curved
-/// face whose edge is not all of one side of its box. A plane that is its whole box widens; so
-/// does a curved face whose side is undecided (as [`surface_grown`] refuses it).
-fn grows_its_trim(k: &mut Kernel, b: &Brep, f: FaceId, picked: EdgeId) -> solidcore::Result<bool> {
+/// ([`surface_grown`]), as [`one_face`] routes it: a face with holes or that is not its surface's
+/// whole box; a plane that is its whole box whose edge is not all of one side of it, or whose
+/// widening by `distance` is refused (the plane's trim grows instead: a sloping top of a wall whose
+/// outline still fills its plane's box); a curved face whose edge is not all of one side of its
+/// box. A plane that widens does not, nor one whose distance is below the side's resolution (no
+/// extension either way); nor a curved face whose side is undecided (as [`surface_grown`]
+/// refuses it).
+fn grows_its_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<bool> {
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(false);
     };
@@ -776,10 +787,20 @@ fn grows_its_trim(k: &mut Kernel, b: &Brep, f: FaceId, picked: EdgeId) -> solidc
     if !surf.is_whole_box(k, &dom)? {
         return Ok(true);
     }
-    if surf.reaches_past_trims() {
-        return Ok(false);
-    }
     let edges = face_p4::edges(b, f, None, false, None)?;
+    if surf.reaches_past_trims() {
+        // [`one_face`]: the plane widened past the side its edge is all of, its trim grown where
+        // that is refused (the edge no whole side, or the widening itself), not where the
+        // distance is below the side's resolution
+        let grow = match grown_side(k, b, &surf, &dom, &edges, picked, near(b))? {
+            Ok(s) => s,
+            Err(_) => return Ok(true),
+        };
+        return Ok(matches!(
+            extension(surf.extended_by_distance(k, &dom, grow, how, distance))?,
+            Err(e) if e != Error::NoEffect
+        ));
+    }
     Ok(
         match grown_side(k, b, &surf, &dom, &edges, picked, near(b))? {
             Ok(_) => false,
