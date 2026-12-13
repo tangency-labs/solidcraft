@@ -60,6 +60,10 @@ mod changed_faces_tests;
 #[path = "viewport_refine_wait_tests.rs"]
 mod refine_wait_tests;
 
+#[cfg(test)]
+#[path = "viewport_plan_first_tests.rs"]
+mod plan_first_tests;
+
 #[path = "body_gizmo.rs"]
 mod body_gizmo;
 
@@ -1222,10 +1226,14 @@ pub(crate) fn failed_sketches(
 /// Where a lost projection's face, edge or vertex was on the model (#5048): the point it was
 /// picked at (`at`) and the point under it in its sketch's plane (`foot`), both placed where the
 /// world places the sketch.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LostSource {
     pub at: Vec3,
     pub foot: Vec3,
+    /// The sketch the lost projection is in.
+    pub sketch: u64,
+    /// The projection's first curve: what a click on its ring selects (#27398).
+    pub curve: Option<String>,
 }
 
 /// The sources of `unplaced`'s lost face, edge and vertex projections, placed as `placed` (the same
@@ -1240,25 +1248,33 @@ fn lost_sources_of(unplaced: &solidcraft_engine::doc::SolvedSketch, placed: &sol
             continue;
         }
         let foot = placed.plane.to_world(unplaced.plane.to_local(*at));
-        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot });
+        let curve = unplaced.sketch.link_curves(&link.id).first().and_then(|c| unplaced.sketch.curves.get(*c)).map(|c| c.id.clone());
+        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot, sketch: placed.feature, curve });
     }
 }
 
 /// The lost projections' sources to mark: those of the sketch open for editing, and of every
 /// failed sketch shown ([`failed_sketches`]). Display only, as those sketches are.
 pub(crate) fn lost_sources(app: &SolveApp) -> Vec<LostSource> {
+    let mut out = active_lost_sources(app);
+    let built = failed_sketches_built(app);
+    let (placed, _) = failed_sketches(app);
+    for placed in placed.iter() {
+        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
+            lost_sources_of(unplaced, placed, &mut out);
+        }
+    }
+    out
+}
+
+/// The lost projections' sources of the sketch open for editing alone: what a click can pick
+/// ([`pick_hits`]), without building the failed sketches shown, as [`lost_sources`] does.
+fn active_lost_sources(app: &SolveApp) -> Vec<LostSource> {
     let mut out = Vec::new();
     if let Some(sid) = app.session.active_sketch {
         let model = app.session.model.state();
         let world = crate::open_meshing::shown_world(app);
         if let (Some(unplaced), Some(placed)) = (model.sketch(sid), world.sketch(sid)) {
-            lost_sources_of(unplaced, placed, &mut out);
-        }
-    }
-    let built = failed_sketches_built(app);
-    let (placed, _) = failed_sketches(app);
-    for placed in placed.iter() {
-        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
             lost_sources_of(unplaced, placed, &mut out);
         }
     }
@@ -4149,6 +4165,7 @@ fn thin_edges(
             .bodies
             .iter()
             .map(|body| {
+                plan_before_mesh(app, body);
                 let support_frame = body.support_frame();
                 if support_frame == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
                     return (body.name.clone(), solidcraft_engine::render::view_bounds(&body.mesh_bounds()), Mat4::IDENTITY);
@@ -6151,6 +6168,23 @@ fn plane_cover(pl: &Plane, b: &solidcraft_engine::geom::Aabb3) -> solidcraft_eng
     r.inflated(size.x.max(size.y) * 0.1)
 }
 
+/// Make `b`'s display plan before its reference mesh when the view draws it from that plan at
+/// Normal quality: the mesh then takes the plan ([`solidcraft_engine::doc::ModelBody::warm_plan_in_place`]),
+/// as the meshing of a design being opened does ([`crate::open_meshing::warm`]). A box or a
+/// triangle count asked first made the mesh alone, and the scene then planned the whole body a
+/// second time for its plan: every new body of a large assembly twice, on the window thread.
+pub(crate) fn plan_before_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    if !b.mesh_in_place_made()
+        && app.viewport.gpu.is_some_and(|g| g.tess)
+        && app.ui.visual_style != 2
+        && crate::prefs::drawn_quality(app) == DisplayQuality::Normal
+        && app.body_drawn(&b.name)
+    {
+        b.warm_plan_in_place(DisplayQuality::Normal);
+    }
+}
+
 /// Pick what is under `pos`: sketch points, sketch curves, vertices, edges and axes first, then
 /// the surfaces along the ray (profiles, faces, planes) nearest first.
 /// Bounding boxes of the shown model's bodies (cached until the model changes).
@@ -6172,6 +6206,7 @@ pub(crate) fn body_bounds(
             st.bodies
                 .iter()
                 .map(|b| {
+                    plan_before_mesh(app, b);
                     let (mesh, m) = b.mesh_in_place();
                     let key = (std::sync::Arc::as_ptr(&mesh) as usize, std::array::from_fn(|i| m[i / 4][i % 4].to_bits()));
                     let bounds = match known.remove(&key).or_else(|| now.get(&key).cloned()) {
@@ -6437,6 +6472,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         app.session.visibility.hidden_profiles.hash(&mut h);
     }
     crate::snap_wake::pivot_face(app).is_some().hash(&mut h);
+    crate::dialogs_align::faces_over_snaps(app).hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -6964,12 +7000,28 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
-    for (name, feature, point) in construction_points_in(&shown_session) {
+    // The red ring where a lost projection's source was is what the user sees of it: a click on
+    // it picks the projection's curve in the sketch being edited, so Delete can remove it (#27398).
+    // It is a point-like target, so it is measured with the construction points, within its ring.
+    let rings: Vec<(Hit, Vec3, f32)> = match crate::sketch_view::active_sketch(app) {
+        Some(active) if active_tool.is_none() && app.dialog.is_none() => active_lost_sources(app)
+            .into_iter()
+            .filter(|source| source.sketch == active)
+            .filter_map(|source| {
+                let hit = Hit::SketchCurve { sketch: active, id: source.curve?, straight: false, point: source.at, ink_frame: None };
+                Some((hit, source.at, LOST_SOURCE_RING + 3.0))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let construction =
+        construction_points_in(&shown_session).into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
+    for (hit, point, reach) in construction.chain(rings) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
-            if dd < 8.0 && best.wants(rank) {
-                best.offer(rank, Hit::ConstructionPoint { name, feature });
+            if dd < reach && best.wants(rank) {
+                best.offer(rank, hit);
             }
         }
     }
@@ -7363,7 +7415,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // on a line's middle stays the sketch point.
         .partition(|(dd, ..)| *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
-    hits.splice(0..0, woken.into_iter().map(|x| x.1));
+    // Align's From and To mean the face under the pointer when that face's centre, or the
+    // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
+    let face_under = bestf.as_ref().map(|(_, h)| h);
+    let woken = woken.into_iter().map(|(_, h, kind)| match (face_under, &h) {
+        (Some(face), Hit::Vertex { point, .. }) if crate::dialogs_align::snap_as_face(app, *point, kind, face) => face.clone(),
+        _ => h,
+    });
+    hits.splice(0..0, woken);
     // Selecting in the model view: a finished sketch is drawn depth-tested (`build_sketch_scene`),
     // so a point or a curve of one that a body hides is not there to select: the click is the
     // face's in front of it. A tool or dialog keeps the whole pick (Hole places a hole by the
@@ -8837,6 +8896,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     let sel = crate::dialogs_move::from_shown(app, sel);
+    // To / From Object on the end of another sketch's curve: that sketch's point (#29553).
+    let sel = crate::dialogs::followed_pick(app, sel);
     // A plane picked into a feature's empty profiles starts a sketch on it (New Sketch).
     if matches!(sel, Sel::Plane { .. })
         && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
@@ -9452,6 +9513,10 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         hash_sel(item, &mut h);
     } else {
         false.hash(&mut h);
+    }
+    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+        hash_sel(&item, &mut h);
+        colour.to_array().hash(&mut h);
     }
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
@@ -10127,6 +10192,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Align's From and To faces and edges, each in its own colour (drawn after the rest).
+    let mut align_picks = crate::dialogs_align::coloured_picks(app);
+    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+        align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
+    }
+    sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
     if let Some(item) = list_hover {
@@ -10732,6 +10803,27 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
                         }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
+    for (x, colour) in align_lit {
+        match x {
+            Sel::Face { body, index, .. } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                    face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
+                    hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
+                }
+            }
+            Sel::Edge { body, index, point } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                    let m = drawn(b);
+                    if let Some(e) = edge_of(&m, *index, *point) {
+                        let cols = EdgeColours::new(&mut feedback, *colour, *colour);
+                        edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
                     }
                 }
             }
@@ -17609,6 +17701,7 @@ mod tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 20, "height": 40})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.fit_view();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let proj = projection(&app, rect);
@@ -28178,6 +28271,7 @@ mod grid_plane_tests {
         assert!(app.session.active_sketch.is_some(), "the sketch stays open");
         assert!(app.picking_plane(), "Measure's pick still takes planes");
         assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        assert!(origin_axes(&app).is_empty() && !origin_point_shown(&app), "#31093: hidden origin axes and point stay hidden");
         app.dialog = None;
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
@@ -28262,6 +28356,7 @@ mod grid_plane_tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [180, -20, -20], "operation": "new"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.ui.perspective = false;
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));
