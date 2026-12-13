@@ -18,6 +18,9 @@ pub use solidcraft_kernel_api::body_values::{
     BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
     UsePcurve,
 };
+/// Why the kernel refuses a body, and whether a face lies in a plane for a sketch: kernel-api's
+/// values, as the solidcore build names them.
+pub use solidcraft_kernel_api::body_values::{Refusal, SketchPlane};
 pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
@@ -564,6 +567,72 @@ impl Body {
     /// Always, in the stub build, which numbers no faces.
     pub fn fire_ray(&self, _origin: Vec3, _dir: Vec3) -> Result<Option<RayPick>> {
         refused("a ray's first hit")
+    }
+
+    /// Each ray's first hit, as [`Body::fire_ray`] gives it: each refused in the stub build.
+    pub fn fire_rays(&self, rays: &[(Vec3, Vec3)]) -> Vec<Result<Option<RayPick>>> {
+        rays.iter().map(|_| refused("a ray's first hit")).collect()
+    }
+
+    /// How far a ray's hit may stand off the body's exact box: unanswered (NaN), as the stub reads
+    /// no edge tolerance.
+    #[must_use]
+    pub fn ray_tolerance(&self) -> f64 {
+        unanswered("Body::ray_tolerance", f64::NAN)
+    }
+
+    /// Whether `p` lies inside or on the boundary of the body, as its kernel classifies it; `false`
+    /// where it gives no class.
+    #[must_use]
+    pub fn contains(&self, p: Vec3) -> bool {
+        self.classify_point(p).is_ok_and(|c| c != PointClass::Outside)
+    }
+
+    /// Exact material classes, boundary faces and outward normals of `points`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face's normal.
+    pub fn classify_points_with_normals(
+        &self,
+        _points: &[Vec3],
+        _face: Option<solidcraft_kernel_api::points::PointNormalFace>,
+    ) -> Result<Vec<ClassifiedPoint>> {
+        refused("classifying points with their normals")
+    }
+
+    /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
+    /// another kernel holds.
+    #[must_use]
+    pub fn edge_point_bounds(&self) -> Option<[cad_geom::Aabb3; 2]> {
+        None
+    }
+
+    /// Why the kernel refuses the body, if it does: the stub sends the body to no kernel, so none.
+    #[must_use]
+    pub fn smlib_refusal(&self) -> Option<&Refusal> {
+        None
+    }
+
+    /// Per edge of `mesh`, whether its faces meet tangentially all along it: empty, as where the
+    /// geometry can't be measured.
+    #[must_use]
+    pub fn tangent_joins(&self, _mesh: &Mesh) -> Vec<bool> {
+        Vec::new()
+    }
+
+    /// The plane a sketch on face `index` lies in: undecided, not an answer to keep, as the stub
+    /// reads no face.
+    #[must_use]
+    pub fn sketch_plane_of_face(&self, _index: usize) -> SketchPlane {
+        unanswered("Body::sketch_plane_of_face", SketchPlane::Undecided)
+    }
+
+    /// Prove the body's unchecked faces (`faces`, or all).
+    ///
+    /// # Errors
+    /// Always, in the stub build: it proves no face.
+    pub fn prove(&self, _faces: Option<&[usize]>) -> Result<solidcraft_kernel_api::rigor::Proved> {
+        refused("proving the body's faces")
     }
 
     /// Edges `indices` read exactly in a plane parallel to `plane`: none, in the stub build,

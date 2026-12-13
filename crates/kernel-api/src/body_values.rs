@@ -269,3 +269,29 @@ pub struct PhysicalMaterial {
     /// Density (g/cm³).
     pub density: f64,
 }
+
+/// Why the kernel refuses a body, and the face it refuses on its own when one does: the kernel's
+/// import says only that it refuses the body, so each face is then sent on its own to find which.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    /// The first face (in the body's face order) the kernel refuses on its own; `None` when it
+    /// takes each face alone (the faces do not fit together) or the body has too many to try.
+    pub face: Option<usize>,
+    /// That face's surface.
+    pub surface: Option<crate::op_values::SurfaceKind>,
+    /// The kernel's reason for the whole body, as the log words it.
+    pub why: String,
+    /// The reason is a panic the wrapper caught, not a refusal.
+    pub internal: bool,
+}
+
+/// Whether a face lies in a plane, for a sketch on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SketchPlane {
+    /// The face lies in this plane.
+    Flat(cad_values::Plane),
+    /// The face is not flat.
+    NotFlat,
+    /// The kernel was stopped or re-entered before it decided: not an answer to keep.
+    Undecided,
+}
