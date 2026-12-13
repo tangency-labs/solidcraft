@@ -11,8 +11,10 @@
 //!   lines up with the parent's ([`ViewFrame::aligned`]).
 //! - A **[`Scale`]** is a ratio of two numbers from 0.000001 to 1000000, written `"1:2"` (paper :
 //!   model), from 1:100000 to 1000:1. It may also be typed as one number (`"3"` is 3:1) or a
-//!   fraction (`"1/4"` is 1:4). [`Scale::fit`] picks the largest of the preset scales
-//!   ([`PRESETS`]: ISO 5455's, with a few steps between 2:1 and 1:10) at which a view fits a space.
+//!   fraction (`"1/4"` is 1:4), or as inches to the foot (`1/2" = 1'-0"` is 1:24). [`Scale::fit`]
+//!   picks the largest of the preset scales ([`PRESETS`]: ISO 5455's, with a few steps between 2:1
+//!   and 1:10) at which a view fits a space. A drawing may write its scales as inches to the foot
+//!   ([`ScaleNotation`]) and fit its views at the [`ARCHITECTURAL`] scales.
 //! - A **[`ViewFrame`]** places a view on paper: the point of the view's plane at `centre` lands at
 //!   `position_mm`, everything scaled by the scale. Its [`ViewFrame::paper_map`] moves the view's
 //!   curves ([`Seg2Geom::similar`]) onto paper; their accuracy follows by the kernel adapter's
@@ -234,6 +236,50 @@ pub const PRESETS: &[Scale] = &[
     Scale { paper: 1.0, model: 10000.0 },
 ];
 
+/// The architectural scales, largest first: so many inches on paper to a foot of the model, as
+/// drawings in feet and inches are drawn, from 6" = 1'-0" (1:2) to 1/16" = 1'-0" (1:192).
+pub const ARCHITECTURAL: &[Scale] = &[
+    Scale { paper: 1.0, model: 2.0 },
+    Scale { paper: 1.0, model: 4.0 },
+    Scale { paper: 1.0, model: 8.0 },
+    Scale { paper: 1.0, model: 12.0 },
+    Scale { paper: 1.0, model: 16.0 },
+    Scale { paper: 1.0, model: 24.0 },
+    Scale { paper: 1.0, model: 32.0 },
+    Scale { paper: 1.0, model: 48.0 },
+    Scale { paper: 1.0, model: 64.0 },
+    Scale { paper: 1.0, model: 96.0 },
+    Scale { paper: 1.0, model: 128.0 },
+    Scale { paper: 1.0, model: 192.0 },
+];
+
+/// How a drawing writes its scales in view labels and its title block's scale field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleNotation {
+    /// Paper to model, `1:24` (ISO 5455).
+    #[default]
+    Ratio,
+    /// Inches on paper to a foot of the model, `1/2" = 1'-0"`, for a reduction that is a whole
+    /// number of 64ths of an inch to the foot; any other scale is written as a ratio.
+    Architectural,
+}
+
+impl ScaleNotation {
+    pub fn is_default(&self) -> bool {
+        *self == ScaleNotation::default()
+    }
+
+    /// The scales a view given none is fitted at, largest first: [`PRESETS`], or with the
+    /// architectural notation the presets from full size up and the [`ARCHITECTURAL`] reductions.
+    pub fn presets(self) -> Vec<Scale> {
+        match self {
+            ScaleNotation::Ratio => PRESETS.to_vec(),
+            ScaleNotation::Architectural => PRESETS.iter().copied().filter(|s| s.factor() >= 1.0).chain(ARCHITECTURAL.iter().copied()).collect(),
+        }
+    }
+}
+
 impl Scale {
     /// `paper : model`, each from [`MIN_PART`] to [`MAX_PART`] (so the text stays short), their
     /// ratio from [`MIN_SCALE`] to [`MAX_SCALE`].
@@ -255,10 +301,45 @@ impl Scale {
     /// a line along the other), so a view of a point fits at the largest preset; a size or room
     /// that is negative or not finite fits none.
     pub fn fit(size_mm: Vec2, room_mm: Vec2) -> Option<Scale> {
+        Scale::fit_among(size_mm, room_mm, PRESETS)
+    }
+
+    /// The largest of `presets` (largest first) at which a view `size_mm` fits `room_mm`, as
+    /// [`Scale::fit`] picks among [`PRESETS`].
+    pub fn fit_among(size_mm: Vec2, room_mm: Vec2, presets: &[Scale]) -> Option<Scale> {
         if ![size_mm, room_mm].into_iter().all(|v| v.is_finite() && v.x >= 0.0 && v.y >= 0.0) {
             return None;
         }
-        PRESETS.iter().copied().find(|s| size_mm.x * s.paper <= room_mm.x * s.model && size_mm.y * s.paper <= room_mm.y * s.model)
+        presets.iter().copied().find(|s| size_mm.x * s.paper <= room_mm.x * s.model && size_mm.y * s.paper <= room_mm.y * s.model)
+    }
+
+    /// The scale written in `notation`: `1:24`, or `1/2" = 1'-0"` ([`ScaleNotation::Architectural`]).
+    pub fn written(self, notation: ScaleNotation) -> String {
+        match notation {
+            ScaleNotation::Ratio => self.to_string(),
+            ScaleNotation::Architectural => self.architectural().unwrap_or_else(|| self.to_string()),
+        }
+    }
+
+    /// The scale as inches on paper to a foot of the model (`1/2" = 1'-0"`, `1-1/2" = 1'-0"`,
+    /// `6" = 1'-0"`), when it is a reduction of a whole number of 64ths of an inch to the foot.
+    pub fn architectural(self) -> Option<String> {
+        let per_foot = 12.0 * self.paper / self.model;
+        let sixty_fourths = (per_foot * 64.0).round();
+        let exact = (sixty_fourths - per_foot * 64.0).abs() <= 1e-6;
+        if !(per_foot < 12.0 && sixty_fourths >= 1.0 && exact) {
+            return None;
+        }
+        let count = sixty_fourths as u64;
+        let (whole, rest) = (count / 64, count % 64);
+        let common = greatest_common_divisor(rest, 64).max(1);
+        let fraction = format!("{}/{}", rest / common, 64 / common);
+        let inches = match (whole, rest) {
+            (whole, 0) => whole.to_string(),
+            (0, _) => fraction,
+            (whole, _) => format!("{whole}-{fraction}"),
+        };
+        Some(format!("{inches}\" = 1'-0\""))
     }
 }
 
@@ -293,15 +374,74 @@ fn greatest_common_divisor(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { greatest_common_divisor(b, a % b) }
 }
 
+/// A whole number of plain ASCII digits.
+fn whole(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok()).flatten()
+}
+
+/// An amount as an exact fraction (numerator, denominator): a plain decimal (`0.75`), a fraction
+/// (`3/4`) or a whole number and a fraction joined by a dash or a space (`1-1/2`, `1 1/2`).
+fn amount(text: &str) -> Option<(u64, u64)> {
+    let text = text.trim();
+    let Some((over, under)) = text.split_once('/') else { return decimal_fraction(text) };
+    let (units, over) = match over.trim().rsplit_once(['-', ' ']) {
+        Some((units, over)) => (whole(units.trim())?, over),
+        None => (0, over),
+    };
+    let (over, under) = (whole(over.trim())?, whole(under.trim())?);
+    (under > 0).then_some(())?;
+    Some((units.checked_mul(under)?.checked_add(over)?, under))
+}
+
+/// A length in inches as an exact fraction: feet and inches (`1'-0"`, `1' 6"`, `1'`), inches
+/// (`12"`, `1-1/2"`), or, where `bare_inches`, a number with no mark read as inches (`1/2`).
+fn inches(text: &str, bare_inches: bool) -> Option<(u64, u64)> {
+    let text = text.trim();
+    let (feet, rest) = match text.split_once('\'') {
+        Some((feet, rest)) => (Some(amount(feet)?), rest.trim().trim_start_matches('-').trim()),
+        None => (None, text),
+    };
+    let inches = match rest.strip_suffix('"') {
+        Some(rest) => Some(amount(rest)?),
+        None if rest.is_empty() => None,
+        None if bare_inches && feet.is_none() => Some(amount(rest)?),
+        None => return None,
+    };
+    let add = |(a, b): (u64, u64), (c, d): (u64, u64)| Some((a.checked_mul(d)?.checked_add(c.checked_mul(b)?)?, b.checked_mul(d)?));
+    match (feet, inches) {
+        (Some((a, b)), Some(i)) => add((a.checked_mul(12)?, b), i),
+        (Some((a, b)), None) => Some((a.checked_mul(12)?, b)),
+        (None, i) => i,
+    }
+}
+
+/// A scale written as a length on paper for one of the model (`1/2" = 1'-0"`, `3" = 1'`,
+/// `1" = 10'`), as paper : model in the smallest whole numbers.
+fn architectural(text: &str) -> Option<Result<Scale>> {
+    let (paper, model) = text.split_once('=')?;
+    let (paper, model) = (inches(paper, true)?, inches(model, false)?);
+    let over = paper.0.checked_mul(model.1)?;
+    let under = paper.1.checked_mul(model.0)?;
+    let common = greatest_common_divisor(over, under).max(1);
+    // Whole numbers below 2^53 are exact as f64; anything larger is past MAX_PART and refused.
+    Some(Scale::new((over / common) as f64, (under / common) as f64))
+}
+
 impl FromStr for Scale {
     type Err = Invalid;
 
     /// `paper:model` (`1:2`), a fraction read as paper/model (`1/4` is 1:4), or one number, paper
     /// millimetres per model millimetre, read as the smallest whole numbers (`3` is 3:1, `0.1` is
-    /// 1:10, `2.5` is 5:2). Spaces round the numbers are ignored.
+    /// 1:10, `2.5` is 5:2), or a length on paper for one of the model (`1/2" = 1'-0"` is 1:24).
+    /// Spaces round the numbers are ignored.
     fn from_str(text: &str) -> Result<Scale> {
-        let form = Invalid("a scale is written paper:model, such as 1:2, as one number (3 is 3:1, 0.1 is 1:10) or as a fraction (1/4)");
+        let form = Invalid(
+            "a scale is written paper:model, such as 1:2, as one number (3 is 3:1, 0.1 is 1:10), as a fraction (1/4) or as inches to the foot (1/2\" = 1'-0\")",
+        );
         let text = text.trim();
+        if text.contains('=') {
+            return architectural(text).ok_or(form)?;
+        }
         if let Some((paper, model)) = text.split_once(':').or_else(|| text.split_once('/')) {
             let (paper, model) = decimal(paper.trim()).zip(decimal(model.trim())).ok_or(form)?;
             return Scale::new(paper, model);

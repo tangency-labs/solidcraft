@@ -7,7 +7,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
-use solidcraft_geom::drawing_view::NamedView;
+use solidcraft_geom::drawing_view::{NamedView, ScaleNotation};
 use solidcraft_geom::paper::line::LineGroup;
 
 use super::*;
@@ -989,6 +989,71 @@ fn a_views_label_reads_its_shown_parts() {
     view_mut(&mut d, top).label.as_mut().unwrap().shown = true;
     view_mut(&mut d, top).place = ViewPlace::Aligned(320.0);
     assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
+}
+
+/// A drawing writes its scales in its notation, `1:24` or `1/2" = 1'-0"`, and a scale of its own by its
+/// name: in a view's label and in the sheet's scale field alike. Both are saved only when set, read
+/// back as saved, and carried by a template.
+#[test]
+fn a_drawing_writes_its_scales_in_its_notation_and_its_own_by_name() {
+    let (mut d, _, [front, _, top]) = three();
+    view_mut(&mut d, front).settings.scale = Some("1:24".parse().unwrap());
+    view_mut(&mut d, top).settings.scale = Some("1:4".parse().unwrap());
+    d.give_letter(top).unwrap();
+    assert!(!file(&d).as_object().unwrap().contains_key("scale_notation") && !file(&d).as_object().unwrap().contains_key("scales"));
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE 1:4"));
+    assert_eq!(d.sheet_scale(d.sheets[0].id).map(|s| d.write_scale(s)).as_deref(), Some("1:24"));
+    d.scale_notation = ScaleNotation::Architectural;
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE 3\" = 1'-0\""));
+    assert_eq!(d.sheet_scale(d.sheets[0].id).map(|s| d.write_scale(s)).as_deref(), Some("1/2\" = 1'-0\""));
+    // One of its own, named: written by its name, whatever the notation; one with no name is offered only.
+    d.scales = vec![
+        OwnScale { scale: "1:4".parse().unwrap(), name: "QUARTER SIZE".into() },
+        OwnScale { scale: "1:3".parse().unwrap(), name: String::new() },
+    ];
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE QUARTER SIZE"));
+    d.scale_notation = ScaleNotation::Ratio;
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE QUARTER SIZE"));
+    assert_eq!(d.write_scale("1:3".parse().unwrap()), "1:3");
+    assert_eq!(d.write_scale("2:8".parse().unwrap()), "QUARTER SIZE", "the same ratio, however written");
+    // Offered with the presets, largest first and none twice.
+    let choices: Vec<String> = d.scale_choices().iter().map(ToString::to_string).collect();
+    assert!(choices.contains(&"1:3".to_string()) && choices.iter().filter(|s| *s == "1:4").count() == 1);
+    assert!(d.scale_choices().windows(2).all(|w| w[0].factor() > w[1].factor()));
+    d.scale_notation = ScaleNotation::Architectural;
+    let choices: Vec<String> = d.scale_choices().iter().map(ToString::to_string).collect();
+    assert!(choices.contains(&"1:24".to_string()) && choices.contains(&"1:3".to_string()) && !choices.contains(&"1:5".to_string()));
+    d.validate().unwrap();
+    let v = file(&d);
+    assert_eq!(v["scale_notation"], "architectural");
+    assert_eq!(v["scales"], serde_json::json!([{"scale": "1:4", "name": "QUARTER SIZE"}, {"scale": "1:3"}]));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!((reopened.scale_notation, &reopened.scales), (d.scale_notation, &d.scales), "saved");
+    let template = crate::drawing::template::from_drawing(&d).unwrap();
+    assert_eq!((template.scale_notation, &template.scales), (d.scale_notation, &d.scales), "a template carries them");
+}
+
+/// A drawing keeps at most 32 scales of its own, none twice, each name one line of at most 40
+/// characters with no spaces round it.
+#[test]
+fn a_drawings_own_scales_keep_their_limits() {
+    let (d, _, _) = three();
+    let own = |scale: &str, name: &str| serde_json::json!({"scale": scale, "name": name});
+    let set = |scales: Value| move |v: &mut Value| v["scales"] = scales;
+    assert_eq!(refused(&d, set(serde_json::json!([own("1:2", "HALF SIZE"), own("1:3", "")]))), "read");
+    let too_many: Vec<Value> = (1..=33).map(|n| own(&format!("1:{n}"), "")).collect();
+    for (scales, why) in [
+        (Value::Array(too_many), "at most 32"),
+        (serde_json::json!([own("1:2", ""), own("2:4", "")]), "twice"),
+        (serde_json::json!([own("1:2", &"X".repeat(41))]), "at most 40"),
+        (serde_json::json!([own("1:2", "HALF\nSIZE")]), "one line"),
+        (serde_json::json!([own("1:2", " HALF")]), "no spaces"),
+    ] {
+        let message = refused(&d, set(scales));
+        assert!(message.contains(why), "{why}: {message}");
+    }
+    assert!(refused(&d, |v| v["scale_notation"] = "imperial".into()) != "read");
+    assert!(refused(&d, set(serde_json::json!([own("1:0", "")]))) != "read");
 }
 
 /// A label's letter is one to three capitals, its words one line each, and its offset a point on

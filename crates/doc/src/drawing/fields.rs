@@ -317,7 +317,7 @@ impl Values<'_> {
             Source::Sheet => {
                 let sheet = d.sheets.get(self.sheet)?;
                 if key == "scale" {
-                    return d.sheet_scale(sheet.id).map(|s| s.to_string());
+                    return d.sheet_scale(sheet.id).map(|s| d.write_scale(s));
                 }
                 if sheet.excluded.count {
                     return (key == "name").then(|| sheet.name.clone());
