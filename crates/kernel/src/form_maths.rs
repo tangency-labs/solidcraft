@@ -4,7 +4,8 @@
 //! normals ([`vertex_normals`]), the point transforms ([`numeric`], [`translate`], [`rotate`],
 //! [`scale`]), the rigid or affine map that fits moved controls ([`fit_between`], [`mapped_axes`],
 //! [`vector`]) and the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
-//! [`ring_angle`], [`pixel_distance`], [`pixel_component`]).
+//! [`ring_angle`], [`pixel_distance`], [`pixel_component`]), and a quad cap's certified support
+//! ([`quad_cap_support`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -252,6 +253,73 @@ pub fn pixel_component(vector: [f32; 2], direction: [f32; 2]) -> f32 {
     }
 }
 
+/// One exact source curve on its share of a directed quad rim side ([`quad_cap_support`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CapPiece<'a> {
+    /// Its increasing share of the side, on `[0, 1]`.
+    pub range: [f64; 2],
+    /// Its polynomial degree.
+    pub degree: usize,
+    /// Its own clamped knots, on `[0, 1]`.
+    pub knots: &'a [f64],
+    /// Its positive homogeneous controls `[w·x, w·y, w·z, w]`.
+    pub controls: &'a [[f64; 4]],
+}
+
+/// A quad cap's tensor ([`quad_cap_support`]): its degrees, clamped knots and positive
+/// homogeneous controls, control `(i, j)` at `j·count_u + i`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapTensor {
+    /// The degrees along u and v.
+    pub degree: [usize; 2],
+    /// The clamped knots along u and v.
+    pub knots: [Vec<f64>; 2],
+    /// The positive homogeneous controls.
+    pub controls: Vec<[f64; 4]>,
+}
+
+/// A certified quad cap support ([`quad_cap_support`]). The planar variant carries its tensor only
+/// as a reference for the four exact boundary curves: the cap is a trimmed plane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CapSupport<T = CapTensor> {
+    /// A regular tensor chart, including certified boundary poles.
+    Tensor(T),
+    /// A simple planar rim whose interior uses the native plane chart.
+    PlanarRim(T),
+}
+
+/// The certified support of a G0 tensor cap over four explicit, ordered rim sides (bottom, right,
+/// top, left), each one or more exact pieces: the kernel normalises the directed sides, embeds
+/// them exactly, blends and certifies the cap. Nothing is sampled or refitted.
+///
+/// # Errors
+/// A side missing or with too many pieces ("quad cap needs four complete bounded sides"), or the
+/// kernel's refusal of the rim; the stub build has no kernel and refuses every cap.
+pub fn quad_cap_support(sides: [&[CapPiece<'_>]; 4]) -> Result<CapSupport, FormRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, MAX_PIECES, Piece};
+            // Bound the data-only view allocation before building the borrowed piece rows.
+            if sides.iter().any(|side| side.is_empty() || side.len() > MAX_PIECES) || sides.iter().map(|side| side.len()).sum::<usize>() > MAX_PIECES
+            {
+                return Err(FormRefused("quad cap needs four complete bounded sides".into()));
+            }
+            let rows = sides.map(|side| {
+                side.iter().map(|p| Piece { range: p.range, degree: p.degree, knots: p.knots, controls: p.controls }).collect::<Vec<_>>()
+            });
+            let [bottom, right, top, left] = &rows;
+            let tensor = |t: services::form_fill::Tensor| CapTensor { degree: t.degree, knots: t.knots, controls: t.controls };
+            match cap::support([bottom, right, top, left]).map_err(|e| FormRefused(e.to_string()))? {
+                Support::Tensor(t) => Ok(CapSupport::Tensor(tensor(t))),
+                Support::PlanarRim(t) => Ok(CapSupport::PlanarRim(tensor(t))),
+            }
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(FormRefused(format!("quad cap: {NO_KERNEL}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +377,8 @@ mod tests {
         assert!(SnapFrame::axis(x).is_none() && SnapFrame::plane([x, x]).is_none());
         assert!(ring_angle(x, x, x).is_nan());
         assert!(pixel_distance([0.0; 2], [1.0; 2]).is_nan() && pixel_component([0.0; 2], [1.0; 2]).is_nan());
+        let side = [CapPiece { range: [0.0, 1.0], degree: 1, knots: &[0.0, 0.0, 1.0, 1.0], controls: &[[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]] }];
+        let refused = quad_cap_support([&side; 4]).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused.contains(NO_KERNEL), "{refused}");
     }
 }
