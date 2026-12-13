@@ -1718,6 +1718,58 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     d.inputs[0].items = picks;
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
+
+/// A cell grid, sweep or sheet made from every profile of its sketch (a command with no
+/// `profiles`) stays so through Edit Feature and an unchanged OK, as an extrude does: an area
+/// drawn in the sketch afterwards is used too, as it is when the feature was never edited.
+#[test]
+fn an_unchanged_edit_keeps_every_profile_of_a_cell_grid_sweep_and_sheet() {
+    use solidcraft_engine::doc::FeatureKind;
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let plate = vec![("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}))];
+    let path = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "Path"})),
+        ("sketch.line", json!({"points": [[0, 0], [0, 30]]})),
+        ("sketch.finish", json!({})),
+    ];
+    let grid = json!({"sketch": "Field", "shape": "square", "size": 10, "web": 2, "clip": "whole", "anchor": [6, 6, 0], "depth": 1.5});
+    let cases = [
+        (plate, "solid.cell_grid", grid),
+        (path, "solid.sweep", json!({"sketch": "Field", "path_sketch": "Path", "path": ["l1"]})),
+        (Vec::new(), "sheet.flange", json!({"sketch": "Field"})),
+    ];
+    for (setup, command, params) in cases {
+        let mut volumes = Vec::new();
+        for edit in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            for (id, p) in &setup {
+                h.app.run(id, p.clone()).unwrap();
+            }
+            let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            if edit {
+                h.app.edit_feature(id);
+                let d = h.app.dialog.take().expect("an editor");
+                crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+                let kind = &h.app.session.doc.feature(id).unwrap().kind;
+                let all = matches!(
+                    kind,
+                    FeatureKind::CellGrid { profiles: ProfileSel::All, .. }
+                        | FeatureKind::Sweep { profiles: ProfileSel::All, .. }
+                        | FeatureKind::SheetBase { profiles: ProfileSel::All, .. }
+                );
+                assert!(all, "{command}: {kind:?}");
+            }
+            h.app.run("sketch.edit", json!({"sketch": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [32, 0], "p1": [62, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            volumes.push(volume(&mut h));
+        }
+        assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{command}: {volumes:?}");
+    }
+}
 /// The anchor takes a construction point as well as a vertex: the command gets its point; a
 /// pick that names no point in the model is refused.
 #[test]
