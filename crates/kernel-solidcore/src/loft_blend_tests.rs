@@ -552,9 +552,11 @@ fn a_section_held_by_position_sits_on_the_stations_its_frames_read() {
 
     // The spline's and the plate's chains are bounded as a whole by their top face alone, so they leave along it.
     let (up, across) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(-1.0, -1.0, 0.0));
-    for (name, body, picks, leave) in
-        [("ellipse rim", &ellipse, &rim[..], up), ("spline wall edge", &wall, &edge[..], across), ("line, arc, line", &plate, &line_arc_line[..], across)]
-    {
+    for (name, body, picks, leave) in [
+        ("ellipse rim", &ellipse, &rim[..], up),
+        ("spline wall edge", &wall, &edge[..], across),
+        ("line, arc, line", &plate, &line_arc_line[..], across),
+    ] {
         let frames = section_frames(body, picks, leave, 33).unwrap_or_else(|e| panic!("{name}: {e}"));
         let held = section_positions(body, picks, leave, 33).unwrap();
         assert_eq!(held.len(), frames.len(), "{name}");
