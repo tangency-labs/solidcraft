@@ -3724,6 +3724,136 @@ fn preferences_custom_instructions_sync_on_commit_and_ignore_cancel() {
     disconnect(&mut h.app);
 }
 
+/// A window's event loop on a simulated clock: it keeps the soonest repaint asked of `ctx`, from a
+/// frame or from another thread, and runs each frame when it falls due.
+#[cfg(not(target_arch = "wasm32"))]
+struct SimulatedWindow {
+    ctx: egui::Context,
+    now: Arc<std::sync::Mutex<f64>>,
+    due: Arc<std::sync::Mutex<Option<f64>>>,
+    frames: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SimulatedWindow {
+    /// The window paints its first frame at once, as one does when it opens: egui calls the
+    /// callback only for a repaint sooner than the one it holds until a frame runs, and what was
+    /// asked of `ctx` before the window had no callback to reach.
+    fn new(ctx: &egui::Context) -> Self {
+        let now = Arc::new(std::sync::Mutex::new(0.0));
+        let due = Arc::new(std::sync::Mutex::new(Some(0.0)));
+        let (clock, next) = (now.clone(), due.clone());
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT {
+                let when = *clock.lock().unwrap() + info.delay.as_secs_f64();
+                let mut next = next.lock().unwrap();
+                *next = Some(next.map_or(when, |due| due.min(when)));
+            }
+        });
+        SimulatedWindow { ctx: ctx.clone(), now, due, frames: 0 }
+    }
+
+    /// Moves the clock on to `t`, running on the way each frame that falls due.
+    fn run_until(&mut self, t: f64, frame: &mut dyn FnMut(&egui::Context)) {
+        loop {
+            let next = self.due.lock().unwrap().take_if(|due| *due <= t);
+            let Some(due) = next else { break };
+            let at = due.max(*self.now.lock().unwrap());
+            *self.now.lock().unwrap() = at;
+            let mut output = self.ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |ui| frame(ui.ctx()));
+            output.textures_delta.clear();
+            self.frames += 1;
+            assert!(self.frames < 100_000, "the window never stops repainting");
+        }
+        let mut now = self.now.lock().unwrap();
+        *now = now.max(t);
+    }
+}
+
+/// A streamed answer repaints the window a few times a second, not once per chunk. Ten seconds of
+/// chunks every 20 ms on a simulated clock: each chunk used to wake the window at once, so each
+/// one painted its own frames. The whole answer still shows within a tenth of a second of its
+/// last chunk.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_streamed_answer_keeps_to_its_repaint_budget() {
+    use backend::{HttpRequest, HttpStreamFn, HttpStreamResponse};
+    const CHUNKS: usize = 500;
+    const EVERY: f64 = 0.02;
+    // The stream gives the agent each line the test hands it, and says when the agent has it.
+    let (line_tx, line_rx) = channel::<Option<String>>();
+    let (taken_tx, taken_rx) = channel::<()>();
+    let lines = std::sync::Mutex::new((line_rx, taken_tx));
+    let http: backend::HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+    let http_stream: HttpStreamFn = Arc::new(move |_: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+        let lines = lines.lock().unwrap();
+        while let Ok(Some(line)) = lines.0.recv() {
+            on_line(&line);
+            let _ = lines.1.send(());
+        }
+        Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+    });
+    let give = |line: String| {
+        line_tx.send(Some(line)).unwrap();
+        taken_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the agent takes the line");
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.services.agent_http = Some(http);
+    h.app.services.agent_http_stream = Some(http_stream);
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "api-1".into(),
+        kind: agents::Kind::Api,
+        base_url: "http://localhost:11434/v1".into(),
+        model: "m".into(),
+        ..Default::default()
+    });
+    h.app.agent_chat.agent_id = Some("api-1".into());
+    let ctx = crate::fonts::test_context();
+    let until = |app: &mut SolveApp, done: &dyn Fn(&SolveApp) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(app) {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "timed out");
+            poll(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    connect(&mut h.app, &ctx);
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
+
+    let mut window = SimulatedWindow::new(&ctx);
+    send(&mut h.app, &ctx, "go".into());
+    let mut expected = String::new();
+    let (frames, last) = {
+        let mut frame = |ctx: &egui::Context| poll(&mut h.app, ctx);
+        // What connecting and sending asked for settles first.
+        window.run_until(1.0, &mut frame);
+        let before = window.frames;
+        let mut last = 1.0;
+        for k in 0..CHUNKS {
+            last = 1.0 + k as f64 * EVERY;
+            window.run_until(last, &mut frame);
+            let word = format!("w{k}.");
+            give(format!(r#"data: {{"choices":[{{"delta":{{"content":"{word}"}}}}]}}"#));
+            give(String::new());
+            expected.push_str(&word);
+        }
+        window.run_until(last + 0.1, &mut frame);
+        (window.frames - before, last)
+    };
+    eprintln!("streamed answer: {frames} frames for {CHUNKS} chunks in {:.0} s", last - 1.0 + EVERY);
+    let shown = match h.app.agent_chat.items.last() {
+        Some(Item::Agent { thought: false, text }) => text.clone(),
+        other => panic!("the answer is the last item: {other:?}"),
+    };
+    assert_eq!(shown, expected, "the whole answer shows within a tenth of a second of its last chunk");
+    assert!(frames <= 150, "a streamed answer repaints the window at most 15 times a second: {frames} frames for {CHUNKS} chunks");
+    line_tx.send(None).unwrap();
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
+    disconnect(&mut h.app);
+}
+
 fn models_reply(current: &str) -> Event {
     let m = |id: &str| acp::ModelInfo { id: id.into(), name: id.to_uppercase(), description: String::new() };
     Event::Models { current: current.into(), available: vec![m("fast"), m("smart")] }
@@ -11984,4 +12114,25 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[test]
+fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_tooltip() {
+    let uncapped = backend::Usage { input_tokens: Some(570_000), output_tokens: None, context_window: Some(1_000_000), compact_window: None };
+    let (short, tip) = panel::format_usage(uncapped);
+    assert_eq!(short, "570k / 1M (57%)");
+    assert!(tip.contains("Context window: 1000000"), "{tip}");
+
+    let capped = backend::Usage { compact_window: Some(600_000), ..uncapped };
+    let (short, tip) = panel::format_usage(capped);
+    assert_eq!(short, "570k / 600k (95%)");
+    assert!(tip.contains("Auto-compact window: 600000"), "{tip}");
+    assert!(tip.contains("Model context window: 1000000"), "{tip}");
+
+    // A compact window larger than or equal to the model's context window is ignored.
+    let smaller_model =
+        backend::Usage { input_tokens: Some(100_000), output_tokens: None, context_window: Some(200_000), compact_window: Some(600_000) };
+    let (short, tip) = panel::format_usage(smaller_model);
+    assert_eq!(short, "100k / 200k (50%)");
+    assert!(tip.contains("Context window: 200000"), "{tip}");
 }

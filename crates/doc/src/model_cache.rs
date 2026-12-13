@@ -1409,6 +1409,7 @@ impl SavedModel {
             }
             let mut st = ModelState {
                 frame_bodies: Default::default(),
+                fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
                 parting_drafts: Default::default(),
                 origin_frames: origin_frames.clone(),
