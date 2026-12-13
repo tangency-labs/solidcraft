@@ -466,10 +466,7 @@ fn check_feet_models_on_a_definition() {
 #[test]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
-    use crate::blend::fillet_executive::api::fillet_edges;
-    let (mut k, mut b) = wr698_body();
-    let root = wr698_root_edge(&k, &b);
-    fillet_edges(&mut k, &mut b, &[root], 2.0, 0, 1, 1.0).unwrap();
+    let (k, b) = wr698_chamfered();
     let def = b
         .faces()
         .ids()
@@ -550,6 +547,39 @@ fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
     assert_eq!(held, 12);
 }
 
+/// tangency-labs/solidcraft#31252 review: a chamfer held to one setback in the local wedge at
+/// every station has offsets that follow the faces' normals, so the chord's enclosure, built on
+/// the definition's fixed offsets, does not hold it. `wr698`'s chamfer is enclosed as a chord;
+/// the same chamfer held to its setback at every station is refused by the gate and by the
+/// constructor, so the offset's gap check keeps its old path for it.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_chamfer_held_to_its_setback_at_every_station_is_not_enclosed_as_a_chord() {
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| s.procedural_blend().is_some_and(|d| d.order() == 0))
+        .expect("the chamfer")
+        .clone();
+    assert!(
+        definition_enclosable_chord_or_arc(&def),
+        "its fixed offsets are enclosed"
+    );
+    let mut held = def.clone();
+    let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = held.kind_mut() else {
+        panic!("the chamfer is a procedural blend");
+    };
+    let sizes = pb.def.chamfer.expect("a chamfer keeps its sizes");
+    pb.def.chamfer = Some(sizes.at_every_station().unwrap());
+    assert!(
+        !definition_enclosable_chord_or_arc(&held),
+        "a setback held at every station is not a chord of fixed offsets"
+    );
+    assert!(gn_chord_or_arc_face_of(&k, &held).is_err());
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -575,19 +605,11 @@ fn is_wr698_round(s: &Surface) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_rounded() -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
-    let (mut k, mut b) = wr698_body();
-    let root = wr698_root_edge(&k, &b);
-    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-    (k, b)
-}
-
-/// `wr698`'s body before its root is blended: the pipe on the plate.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-fn wr698_body() -> (Kernel, crate::Brep) {
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
+    use crate::query::api_queries::{edge_closest_point, get_edges};
     let mut k = Kernel::default();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
     let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
@@ -598,26 +620,57 @@ fn wr698_body() -> (Kernel, crate::Brep) {
         Vec3::new(0.0, 1.0, 0.0),
     );
     crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
-    let b = boolean_union(&mut k, plate, pipe).unwrap();
-    (k, b)
-}
-
-/// `wr698`'s root edge, where the pipe meets the plate.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-fn wr698_root_edge(k: &Kernel, b: &crate::Brep) -> crate::topology::EdgeId {
-    use crate::math::Point3;
-    use crate::query::api_queries::{edge_closest_point, get_edges};
+    let mut b = boolean_union(&mut k, plate, pipe).unwrap();
     let q = Point3::new(30.0, 29.2, 10.0);
-    get_edges(b)
+    let root = get_edges(&b)
         .unwrap()
         .into_iter()
         .filter_map(|e| {
-            edge_closest_point(k, b, e, q)
+            edge_closest_point(&k, &b, e, q)
                 .ok()
                 .map(|c| (e, c.closest.distance))
         })
         .filter(|&(_, d)| d <= 1.0)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("the root edge")
-        .0
+        .0;
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
+    (k, b)
+}
+
+/// `wr698`'s pipe root chamfered 2 instead of rounded: a chord on the pipe and the plate.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_chamfered() -> (Kernel, crate::Brep) {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::boolean::api_brep::boolean_union;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
+    use crate::query::api_queries::{edge_closest_point, get_edges};
+    let mut k = Kernel::default();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+    let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
+    let phi = 4.0_f64.to_radians();
+    let place = Axis2Placement::new(
+        Point3::new(0.0, 20.0, 16.0),
+        Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
+    let mut b = boolean_union(&mut k, plate, pipe).unwrap();
+    let q = Point3::new(30.0, 29.2, 10.0);
+    let root = get_edges(&b)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| {
+            edge_closest_point(&k, &b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 1.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the root edge")
+        .0;
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 0, 1, 1.0).unwrap();
+    (k, b)
 }

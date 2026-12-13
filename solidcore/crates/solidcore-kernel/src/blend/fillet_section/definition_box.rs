@@ -142,10 +142,19 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
 /// [`definition_enclosable`], or a chamfer's: the chord between the two rails (order 0, #2486)
 /// between NURBS faces, which [`gn_chord_or_arc_face_of`] encloses. Only the gap check of an
 /// offset's loops takes it (#20432); the certificate, the section and the queries keep
-/// [`definition_enclosable`].
+/// [`definition_enclosable`]. Not a chamfer held to one setback in the local wedge at every
+/// station: its offsets follow the faces' normals, while the enclosure takes the definition's
+/// fixed offsets.
 #[must_use]
 pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
-    enclosable_of_order(surface, |order| order <= 1)
+    enclosable_of_order(surface, |order| order <= 1) && !follows_the_local_wedge(surface)
+}
+
+/// A chamfer whose setback holds in the local wedge at every station
+/// (`ChamferDefinition::constant_setback`): the offsets of its definition change along it.
+fn follows_the_local_wedge(surface: &Surface) -> bool {
+    matches!(surface.kind(), SurfaceKind::ProceduralBlend(d)
+        if d.chamfer().is_some_and(|c| c.constant_setback().is_some()))
 }
 
 /// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
