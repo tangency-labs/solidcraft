@@ -12,6 +12,8 @@ pub mod bead;
 pub mod body;
 /// The stub build's DXF geometry: every path refused, no check passed.
 pub(crate) mod dxf;
+/// The stub build's direction and frame measures, unanswered.
+pub mod edge_turn;
 /// The stub build's exact face and edge reads, each refused.
 pub mod eval_geometry;
 /// The stub build's STEP and IGES export: kernel-api's values, every write refused.
