@@ -12,7 +12,7 @@ use solidcraft_doc::display_state::{DisplayScope, NamedDisplayState};
 use crate::params::{bad, str_};
 use crate::schema::display::{
     DisplayApplied, DisplayApplyParams, DisplayDeleteParams, DisplayDeleted, DisplayListParams, DisplayListResult, DisplayRenameParams,
-    DisplayRenamed, DisplaySaveParams, DisplayScopeParam, DisplaySaved,
+    DisplayRenamed, DisplaySaveParams, DisplaySaved, DisplayScopeParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -95,7 +95,13 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let existing = s.doc.find_display_state(&name).map(|(scope, _)| scope);
     let scope = match (existing, given) {
         (Some(have), Some(want)) if scope_param(have) != want => {
-            return Err(bad(cmd, format!("a display state called `{name}` already exists for {}", if want == DisplayScopeParam::All { "the active configuration" } else { "every configuration" })));
+            return Err(bad(
+                cmd,
+                format!(
+                    "a display state called `{name}` already exists for {}",
+                    if want == DisplayScopeParam::All { "the active configuration" } else { "every configuration" }
+                ),
+            ));
         }
         (Some(have), _) => have,
         (None, Some(DisplayScopeParam::Configuration)) => match s.doc.active_configuration_id() {

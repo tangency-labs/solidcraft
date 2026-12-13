@@ -302,8 +302,11 @@ fn display_states_item(app: &SolveApp) -> Item {
 fn display_save_items(app: &SolveApp) -> Vec<Item> {
     vec![
         act("ui.displaySave", solidcraft_ui_text::tr("cmd.display_save"), "list"),
-        act("ui.displaySaveConfiguration", solidcraft_ui_text::tr("ui.displaySaveForConfiguration"), "list")
-            .on(app.session.doc.active_configuration_id().is_some()),
+        act("ui.displaySaveConfiguration", solidcraft_ui_text::tr("ui.displaySaveForConfiguration"), "list").on(app
+            .session
+            .doc
+            .active_configuration_id()
+            .is_some()),
     ]
 }
 
