@@ -186,6 +186,11 @@ move or copy them, or **Sketch Scale** (`sketch.scale`) in the same panel to res
 The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 `sketch.insert_dxf` also accept `at: [x, y]` and `scale` to position and size curves during import.
 
+The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
+sketches start with the choice you made last, in other designs and after a restart too. A sketch
+you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
+menu decides: with it off, selecting a plane shows no grid either.
+
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
 is selectable. The option belongs to one sketch and is saved with the design. Centerlines are
@@ -696,7 +701,8 @@ far within the edge it lies. Click the side of the circle that faces away from t
 measure to that far edge instead. Where you place the dimension picks the direction, as for two
 points: above or below them, the horizontal distance; beside them, the vertical distance. A
 horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
-centre you clicked, and a vertical one to its lowest or highest. In scripts, `far` lists the
+centre you clicked, and a vertical one to its lowest or highest. The same holds for a round
+edge of a body, such as a hole's rim, clicked straight in the view. In scripts, `far` lists the
 circles measured to their far edge:
 `{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
 

@@ -1,0 +1,1 @@
+blend: allow concave fillet and chamfer sheets to trim against and extend along continued cylindrical rim walls, absorb tangential rim-edge tips on continued cliffs, and rotate cylinder seams away from acute unblended side edges
