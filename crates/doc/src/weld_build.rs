@@ -39,7 +39,13 @@ use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelE
 
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, OutsideCorner, Row, RowSection, fillet_weld};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row, RowSection, fillet_weld};
+
+/// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
+/// whose root runs on the corner).
+fn fillet_corner(saved: &str) -> OutsideCorner {
+    if saved == "mitred" { OutsideCorner::Mitre } else { OutsideCorner::Wrap }
+}
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -142,6 +148,14 @@ pub enum WeldNotice {
     /// Weld panel's drag arrows stand on it (6a), so it has no text of its own.
     PathRun {
         ends: [[f64; 3]; 2],
+    },
+    /// A corner of the weld's path at `at`, mitred or else wrapped (rounded, on an edge weld,
+    /// as `rounded`), and whether it can turn another way (`swaps`): the Weld panel draws it
+    /// to be clicked (pg2 W2), so it has no text of its own.
+    Corner {
+        at: [f64; 3],
+        mitred: bool,
+        swaps: bool,
     },
     /// The lengths of an intermittent row in space, with the run they are laid along from the end
     /// they are measured from (6d): the Weld panel shows, picks and drags them, so it has no
@@ -1577,8 +1591,13 @@ fn fillet_side(
             start,
             ends,
             // mitred round outside corners only when asked (pg2: wrapped by default, as rounded is
-            // on a fillet, whose root runs on the corner)
-            corner: if s.corners == "mitred" { OutsideCorner::Mitre } else { OutsideCorner::Wrap },
+            // on a fillet, whose root runs on the corner), single corners as clicked (W2), the
+            // corners read back for the Weld panel to draw
+            corner: OutsideCorners {
+                all: fillet_corner(&s.corners),
+                at: s.corners_at.iter().map(|c| (c.at, fillet_corner(&c.corners))).collect(),
+                read: true,
+            },
             family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
             level,
         })
@@ -1696,6 +1715,7 @@ fn fillet_side(
                 .collect();
             notices.extend(lowered);
             notices.extend(f.length.map(|length| WeldNotice::PathLength { length }));
+            notices.extend(f.corners.iter().map(|c| WeldNotice::Corner { at: c.at, mitred: c.mitred, swaps: c.mitre_builds }));
             if s.extent.is_some() {
                 notices.extend(f.run.map(|ends| WeldNotice::PathRun { ends }));
             }

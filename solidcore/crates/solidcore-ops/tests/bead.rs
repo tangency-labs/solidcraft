@@ -457,6 +457,61 @@ fn beads_round_an_outside_corner_wrap_by_default_and_mitre_when_asked() {
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
+/// All round a block's foot on a plate with one corner picked to mitre (pg2 W2): that corner
+/// mitred (`L^3 / 3`), the other three wrapped (the section turned a quarter, Pappus), and the
+/// four corners read back, each one where a mitre builds.
+#[test]
+fn single_outside_corners_meet_as_asked_and_read_back() {
+    use solidcore_ops::bead::{weld_body_within, OutsideCorners};
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, block]).unwrap();
+    let feet = [
+        [50.0, 40.0, 10.0],
+        [60.0, 50.0, 10.0],
+        [50.0, 60.0, 10.0],
+        [40.0, 50.0, 10.0],
+    ];
+    let order = record_edge_at(&part, feet[0]).1;
+    let runs: Vec<Run> = feet
+        .iter()
+        .map(|&p| Run {
+            edge: record_edge_at(&part, p).0,
+            faces: None,
+            size: Size::Legs([LEG, LEG]),
+        })
+        .collect();
+    let picked = [60.0, 60.0, 10.0];
+    let corner = OutsideCorners {
+        all: OutsideCorner::Wrap,
+        at: vec![(picked, OutsideCorner::Mitre)],
+        read: true,
+    };
+    let (bead, reads) = weld_body_within(
+        &part,
+        &order,
+        &runs,
+        0.0,
+        &[],
+        &[],
+        [End::Square; 2],
+        corner,
+    )
+    .unwrap();
+    bead.check_solid().unwrap();
+    let wrap = LEG * LEG / 2.0 * (LEG / 3.0) * std::f64::consts::FRAC_PI_2;
+    let want = 4.0 * LEG * LEG / 2.0 * 20.0 + 3.0 * wrap + LEG * LEG * LEG / 3.0;
+    let v = bead.volume(1e-12).unwrap();
+    assert!(close(v, want), "{v} {want}");
+    assert_eq!(reads.len(), 4, "{reads:?}");
+    assert!(reads.iter().all(|r| r.mitre_builds), "{reads:?}");
+    let mitred: Vec<_> = reads.iter().filter(|r| r.mitred).collect();
+    assert!(
+        mitred.len() == 1 && mitred[0].at.iter().zip(picked).all(|(a, b)| close(*a, b)),
+        "{reads:?}"
+    );
+}
+
 #[test]
 fn bad_arguments_are_refused() {
     let t = tee(0.0);
@@ -1941,7 +1996,7 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
     })];
     let limit = 3.0 * std::f64::consts::FRAC_PI_4;
     let ends = [End::Square; 2];
-    let (bead, stops) = weld_among_within(
+    let (bead, stops, _) = weld_among_within(
         &parts,
         &joints,
         0.0,
@@ -1973,7 +2028,7 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
         OutsideCorner::default(),
     );
     match (plain, unasked) {
-        (Ok(a), Ok((b, told))) => {
+        (Ok(a), Ok((b, told, _))) => {
             assert!(told.is_empty(), "{told:?}");
             assert_eq!(a.volume(1e-9).unwrap(), b.volume(1e-9).unwrap());
         }

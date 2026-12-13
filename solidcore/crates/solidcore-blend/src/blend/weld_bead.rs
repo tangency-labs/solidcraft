@@ -916,6 +916,39 @@ pub enum OutsideCorner {
     Mitre,
 }
 
+/// How each outside corner of two beads meets: as asked for it in `at`, else as `all` asks
+/// (pg2 W2: the user picks single corners). Any [`OutsideCorner`] is one for every corner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutsideCorners {
+    /// The corners not in `at`.
+    pub all: OutsideCorner,
+    /// Single corners: a point at the corner's vertex (within the weld's fit tolerance) and how
+    /// that corner meets.
+    pub at: Vec<([f64; 3], OutsideCorner)>,
+    /// Read every outside corner of two beads back ([`BeadNotice::OutsideCorner`]).
+    pub read: bool,
+}
+
+impl From<OutsideCorner> for OutsideCorners {
+    fn from(all: OutsideCorner) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
+}
+
+impl OutsideCorners {
+    /// How the corner at `vertex` meets.
+    fn of(&self, vertex: Point3) -> OutsideCorner {
+        use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+        self.at
+            .iter()
+            .find(|(p, _)| Point3::new(p[0], p[1], p[2]).distance(vertex) <= WELD_FIT_TOLERANCE)
+            .map_or(self.all, |c| c.1)
+    }
+}
+
 /// [`bead_body`] with two beads round an outside corner meeting as `corner` asks
 /// ([`OutsideCorner`]); a mitre is refused where an outside pair at a corner of more beads is
 /// (legs that differ, walls not square to the floor, a joint not straight between two planes).
@@ -933,7 +966,7 @@ pub fn bead_body_with(
     pairs: &[Option<[FaceId; 2]>],
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<Brep> {
     Ok(bead_body_with_notices(k, target, edges, sizes, sagitta, pairs, spans, ends, corner)?.0)
 }
@@ -952,6 +985,17 @@ pub enum BeadNotice {
         /// The wall's lean off square to the floor, in degrees.
         lean: f64,
     },
+    /// An outside corner of two beads, read back only when asked ([`OutsideCorners::read`]),
+    /// not shown: how it meets, and whether a mitre builds there (a wrap builds wherever a
+    /// mitre does).
+    OutsideCorner {
+        /// The corner's point.
+        at: Point3,
+        /// Mitred; else wrapped.
+        mitred: bool,
+        /// A mitre builds here.
+        mitre_builds: bool,
+    },
 }
 
 /// [`bead_body_with`] and what it tells the user ([`BeadNotice`]).
@@ -969,7 +1013,7 @@ pub fn bead_body_with_notices(
     pairs: &[Option<[FaceId; 2]>],
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
     bead_body_within(
         k,
@@ -1015,7 +1059,7 @@ pub fn bead_body_within(
     spans: &[BeadSpan],
     within: &[Option<Vec<[f64; 2]>>],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
     crate::profile::profile_scope!(k, "weld::bead::bead_body_with_notices");
     if edges.is_empty() || sizes.len() != edges.len() {
@@ -1143,7 +1187,7 @@ pub fn bead_body_within(
             spans_each,
             ends,
             &corners,
-            corner,
+            &corner.into(),
             &mut notices,
         )?;
         return Ok((body, notices));
@@ -1473,7 +1517,7 @@ pub fn beads_among_with(
     sagitta: f64,
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<Brep> {
     Ok(beads_among_with_notices(k, parts, joints, sizes, sagitta, spans, ends, corner)?.0)
 }
@@ -1492,7 +1536,7 @@ pub fn beads_among_with_notices(
     sagitta: f64,
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
     beads_among_within(k, parts, joints, sizes, sagitta, spans, &[], ends, corner)
 }
@@ -1522,7 +1566,7 @@ pub fn beads_among_within(
     spans: &[BeadSpan],
     within: &[Option<Vec<[f64; 2]>>],
     ends: [BeadEnd; 2],
-    corner: OutsideCorner,
+    corner: impl Into<OutsideCorners>,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
     crate::profile::profile_scope!(k, "weld::bead::beads_among_with_notices");
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
@@ -1696,7 +1740,7 @@ pub fn beads_among_within(
         &spans,
         ends,
         &corners,
-        corner,
+        &corner.into(),
         &mut notices,
     )?;
     Ok((body, notices))
@@ -3850,7 +3894,7 @@ fn corner_beads(
     spans: &[Vec<BeadSpan>],
     ends: [BeadEnd; 2],
     corners: &[Corner],
-    outside: OutsideCorner,
+    outside: &OutsideCorners,
     notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "weld::bead::corner_beads");
@@ -4132,8 +4176,70 @@ fn corner_beads(
                 let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
                 // Two beads: wrapped round, the section changing from the first's to the
                 // second's (Q06), whatever their legs and faces and however the walls lean,
-                // unless a mitre is asked (Q03)
-                if corner.len() == 2 && outside == OutsideCorner::Wrap {
+                // unless a mitre is asked for this corner (Q03, pg2 W2)
+                // A mitre builds for two beads of the same legs...
+                let mitre_builds = |k: &Kernel| -> Result<bool> {
+                    if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
+                        return Ok(false);
+                    }
+                    // ...each wall's foot over the root along the floor's normal, the two
+                    // feet's offsets from it together within the weld's fit tolerance: the
+                    // wall's rung sweeps a cone about the axis, which stays within that of the
+                    // walls' corner only where the walls are square to the floor there (two
+                    // walls leaning alike turn one section onto the other exactly, and their
+                    // rungs' cone still cuts into their corner)...
+                    let off = off_square(k, ea, ja, wa)? + off_square(k, eb, jb, wb)?;
+                    if off > WELD_FIT_TOLERANCE {
+                        return Ok(false);
+                    }
+                    // ...the first bead's end profile (its root, its rungs, its section) turned
+                    // to the second's meeting the second's end profile within the weld's fit
+                    // tolerance, as every other rung of a bead: the gap is bounded over the
+                    // whole profile (`turned_gap`), not read from the feet's offsets alone (a
+                    // foot off the axis also stands lower)...
+                    let profile =
+                        |e: &CornerEnd, legs: [f64; 2], floor: usize| -> Result<Profile> {
+                            let (mut points, mut weights) = e
+                                .blend
+                                .end_section(k, e.t, legs, sagitta)?
+                                .control_polygon()?;
+                            // from the floor's foot to the wall's
+                            if floor != 0 {
+                                points.reverse();
+                                weights.reverse();
+                            }
+                            Ok(Profile {
+                                root: e.station.root,
+                                points,
+                                weights,
+                            })
+                        };
+                    let turned = profile(ea, *legs_a, ja)?.turned(ea.station.root, ax, angle);
+                    let receiving = profile(eb, *legs_b, jb)?;
+                    if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
+                        return Ok(false);
+                    }
+                    // ...and straight joints between planes.
+                    Ok(
+                        ea.blend.straight_between_planes()?
+                            && eb.blend.straight_between_planes()?,
+                    )
+                };
+                let mitred = corner.len() > 2 || outside.of(vertex) == OutsideCorner::Mitre;
+                // wrapped, the mitre is only read, and one that cannot be read does not build
+                let builds = if mitred {
+                    mitre_builds(k)?
+                } else {
+                    outside.read && mitre_builds(k).unwrap_or(false)
+                };
+                if corner.len() == 2 && outside.read {
+                    notices.push(BeadNotice::OutsideCorner {
+                        at: vertex,
+                        mitred,
+                        mitre_builds: builds,
+                    });
+                }
+                if !mitred {
                     wraps.push(Wrap {
                         a,
                         b,
@@ -4143,45 +4249,7 @@ fn corner_beads(
                     });
                     continue;
                 }
-                // Mitred on request, or more beads (an L of sheets welded on both sides): the
-                // outside pair is mitred, two beads of the same legs
-                if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
-                    return Err(refuse());
-                }
-                // each wall's foot over the root along the floor's normal, the two feet's
-                // offsets from it together within the weld's fit tolerance: the wall's rung
-                // sweeps a cone about the axis, which stays within that of the walls' corner
-                // only where the walls are square to the floor there (two walls leaning alike
-                // turn one section onto the other exactly, and their rungs' cone still cuts
-                // into their corner)
-                let off = off_square(k, ea, ja, wa)? + off_square(k, eb, jb, wb)?;
-                if off > WELD_FIT_TOLERANCE {
-                    return Err(refuse());
-                }
-                // and the first bead's end profile (its root, its rungs, its section) turned to
-                // the second's has to meet the second's end profile within the weld's fit
-                // tolerance, as every other rung of a bead: the gap is bounded over the whole
-                // profile (`turned_gap`), not read from the feet's offsets alone (a foot off
-                // the axis also stands lower)
-                let profile = |e: &CornerEnd, legs: [f64; 2], floor: usize| -> Result<Profile> {
-                    let (mut points, mut weights) = e
-                        .blend
-                        .end_section(k, e.t, legs, sagitta)?
-                        .control_polygon()?;
-                    // from the floor's foot to the wall's
-                    if floor != 0 {
-                        points.reverse();
-                        weights.reverse();
-                    }
-                    Ok(Profile {
-                        root: e.station.root,
-                        points,
-                        weights,
-                    })
-                };
-                let turned = profile(ea, *legs_a, ja)?.turned(ea.station.root, ax, angle);
-                let receiving = profile(eb, *legs_b, jb)?;
-                if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
+                if !builds {
                     return Err(refuse());
                 }
                 // Mitred on request (Q03), or with more beads at the corner (an L of sheets
@@ -4189,10 +4257,7 @@ fn corner_beads(
                 // (Q04), each bead carried past the
                 // vertex on its own foot blend and kept to its cell, `(p - v).a_i >= (p - v).a_j`
                 // (`a` the beads' directions away from the vertex): a block behind the plane
-                // between the two cells is cut from each. Straight joints between planes only.
-                if !(ea.blend.straight_between_planes()? && eb.blend.straight_between_planes()?) {
-                    return Err(refuse());
-                }
+                // between the two cells is cut from each.
                 let cos = ea.away.dot(eb.away);
                 let ats = (joined.get(a).map(|e| e.1), joined.get(b).map(|e| e.1));
                 let (Some(at_a), Some(at_b)) = ats else {

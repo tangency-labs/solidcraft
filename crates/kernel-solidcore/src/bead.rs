@@ -6,8 +6,8 @@
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
 pub use solidcore_ops::bead::{
-    AngleRange, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorner, Placed, PlacedStop, Run, Size,
-    StopCause, legs_and_throat, stretches,
+    AngleRange, BeadStop, BeadStretch, Between, CornerRead, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorner, OutsideCorners,
+    Placed, PlacedStop, Run, Size, StopCause, legs_and_throat, stretches,
 };
 use solidcore_record::Vec3;
 
@@ -104,7 +104,8 @@ pub fn run_stretches(body: &Body, run: &Run, sagitta: f64, max_angle: f64) -> Re
 /// concave, `0` flat), along `spans` of each edge (fractions of its length; none: the whole
 /// edge) with `ends` at each span's ends, each run's bead only within its stretches in `within`
 /// (one per run, or none; `None`: the whole edge; [`run_stretches`]), two beads round an outside
-/// corner meeting as `corner` asks (wrapped round it or mitred). `body` is left as it was.
+/// corner meeting as `corner` asks (wrapped round it or mitred, single corners as picked), with
+/// the outside corners of two beads where `corner` asks to read them. `body` is left as it was.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for runs, sizes, spans or stretches the bead cannot take;
@@ -117,13 +118,14 @@ pub fn weld(
     spans: &[[f64; 2]],
     within: &[Option<Vec<[f64; 2]>>],
     ends: [End; 2],
-    corner: OutsideCorner,
-) -> Result<Body> {
+    corner: &OutsideCorners,
+) -> Result<(Body, Vec<CornerRead>)> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, sagitta, spans, within, ends, corner).map_err(kernel_error))?;
+    let (bead, reads) =
+        guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, sagitta, spans, within, ends, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
-    Body::from_record(record)
+    Ok((Body::from_record(record)?, reads))
 }
 
 /// The kernel forms of `parts`, in their order.
@@ -147,14 +149,14 @@ pub fn weld_among(
     spans: &[[f64; 2]],
     ends: [End; 2],
     stops: &[Option<f64>],
-    corner: OutsideCorner,
-) -> Result<(Body, Vec<PlacedStop>)> {
+    corner: &OutsideCorners,
+) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let (bead, stopped) =
-        guard(WHAT, || solidcore_ops::bead::weld_among_within(&pairs, joints, sagitta, spans, ends, stops, corner).map_err(kernel_error))?;
+    let (bead, stopped, reads) =
+        guard(WHAT, || solidcore_ops::bead::weld_among_within(&pairs, joints, sagitta, spans, ends, stops, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
-    Ok((Body::from_record(record)?, stopped))
+    Ok((Body::from_record(record)?, stopped, reads))
 }
 
 /// The angle (radians) between the two faces of the joint `between` among `parts`, at the middle

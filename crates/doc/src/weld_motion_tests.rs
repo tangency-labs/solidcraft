@@ -293,7 +293,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             row: None,
             start: None,
             ends: [crate::weld_fillet::End::Square; 2],
-            corner: crate::weld_fillet::OutsideCorner::Wrap,
+            corner: crate::weld_fillet::OutsideCorner::Wrap.into(),
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
         };
@@ -321,7 +321,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             row: None,
             start: None,
             ends: [crate::weld_fillet::End::Square; 2],
-            corner: crate::weld_fillet::OutsideCorner::Wrap,
+            corner: crate::weld_fillet::OutsideCorner::Wrap.into(),
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
         };
@@ -351,7 +351,7 @@ fn a_fillet_weld_follows_its_part() {
             row: None,
             start: None,
             ends: [crate::weld_fillet::End::Square; 2],
-            corner: crate::weld_fillet::OutsideCorner::Wrap,
+            corner: crate::weld_fillet::OutsideCorner::Wrap.into(),
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
         };

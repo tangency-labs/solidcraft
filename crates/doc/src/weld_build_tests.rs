@@ -1171,22 +1171,45 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     ];
     let (side, top) = ([410.0, 520.0, 50.0], [410.0, 510.0, 10.0]);
     let c = vec![face(tube_name, face_at(&tube, [0.0, -1.0, 0.0], side), side), face(plate_name, face_at(&plate, UP, top), top)];
-    for (how, line) in [("A edge once", a), ("B each side's edge", b), ("C faces", c)] {
+    // (pg2 W2) one corner clicked to mitre, the other three wrapped
+    let one = open + 3.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 + z.powi(3) / 3.0;
+    let clicked = [440.0, 560.0, 10.0];
+    let mitre_at = |at: Option<[f64; 3]>| at.map(|at| crate::weld::CornerAt { at, corners: "mitred".into() }).into_iter().collect::<Vec<_>>();
+    for (how, line) in [("A edge once", a.clone()), ("B each side's edge", b), ("C faces", c)] {
         for (order, parts) in [("plate first", parts), ("tube first", [parts[1], parts[0]])] {
-            for (corners, want) in [("", wrapped), ("mitred", mitred)] {
+            for (corners, at, want) in [("", None, wrapped), ("mitred", None, mitred), ("", Some(clicked), one)] {
                 let s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
                     (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
+                    s.corners_at = mitre_at(at);
                 });
                 let bodies = built(&s, &parts);
                 let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
                 assert!(
                     bodies.len() == 1 && (v - want).abs() < 2e-3 * want,
-                    "{how}, {order}, {corners:?}: {} bodies, {v} against {want} (open corners {open})",
+                    "{how}, {order}, {corners:?} {at:?}: {} bodies, {v} against {want} (open corners {open})",
                     bodies.len()
                 );
             }
         }
     }
+    // the four corners told for the Weld panel to draw, each one that can turn the other way
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", a)], |s| {
+        (s.face, s.ends, s.all_around) = ("standard".into(), "square".into(), true);
+        s.corners_at = mitre_at(Some(clicked));
+    });
+    let told = crate::weld_build::build_weld(&s, &parts).unwrap().notices;
+    let corners: Vec<_> = told
+        .iter()
+        .filter_map(|n| match n {
+            WeldNotice::Corner { at, mitred, swaps } => Some((*at, *mitred, *swaps)),
+            _ => None,
+        })
+        .collect();
+    let mitred_at: Vec<_> = corners.iter().filter(|c| c.1).map(|c| c.0).collect();
+    assert!(
+        corners.len() == 4 && corners.iter().all(|c| c.2) && mitred_at.len() == 1 && (0..3).all(|i| (mitred_at[0][i] - clicked[i]).abs() < 1e-6),
+        "{corners:?}"
+    );
 }
 
 #[test]
