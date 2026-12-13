@@ -123,6 +123,30 @@ pub fn certified_retry_follows() -> bool {
     rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
 }
 
+/// Whether this thread is inside a [`CertifiedRetry`] scope whose failures are run again
+/// certified, for the work it hands to other threads ([`within_retry`]).
+#[must_use]
+pub fn retry_follows() -> bool {
+    RETRY_FOLLOWS.with(std::cell::Cell::get)
+}
+
+/// Runs `f` on this thread inside the [`CertifiedRetry`] scope of the thread that handed it the
+/// work (`retried`, its [`retry_follows`]), this thread's own scope back afterwards, also on a
+/// panic. Whether `f` worded a refusal by its rigor ([`worded_by_rigor`]) comes back with its
+/// result, for the handing thread to note in its own scope.
+pub fn within_retry<R>(retried: bool, f: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RETRY_FOLLOWS.with(|c| c.set(self.0));
+            WORDING_LEFT.with(|c| c.set(self.1));
+        }
+    }
+    let _restore = Restore(RETRY_FOLLOWS.with(|c| c.replace(retried)), WORDING_LEFT.with(|c| c.replace(false)));
+    let r = f();
+    (r, WORDING_LEFT.with(std::cell::Cell::get))
+}
+
 /// Notes that this thread's fast work worded a refusal by its rigor: it left the wording to the
 /// certified run that follows it ([`certified_retry_follows`]), or worded it from fast work
 /// where none follows ([`CertifiedRetry::worded_by_rigor`]).

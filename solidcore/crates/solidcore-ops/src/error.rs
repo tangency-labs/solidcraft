@@ -143,6 +143,16 @@ pub enum Error {
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
     Unsupported(&'static str),
+    /// A plate's section by a plane whose curves do not join into closed loops (Tab and Slot's
+    /// tab plate read across a slot plate's face, `solidcore::error::OPEN_SECTION`):
+    /// the point in model space where the loop stays open, and the joint it was read for, by
+    /// index into the joints given, where the call names joints.
+    SectionOpen {
+        /// Where the section's loop stays open.
+        at: [f64; 3],
+        /// The joint whose plates were read, when known.
+        joint: Option<usize>,
+    },
     /// A blend's edges meet at a vertex of a kind no blend corner builds yet: the kernel's
     /// reason and the vertex's point, where its session notes them.
     CornerUnsupported {
@@ -671,6 +681,7 @@ impl Error {
             Error::BlendNotCertified { .. } => "BlendNotCertified",
             Error::WallFolds { .. } => "WallFolds",
             Error::Unsupported(..) => "Unsupported",
+            Error::SectionOpen { .. } => "SectionOpen",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::TurnRefused { .. } => "TurnRefused",
@@ -788,6 +799,7 @@ impl Error {
             // what this kernel does not build: its own words say so
             Error::WallsTouch
             | Error::Unsupported(..)
+            | Error::SectionOpen { .. }
             | Error::CornerUnsupported { .. }
             | Error::Dome(DomeRefusal::ReverseNotSupported)
             | Error::TurnRefused { room: false, .. }
@@ -866,6 +878,10 @@ impl Error {
                 }
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
+                }
+                // the crossing bosses' insets meet at every wall under `below`, never at it
+                OffsetRefusal::BossInsetsPart { below, .. } => {
+                    resize(*below, Wall, Bound::AtMost, false, None)
                 }
                 // a thread land first closes inside `limit`: a magnitude below its lower end keeps
                 // every land open (the refusal's own advice)
@@ -998,6 +1014,15 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The largest wall that fits.
         largest: f64,
+    },
+    /// An inward shell's wall at which the insets of two bosses whose sides cross miss each
+    /// other (solidcraft#18284): where the sides cross there is no edge of the offset left.
+    /// Every wall thinner than `below` keeps the insets crossing; `below` itself does not.
+    BossInsetsPart {
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
     },
     /// Loops of the face's offset cross in a way the offset does not resolve: how.
     LoopsCross {
@@ -1171,6 +1196,11 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "the wall reaches half the width between two opposite faces of a boss; the \
                  largest wall that fits is {largest}"
+            ),
+            OffsetRefusal::BossInsetsPart { below, .. } => write!(
+                f,
+                "the wall parts the insets of two bosses whose sides cross, so there is no \
+                 offset where the sides meet; a wall must be thinner than {below}"
             ),
             OffsetRefusal::LoopsCross { crossing } => write!(
                 f,
@@ -1850,6 +1880,11 @@ impl std::fmt::Display for Error {
             Error::Unsupported(what) | Error::Unported(what) => {
                 write!(f, "not supported yet: {what}")
             }
+            Error::SectionOpen { at: [x, y, z], .. } => write!(
+                f,
+                "not supported yet: {} near ({x:.2}, {y:.2}, {z:.2})",
+                solidcore::error::OPEN_SECTION
+            ),
             Error::EdgeNotBlendable { edge, reason } => {
                 write!(f, "edge {edge} has no blend ({reason:?})")
             }
@@ -1948,6 +1983,18 @@ pub fn status(e: SolidError) -> Error {
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }
 
+/// Where the section `e` refuses stays open: `Some` only for
+/// the kernel's `IntersectFailure::SectionNotClosed` sited at a point.
+fn open_section_at(e: &SolidError) -> Option<[f64; 3]> {
+    let f = e.failure()?;
+    match f.reason {
+        solidcore::error::Reason::Intersect(
+            solidcore::error::intersect::IntersectFailure::SectionNotClosed,
+        ) => f.site.at.map(|p| [p.x, p.y, p.z]),
+        _ => None,
+    }
+}
+
 /// [`status`]'s typing of the kernel error `e`.
 #[allow(deprecated)] // a kernel failure ops has no type for passes on as its status
 fn typed(e: SolidError) -> Error {
@@ -1958,6 +2005,10 @@ fn typed(e: SolidError) -> Error {
     if let Some(d) = e.datum_failure() {
         use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
+    }
+    // a plate section left open, with the point where it stays open (#25109)
+    if let Some(at) = open_section_at(&e) {
+        return Error::SectionOpen { at, joint: None };
     }
     if let Some(d) = e.develop_failure() {
         return Error::Develop(crate::develop::DevelopRefusal {

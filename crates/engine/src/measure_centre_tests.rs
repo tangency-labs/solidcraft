@@ -188,6 +188,50 @@ fn faces_and_edges_measure_by_index_without_a_point() {
     }
 }
 
+/// An edge and a face, or an edge and a plane, measure the angle between the edge and the face's
+/// plane: 0° for an edge that runs along it, 90° for one square to it, and the slope's own angle
+/// for a slope, in either order. It was the angle to the face's normal: an edge lying in a face
+/// read 90°.
+#[test]
+fn an_edge_and_a_face_measure_the_angle_between_the_edge_and_the_faces_plane() {
+    let mut s = Session::default();
+    // A wedge 40 long and 30 high under a 3-4-5 slope, extruded 10 deep along Z.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    // The face on y = 0 and the one on z = 0.
+    let floor = flat(&s, |p| p.y.abs() < 1e-9);
+    let base = flat(&s, |p| p.z.abs() < 1e-9);
+    // On z = 0: the edge along X, the edge along Y and the slope; and the edge along Z at the origin.
+    let along_x = edge(&s, |p| p.z.abs() < 1e-9 && p.y.abs() < 1e-9);
+    let along_y = edge(&s, |p| p.z.abs() < 1e-9 && p.x.abs() < 1e-9);
+    let slope = edge(&s, |p| p.z.abs() < 1e-9 && (3.0 * p.x + 4.0 * p.y - 120.0).abs() < 1e-9);
+    let along_z = edge(&s, |p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9);
+    let xz = json!({"type": "plane", "name": "XZ"});
+    // The slope rises 30 over 40: atan(3/4) from y = 0.
+    let rise = 0.75f64.det_atan().to_degrees();
+    for (face, line, want) in [
+        (&floor, &along_x, 0.0),
+        (&floor, &along_y, 90.0),
+        (&floor, &slope, rise),
+        (&floor, &along_z, 0.0),
+        (&base, &along_x, 0.0),
+        (&base, &along_y, 0.0),
+        (&base, &slope, 0.0),
+        (&base, &along_z, 90.0),
+        (&xz, &along_x, 0.0),
+        (&xz, &along_y, 90.0),
+        (&xz, &slope, rise),
+        (&xz, &along_z, 0.0),
+    ] {
+        for items in [vec![face.clone(), line.clone()], vec![line.clone(), face.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["angle_deg"], want, 1e-8), "{face} {line}: {r}");
+        }
+    }
+}
+
 #[test]
 fn separate_and_duplicate_lines_keep_the_undirected_angle() {
     let mut s = Session::default();

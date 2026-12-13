@@ -109,13 +109,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 27),
-    (Family::Boolean, 38),
-    (Family::Blend, 48),
-    (Family::Offset, 29),
-    (Family::Split, 12),
-    (Family::Exchange, 17),
-    (Family::Sketch, 1),
+    (Family::Make, 38),
+    (Family::Boolean, 49),
+    (Family::Blend, 74),
+    (Family::Offset, 50),
+    (Family::Split, 18),
+    (Family::Exchange, 23),
+    (Family::Sketch, 2),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -302,5 +302,25 @@ mod tests {
         assert_eq!(from_tag([("boolean", 2)]), None);
         assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
+    }
+
+    /// A mutual trim is a split: run through the router ([`crate::mutual_trim`]), it marks the
+    /// split family, so a saved mutual trim's tag names the split family's number and a later
+    /// change to splits evaluates it again. Two 20 × 10 sheets crossing at right angles.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_mutual_trim_is_marked_a_split() {
+        use solidcraft_kernel_api::TrimKeep;
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2, Vec3};
+        let rect = |plane: &Plane, u0: f64, v0: f64, u1: f64, v1: f64| {
+            let outer = Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]);
+            crate::patch_region(plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0);
+        let wall = rect(&Plane::YZ, 0.0, -10.0, 10.0, 10.0);
+        let _ = take_used();
+        let (keep_floor, keep_wall) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
+        crate::mutual_trim(&floor, &wall, keep_floor, keep_wall, false).unwrap();
+        assert!(take_used().has(Family::Split));
     }
 }
