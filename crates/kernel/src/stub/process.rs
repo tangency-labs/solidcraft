@@ -49,6 +49,12 @@ pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
 /// Start the kernel: the stub has none to start.
 pub fn start() {}
 
+/// Where the record of held bodies was read: the stub makes no body's record, so none.
+#[must_use]
+pub fn record_reads() -> solidcraft_kernel_api::held::RecordReads {
+    solidcraft_kernel_api::held::RecordReads::default()
+}
+
 /// The crash-report check of a panic inside a native call: refused, as the stub makes none.
 ///
 /// # Errors

@@ -1480,3 +1480,27 @@ pub struct Imported {
     /// Per record edge index, the kernel's id of that edge.
     pub edges: Vec<u64>,
 }
+
+/// Where the record of held bodies was read, and how often.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordReads {
+    /// Records made from held bodies: one for each body whose record was read.
+    pub conversions: u64,
+    /// Reads of a held body's record, a body's first included.
+    pub reads: u64,
+    /// By the line that read, by file and line.
+    pub sites: Vec<RecordReadSite>,
+}
+
+/// One line that read the record of held bodies ([`RecordReads::sites`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordReadSite {
+    /// The file of the line.
+    pub file: &'static str,
+    /// The line.
+    pub line: u32,
+    /// The reads it made.
+    pub reads: u64,
+    /// The records its reads made.
+    pub conversions: u64,
+}
