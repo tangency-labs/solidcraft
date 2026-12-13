@@ -3938,6 +3938,7 @@ fn transform_face_translates_a_bore_without_resizing_it() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {
     all_fixes();
     for d in [0.1, 0.5, 1.0, 2.0, 4.0] {
