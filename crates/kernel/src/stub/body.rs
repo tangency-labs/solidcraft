@@ -1697,6 +1697,42 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn body_distance_from_mesh(_a: &DistanceShape, _b: &DistanceShape, _m: solidcraft_kernel_api::body_values::MeshClosest) -> Result<BodyDistance> {
+    refused("the distance between bodies")
+}
+
+/// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes. The
+/// stub build meshes nothing, so it keeps nothing and refuses every test.
+pub struct ContactMeshes<'a> {
+    bodies: Vec<&'a Body>,
+}
+
+impl<'a> ContactMeshes<'a> {
+    /// For the contact tests of `pairs`, positions in `bodies`.
+    #[must_use]
+    pub fn new(bodies: Vec<&'a Body>, _pairs: &[(usize, usize)]) -> Self {
+        ContactMeshes { bodies }
+    }
+
+    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it intersects no bodies.
+    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
+        match (self.bodies.get(i), self.bodies.get(j)) {
+            (Some(a), Some(b)) => a.meets(b),
+            _ => Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}"))),
+        }
+    }
+
+    /// A listed pair done with, or not tested after all. The stub keeps no meshes for it.
+    pub fn skip(&self, _i: usize, _j: usize) {}
+}
+
 /// A point inside both bodies of `a` and `b`, when their interiors overlap.
 ///
 /// # Errors
@@ -2289,6 +2325,37 @@ mod tests {
         assert!(fire_rays_at(&[&body], &[(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0))], true)[0][0].hit.is_err());
         assert!(export_mesh_refuses(&body));
         assert!(placed_mesh(&solidcraft_kernel_api::Mesh::default(), &[[0.0; 4]; 4]).is_none());
+    }
+
+    /// Contact tests sharing their meshes refuse as one pair's test does (a pair past the bodies is
+    /// invalid), a pair done with keeps nothing, and a distance from a nearest mesh pair is
+    /// refused; so is an extension that grows its target.
+    #[test]
+    fn shared_contact_tests_and_a_distance_from_a_mesh_pair_refuse() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        let contact = ContactMeshes::new(vec![&body, &body], &[(0, 1)]);
+        assert_eq!(contact.meets(0, 1).map_err(|e| e.to_string()), body.meets(&body).map_err(|e| e.to_string()));
+        assert!(contact.meets(0, 1).is_err());
+        assert!(matches!(contact.meets(0, 2), Err(KernelError::Invalid(_))));
+        contact.skip(0, 1);
+        let mesh = solidcraft_kernel_api::Mesh::default();
+        let shape = DistanceShape::new(&body, &mesh, 0.01);
+        let near = solidcraft_kernel_api::body_values::MeshClosest {
+            distance: 1.0,
+            a: Vec3::new(0.0, 0.0, 0.0),
+            b: Vec3::new(1.0, 0.0, 0.0),
+            tri_a: 0,
+            tri_b: 0,
+        };
+        assert!(body_distance_from_mesh(&shape, &shape, near).is_err());
+        let opts = crate::ExtendOptions {
+            mode: solidcraft_kernel_api::op_values::ExtendMode::Natural,
+            limit: crate::ExtendLimit::UpToBody(&body),
+            neighbours: false,
+            angle: 0.0,
+        };
+        assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
+        assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());
     }
 
     fn export_mesh_refuses(body: &Body) -> bool {
