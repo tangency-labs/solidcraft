@@ -73,6 +73,14 @@ impl Drop for KernelCaseBuild {
 }
 
 impl TicketDraft {
+    /// Whether the ticked kernel case is still being built: Send waits for it.
+    pub fn kernel_case_building(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return matches!(self.kernel_case, KernelCaseBuild::Building { .. });
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Brings the kernel case in step with its box: a ticked box starts building it (once), an
     /// unticked one stops a build, and a finished build is taken into the evidence. A case that
     /// cannot be built unticks the box. Never waits.
@@ -1031,13 +1039,15 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     let on_form = matches!(current, Phase::Form);
     // Once sent (or sending), the form makes way for how it goes: Send is gone until it closes.
     let ok = if on_form { tr!("report.send") } else { "" };
+    // A ticked kernel case still being built holds Send, so the report never goes without it.
+    let building = ticket.kernel_case_building();
     let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         .placed(egui::Align2::CENTER_TOP, egui::pos2(screen.center().x, screen.top() + t.space_16))
         .fields()
         .keep_open_on_escape()
         .actions(ok, tr!("report.close"), None)
-        .show(ctx, on_form && app.tickets.sending.is_none(), |ui| {
+        .show(ctx, on_form && app.tickets.sending.is_none() && !building, |ui| {
             if !on_form {
                 after_send(app, ui, ticket.id, current);
                 return;
@@ -1106,7 +1116,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     if ticket.evidence.design.is_some() {
         app.preferences.report_include_design = ticket.ticks.design;
     }
-    if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() {
+    if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_building() {
         // Never refused for a missing title: one is made from the description.
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);

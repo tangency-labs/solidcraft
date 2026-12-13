@@ -3711,12 +3711,13 @@ mod tests {
         t.ticks.kernel_case = true;
         t.drive_kernel_case(&app.session, &ctx);
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }), "built off the window thread");
+        assert!(t.kernel_case_building(), "Send waits while the ticked case is built");
         let start = std::time::Instant::now();
         while matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }) && start.elapsed() < std::time::Duration::from_secs(120) {
             std::thread::sleep(std::time::Duration::from_millis(20));
             t.drive_kernel_case(&app.session, &ctx);
         }
-        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built));
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built) && !t.kernel_case_building());
         let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
         assert_eq!(case.code.as_ref(), e.error_code());
         t.ticks.kernel_case = false;
