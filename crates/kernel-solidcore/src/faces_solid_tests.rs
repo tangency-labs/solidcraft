@@ -160,6 +160,9 @@ fn a_closed_solid_that_fails_the_check_is_refused_with_the_standard_method_as_th
     }
     assert!(checked(kink).is_ok(), "a kink at a knot alone is a warning: the solid is kept");
     assert!(checked("").is_ok(), "a check that passes keeps the solid");
+    // a check that does not run is no failure: the solid is kept, as the import keeps such a part
+    let body = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(crate::validation::with_check_refused(|| usable(body)).is_ok());
 }
 
 /// A spike like the one that failed Test #34 in RPI-TOP.STL's solid (#31225), in a box: the

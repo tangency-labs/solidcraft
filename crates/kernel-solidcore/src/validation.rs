@@ -384,7 +384,7 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
 /// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
 /// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body
 /// that fails only them is kept; any other failed test (a face's edges coincide, an edge near a
-/// seam) is one every later operation on the body is refused for.
+/// seam) is one a modelling operation on the body is refused for.
 pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
     failure.tests.iter().any(|t| !matches_named_test(&t.name, WARNING_TESTS) && !matches_named_test(&t.name, STORAGE_TESTS))
 }
