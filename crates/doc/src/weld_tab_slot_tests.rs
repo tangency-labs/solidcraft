@@ -250,8 +250,16 @@ fn the_gap_s_edge_picked_fills_the_slot_with_a_cap() {
     for (name, body, q) in [("tab", &tab, [10.0, 0.0, 0.0]), ("plate", &plate, [10.3, 0.0, 0.0])] {
         let (index, _) = body.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
         assert_eq!(weld_type_for(&parts, &[(name, index, true, q)]), Some("butt"), "{name}");
-        let pick =
-            WeldPick { point: None, edge: Some(q), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None, source: None };
+        let pick = WeldPick {
+            point: None,
+            edge: Some(q),
+            face: None,
+            body: Some(name.into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
         let settings = |weld_type: &str, group: &str, face: &str| WeldSettings {
             weld_type: weld_type.into(),
             face: face.into(),

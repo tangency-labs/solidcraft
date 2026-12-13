@@ -366,23 +366,37 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
     }
     // at each corner the pieces' inner sides meet at its mitre (each runs past the corner's
     // section there, into the other); the section before it turned about the corner on its outer
-    // side, or (sharp) the pieces' outer sides run on to the mitre
+    // side, or (sharp) the pieces' outer sides run on to the mitre. Rounded, the pieces end where
+    // the bend round their inner toes' meeting point starts and stops, h tan(angle / 2) back from
+    // the corner along each (h the inner toe's offset, left of the path turning left), so the bend
+    // joins them face to face: started inside a piece, its faces would lie on the piece's and leave
+    // them tangent, which the kernel cannot join (not a closed solid)
     let turns = corners(&laid, n, tol / narrowest)?;
     let mut bodies = Vec::new();
     for notice in &turns {
         let SeamNotice::Corner { joint, angle } = *notice;
         let (_, b) = laid[joint - 1].ends();
         let (_, t1) = laid[joint - 1].tangents();
+        let (t2, _) = laid[joint].tangents();
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
         let r = wide * (1.0 + (angle.abs() / 2.0).tan()) + height + 1.0;
-        for (k, way) in [(joint - 1, middle), (joint, scale(middle, -1.0))] {
+        let sec = section(joint - 1);
+        let h = if angle > 0.0 { sec.hi } else { sec.lo };
+        let back = h * (angle / 2.0).tan();
+        // shortcut: an arc piece is cut square to its end tangent, not at its own section there;
+        // exact for lines, upgrade if rounded corners on arcs show a step
+        let ends = if corner == EdgeCorner::Round {
+            [(sub(b, scale(t1, back)), t1), (add(b, scale(t2, back)), scale(t2, -1.0))]
+        } else {
+            [(b, middle), (b, scale(middle, -1.0))]
+        };
+        for (k, (at, way)) in [joint - 1, joint].into_iter().zip(ends) {
             if let Some(body) = pieces[k].take() {
-                let cut = past(b, way, affine::apply_point(&quarter, middle), n, r)?;
+                let cut = past(at, way, affine::apply_point(&quarter, way), n, r)?;
                 pieces[k] = solidcraft_kernel::boolean(&body, &cut, BoolOp::Cut)?;
             }
         }
         if corner == EdgeCorner::Material {
-            let (t2, _) = laid[joint].tangents();
             bodies.extend(mitre([section(joint - 1), section(joint)], b, [t1, t2], angle, &quarter)?);
             continue;
         }
@@ -390,12 +404,9 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
         let (part, axis) = if angle > 0.0 { (Part::Right, n) } else { (Part::Left, scale(n, -1.0)) };
         let left = affine::apply_point(&quarter, t1);
         if corner == EdgeCorner::Round {
-            // the whole section turned about the point where the two pieces' inner toes meet
-            // (offset h, left of the path turning left), h tan(angle / 2) back from the corner,
-            // on to the next piece's section there
-            let sec = section(joint - 1);
-            let h = if angle > 0.0 { sec.hi } else { sec.lo };
-            let from = sub(b, scale(t1, h * (angle / 2.0).tan()));
+            // the whole section at the first piece's cut end turned about the inner toes' meeting
+            // point on to the next piece's cut end
+            let from = sub(b, scale(t1, back));
             if let Some(profile) = sec.part_at(from, left, Part::Whole)? {
                 bodies.push(profiles::revolve_curves(&profile, add(from, scale(left, h)), axis, angle.abs(), true, None)?);
             }

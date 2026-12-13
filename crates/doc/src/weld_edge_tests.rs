@@ -162,9 +162,9 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
                 // turned about the inner toes' corner (3, 27): nothing swept inside it (no fold)
                 assert!(round.body.face_hits_by_ray([3.5, 26.5, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty());
                 if face == EdgeFace::Flush {
-                    // the plan area: the two pieces (360 less the sharp corner's 3 × 3) and the
-                    // quarter disc of radius 6 about (3, 27) past them, 3π − 9√3 + 9
-                    let area = 360.0 + 3.0 * std::f64::consts::PI - 9.0 * 3.0_f64.sqrt();
+                    // the plan area: the two pieces, each ending 3 short of the corner where the
+                    // bend starts (2 × 27 × 6), and the quarter disc of radius 6 about (3, 27)
+                    let area = 324.0 + 9.0 * std::f64::consts::PI;
                     close(volume(&round.body), FLUSH_MARK * area, 1e-6, "rounded corner's volume");
                 }
             }
