@@ -205,6 +205,8 @@ mod desktop {
         pub(super) hosted: Option<Hosted>,
         /// Whether the workspace is the one shown (the app runs on, hidden, when it is not).
         pub(super) shown: bool,
+        /// What the app said while the view was drawn, for the next frame's status line.
+        said: Vec<(String, bool)>,
     }
 
     pub(super) struct Hosted {
@@ -403,11 +405,29 @@ mod desktop {
         result.map_err(|e| format!("app.embed.run: {e}"))
     }
 
+    /// How long a frame waits for the app's layer drawn from a moved camera (lock-step) before it
+    /// shows the newest layer it has.
+    const LOCKSTEP_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+
+    /// Keep what the app said for the next frame's status line (said while drawing the view).
+    fn tell_later(state: &mut State, said: Said) {
+        state.said.extend(said);
+    }
+
     pub(super) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
         let state = &mut app.embed_workspace.desktop;
         if state.ctx.is_none() {
             state.ctx = Some(ctx.clone());
         }
+        // The app draws its panel only while its workspace shows it; over Design it draws only the
+        // layer.
+        let shown = state.shown;
+        if let Some(hosted) = &mut state.hosted {
+            hosted.host.set_shown(shown);
+        }
+        let said = std::mem::take(&mut state.said);
+        tell(app, said);
+        let state = &mut app.embed_workspace.desktop;
         if !state.shown
             && let Some(hosted) = &mut state.hosted
         {
@@ -446,9 +466,16 @@ mod desktop {
     /// Take in everything the app sent, adding what it says for the status line to `said`; the
     /// reply to command `serial` (0: none awaited), once it came, is returned.
     fn take_events_until(hosted: &mut Hosted, said: &mut Said, serial: u32) -> Option<Result<Value, String>> {
+        let events = hosted.host.poll();
+        handle_events(hosted, said, events, serial)
+    }
+
+    /// Handle what the app sent ([`Host::poll`]'s events), adding what it says for the status line
+    /// to `said`; the reply to command `serial` (0: none awaited), when among them, is returned.
+    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, serial: u32) -> Option<Result<Value, String>> {
         let label = hosted.known.label;
         let mut answer = None;
-        for event in hosted.host.poll() {
+        for event in events {
             match event {
                 HostEvent::Connected { app, tool_sets } => {
                     log::info!("embed: {app} is running inside SolidCraft");
@@ -561,6 +588,8 @@ mod desktop {
         let free = crate::viewport_layout::free_rect(rect, &crate::shell::covered_rects(app)).shrink(8.0);
         let clear = (free.is_positive() && rect.contains_rect(free)).then(|| [free.left() - rect.left(), free.top() - rect.top(), free.width(), free.height()]);
         let camera = craft_embed::protocol::Camera {
+            // The host numbers each camera it sends (`Host::set_camera`).
+            serial: 0,
             view: app.cam.view().to_f32(),
             projection: app.cam.proj(aspect, near, far).to_f32(),
             reversed_z: false,
@@ -568,7 +597,7 @@ mod desktop {
         };
         let shown = app.session.uid;
         let state = &mut app.embed_workspace.desktop;
-        let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        let (Some(hosted), Some(_)) = (&mut state.hosted, &state.render_state) else { return };
         if hosted.stopped.is_some() || !hosted.host.offered_parts().iter().any(|part| part.role == Role::Layer3d) {
             return;
         }
@@ -577,8 +606,20 @@ mod desktop {
         if hosted.design.as_ref().is_none_or(|(uid, ..)| *uid != shown) {
             return;
         }
-        hosted.host.set_camera(camera);
-        hosted.layer.show_layer(ui, &mut hosted.host, render_state, rect);
+        let moved = hosted.host.set_camera(camera);
+        hosted.layer.place_layer(ui, &mut hosted.host, rect);
+        // Lock-step: when the camera moved, wait for the layer drawn from it, so the results and
+        // the design are drawn from one camera and the results do not trail the orbit. A slow app
+        // shows its newest layer after the wait instead.
+        if let Some(serial) = moved {
+            let events = hosted.host.wait_for_frame(craft_embed::protocol::Surface::Part(Role::Layer3d), serial, LOCKSTEP_WAIT);
+            let mut said = Vec::new();
+            let _ = handle_events(hosted, &mut said, events, 0);
+            tell_later(&mut app.embed_workspace.desktop, said);
+        }
+        let state = &mut app.embed_workspace.desktop;
+        let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        hosted.layer.paint_layer(ui, &hosted.host, render_state, rect);
     }
 
     pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {

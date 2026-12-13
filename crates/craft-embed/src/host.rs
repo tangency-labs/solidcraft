@@ -68,6 +68,8 @@ pub struct Frame {
     /// The whole texture, which is usually larger than the frame.
     pub texture_width: u32,
     pub texture_height: u32,
+    /// The serial of the camera a `Layer3d` frame was drawn from; 0 for other surfaces.
+    pub camera: u32,
 }
 
 /// One of the guest's surfaces as the host holds it: its textures and the frame on show.
@@ -108,8 +110,11 @@ pub struct Host {
     save_serial: u32,
     /// The design file last named to the guest (feature `design`).
     design: Option<String>,
-    /// The camera last sent (feature `layer3d`).
+    /// The camera last sent (feature `layer3d`), and its serial.
     camera: Option<Camera>,
+    camera_serial: u32,
+    /// Whether the host shows the panel, as last told to the guest.
+    shown: bool,
 }
 
 impl Host {
@@ -169,6 +174,8 @@ impl Host {
             save_serial: 0,
             design: None,
             camera: None,
+            camera_serial: 0,
+            shown: true,
         })
     }
 
@@ -226,7 +233,7 @@ impl Host {
                         (Err(e), _) => events.push(HostEvent::Warning(format!("could not open the guest's textures: {e}"))),
                     }
                 }
-                GuestToHost::FrameReady { surface, generation, index, width, height } => {
+                GuestToHost::FrameReady { surface, camera, generation, index, width, height } => {
                     let Some(view) = self.view_mut(surface) else { continue };
                     if generation != view.generation {
                         continue; // A frame of a pool we never opened or have replaced.
@@ -246,6 +253,7 @@ impl Host {
                         height,
                         texture_width: view.pool_size.0,
                         texture_height: view.pool_size.1,
+                        camera,
                     };
                     let previous = view.frame.replace(shown);
                     if surface == Surface::Panel {
@@ -486,12 +494,46 @@ impl Host {
 
     /// The host's camera, for the `Layer3d` part (feature `layer3d`). Cheap to call every frame: it
     /// only sends when the camera moved, and only to a guest that speaks [`LAYER3D`].
-    pub fn set_camera(&mut self, camera: Camera) {
-        if self.camera == Some(camera) || !self.speaks(LAYER3D) {
-            return;
+    /// Returns the serial the new camera was sent with, when it was sent: its layer frame names it
+    /// ([`Frame::camera`]). Sending it grants the guest a frame (as [`Host::begin_frame`] does), so
+    /// the layer for a moved camera is drawn at once, with no request in between.
+    pub fn set_camera(&mut self, camera: Camera) -> Option<u32> {
+        let unchanged = self.camera.is_some_and(|last| Camera { serial: last.serial, ..camera } == last);
+        if unchanged || !self.speaks(LAYER3D) {
+            return None;
         }
+        self.camera_serial = self.camera_serial.wrapping_add(1);
+        let camera = Camera { serial: self.camera_serial, ..camera };
         self.camera = Some(camera);
         self.send_quietly(&HostToGuest::Camera(camera));
+        self.frame_requested = false;
+        Some(self.camera_serial)
+    }
+
+    /// Wait up to `timeout` for `surface`'s frame drawn from camera `serial` or a later one, taking
+    /// in whatever else the guest sends meanwhile (returned, for the caller to handle as `poll`'s).
+    /// A host that waits so before drawing its own frame shows the guest's layer and its own view
+    /// from one camera: no lag between them, at the cost of the guest's drawing time.
+    pub fn wait_for_frame(&mut self, surface: Surface, serial: u32, timeout: Duration) -> Vec<HostEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            events.extend(self.poll());
+            let drawn = self.frame_of(surface).is_some_and(|frame| frame.camera.wrapping_sub(serial) < u32::MAX / 2);
+            if drawn || self.exited || Instant::now() >= deadline {
+                return events;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    /// Whether the host shows the panel (a host that shows only a guest's layer hides it): a
+    /// guest with its panel hidden draws only its placed parts. Cheap to call every frame.
+    pub fn set_shown(&mut self, shown: bool) {
+        if self.shown != shown {
+            self.shown = shown;
+            self.send_quietly(&HostToGuest::Shown { shown });
+        }
     }
 
     /// The host's design is gone (feature `design`); the guest keeps its model.

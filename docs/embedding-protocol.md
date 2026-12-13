@@ -332,8 +332,8 @@ host   Camera { serial: u32, view: [f32; 16], projection: [f32; 16], reversed_z:
 The guest's 3D scene drawn over the host's own 3D view, as if both apps drew one scene: a
 simulation's mesh and results on the design they belong to.
 
-- The host sends `Camera` whenever its view moves, before the `DrawNext` of the frame that shows
-  it. `view` and `projection` are column-major 4 × 4 matrices: `view` maps the design's
+- The host sends `Camera` whenever its view moves. It also grants a frame, as `DrawNext` does: the
+  guest draws the layer for it at once, with no `RequestFrame` in between. `view` and `projection` are column-major 4 × 4 matrices: `view` maps the design's
   coordinates, in millimetres, to the host's eye space, and `projection` maps eye space to clip
   space exactly as the host draws (wgpu's 0 to 1 depth). `reversed_z` says the host's near plane is
   at depth 1. A guest whose model is in other units scales to millimetres itself.
@@ -346,8 +346,13 @@ simulation's mesh and results on the design they belong to.
   over the host's where the guest's depth is in front of the host's (nearer, by `reversed_z`), and
   dropped where it is behind. The host's own transparent and overlay drawing (selection, labels)
   goes on top. A host that cannot read its depth composites without the test, the layer in front.
-- While the camera moves the host composites the newest layer even when its `camera` is older
-  than the view on screen; it is at most a frame behind.
+- Lock-step: when its camera moved, the host waits, up to a limit, for the layer frame whose
+  `camera` is that serial before it draws its own frame. The guest's layer and the host's view are
+  then drawn from one camera and the layer does not trail an orbit; the host's frame rate while
+  the camera moves is the guest's drawing time at most. Past the limit the host composites the
+  newest layer it has (SolidCraft waits 30 ms).
+- While the host shows only the layer, it hides the guest's panel (`Shown { shown: false }`), and
+  the guest draws nothing into the panel, only its placed parts.
 - `clear` is the part of the layer the host's own controls (its floating ribbon, panels and
   navigation) leave uncovered. The guest draws what it adds to its scene there, such as a results
   legend; the whole layer when `None`.
@@ -525,8 +530,9 @@ with these parts of version 2 already in:
   - `surfaces`: `parts` in `Hello`, `PartPlaced` and `PartRemoved` (no serial yet), and a `surface`
     on `SurfaceSet`, `FrameReady`, `FrameRelease` and `Input` (the panel when absent); the `Ribbon`
     part holds the guest's tabs and buttons without its workspace switcher;
-  - `layer3d`: `Camera` without a serial, and a layer with no depth texture yet, which the host lays
-    in front of its view rather than testing it against its own depth;
+  - `layer3d`: `Camera` with its serial and `clear`, the layer frame naming its camera, lock-step,
+    and `Shown` for the panel; the layer has no depth texture yet, so the host lays it in front of
+    its view rather than testing it against its own depth;
   - `design`: all five messages, `bodies` included;
   - `commands`: `Run` and `Ran`.
 

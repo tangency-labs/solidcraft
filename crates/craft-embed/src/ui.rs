@@ -127,6 +127,22 @@ impl OffscreenUi {
         clear: [f32; 4],
         run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
     ) -> Result<FrameOutput> {
+        self.frame_with_parts(guest, index, index.is_some(), clear, run)
+    }
+
+    /// [`OffscreenUi::frame_with`], drawing the panel only with an `index`, and the placed parts
+    /// when `draw_parts`: a host that hides the panel (and shows only a part, such as a 3D layer
+    /// over its own view) gets its parts without the guest drawing the panel it does not show.
+    pub fn frame_with_parts(
+        &mut self,
+        guest: &mut Guest,
+        index: Option<usize>,
+        draw_parts: bool,
+        clear: [f32; 4],
+        run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
+    ) -> Result<FrameOutput> {
+        // The camera this pass draws the 3D layer from: a newer one may arrive while it runs.
+        let camera = guest.camera();
         let (width, height, pixels_per_point) = guest.size();
         let input = self.input_for(guest, Surface::Panel, egui::ViewportId::ROOT, (width, height, pixels_per_point));
         let parts: Vec<(Role, egui::RawInput)> = guest
@@ -179,11 +195,11 @@ impl OffscreenUi {
         let drawn = match index {
             Some(index) => {
                 let shapes = std::mem::take(&mut output.shapes);
-                self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear).map(|()| true)
+                self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear, camera)
             }
-            None => Ok(false),
+            None => Ok(()),
         };
-        if drawn.as_ref().is_ok_and(|drawn| *drawn) {
+        if drawn.is_ok() && draw_parts {
             // A part without a free texture keeps its last frame on show this time.
             for (role, part) in &mut parts {
                 let Some(role) = *role else { continue };
@@ -192,7 +208,7 @@ impl OffscreenUi {
                 let clear = if role == Role::Layer3d { [0.0; 4] } else { clear };
                 if let Some(index) = guest.acquire_on(surface) {
                     let shapes = std::mem::take(&mut part.shapes);
-                    if let Err(e) = self.draw(guest, surface, index, shapes, part.pixels_per_point, clear) {
+                    if let Err(e) = self.draw(guest, surface, index, shapes, part.pixels_per_point, clear, camera) {
                         log::warn!("could not draw part {role:?}: {e}");
                     }
                 }
@@ -233,8 +249,19 @@ impl OffscreenUi {
         input
     }
 
-    /// Draw `shapes` into texture `index` of `surface` and hand it to the host.
-    fn draw(&mut self, guest: &mut Guest, surface: Surface, index: usize, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32, clear: [f32; 4]) -> Result<()> {
+    /// Draw `shapes` into texture `index` of `surface` and hand it to the host; a 3D layer's frame
+    /// names `camera`, the camera it was drawn from.
+    #[allow(clippy::too_many_arguments, reason = "one frame's surface, target, shapes, scale, clear and camera")]
+    fn draw(
+        &mut self,
+        guest: &mut Guest,
+        surface: Surface,
+        index: usize,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        clear: [f32; 4],
+        camera: u32,
+    ) -> Result<()> {
         let Some(texture_size) = guest.texture_size_of(surface) else { return Ok(()) };
         let Some((width, height, _)) = guest.size_of(surface) else { return Ok(()) };
         self.ensure_targets(guest, surface, texture_size);
@@ -278,7 +305,10 @@ impl OffscreenUi {
         }
         let submission = guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
         drop(renderer);
-        guest.present_on(surface, index, submission)
+        match surface {
+            Surface::Part(Role::Layer3d) => guest.present_layer(index, submission, camera),
+            _ => guest.present_on(surface, index, submission),
+        }
     }
 
     /// Make `surface`'s MSAA and depth targets match its textures (they change on a large resize).
@@ -335,9 +365,21 @@ impl GuestPanel {
     /// the host's view's. Call every frame the view is shown, after [`Host::poll`] and after the
     /// host drew its view into `rect`.
     pub fn show_layer(&mut self, ui: &egui::Ui, host: &mut Host, render_state: &egui_wgpu::RenderState, rect: egui::Rect) {
-        let pixels_per_point = ui.ctx().pixels_per_point();
-        self.track_size(host, rect, pixels_per_point);
+        self.place_layer(ui, host, rect);
+        self.paint_layer(ui, host, render_state, rect);
+    }
+
+    /// The first half of [`GuestPanel::show_layer`]: place the layer at `rect` and grant the guest
+    /// its frame. A host that waits for the frame drawn from its camera
+    /// ([`Host::wait_for_frame`]) does so between this and [`GuestPanel::paint_layer`].
+    pub fn place_layer(&mut self, ui: &egui::Ui, host: &mut Host, rect: egui::Rect) {
+        self.track_size(host, rect, ui.ctx().pixels_per_point());
         host.begin_frame();
+    }
+
+    /// The second half of [`GuestPanel::show_layer`]: paint the newest layer frame over `rect`.
+    pub fn paint_layer(&mut self, ui: &egui::Ui, host: &Host, render_state: &egui_wgpu::RenderState, rect: egui::Rect) {
+        let pixels_per_point = ui.ctx().pixels_per_point();
         let Some(frame) = host.frame_of(self.surface) else { return };
         let id = self.texture_id(render_state, frame.key, &frame.view);
         let uv = egui::Rect::from_min_max(

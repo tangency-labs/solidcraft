@@ -88,7 +88,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
             crate::tool_sets::give(&offscreen.ctx, enabled);
         }
         let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
-        let output = offscreen.frame_with(guest, index, clear, |ctx, mut input| {
+        // The placed parts are drawn in every pass but the closing one, also while the host hides
+        // the panel (no `index`): a 3D layer over the host's own view.
+        let output = offscreen.frame_with_parts(guest, index, !close, clear, |ctx, mut input| {
             if close {
                 input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
             }
@@ -164,6 +166,9 @@ pub(crate) fn pace(
     let mut closing = false;
     let mut repaint_at: Option<Instant> = None;
     let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
+    // A frame can be drawn when the panel has a free texture, or when the host hides the panel and
+    // only the placed parts are drawn.
+    let drawable = |guest: &Guest| !guest.panel_shown() || guest.acquire().is_some();
     loop {
         // Ask before waiting: the answer is what ends the wait.
         if changed && !may_draw && !requested {
@@ -174,7 +179,7 @@ pub(crate) fn pace(
         // The earliest of a repaint egui asked for and the textures' trim.
         let wake = [repaint_at, guest.trim_due()].into_iter().flatten().min();
         let timeout = match (ready, wake) {
-            (true, _) if guest.acquire().is_some() => Duration::ZERO,
+            (true, _) if drawable(guest) => Duration::ZERO,
             // Every texture is with the host: wait for a release rather than spin.
             (true, _) => TEXTURE_WAIT,
             (false, Some(at)) => at.saturating_duration_since(Instant::now()).min(IDLE),
@@ -210,10 +215,14 @@ pub(crate) fn pace(
                     designs.push(request);
                     changed = true;
                 }
+                // A new camera grants a frame, as `DrawNext` does: the layer for it is drawn at once.
                 GuestEvent::Camera(camera) => {
                     crate::surfaces::give_camera(&offscreen.ctx, camera);
                     changed = true;
+                    may_draw = true;
+                    requested = false;
                 }
+                GuestEvent::Shown(_) => changed = true,
             }
         }
         if closing {
@@ -227,7 +236,7 @@ pub(crate) fn pace(
         // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
         // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
         // panel waits until the panel shows.)
-        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && guest.acquire().is_some()) {
+        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && drawable(guest)) {
             let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
             let pass = draw(guest, offscreen, None, step)?;
             if pass.close {
@@ -250,11 +259,16 @@ pub(crate) fn pace(
         if !(changed && may_draw) {
             continue;
         }
-        let Some(index) = guest.acquire() else { continue };
+        // A hidden panel is not drawn: only the placed parts are.
+        let index = match (guest.panel_shown(), guest.acquire()) {
+            (false, _) => None,
+            (true, Some(index)) => Some(index),
+            (true, None) => continue,
+        };
 
         let started = Instant::now();
         let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
-        let pass = draw(guest, offscreen, Some(index), step)?;
+        let pass = draw(guest, offscreen, index, step)?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {
             guest.goodbye();
