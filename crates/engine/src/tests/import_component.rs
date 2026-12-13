@@ -2401,3 +2401,19 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #31156: a STEP assembly holds the captured places, so a move not captured yet is said.
+#[test]
+fn step_export_says_a_move_not_captured_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    let id = s.doc.occurrences[0].id;
+    let mut moved = s.doc.occurrences[0].transform;
+    moved[0][3] += 50.0;
+    s.pending_moves.insert(id, moved);
+    let path = dir.path().join("moved.step");
+    let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
+}
