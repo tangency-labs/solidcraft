@@ -410,3 +410,26 @@ fn a_state_moves_between_every_configuration_and_one() {
     assert_eq!(listed(&mut s), (vec!["B view".to_string(), "Lid off".to_string()], vec![]));
     assert!(s.doc.config_display_states.is_empty(), "an empty list is no list");
 }
+
+/// A configuration's appearance column decides that body's look: the state it brings back does
+/// not paint over it, but still brings back what else it stored.
+#[test]
+fn a_restored_state_leaves_the_looks_a_column_decides() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.configure", &json!({"appearances": [&n[0]]})).unwrap();
+    s.execute("config.row", &json!({"name": "A", "values": {format!("appearance:{}", n[0]): "ABS - Red"}})).unwrap();
+    s.execute("config.row", &json!({"name": "B", "values": {format!("appearance:{}", n[0]): "ABS - Blue"}})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
+    s.execute("display.save", &json!({"name": "B view"})).unwrap();
+    let blue = s.doc.appearances.bodies.get(&n[0]).cloned().unwrap();
+
+    // The column changes to red-for-B; the state still holds blue for the first body.
+    s.execute("config.row", &json!({"name": "B", "values": {format!("appearance:{}", n[0]): "ABS - Red"}})).unwrap();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#ff00ff"})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    let first = s.doc.appearances.bodies.get(&n[0]).cloned().unwrap();
+    assert_ne!(first, blue, "the column's look is kept, not the state's");
+    assert_eq!(s.doc.appearances.bodies.get(&n[1]).unwrap().color, [0, 255, 0], "the rest of the state's looks come back");
+}

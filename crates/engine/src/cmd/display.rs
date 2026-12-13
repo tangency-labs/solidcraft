@@ -165,7 +165,46 @@ pub(crate) fn show_remembered_state(s: &mut Session) {
     let Some(name) = s.doc.config_display_state_choice.get(&id).cloned() else { return };
     if let Some((_, state)) = s.doc.find_display_state(&name) {
         let state = state.clone();
+        // The looks the configuration's own appearance columns set stay: the state brings back
+        // what is shown and the looks of everything else.
+        let before = s.doc.appearances.clone();
         show_state(s, &state);
+        keep_column_looks(s, &before);
+    }
+}
+
+/// Put back, from `before`, the looks that the active configuration's appearance columns decide.
+fn keep_column_looks(s: &mut Session, before: &solidcraft_doc::appearance::Appearances) {
+    use solidcraft_doc::config::Column;
+    let columns = s.doc.configs.columns.clone();
+    if !columns.iter().any(|c| matches!(c, Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_))) {
+        return;
+    }
+    let mut looks = s.doc.appearances.clone();
+    for column in &columns {
+        match column {
+            Column::Appearance(body) => match before.bodies.get(body) {
+                Some(look) => {
+                    looks.bodies.insert(body.clone(), look.clone());
+                }
+                None => {
+                    looks.bodies.remove(body);
+                }
+            },
+            Column::ComponentAppearance(id) => match before.components.get(id) {
+                Some(look) => {
+                    looks.components.insert(*id, look.clone());
+                }
+                None => {
+                    looks.components.remove(id);
+                }
+            },
+            Column::FaceAppearance(_) => looks.faces = before.faces.clone(),
+            _ => {}
+        }
+    }
+    if looks != s.doc.appearances {
+        s.doc_mut().appearances = looks;
     }
 }
 
