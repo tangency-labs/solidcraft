@@ -1532,6 +1532,92 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Claude Code's own read and search tools (`Read`, `Find`/`Glob`, `grep`) may also read files and
+/// folders inside any folder the user explicitly listed under Preferences → Assistant → Allowed
+/// Folders (`agent_allowed_paths`), without attaching them to each chat. Reads outside those
+/// folders, path-traversal steps, symlinks escaping the folder, and all writes remain declined.
+#[test]
+fn claude_code_reads_files_in_allowed_folders() {
+    let d = attachable("allowed_folders");
+    let (library, sub, outside) = (d.join("library"), d.join("library").join("bearings"), d.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let part_note = sub.join("bk25.txt");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&part_note, b"bk25").unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::All);
+    app.preferences.agent_allowed_paths.push(library.to_string_lossy().into_owned());
+
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+
+    // Read a file inside an allowed folder (not attached in the chat).
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, question(1, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "file inside allowed folder");
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once without chat noise");
+
+    // Find/Glob on the allowed folder and a nested subfolder.
+    on_permission(&mut app, question(2, format!("Find `{}` `*`", sub.display()), Some("search"), opts(), Some(&sub)));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "nested subfolder inside allowed folder");
+    on_permission(&mut app, question(3, format!("Find `{}` `*`", library.display()), Some("search"), opts(), Some(&library)));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "allowed folder itself");
+
+    // Reads outside allowed folders and path traversal remain declined.
+    agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
+    on_permission(&mut app, question(4, "Read secret.txt".into(), Some("read"), opts(), Some(&secret)));
+    assert!(declined(4), "outside allowed folders");
+    on_permission(&mut app, question(5, "Read secret.txt".into(), Some("read"), opts(), Some(&library.join("../outside/secret.txt"))));
+    assert!(declined(5), "stepping out of allowed folder");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, sub.join("escape.txt")).unwrap();
+        on_permission(&mut app, question(6, "Read escape.txt".into(), Some("read"), opts(), Some(&sub.join("escape.txt"))));
+        assert!(declined(6), "symlink escaping allowed folder");
+    }
+
+    // Writes inside an allowed folder remain strictly declined (read-only confinement).
+    let write_q = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(sub.join("new.txt")),
+        ..question(7, format!("Write {}", sub.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write_q);
+    assert!(declined(7), "writes remain blocked even inside allowed folders");
+
+    // Allowed folders persist across New chat, are ignored while organization policy locks
+    // `ai_permissions`, and removing the folder immediately revokes access.
+    new_chat(&mut app);
+    on_permission(&mut app, question(8, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(8).as_deref(), Some("permission: 8 Some(\"allow\")"), "allowed folder persists after New chat");
+    for mode in ["ask", "all"] {
+        app.policy = crate::policy::Policy::from_json(&format!(r#"{{"AiPermissions": "{mode}"}}"#));
+        crate::policy::enforce(&mut app);
+        let key = if mode == "ask" { 9 } else { 10 };
+        on_permission(&mut app, question(key, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+        assert!(declined(key), "allowed folder ignored when AiPermissions policy locks ai_permissions ({mode})");
+    }
+    app.policy = crate::policy::Policy::default();
+    app.preferences.agent_allowed_paths.clear();
+    on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert!(declined(11), "removing folder from Preferences revokes read access");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Claude Code's adapter started by a command that doesn't name it (a wrapper script, `node
 /// …/dist/index.js`) reads nothing unsent either, under Allow everything: a question the adapter
 /// names as one of its read tools is declined, while the same question from an agent that names
@@ -2577,6 +2663,58 @@ fn shared_session_allows_document_activate_and_close_while_per_tab_refuses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A turn that opened saved designs behind the shown one closes them all by `document` at its end,
+/// the last one opened included: that is the tab the turn is attached to, and closing it was
+/// refused as "an Assistant turn is working on it" while every other tab closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_closes_every_background_tab_it_opened_including_its_own() {
+    for shared in [false, true] {
+        let (mut app, tools_tx) = app_in_a_turn();
+        let ctx = egui::Context::default();
+        app.agent_chat.running_kind = Some(agents::Kind::Acp);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        let main_id = app.session.document_id.clone();
+        let mut opened = Vec::new();
+        for _ in 0..3 {
+            let mut design = solidcraft_engine::Session::default();
+            design.mark_saved();
+            opened.push(design.document_id.clone());
+            crate::documents::open_tab_behind(&mut app, design).unwrap();
+            // As a design the turn opens behind the shown one: the turn goes on in that tab.
+            let tab = app.docs.slot(app.docs.active + 1).expect("opened tab").tab;
+            crate::agent_chat::rebind_turn_to_background_tab(&mut app, tab);
+        }
+        let turn = app.agent_chat.active_turn().unwrap();
+
+        let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                pump_tools(app);
+                app.poll_control_jobs(&ctx);
+                app.drain_control(&ctx);
+                if let Ok(v) = rx.try_recv() {
+                    return v;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for assistant tool reply");
+                std::thread::yield_now();
+            }
+        };
+        for id in &opened {
+            let params = json!({"document_id": id, "then_activate": main_id});
+            let closed = pump(&mut app, ask(&tools_tx, "engine.execute", json!({"document": id, "command": "document.close", "params": params})));
+            assert_eq!(closed["ok"], true, "shared {shared}: {closed}");
+            assert_eq!(closed["result"]["closed_document_id"], json!(id), "shared {shared}: {closed}");
+        }
+        assert_eq!(app.docs.count(), 1, "shared {shared}");
+        assert_eq!(app.session.document_id, main_id, "shared {shared}");
+        assert_eq!(app.docs.closing_busy, None, "shared {shared}: no confirmation is asked");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "shared {shared}: the turn goes on");
+        assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()), "shared {shared}: in the tab shown");
+    }
+}
+
 /// With `agent_shared_session` enabled (Part of #23624), `component.edit_in_place` and
 /// `component.finish_edit` execute mid-turn without deferring or cancelling the active turn, and
 /// update the parent assembly's linked component; per-tab mode still defers them until turn end.
@@ -3583,6 +3721,136 @@ fn preferences_custom_instructions_sync_on_commit_and_ignore_cancel() {
             acp::system_note("Updated live rule."),
         ]
     );
+    disconnect(&mut h.app);
+}
+
+/// A window's event loop on a simulated clock: it keeps the soonest repaint asked of `ctx`, from a
+/// frame or from another thread, and runs each frame when it falls due.
+#[cfg(not(target_arch = "wasm32"))]
+struct SimulatedWindow {
+    ctx: egui::Context,
+    now: Arc<std::sync::Mutex<f64>>,
+    due: Arc<std::sync::Mutex<Option<f64>>>,
+    frames: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SimulatedWindow {
+    /// The window paints its first frame at once, as one does when it opens: egui calls the
+    /// callback only for a repaint sooner than the one it holds until a frame runs, and what was
+    /// asked of `ctx` before the window had no callback to reach.
+    fn new(ctx: &egui::Context) -> Self {
+        let now = Arc::new(std::sync::Mutex::new(0.0));
+        let due = Arc::new(std::sync::Mutex::new(Some(0.0)));
+        let (clock, next) = (now.clone(), due.clone());
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT {
+                let when = *clock.lock().unwrap() + info.delay.as_secs_f64();
+                let mut next = next.lock().unwrap();
+                *next = Some(next.map_or(when, |due| due.min(when)));
+            }
+        });
+        SimulatedWindow { ctx: ctx.clone(), now, due, frames: 0 }
+    }
+
+    /// Moves the clock on to `t`, running on the way each frame that falls due.
+    fn run_until(&mut self, t: f64, frame: &mut dyn FnMut(&egui::Context)) {
+        loop {
+            let next = self.due.lock().unwrap().take_if(|due| *due <= t);
+            let Some(due) = next else { break };
+            let at = due.max(*self.now.lock().unwrap());
+            *self.now.lock().unwrap() = at;
+            let mut output = self.ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |ui| frame(ui.ctx()));
+            output.textures_delta.clear();
+            self.frames += 1;
+            assert!(self.frames < 100_000, "the window never stops repainting");
+        }
+        let mut now = self.now.lock().unwrap();
+        *now = now.max(t);
+    }
+}
+
+/// A streamed answer repaints the window a few times a second, not once per chunk. Ten seconds of
+/// chunks every 20 ms on a simulated clock: each chunk used to wake the window at once, so each
+/// one painted its own frames. The whole answer still shows within a tenth of a second of its
+/// last chunk.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_streamed_answer_keeps_to_its_repaint_budget() {
+    use backend::{HttpRequest, HttpStreamFn, HttpStreamResponse};
+    const CHUNKS: usize = 500;
+    const EVERY: f64 = 0.02;
+    // The stream gives the agent each line the test hands it, and says when the agent has it.
+    let (line_tx, line_rx) = channel::<Option<String>>();
+    let (taken_tx, taken_rx) = channel::<()>();
+    let lines = std::sync::Mutex::new((line_rx, taken_tx));
+    let http: backend::HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+    let http_stream: HttpStreamFn = Arc::new(move |_: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+        let lines = lines.lock().unwrap();
+        while let Ok(Some(line)) = lines.0.recv() {
+            on_line(&line);
+            let _ = lines.1.send(());
+        }
+        Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+    });
+    let give = |line: String| {
+        line_tx.send(Some(line)).unwrap();
+        taken_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the agent takes the line");
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.services.agent_http = Some(http);
+    h.app.services.agent_http_stream = Some(http_stream);
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "api-1".into(),
+        kind: agents::Kind::Api,
+        base_url: "http://localhost:11434/v1".into(),
+        model: "m".into(),
+        ..Default::default()
+    });
+    h.app.agent_chat.agent_id = Some("api-1".into());
+    let ctx = crate::fonts::test_context();
+    let until = |app: &mut SolveApp, done: &dyn Fn(&SolveApp) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(app) {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "timed out");
+            poll(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    connect(&mut h.app, &ctx);
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
+
+    let mut window = SimulatedWindow::new(&ctx);
+    send(&mut h.app, &ctx, "go".into());
+    let mut expected = String::new();
+    let (frames, last) = {
+        let mut frame = |ctx: &egui::Context| poll(&mut h.app, ctx);
+        // What connecting and sending asked for settles first.
+        window.run_until(1.0, &mut frame);
+        let before = window.frames;
+        let mut last = 1.0;
+        for k in 0..CHUNKS {
+            last = 1.0 + k as f64 * EVERY;
+            window.run_until(last, &mut frame);
+            let word = format!("w{k}.");
+            give(format!(r#"data: {{"choices":[{{"delta":{{"content":"{word}"}}}}]}}"#));
+            give(String::new());
+            expected.push_str(&word);
+        }
+        window.run_until(last + 0.1, &mut frame);
+        (window.frames - before, last)
+    };
+    eprintln!("streamed answer: {frames} frames for {CHUNKS} chunks in {:.0} s", last - 1.0 + EVERY);
+    let shown = match h.app.agent_chat.items.last() {
+        Some(Item::Agent { thought: false, text }) => text.clone(),
+        other => panic!("the answer is the last item: {other:?}"),
+    };
+    assert_eq!(shown, expected, "the whole answer shows within a tenth of a second of its last chunk");
+    assert!(frames <= 150, "a streamed answer repaints the window at most 15 times a second: {frames} frames for {CHUNKS} chunks");
+    line_tx.send(None).unwrap();
+    until(&mut h.app, &|a| a.agent_chat.state() == State::Ready);
     disconnect(&mut h.app);
 }
 
@@ -10168,6 +10436,69 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
     assert!(script.calls().iter().any(|c| c == "cancel"));
 }
 
+/// A request that names its `document` runs on that design once allowed, as it does without a
+/// question, even while the turn works on another tab in the background.
+#[test]
+fn an_allowed_request_follows_its_document_not_the_turns_tab() {
+    fn until_reply(app: &mut SolveApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_control(ctx);
+            app.now += 1.0;
+            crate::agent_cursor::step(app, ctx);
+            crate::file_load::tick(app, ctx);
+            app.poll_control_jobs(ctx);
+            if let Ok(response) = reply.try_recv() {
+                return response;
+            }
+            assert!(std::time::Instant::now() < deadline, "the allowed request did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agent_shared_session = true;
+    h.app.preferences.ai_permissions = agents::Mode::All;
+    h.app.agent_chat.backend = Some(Box::new(Script::default()));
+    h.app.agent_chat.state = Some(State::Ready);
+    let (tx, rx) = channel();
+    h.app.agent_chat.tools_rx = Some(rx);
+    h.app.session.doc_mut().name = "TabZero".into();
+    let mut tab_one = solidcraft_engine_app::session();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut h.app, tab_one).unwrap();
+
+    // The turn works on Tab 0; the user shows Tab 1.
+    let ctx = h.ctx.clone();
+    send(&mut h.app, &ctx, "build on tab zero".into());
+    crate::documents::switch(&mut h.app, 1);
+    assert_eq!(h.app.agent_chat.target_tab(), h.app.docs.slot(0).map(|s| s.tab));
+
+    // Without a question, a request naming Tab 1 runs on Tab 1.
+    let mut step = boxed(0.0);
+    step["document"] = json!("TabOne");
+    let direct = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", step);
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty());
+
+    // Asked and allowed, the same request goes to the same design.
+    h.app.preferences.ai_permissions = agents::Mode::Ask;
+    let mut step = boxed(20.0);
+    step["document"] = json!("TabOne");
+    let reply = ask(&tx, "engine.execute", step);
+    pump_tools(&mut h.app);
+    assert_eq!(h.app.agent_chat.waiting(), 1, "a modelling command asks");
+    let id = h.app.agent_chat.held[0].id;
+    approve(&mut h.app, id, true);
+    let allowed = until_reply(&mut h.app, &ctx, &reply);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_eq!(h.app.session.doc.features.len(), 2, "the allowed request runs on the tab its `document` names");
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty(), "the turn's own tab stays untouched");
+}
+
 /// In per-tab mode (`agent_shared_session == false`), `view.next_tab` and `view.previous_tab`
 /// are refused cleanly during an assistant turn instead of stranding the Assistant in a background tab.
 #[test]
@@ -11321,6 +11652,65 @@ fn assistant_follow_opened_tabs_off_background_chat_opens_without_stealing_activ
     assert_eq!(app.session.document_id, doc_b, "user's active design remains shown and undisturbed");
 }
 
+/// `doc.open {new_tab: true}` that opens the design behind the shown one (Follow tabs opened by
+/// the Assistant off) says so: a plain ok let the agent take the new design for the shown one, and
+/// read a later `document.close` refusal as the save before it having changed the tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_open_reply_says_the_design_opened_behind() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-open-reply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.solidcraft");
+    let next_path = dir.join("next.solidcraft");
+    save_box_design(&first_path, 20.0);
+    save_box_design(&next_path, 90.0);
+
+    for (shared, follow) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.preferences.agent_follow_opened_tabs = follow;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        app.run("file.save_as", json!({"path": first_path})).unwrap();
+        let origin_doc = app.session.document_id.clone();
+
+        send(&mut app, &ctx, "open next in a new tab".into());
+        let resp = chat_tool(
+            &mut app,
+            &tx,
+            &ctx,
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": next_path, "new_tab": true}, "allow_paths": [&dir]}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(app.docs.count(), 2, "shared={shared} follow={follow}");
+        assert_eq!(resp["result"]["features"], 1, "the reply still says what opened: {resp}");
+        if follow {
+            assert_eq!(app.docs.active, 1, "the opened design is shown (shared={shared})");
+            assert!(
+                resp["result"].get("background").is_none() && resp["result"].get("note").is_none(),
+                "a design shown gets the reply it always got (shared={shared}): {resp}"
+            );
+        } else {
+            assert_eq!((app.docs.active, &app.session.document_id), (0, &origin_doc), "the shown design stays shown (shared={shared})");
+            assert_eq!(resp["result"]["background"], true, "the reply must say the design opened behind (shared={shared}): {resp}");
+            let note = resp["result"]["note"].as_str().unwrap_or_default();
+            assert!(note.contains("Follow tabs opened by the Assistant") && note.contains("component.insert_design"), "{resp}");
+            // What the note says: the turn goes on with the opened design, behind.
+            assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
+            assert_eq!(app.session.doc.features.len(), 1, "the shown design is untouched (shared={shared})");
+            assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "the opened design got the box (shared={shared})");
+        }
+        ended(&script, "");
+        frame(&mut app);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
@@ -11783,4 +12173,25 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[test]
+fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_tooltip() {
+    let uncapped = backend::Usage { input_tokens: Some(570_000), output_tokens: None, context_window: Some(1_000_000), compact_window: None };
+    let (short, tip) = panel::format_usage(uncapped);
+    assert_eq!(short, "570k / 1M (57%)");
+    assert!(tip.contains("Context window: 1000000"), "{tip}");
+
+    let capped = backend::Usage { compact_window: Some(600_000), ..uncapped };
+    let (short, tip) = panel::format_usage(capped);
+    assert_eq!(short, "570k / 600k (95%)");
+    assert!(tip.contains("Auto-compact window: 600000"), "{tip}");
+    assert!(tip.contains("Model context window: 1000000"), "{tip}");
+
+    // A compact window larger than or equal to the model's context window is ignored.
+    let smaller_model =
+        backend::Usage { input_tokens: Some(100_000), output_tokens: None, context_window: Some(200_000), compact_window: Some(600_000) };
+    let (short, tip) = panel::format_usage(smaller_model);
+    assert_eq!(short, "100k / 200k (50%)");
+    assert!(tip.contains("Context window: 200000"), "{tip}");
 }

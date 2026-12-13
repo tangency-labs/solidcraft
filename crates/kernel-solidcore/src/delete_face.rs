@@ -890,10 +890,11 @@ fn stopped() -> bool {
 /// (the edit's first operand) as it was; an edge unless its history takes it whole from one edge
 /// of `input` with the same curve, interval, tolerance, number of uses and end vertices. An
 /// unchanged edge between faces whose surfaces the edit keeps passes the check again. The whole
-/// check where `result` has no history to say which. A check that cannot run is the error why,
-/// never a pass.
+/// check where `result` has no history to say which. A check that cannot run, or does not run
+/// because SMLib refuses `result` ([`crate::validation::Checked::gate`]), is the error why, never
+/// a pass.
 fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validation::CheckFailure>> {
-    let Some(history) = result.history() else { return crate::validation::failing_check(result) };
+    let Some(history) = result.history() else { return crate::validation::failing_check(result)?.gate() };
     let (before, after) = (input.record(), result.record());
     let mut faces: BTreeSet<usize> = history
         .faces
@@ -922,7 +923,7 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)?.gate()? {
         return Ok(Some(failure));
     }
     crossing_loop(result, &faces)
@@ -1463,6 +1464,51 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     Ok(confirm_planar_heal(body, rec, del, walls, healed))
 }
 
+/// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge
+/// of `f` (an edge of no other face, so only on a sheet): the nearest point near the gap where
+/// that edge's line meets the plane of another neighbour.
+#[allow(clippy::too_many_arguments)]
+fn free_end(
+    asm: &Assembly,
+    efaces: &HashMap<u32, Vec<usize>>,
+    planes: &HashMap<usize, (Vec3, f64)>,
+    neighbours: &BTreeSet<usize>,
+    f: usize,
+    v: u32,
+    p: Vec3,
+    near_gap: Aabb3,
+    size: f64,
+) -> Option<Vec3> {
+    planes.get(&f)?;
+    let face = asm.faces.get(f)?.as_ref()?;
+    let others: Vec<([f64; 3], f64)> = neighbours.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
+    let mut best: Option<(f64, Vec3)> = None;
+    for u in face.loops.iter().flatten() {
+        let free = efaces.get(&u.edge).is_some_and(|fs| fs.len() == 1);
+        let straight = matches!(asm.edges.get(u.edge as usize).map(|e| &e.curve), Some(Curve::Line { .. }));
+        let Some((a, b)) = asm.ends(u) else { continue };
+        let far = if a == v {
+            b
+        } else if b == v {
+            a
+        } else {
+            continue;
+        };
+        let Some(q) = asm.point(far) else { continue };
+        if !free || !straight {
+            continue;
+        }
+        // where the edge's line meets the other neighbours' planes, measured from `p` (solidcore)
+        for (gap, x) in solidcore_ops::cap::line_planes_points(arr(p), arr(q), &others, size * 1e-9) {
+            let x = Vec3::from(x);
+            if near_gap.contains(x) && best.is_none_or(|(g, _)| gap < g) {
+                best = Some((gap, x));
+            }
+        }
+    }
+    best.map(|(_, x)| x)
+}
+
 fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> bool {
     efaces.get(&e).is_some_and(|fs| fs.iter().any(|x| del.contains(x)))
 }
@@ -1756,6 +1802,15 @@ impl Gap {
                 continue;
             }
             let p = asm.point(*v).ok_or_else(|| fail("vertex"))?;
+            // A corner at the end of a sheet's free straight edge, on one plane (a round between
+            // two sheets, open at its ends, #26563): it slides along that edge to where the edge
+            // meets another neighbour's plane, not to a corner elsewhere on its plane.
+            if let [f] = keep[..]
+                && let Some(c) = free_end(&asm, &efaces, &planes, &neighbours, f, *v, p, near_gap, size)
+            {
+                moved.insert(*v, c);
+                continue;
+            }
             let best = corners.iter().filter(|c| keep.iter().all(|x| on(**c, *x))).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
             if let Some(c) = best {
                 moved.insert(*v, *c);
@@ -2004,7 +2059,7 @@ mod tests {
         for radius in [6.0, 12.0] {
             assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
         }
-        assert!(crate::failing_check(&healed).unwrap().is_none());
+        assert!(crate::failing_check(&healed).unwrap().passed());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
         assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
@@ -2458,7 +2513,7 @@ mod tests {
         let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
-        assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
+        assert!(crate::failing_check(&back).unwrap().passed(), "{:?}", crate::failing_check(&back));
         let want = 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0;
         assert!((volume(&back) - want).abs() < 1e-9 * want, "{} against {want}", volume(&back));
     }
@@ -2561,7 +2616,7 @@ mod tests {
         assert!((pocketed.volume_at(1e-8).unwrap() - pocket_plate_volume()).abs() < 1e-6, "{}", pocketed.volume_at(1e-8).unwrap());
         let round = pocket_round(&pocketed, 3.0, 17.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
             let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
@@ -2599,7 +2654,7 @@ mod tests {
         let pocketed = plate_with_a_pocket();
         let round = pocket_round(&pocketed, 3.0, 3.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         assert_eq!(healed.face_count() + 1, pocketed.face_count());
         let want = pocket_plate_volume() - (4.0 - std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
@@ -2670,6 +2725,21 @@ mod tests {
         assert!(delete_faces(&pocketed, &round).is_ok());
     }
 
+    /// The pocket round at (3, 3), which heals when SMLib's check of the heal runs and passes, is
+    /// refused where SMLib's check does not run on the healed part (SMLib refuses it): a heal
+    /// nobody checked is never kept as if it passed, and the wedge it then tries is not kept
+    /// either, for the same reason.
+    #[test]
+    fn a_planar_heal_smlib_does_not_check_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = crate::validation::with_check_refused(|| delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("SMLib's check did not run") && why.contains("refused for a test"), "{why}");
+        assert!(delete_faces(&pocketed, &round).is_ok(), "checked, the heal is kept as before");
+    }
+
     /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
     /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
     /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
@@ -2730,7 +2800,7 @@ mod tests {
     fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
         let bracket = rounded_bracket(10.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
     }
@@ -2753,7 +2823,7 @@ mod tests {
     fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
@@ -3717,6 +3787,36 @@ mod tests {
         assert_eq!(rounds.len(), 2);
         let input = crate::Body::from_record(rounded.record().clone()).unwrap();
         same(&input, &[rounds[1], rounds[0], rounds[1]]);
+    }
+
+    /// #26563: a round or bevel between two sheets, open at its ends (no face beyond them).
+    /// Deleting it runs the two sheets back to their seam: two planar faces of 20 x 10 mm meeting
+    /// in a sharp edge, whether both ends are open or one end keeps its 10 x 10 mm face.
+    #[test]
+    fn deleting_a_round_open_at_both_or_one_end_of_a_sheet_meets_in_a_sharp_edge() {
+        let block = box_solid(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        for bevel in [true, false] {
+            for both_ends in [true, false] {
+                let cut = if bevel { chamfer(&block, &[Vec3::ZERO], 2.0) } else { fillet(&block, &[Vec3::ZERO], 2.0) }.unwrap();
+                let mut away = faces_where(&cut, |p| (p.y - 10.0).abs() < 1e-9);
+                away.extend(faces_where(&cut, |p| (p.z - 10.0).abs() < 1e-9));
+                away.extend(faces_where(&cut, |p| (p.x - 10.0).abs() < 1e-9));
+                if both_ends {
+                    away.extend(faces_where(&cut, |p| (p.x + 10.0).abs() < 1e-9));
+                }
+                assert_eq!(away.len(), if both_ends { 4 } else { 3 }, "{away:?}");
+                let sheet = crate::remove_faces(&cut, &away).unwrap();
+                let round = faces_where(&sheet, |p| p.y < 2.0 + 1e-6 && p.z < 2.0 + 1e-6);
+                assert_eq!(round.len(), 1, "{round:?}");
+                let healed = delete_faces(&sheet, &round).unwrap();
+                assert_eq!(healed.face_count(), if both_ends { 2 } else { 3 });
+                assert_eq!(faces_where(&healed, |p| p.z.abs() < 1e-9).len(), 1);
+                assert_eq!(faces_where(&healed, |p| p.y.abs() < 1e-9).len(), 1);
+                let area = healed.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().area;
+                let want = if both_ends { 400.0 } else { 500.0 };
+                assert!((area - want).abs() < 1e-6, "bevel {bevel}, both ends {both_ends}: {area} mm², want {want}");
+            }
+        }
     }
 
     /// A tetra on a 60 x 40 x 10 plate: base (20, 10), (40, 10), (30, 30) on the plate's top and

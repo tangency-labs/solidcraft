@@ -2914,7 +2914,7 @@ const FACES_BESIDE: usize = 4;
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
 /// [`make_trims_in_face_order`]), so no face makes anything on it; no attribute of its own
 /// on any face; and a helper that does not decline ([`crate::beside::declines`]: a cancel
-/// token whose polls are counted, one core, the browser build), asked before any trim is
+/// token whose polls are counted, one thread: the browser build without its worker pool), asked before any trim is
 /// made. A face's integration reads
 /// the body and writes only its own surface's continuation flags ([`Unclamped`], each face
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
@@ -2935,67 +2935,57 @@ fn summands_beside(
     origin: Point3,
     estimated: f64,
 ) -> Option<Vec<Vec<Summand>>> {
-    #[cfg(target_arch = "wasm32")]
+    if faces.len() < FACES_BESIDE
+        || crate::beside::declines(k)
+        || faces
+            .iter()
+            .any(|&f| attributes.has_mass(EntityRef::Face(f)))
     {
-        let _ = (
-            k, b, faces, attributes, behavior, accuracy, origin, estimated,
-        );
-        None
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if faces.len() < FACES_BESIDE
-            || crate::beside::declines(k)
-            || faces
-                .iter()
-                .any(|&f| attributes.has_mass(EntityRef::Face(f)))
+    // (no face has a mass attribute: each face's is the behaviour's)
+    let mass = {
+        let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+        if m.x < EFF_ZERO {
+            m.x = 1.0;
+        }
+        m
+    };
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None))
+            && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
         {
             return None;
         }
-        // (no face has a mass attribute: each face's is the behaviour's)
-        let mass = {
-            let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
-            if m.x < EFF_ZERO {
-                m.x = 1.0;
-            }
-            m
-        };
-        if let QueryTopology::Mutable(_) = b {
-            if !matches!(missing_uv_trim(b, None), Ok(None))
-                && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
-            {
-                return None;
-            }
-        }
-        let read: &Brep = b;
-        let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
-            let &f = faces.get(i)?;
-            face_summands(
-                wk,
-                &mut QueryTopology::Prepared(read),
-                f,
-                mass,
-                behavior,
-                accuracy,
-                origin,
-                estimated,
-            )
-            .ok()
-        })?;
-        let made: Vec<_> = made
-            .into_iter()
-            .map(|(summands, counted)| summands.map(|s| (s, counted)))
-            .collect::<Option<_>>()?;
-        // (the workers' work is the integration's: counted where it was made)
-        Some(
-            made.into_iter()
-                .map(|(summands, counted)| {
-                    k.work_counters.add_counted(&counted);
-                    summands
-                })
-                .collect(),
-        )
     }
+    let read: &Brep = b;
+    let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
+        let &f = faces.get(i)?;
+        face_summands(
+            wk,
+            &mut QueryTopology::Prepared(read),
+            f,
+            mass,
+            behavior,
+            accuracy,
+            origin,
+            estimated,
+        )
+        .ok()
+    })?;
+    let made: Vec<_> = made
+        .into_iter()
+        .map(|(summands, counted)| summands.map(|s| (s, counted)))
+        .collect::<Option<_>>()?;
+    // (the workers' work is the integration's: counted where it was made)
+    Some(
+        made.into_iter()
+            .map(|(summands, counted)| {
+                k.work_counters.add_counted(&counted);
+                summands
+            })
+            .collect(),
+    )
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
