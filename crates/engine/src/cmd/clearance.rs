@@ -16,6 +16,7 @@ use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
+use super::interference::{BothOrders, CheckedOrder};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
     Clearance as ClearanceReply, ClearanceParams, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds, Unchecked,
@@ -998,7 +999,8 @@ fn measure_pair(
 }
 
 /// Runs the exact intersection boolean for one pair under `Validation::EachStep`, retrying in
-/// reversed operand order, checking certified disjointness (`interiors_disjoint`), retrying in
+/// reversed operand order when the first order fails or misreads (a shared part bigger than the
+/// smaller body or outside both boxes), checking certified disjointness (`interiors_disjoint`), retrying in
 /// recentered and rigidly rotated local frames on kernel failure (verifying empty local-frame
 /// results via `overlap_witness`), and falling back to a sanity-checked `Validation::Off`
 /// measurement when SMLib's check alone refused the temporary overlap solid while both operands
@@ -1033,10 +1035,12 @@ fn intersect_pair(
             }
         }
     };
+    // Why a measured shared part cannot be this pair's (the boolean misread it).
+    let misread = |m: &solidcraft_kernel::MassMeasure| {
+        (m.volume > 0.0).then(|| super::interference::impossible_overlap_cached(m, (ia, ka), (ib, kb), masses)).flatten()
+    };
     let record_overlap = |m: solidcraft_kernel::MassMeasure, out: &mut PairResult| {
-        if m.volume > 0.0
-            && let Some(why) = super::interference::impossible_overlap_cached(&m, (ia, ka), (ib, kb), masses)
-        {
+        if let Some(why) = misread(&m) {
             if !is_cancelled() && solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
                 return;
             }
@@ -1086,74 +1090,82 @@ fn intersect_pair(
     // A pair whose shared part can't be worked out is reported, not passed as clear. SMLib's
     // check of the shared part runs here: a part it refuses is reported unless a sanity-checked
     // measurement-only fallback recovers a valid overlap when both operands passed SMLib's check.
-    match run_intersect(ka, kb) {
-        Ok(Some(o)) => match measure_near_origin(&o, at) {
-            Ok(m) => record_overlap(m, out),
-            Err(e) => {
-                out.unchecked = Some(e.to_string());
-                fallback_distance(out);
-            }
-        },
-        Err(first_err) => {
-            if is_cancelled() {
-                out.unchecked = Some(first_err.to_string());
-                return;
-            }
-            match run_intersect(kb, ka) {
-                Ok(Some(o)) => match measure_near_origin(&o, at) {
-                    Ok(m) => record_overlap(m, out),
-                    Err(e) => {
-                        out.unchecked = Some(e.to_string());
-                        fallback_distance(out);
-                    }
+    // A part bigger than the smaller body or outside both boxes (a misread) is not the end either:
+    // the other order and the re-framed retries may read the pair right.
+    let checked = |swapped: bool| {
+        let (x, y) = if swapped { (kb, ka) } else { (ka, kb) };
+        match run_intersect(x, y) {
+            Ok(None) => CheckedOrder::Empty,
+            Ok(Some(o)) => match measure_near_origin(&o, at) {
+                Ok(m) => match misread(&m) {
+                    Some(why) => CheckedOrder::Misread(why),
+                    None => CheckedOrder::Overlap(m),
                 },
-                Ok(None) => verify_empty(out),
-                Err(second_err) => {
-                    if is_cancelled() {
-                        out.unchecked = Some(first_err.to_string());
-                        return;
-                    }
-                    if solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
-                        return;
-                    }
-                    match retry_reframed_intersect(ka, kb, at, &is_cancelled) {
-                        ReframedIntersect::Overlap(m) => {
-                            record_overlap(m, out);
-                            return;
-                        }
-                        ReframedIntersect::Empty => {
-                            verify_empty(out);
-                            return;
-                        }
-                        ReframedIntersect::Cancelled => {
-                            out.unchecked = Some(first_err.to_string());
-                            return;
-                        }
-                        ReframedIntersect::Failed => {}
-                    }
-                    match super::interference::fallback_unchecked_overlap(
-                        ka,
-                        kb,
-                        (&first_err, &second_err),
-                        |o| measure_near_origin(o, at),
-                        |v| v > 0.0 && v >= min_volume,
-                        is_cancelled,
-                    ) {
-                        super::interference::UncheckedFallback::Measured(m) => {
-                            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
-                        }
-                        super::interference::UncheckedFallback::Cancelled => {
-                            out.unchecked = Some(first_err.to_string());
-                        }
-                        super::interference::UncheckedFallback::NotRecovered => {
-                            out.unchecked = Some(first_err.to_string());
-                            fallback_distance(out);
-                        }
-                    }
-                }
-            }
+                Err(e) => CheckedOrder::Unmeasured(e.to_string()),
+            },
+            Err(e) => CheckedOrder::Failed(e),
         }
-        Ok(None) => verify_empty(out),
+    };
+    let unsettled = match super::interference::run_both_orders(checked, is_cancelled) {
+        BothOrders::Empty => return verify_empty(out),
+        BothOrders::Overlap(m) => {
+            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+            return;
+        }
+        BothOrders::Unmeasured(why) => {
+            out.unchecked = Some(why);
+            fallback_distance(out);
+            return;
+        }
+        BothOrders::Cancelled(why) => {
+            out.unchecked = Some(why);
+            return;
+        }
+        BothOrders::Unsettled(u) => u,
+    };
+    if is_cancelled() {
+        out.unchecked = Some(unsettled.reason());
+        return;
+    }
+    if solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
+        return;
+    }
+    match retry_reframed_intersect(ka, kb, at, &is_cancelled) {
+        ReframedIntersect::Overlap(m) => {
+            record_overlap(m, out);
+            return;
+        }
+        ReframedIntersect::Empty if unsettled.misread.is_none() => {
+            verify_empty(out);
+            return;
+        }
+        // After a misread, an empty answer is one opinion against another: the pair stays
+        // unchecked unless the measurement-only fallback below recovers it.
+        ReframedIntersect::Empty => {}
+        ReframedIntersect::Cancelled => {
+            out.unchecked = Some(unsettled.reason());
+            return;
+        }
+        ReframedIntersect::Failed => {}
+    }
+    match super::interference::fallback_unchecked_overlap(
+        ka,
+        kb,
+        (unsettled.errs.0.as_ref(), unsettled.errs.1.as_ref()),
+        |o| measure_near_origin(o, at),
+        |v| v > 0.0 && v >= min_volume,
+        is_cancelled,
+    ) {
+        super::interference::UncheckedFallback::Measured(m) => {
+            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+        }
+        super::interference::UncheckedFallback::Cancelled => {
+            out.unchecked = Some(unsettled.reason());
+        }
+        super::interference::UncheckedFallback::NotRecovered => {
+            out.unchecked = Some(unsettled.reason());
+            fallback_distance(out);
+        }
     }
 }
 
