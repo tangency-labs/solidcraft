@@ -424,37 +424,42 @@ impl Document {
 }
 
 impl ConfigRule {
-    pub(super) fn preserve_length_units(&mut self, parameters: &BTreeSet<String>, unit: &str) {
-        if self.length_unit.is_none() {
-            self.length_unit = Some(unit.to_string());
-        }
-        fn annotate(parameter: &str, expression: &mut String, parameters: &BTreeSet<String>, unit: &str) {
-            if parameters.contains(parameter) && expression.trim().parse::<f64>().is_ok() {
+    /// Before the design's unit changes from `unit`: write out the unit each bare number about a
+    /// length is read in. A feature length's number is read in the rule's own `length_unit`
+    /// (`features`), a kept user parameter's in `unit`, the unit it keeps (`kept`).
+    pub(super) fn preserve_length_units(&mut self, features: &BTreeSet<String>, kept: &BTreeSet<String>, unit: &str) {
+        let own = self.length_unit.get_or_insert_with(|| unit.to_string()).clone();
+        let units: BTreeMap<&str, &str> =
+            features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
+        fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
+            if let Some(unit) = unit_of.get(parameter)
+                && expression.trim().parse::<f64>().is_ok()
+            {
                 *expression = format!("{} {unit}", expression.trim());
             }
         }
-        fn walk(condition: &mut RuleCondition, parameters: &BTreeSet<String>, unit: &str) {
+        fn walk(condition: &mut RuleCondition, unit_of: &BTreeMap<&str, &str>) {
             match condition {
-                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, parameters, unit),
+                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, unit_of),
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        walk(condition, parameters, unit);
+                        walk(condition, unit_of);
                     }
                 }
-                RuleCondition::Not { condition } => walk(condition, parameters, unit),
+                RuleCondition::Not { condition } => walk(condition, unit_of),
                 _ => {}
             }
         }
-        walk(&mut self.condition, parameters, unit);
+        walk(&mut self.condition, &units);
         match &mut self.effect {
-            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, parameters, unit),
+            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, &units),
             RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-                annotate(parameter, minimum, parameters, unit);
-                annotate(parameter, maximum, parameters, unit);
+                annotate(parameter, minimum, &units);
+                annotate(parameter, maximum, &units);
             }
             RuleEffect::AllowParameterValues { parameter, expressions } => {
                 for expression in expressions {
-                    annotate(parameter, expression, parameters, unit);
+                    annotate(parameter, expression, &units);
                 }
             }
             _ => {}
@@ -503,25 +508,37 @@ impl ConfigRule {
                 maps.parameters.get(text).cloned().unwrap_or_else(|| text.clone())
             };
         });
-        fn remap(condition: &mut RuleCondition, maps: &super::ConfigCloneMaps) {
+        copy.map_features(&maps.features);
+        Some(copy)
+    }
+    /// Name each feature `map` has an id for by that id instead; the others stay as they are.
+    pub fn map_features(&mut self, map: &BTreeMap<u64, u64>) {
+        fn remap(condition: &mut RuleCondition, map: &BTreeMap<u64, u64>) {
             match condition {
                 RuleCondition::Suppression { feature, .. } => {
-                    *feature = maps.features.get(feature).copied().unwrap_or(*feature);
+                    *feature = map.get(feature).copied().unwrap_or(*feature);
                 }
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        remap(condition, maps);
+                        remap(condition, map);
                     }
                 }
-                RuleCondition::Not { condition } => remap(condition, maps),
+                RuleCondition::Not { condition } => remap(condition, map),
                 _ => {}
             }
         }
-        remap(&mut copy.condition, maps);
-        if let RuleEffect::DriveSuppression { feature, .. } = &mut copy.effect {
-            *feature = maps.features.get(feature).copied().unwrap_or(*feature);
+        remap(&mut self.condition, map);
+        if let RuleEffect::DriveSuppression { feature, .. } = &mut self.effect {
+            *feature = map.get(feature).copied().unwrap_or(*feature);
         }
-        Some(copy)
+    }
+    /// The features the rule names: those its condition reads and the one it drives.
+    pub fn feature_references(&self) -> Vec<u64> {
+        let mut ids = suppression_reads(&self.condition);
+        if let RuleEffect::DriveSuppression { feature, .. } = self.effect {
+            ids.push(feature);
+        }
+        ids
     }
     fn visit_parameters(&mut self, visit: &mut impl FnMut(&mut String, bool)) {
         fn walk(c: &mut RuleCondition, visit: &mut impl FnMut(&mut String, bool)) {

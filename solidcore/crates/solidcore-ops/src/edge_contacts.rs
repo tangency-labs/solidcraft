@@ -209,17 +209,122 @@ pub fn flush_edges(a: &SideEdges, b: &SideEdges, reach: f64, tol: f64) -> Vec<Fl
         .collect()
 }
 
+/// One body's circular edges between a planar face and a cylinder about the circle's axis
+/// ([`Body::side_arcs`]), for [`flush_arcs`].
+#[derive(Clone, Debug)]
+pub struct SideArcs {
+    list: Vec<q::SideArc>,
+    /// Each entry's edge and planar face as record indices.
+    index: Vec<(usize, usize)>,
+}
+
+/// The arc a run turns along: from the run's first end round `axis` (right-hand rule) by `sweep`
+/// to its second, on the circle about `centre` of `radius`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunArc {
+    /// The circle's centre.
+    pub centre: [f64; 3],
+    /// The unit axis it turns about.
+    pub axis: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
+    /// The angle it turns through, radians, more than 0 and less than a whole turn.
+    pub sweep: f64,
+}
+
+/// A circular edge of each body side by side with the faces beside them flush, in record
+/// indices ([`flush_arcs`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlushArcs {
+    /// The first body's edge, then the second's.
+    pub edges: [usize; 2],
+    /// The flush faces beside them, the first body's first.
+    pub flush: [usize; 2],
+    /// The stretch the arcs share, its ends on the first body's edge.
+    pub run: [[f64; 3]; 2],
+    /// The arc it turns along, from `run[0]` to `run[1]`.
+    pub arc: RunArc,
+    /// The gap across the facing cylinders at the run's ends; negative where the bodies overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space over the joint (the first body's
+    /// flush face's normal).
+    pub air: [f64; 3],
+}
+
+impl Body {
+    /// The body's circular edges between a planar face square to the circle's axis and a
+    /// cylinder about it ([`q::side_arcs`]); an edge or face that `order` does not hold is left
+    /// out. The body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `tol` that is not finite and positive; the kernel's error.
+    pub fn side_arcs(&self, order: &Order, tol: f64) -> Result<SideArcs> {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(Error::Argument);
+        }
+        let all = with_body("side_arcs", self, |k, b| q::side_arcs(k, b, tol).map(Ok))??;
+        let (edges, faces) = (places(&order.edges), places(&order.faces));
+        let mut out = SideArcs {
+            list: Vec::new(),
+            index: Vec::new(),
+        };
+        for s in all {
+            if let (Some(&e), Some(&f), Some(_)) = (
+                edges.get(&s.edge),
+                faces.get(&s.flat.0),
+                faces.get(&s.round),
+            ) {
+                out.list.push(s);
+                out.index.push((e, f));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Circular edges of two bodies (each from [`Body::side_arcs`]) side by side within `reach`,
+/// their flat faces flush and their cylinders facing each other ([`q::flush_arcs`]).
+#[must_use]
+pub fn flush_arcs(a: &SideArcs, b: &SideArcs, reach: f64, tol: f64) -> Vec<FlushArcs> {
+    let index = |s: &SideArcs, e: EdgeId| -> Option<(usize, usize)> {
+        let i = s.list.iter().position(|x| x.edge == e)?;
+        s.index.get(i).copied()
+    };
+    q::flush_arcs(&a.list, &b.list, reach, tol)
+        .into_iter()
+        .filter_map(|j| {
+            let (ea, fa) = index(a, j.edges[0])?;
+            let (eb, fb) = index(b, j.edges[1])?;
+            Some(FlushArcs {
+                edges: [ea, eb],
+                flush: [fa, fb],
+                run: j.run.map(array),
+                arc: RunArc {
+                    centre: array(j.centre),
+                    axis: array(j.axis),
+                    radius: j.radius,
+                    sweep: j.sweep,
+                },
+                gap: j.gap,
+                air: array(j.air),
+            })
+        })
+        .collect()
+}
+
 /// How two bodies meet along a [`Contact`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContactKind {
     /// An edge of one body on a planar face of the other, in an open inside corner
     /// ([`Body::edges_on_faces`]).
     InsideCorner,
-    /// An edge of each body side by side, the faces beside them flush ([`flush_edges`]).
+    /// An edge of each body side by side, the faces beside them flush ([`flush_edges`],
+    /// [`flush_arcs`]).
     Flush,
 }
 
-/// A place where two bodies meet along a straight run ([`contacts`]), in record indices.
+/// A place where two bodies meet along a straight run or an arc ([`contacts`]), in record
+/// indices.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Contact {
     /// Whether it is an inside corner or flush edges.
@@ -232,17 +337,20 @@ pub struct Contact {
     pub edge: (usize, usize),
     /// The stretch where the bodies meet, its two ends.
     pub run: [[f64; 3]; 2],
+    /// The arc the run turns along between its ends; None for a straight run.
+    pub arc: Option<RunArc>,
     /// The gap across the contact at the run's ends; negative where the bodies overlap.
     pub gap: [f64; 2],
     /// The unit direction off the run into the open space beside it, for
-    /// [`Body::open_stretches`].
+    /// [`Body::open_stretches`] (straight runs only).
     pub air: [f64; 3],
 }
 
 /// Every contact between two bodies within `reach`, each given with its order: inside corners
-/// first (body 0's edges on body 1's faces, then body 1's on body 0's), then flush edges. A
-/// corner found along an edge of each body (two plates edge to edge) is given once, from body
-/// 0's edge. Both bodies are only read.
+/// first (body 0's edges on body 1's faces, then body 1's on body 0's), then flush straight
+/// edges, then flush arcs (where flush edges go round a bend). A corner found along an edge of
+/// each body (two plates edge to edge) is given once, from body 0's edge. Both bodies are only
+/// read.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `reach` that is not finite and at least 0 or a `tol` that is not
@@ -268,6 +376,7 @@ pub fn contacts(
                 faces: [on, rising],
                 edge: (x, j.edge),
                 run: j.run,
+                arc: None,
                 gap: j.gap,
                 air: j.air,
             });
@@ -279,6 +388,20 @@ pub fn contacts(
             faces: [(0, j.flush[0]), (1, j.flush[1])],
             edge: (0, j.edges[0]),
             run: j.run,
+            arc: None,
+            gap: j.gap,
+            air: j.air,
+        });
+    }
+    let arcs0 = body0.0.side_arcs(body0.1, tol)?;
+    let arcs1 = body1.0.side_arcs(body1.1, tol)?;
+    for j in flush_arcs(&arcs0, &arcs1, reach, tol) {
+        found.push(Contact {
+            kind: ContactKind::Flush,
+            faces: [(0, j.flush[0]), (1, j.flush[1])],
+            edge: (0, j.edges[0]),
+            run: j.run,
+            arc: Some(j.arc),
             gap: j.gap,
             air: j.air,
         });

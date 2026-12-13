@@ -252,11 +252,11 @@ fn bands_change_nothing_and_the_bytes_repeat() {
     for colour in [PngColour::Grey, PngColour::BlackWhite, PngColour::Rgb, PngColour::Transparent] {
         let options = PngOptions { dpi: 300.0, colour };
         let (whole, once) = (&mut Vec::new(), Provider::default());
-        write(&prepared, options, &once, &mut *whole, usize::MAX).unwrap();
+        write(&prepared, options, Lines::default(), &once, &mut *whole, usize::MAX).unwrap();
         let width = read(whole).info.width as usize;
         for band_rows in [1, 3, 7] {
             let (rows, banded) = (&mut Vec::new(), Provider::default());
-            write(&prepared, options, &banded, &mut *rows, band_rows * width * 4).unwrap();
+            write(&prepared, options, Lines::default(), &banded, &mut *rows, band_rows * width * 4).unwrap();
             // The round caps' edges, like text's, may be one AA step off where a band cuts them.
             within_one_aa_step(rows, whole, colour, &format!("{colour:?}, {band_rows} rows a band"));
             assert_eq!(rows_asked(&banded), rows_asked(&once), "{colour:?}, {band_rows} rows a band: each picture row once");
@@ -291,7 +291,8 @@ fn a_watched_sheet_png_reports_its_rows_and_stops_when_cancelled() {
     let run = |after| {
         let watch = std::sync::Arc::new(Stop { reports: Default::default(), after });
         let mut out = Vec::new();
-        let written = solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, &NoPictures, &mut out, 3 * 200 * 4));
+        let written =
+            solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, Lines::default(), &NoPictures, &mut out, 3 * 200 * 4));
         let reports = watch.reports.lock().unwrap().clone();
         (written.map(|_| out), reports)
     };
@@ -376,7 +377,7 @@ impl Pictures for Provider {
 }
 
 fn picture(source: u64, min: Vec2, max: Vec2, opacity: f64) -> Item {
-    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity })
+    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None })
 }
 
 fn pictured(scene: &Scene, options: PngOptions, pictures: &Provider) -> Image {
@@ -470,8 +471,8 @@ fn black_and_white_dithers_pictures_and_keeps_lines_solid() {
     let options = PngOptions { dpi: 254.0, colour: PngColour::BlackWhite };
     let prepared = sheet.prepare().unwrap();
     let (whole, rows) = (&mut Vec::new(), &mut Vec::new());
-    let report = write(&prepared, options, &Provider::default(), &mut *whole, usize::MAX).unwrap();
-    write(&prepared, options, &Provider::default(), &mut *rows, 1).unwrap();
+    let report = write(&prepared, options, Lines::default(), &Provider::default(), &mut *whole, usize::MAX).unwrap();
+    write(&prepared, options, Lines::default(), &Provider::default(), &mut *rows, 1).unwrap();
     assert_eq!(whole, rows, "bands change nothing");
     assert!(report.dithered);
     let image = read(whole);
@@ -672,7 +673,7 @@ fn made_up_run(origin: Vec2, scale: f64, count: usize) -> TextRun {
 /// A sheet's PNG file, drawn `band_bytes` at a time.
 fn drawn(scene: &Scene, options: PngOptions, band_bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    write(&scene.prepare().unwrap(), options, &NoPictures, &mut out, band_bytes).unwrap();
+    write(&scene.prepare().unwrap(), options, Lines::default(), &NoPictures, &mut out, band_bytes).unwrap();
     out
 }
 

@@ -112,7 +112,7 @@ impl LoftShape {
     pub(crate) fn ends(&self, reversed: bool) -> Result<[OpsEnd; 2]> {
         let mut ends = [OpsEnd::Free; 2];
         for ((end, g), angle) in ends.iter_mut().zip(self.continuity).zip(self.draft) {
-            let g = g.built_by(Construction::Bridge)?;
+            let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
             if g != Continuity::G0 {
                 *end = if angle == 0.0 {
                     OpsEnd::Square { weight: 1.0, order: g.order() }

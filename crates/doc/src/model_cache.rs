@@ -327,10 +327,53 @@ fn bad(what: &str) -> DocError {
 /// A design holding a face or edge name saved before format 14 (marked
 /// [`crate::naming::LEGACY_MARK`]): it saves without a model.
 fn has_legacy_names(doc: &Document) -> bool {
-    let mark = format!("\"{}", crate::naming::LEGACY_MARK);
-    doc.features.iter().any(|f| match &f.kind {
-        FeatureKind::Import { .. } => f.face_names.iter().any(|n| n.starts_with(crate::naming::LEGACY_MARK)),
-        _ => serde_json::to_string(f).is_ok_and(|j| j.contains(&mark)),
+    let marked = |name: &String| crate::naming::legacy_name(name).is_some();
+    // A nested pick stores its name under `name`. Only unpack a feature when such a field
+    // could be marked. The format migration identifies actual picks by their type and point.
+    let name_prefix = format!("\"name\":\"{}", crate::naming::LEGACY_MARK);
+    doc.features.iter().any(|f| {
+        if f.face_names.iter().any(marked)
+            || matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) && f.edge_names.iter().any(marked)
+        {
+            return true;
+        }
+        // A feature can reuse a joint origin picked on a face before format 14.
+        let marked_origin = |origin: &crate::joints::JointOrigin| origin.snap.face_names().into_iter().any(marked);
+        match &f.kind {
+            FeatureKind::Combine { placement, .. } if placement.iter().any(|c| marked_origin(&c.target) || marked_origin(&c.tool)) => return true,
+            FeatureKind::Align { from_frame, to_frame, .. }
+                if [from_frame, to_frame]
+                    .into_iter()
+                    .flatten()
+                    .any(|frame| matches!(frame, crate::AlignFrame::Origin { origin } if marked_origin(origin))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let encoded = match &f.kind {
+            FeatureKind::Import { .. } => return false,
+            FeatureKind::Sketch { plane, sketch } => {
+                if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
+                    || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
+                {
+                    return true;
+                }
+                // The sketch plane can contain picks. Text and its outline cannot.
+                serde_json::to_string(plane)
+            }
+            kind => serde_json::to_string(kind),
+        };
+        let Ok(encoded) = encoded else { return true };
+        if !encoded.contains(&name_prefix) {
+            return false;
+        }
+        let Ok(mut value) = crate::json_budget::from_str_bounded(&encoded, crate::json_budget::MAX_VALUE_MEMORY_BYTES) else { return true };
+        let mut found = false;
+        crate::format::visit_picked_names(&mut value, &mut |name| {
+            found |= name.as_str().and_then(crate::naming::legacy_name).is_some();
+        });
+        found
     })
 }
 
@@ -346,12 +389,16 @@ struct BodyKey {
     feature: u64,
     component: u64,
     transferred: bool,
+    kept_removed: bool,
     envelope: bool,
+    sheet: bool,
+    sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    split_from: Option<String>,
 }
 
 impl BodyKey {
@@ -370,12 +417,16 @@ impl BodyKey {
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
+            kept_removed: b.kept_removed,
             envelope: b.envelope,
+            sheet: b.sheet,
+            sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            split_from: b.split_from.clone(),
         }
     }
 }
@@ -549,11 +600,28 @@ impl Writer {
         if b.transferred {
             r["transferred"] = json!(true);
         }
+        if b.kept_removed {
+            r["kept_removed"] = json!(true);
+        }
+        // A piece a feature split off a body names that body: a hole callout finds the lump a join
+        // left of the hole's own body by it.
+        if let Some(from) = &b.split_from {
+            r["split_from"] = json!(from);
+        }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // A surface body whose shells close is no solid until Stitch makes it one (#21969).
+        if b.sheet {
+            r["sheet"] = json!(true);
+        }
+        // The frame a sketch on each face is drawn in, where what built the body gives one (a
+        // sheet's panel: the flat pattern's, #7990).
+        if let Some(frames) = b.sketch_frames.as_deref() {
+            r["sketch_frames"] = serde_json::to_value(frames).ok()?;
         }
         // The faces built with Certify Geometry off and not proved: the application's to keep,
         // not the record's ([`kernel::rigor`]).
@@ -748,6 +816,10 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+        if !st.split_off.is_empty() {
+            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
+        }
         // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
         // `model.threads` lists it after the design is opened again (#26387).
         if !st.modelled_threads.is_empty() {
@@ -837,9 +909,31 @@ impl Model {
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         // Nor while the SMLib checks of features still run ([`Model::set_background_checks`]): a
         // model kept before they pass would open with results no check has passed.
+        if self.checking_features() {
+            return None;
+        }
+        self.saved_records(doc)
+    }
+
+    /// The model as a save keeps it while the checks of its features or imports still run
+    /// ([`Self::checking_features`], [`Self::checking_imports`]): every state as it stands,
+    /// marked unchecked ([`SavedModel::is_unchecked`]). No build takes it as the design's model:
+    /// it is written as another build's ([`SavedModel::is_unchecked`]), so a window shows it at
+    /// once and rebuilds the design beside itself, and a script's open evaluates the design. A
+    /// save made while a check runs thereby still opens at once. `None` when the model is not
+    /// the evaluation of `doc` as [`Self::saved_now`] says, or no check runs.
+    pub fn saved_unchecked(&self, doc: &Document) -> Option<SavedModel> {
+        if !self.checking_features() && !self.checking_imports() {
+            return None;
+        }
+        let (mut saved, _) = self.saved_records(doc)?;
+        saved.records["unchecked"] = json!(true);
+        Some(saved)
+    }
+
+    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
         if self.results.is_empty()
-            || self.checking_features()
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
@@ -891,6 +985,11 @@ impl Model {
                 }
                 let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
                 let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped, "state": state});
+                // The kernel families it used, with this build's number for each: another build
+                // whose numbers are the same made the same result (`result_versions`).
+                if let Some(used) = r.results {
+                    f["results"] = Json::Object(kernel::result_versions::tag(used).into_iter().map(|(n, v)| (n.to_string(), json!(v))).collect());
+                }
                 // The pose a pose-only feature was evaluated at, which its fingerprint leaves out:
                 // opening finds it the same and keeps the result (#12139).
                 if pose_only(feature)
@@ -932,6 +1031,18 @@ impl Model {
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
+            }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
+            if !doc.has_driven_params()
+                && !doc.has_capture_position_timeline()
+                && let Some(out) = records.as_object_mut()
+            {
+                let (vals, _) = evaluation_values(doc);
+                let ctx = context_digest(doc, &vals) ^ validation_digest(self.validation()) ^ heal_digest(self.heals()) ^ self.certify_at;
+                let digest = doc_evaluation_digest(doc, &vals, &self.import_digests, ctx, self.results.iter().map(|r| r.fingerprint));
+                out.insert("doc_fingerprint".into(), json!(hex(digest)));
             }
             Ok((SavedModel { records, bodies: w.bodies }, PendingChecks(pending)))
         })
@@ -984,7 +1095,39 @@ impl PendingChecks {
 #[derive(serde::Deserialize)]
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
+/// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
+/// record's whole JSON first.
+fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
+    T::deserialize(v)
+}
+
 impl SavedModel {
+    /// The model another build saved for `doc`, kept up to the first feature whose result this
+    /// build may make otherwise: one whose tag of kernel families and their numbers
+    /// (`kernel::result_versions`) is not this build's, or that has no tag, or a sketch whose tag
+    /// names no sketch solve (saved before sketches were numbered). That feature and every one
+    /// after it lose their states, so [`Model::adopt`] evaluates them again as it does those a
+    /// file left out; the features before keep that build's results, whose fingerprints must
+    /// match. `None` when the first feature already differs (nothing to keep) or the records are
+    /// not well formed.
+    #[must_use]
+    pub fn up_to_first_changed(&self, doc: &Document) -> Option<SavedModel> {
+        let features = self.records.get("features")?.as_array()?;
+        let first = features
+            .iter()
+            .enumerate()
+            .position(|(i, r)| saved_results(r, doc.features.get(i).and_then(|f| required_family(&f.kind))).is_none())
+            .unwrap_or(features.len());
+        if first == 0 {
+            return None;
+        }
+        let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
+        for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
+            r.remove("state");
+        }
+        Some(kept)
+    }
+
     /// The states the records hold, every record checked.
     fn states(&self) -> Result<Vec<Arc<ModelState>>> {
         let bodies = &self.bodies_with_rounds()?;
@@ -995,11 +1138,14 @@ impl SavedModel {
         };
         let text =
             |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(|| bad("saved model: text"));
-        let parse = |v: Option<&Json>| v.cloned().ok_or_else(|| bad("saved model: missing"));
+        // A field the record must have, decoded where it is (`decode`), not copied first.
+        fn parse(v: Option<&Json>) -> Result<&Json> {
+            v.ok_or_else(|| bad("saved model: missing"))
+        }
         let mut names = Vec::new();
         for n in list("names")? {
-            let faces: Vec<String> = serde_json::from_value(parse(n.get("faces"))?).map_err(|_| bad("saved model: names"))?;
-            let info: Vec<SavedFaceInfo> = serde_json::from_value(parse(n.get("info"))?).map_err(|_| bad("saved model: names"))?;
+            let faces: Vec<String> = decode(parse(n.get("faces"))?).map_err(|_| bad("saved model: names"))?;
+            let info: Vec<SavedFaceInfo> = decode(parse(n.get("info"))?).map_err(|_| bad("saved model: names"))?;
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
@@ -1007,16 +1153,16 @@ impl SavedModel {
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
                 .collect();
-            names.push(Arc::new(Names { faces: Arc::new(faces), info }));
+            names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
-            let sketch: solidcraft_sketch::Sketch = serde_json::from_value(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
-            let plane: Plane = serde_json::from_value(parse(s.get("plane"))?).map_err(|_| bad("saved model: sketch"))?;
+            let sketch: solidcraft_sketch::Sketch = decode(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
+            let plane: Plane = decode(parse(s.get("plane"))?).map_err(|_| bad("saved model: sketch"))?;
             Ok(Arc::new(SolvedSketch {
                 feature: s.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: sketch"))?,
                 name: text(s.get("name"))?,
                 plane,
-                report: serde_json::from_value(parse(s.get("report"))?).map_err(|_| bad("saved model: sketch"))?,
+                report: decode(parse(s.get("report"))?).map_err(|_| bad("saved model: sketch"))?,
                 profiles: find_profiles(&sketch),
                 profiles_3d: solidcraft_sketch::find_planar_3d_profiles(&sketch, plane),
                 ends: solidcraft_sketch::loose_ends(&sketch),
@@ -1041,14 +1187,14 @@ impl SavedModel {
             );
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
-                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: transform"))?;
+                let m: crate::Mat = decode(m).map_err(|_| bad("saved model: transform"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
                 b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
-                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                let m: crate::Mat = decode(m).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
@@ -1056,14 +1202,28 @@ impl SavedModel {
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
+            b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep none: their pieces read as bodies of their own until the
+            // design is evaluated again.
+            b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
             if let Some(record) = r.get("round_member") {
-                let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
+                let data: crate::frame_cope::RoundMember = decode(record).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep neither: their closed surfaces read as solids and their
+            // panels' sketches as the model's frames, until the design is evaluated again.
+            b.sheet = r.get("sheet").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(frames) = r.get("sketch_frames") {
+                let frames: Vec<Option<Plane>> = decode(frames).map_err(|_| bad("saved model: sketch frames"))?;
+                if frames.len() > b.body.face_count() {
+                    return Err(bad("saved model: sketch frames"));
+                }
+                b.sketch_frames = Some(Arc::new(frames));
+            }
             if let Some(faces) = r.get("unchecked_faces") {
-                let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
+                let faces: Vec<usize> = decode(faces).map_err(|_| bad("saved model: unchecked faces"))?;
                 if faces.iter().any(|&f| f >= b.body.face_count()) {
                     return Err(bad("saved model: unchecked faces"));
                 }
@@ -1072,32 +1232,35 @@ impl SavedModel {
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();
             if let Some(look) = r.get("imported") {
-                let faces: Vec<(String, [f32; 3], f32)> = serde_json::from_value(parse(look.get("faces"))?).map_err(|_| bad("saved model: look"))?;
+                let faces: Vec<(String, [f32; 3], f32)> = decode(parse(look.get("faces"))?).map_err(|_| bad("saved model: look"))?;
                 let colour_name = |v: Option<&Json>| -> Result<Option<String>> {
-                    let name: Option<String> = serde_json::from_value(v.cloned().unwrap_or(Json::Null)).map_err(|_| bad("saved model: look"))?;
+                    let name: Option<String> = decode(v.unwrap_or(&Json::Null)).map_err(|_| bad("saved model: look"))?;
                     Ok(name.as_deref().and_then(solidcraft_kernel::colour_name))
                 };
-                let face_names: BTreeMap<String, String> =
-                    serde_json::from_value(look.get("face_names").cloned().unwrap_or_else(|| json!({}))).map_err(|_| bad("saved model: look"))?;
+                let face_names: BTreeMap<String, String> = match look.get("face_names") {
+                    Some(v) => decode(v).map_err(|_| bad("saved model: look"))?,
+                    None => BTreeMap::new(),
+                };
                 b.imported = Some(Arc::new(crate::appearance::ImportedLook {
-                    color: serde_json::from_value(parse(look.get("color"))?).map_err(|_| bad("saved model: look"))?,
-                    opacity: serde_json::from_value(parse(look.get("opacity"))?).map_err(|_| bad("saved model: look"))?,
+                    color: decode(parse(look.get("color"))?).map_err(|_| bad("saved model: look"))?,
+                    opacity: decode(parse(look.get("opacity"))?).map_err(|_| bad("saved model: look"))?,
                     faces: faces.into_iter().map(|(name, color, opacity)| (name, (color, opacity))).collect(),
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
             }
             if let Some(issue) = r.get("repair_issue") {
-                let issue: kernel::ImportIssue = serde_json::from_value(issue.clone()).map_err(|_| bad("saved model: repair issue"))?;
+                let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
             {
-                let body: Option<String> =
-                    serde_json::from_value(names.get("body").cloned().unwrap_or(Json::Null)).map_err(|_| bad("saved model: paint"))?;
-                let faces: Vec<(usize, String)> =
-                    serde_json::from_value(names.get("faces").cloned().unwrap_or_else(|| json!([]))).map_err(|_| bad("saved model: paint"))?;
+                let body: Option<String> = decode(names.get("body").unwrap_or(&Json::Null)).map_err(|_| bad("saved model: paint"))?;
+                let faces: Vec<(usize, String)> = match names.get("faces") {
+                    Some(v) => decode(v).map_err(|_| bad("saved model: paint"))?,
+                    None => Vec::new(),
+                };
                 let mut paint = paint.clone();
                 paint.name = body.as_deref().and_then(solidcraft_kernel::colour_name);
                 for f in &mut paint.faces {
@@ -1112,13 +1275,13 @@ impl SavedModel {
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
         if records.get("surface_sheets").is_some() {
             for s in list("surface_sheets")? {
-                surface_sheets.push(serde_json::from_value::<crate::SurfaceSheet>(s.clone()).map_err(|_| bad("saved model: sheet"))?);
+                surface_sheets.push(Arc::new(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?));
                 surface_weight.push(1usize.saturating_add(serde_json::to_vec(s).map_or(usize::MAX, |b| b.len()) / 64));
             }
         }
         let mut threads = Vec::new();
         for t in list("threads")? {
-            threads.push(serde_json::from_value::<ThreadInfo>(t.clone()).map_err(|_| bad("saved model: tap marking"))?);
+            threads.push(decode::<ThreadInfo>(t).map_err(|_| bad("saved model: tap marking"))?);
         }
         // Bound the whole table before decoding any point lists, including unused entries.
         // Older caches lack this table: refuse them so opening evaluates the missing points.
@@ -1135,7 +1298,7 @@ impl SavedModel {
         let mut face_weight = vec![0usize];
         for r in face_records {
             let feature = r.get(0).and_then(Json::as_u64).ok_or_else(|| bad("saved model: face points"))?;
-            let points: Vec<Vec3> = serde_json::from_value(parse(r.get(1))?).map_err(|_| bad("saved model: face points"))?;
+            let points: Vec<Vec3> = decode(parse(r.get(1))?).map_err(|_| bad("saved model: face points"))?;
             if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
                 return Err(bad("saved model: face points"));
             }
@@ -1174,6 +1337,13 @@ impl SavedModel {
             let w = 1usize.saturating_add((t.body.len().saturating_add(t.designation.len())) / 64);
             thread_weight.push(thread_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
+        // Each reference to a body clones its names, so long ones count by the 64 bytes.
+        let mut body_weight = vec![0usize];
+        for b in &model_bodies {
+            let text = [Some(b.name.len()), b.source_name.as_ref().map(|s| s.len()), b.split_from.as_ref().map(|s| s.len())];
+            let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
+            body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
+        }
         let records = list("states")?;
         // What every state holds, counted from its runs and its sketch-key set before any is
         // built (a hostile file cannot make the states clone more than MAX_HELD items).
@@ -1182,6 +1352,12 @@ impl SavedModel {
                 for run in s.get(key).and_then(Json::as_array).ok_or_else(|| bad("saved model: state"))? {
                     held = held.saturating_add(run.get(1).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX));
                 }
+            }
+            // A body's text, by its run; a run past the list is refused where it is read.
+            for run in s.get("bodies").and_then(Json::as_array).into_iter().flatten() {
+                let at = |i: usize| run.get(i).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                let weight = |n: usize| body_weight.get(n.min(model_bodies.len())).copied().unwrap_or(usize::MAX);
+                held = held.saturating_add(weight(at(0).saturating_add(at(1))).saturating_sub(weight(at(0))));
             }
             // These are cloned deeply into every state: count a marking's text and a face
             // entry's points, so short runs of large records cannot exhaust memory.
@@ -1249,8 +1425,10 @@ impl SavedModel {
             }
             let mut st = ModelState {
                 frame_bodies: Default::default(),
+                fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
                 origin_frames: origin_frames.clone(),
+                origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),
                 // A world state's alone: a model's own state has none.
@@ -1269,15 +1447,15 @@ impl SavedModel {
                         .map(|i| {
                             index(Some(i), surface_sheets.len()).and_then(|i| surface_sheets.get(i).cloned().ok_or_else(|| bad("saved model: sheet")))
                         })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
+                        .collect::<Result<crate::SurfaceSheets>>()?,
+                    None => crate::SurfaceSheets::default(),
                 },
-                construct: serde_json::from_value(field("construct")?).map_err(invalid)?,
+                construct: decode(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
                 // Older saved models have none: they were cut before the thread was recorded.
                 modelled_threads: match s.get("modelled_threads") {
                     Some(v) => {
-                        let map: BTreeMap<u64, Vec<ThreadInfo>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        let map: BTreeMap<u64, Vec<ThreadInfo>> = decode(v).map_err(invalid)?;
                         if map.values().any(|threads| threads.len() > MAX_ITEMS) {
                             return Err(bad("saved model: modelled threads"));
                         }
@@ -1288,33 +1466,45 @@ impl SavedModel {
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
-                    v => serde_json::from_value(parse(v)?).map_err(invalid)?,
+                    v => decode(parse(v)?).map_err(invalid)?,
                 },
                 sketch_keys,
-                blend_edges: serde_json::from_value(field("blend_edges")?).map_err(invalid)?,
-                fitted: serde_json::from_value(field("fitted")?).map_err(invalid)?,
-                tapered: serde_json::from_value(field("tapered")?).map_err(invalid)?,
+                blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
+                fitted: decode(field("fitted")?).map_err(invalid)?,
+                tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 pattern_body_layouts: match s.get("pattern_body_layouts") {
-                    Some(v) => serde::Deserialize::deserialize(v).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 // Older saved models have none: a cache is read back only by the source that wrote it.
                 member_ends: match s.get("member_ends") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Older saved models have none: their joins named no piece they split off.
+                split_off: match s.get("split_off") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<String>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|names| names.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: split pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
+                mating: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
@@ -1326,6 +1516,8 @@ impl SavedModel {
                 // What a join added is read against the evaluation that made it.
                 grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
+                // Like the hole's note, read from the evaluation that made the cut.
+                cut_splits: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1404,6 +1596,13 @@ impl SavedModel {
             }
         }
         Ok(bodies)
+    }
+
+    /// Whether this model was saved while the checks of its features or imports still ran
+    /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
+    /// compares a rebuild with it.
+    pub fn is_unchecked(&self) -> bool {
+        self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
     /// The model's final state (what a picture of it shows), without checking that it is a
@@ -1659,6 +1858,15 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
+        if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
+            out.insert("doc_fingerprint".into(), fp.clone());
+        }
+        if self.is_unchecked() {
+            records["unchecked"] = json!(true);
+        }
         let kept: Vec<usize> = (0..self.bodies.len()).filter(|i| kernel_used.get(*i) == Some(&true)).collect();
         let bodies = kept.iter().filter_map(|i| self.bodies.get(*i).cloned()).collect();
         Some((SavedModel { records, bodies }, kept, used))
@@ -1689,6 +1897,7 @@ impl Model {
                 skipped: false,
                 stale: false,
                 fingerprint: 0,
+                results: None,
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
@@ -1709,10 +1918,44 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_inner(doc, saved, true, false)
+    }
+
+    /// [`Model::adopt`] of the model another build computed for exactly this document (the
+    /// cache's own key holds the document's bytes): its fingerprints are that build's way of
+    /// writing the same features (a field added since, a hash worked out otherwise), so they are
+    /// not asked to match; each feature takes the fingerprint this build gives it, so later
+    /// evaluations reuse its result. Whether this build computes the same results is the
+    /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
+    /// ones, in the same order, and every record is well formed.
+    pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_inner(doc, saved, false, false)
+    }
+
+    /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
+    /// the final state ([`Model::state`]) and feature errors/metadata.
+    ///
+    /// When `saved` is a thinned model cache whose final active state is kept and every
+    /// soundness precondition holds (no errored or posed features, no active rollback, no
+    /// capture-position timeline, no driven parameters, no unsettled legacy folds, every
+    /// feature's `skipped` flag matches `doc`, and `doc_fingerprint` proves no feature,
+    /// parameter, placement, import or saved feature fingerprint changed), the final state is
+    /// adopted directly without calling [`Model::evaluate`] to reconstruct omitted intermediate
+    /// states (#27286). Whenever any precondition does not hold, this falls back cleanly to the
+    /// full [`Model::adopt`] re-evaluation path.
+    pub fn adopt_final_only(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_inner(doc, saved, true, true)
+    }
+
+    fn adopt_inner(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -1791,11 +2034,18 @@ impl Model {
         let mut stepper = super::CaptureStepper::new(doc, &vals);
         let mut resolved_joints = std::collections::BTreeMap::new();
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
-        // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
-        let mut pass1_cache = Some(EvalCache::default());
+        // a second full timeline/capture-step walk when `unkept == 0 && !posed`. A record without
+        // its state (left out by a thinned file, or a failure saved without it) is a feature left
+        // unkept below, which drops this cache: then none is filled, the results being cached
+        // after the evaluation (or not at all when the final state alone is taken).
+        let any_unkept =
+            features.iter().any(|r| r.get("state").is_none() || (r.get("errored").and_then(Json::as_bool) == Some(true) && r.get("error").is_none()));
+        let mut pass1_cache = (!any_unkept).then(EvalCache::default);
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
+        let mut any_errored = false;
+        let mut skipped_matches_doc = true;
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
             if let Some(s) = stepper.as_mut() {
                 s.flush_for_feature(f, &before);
@@ -1810,7 +2060,7 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -1822,6 +2072,7 @@ impl Model {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| bad("saved model: errored"))?,
             };
+            any_errored |= errored;
             let mut state = r.get("state").map(|s| index(Some(s), states.len())).transpose()?;
             let error = r.get("error").map(|e| text(Some(e))).transpose()?;
             if errored != error.is_some() && (!errored || state.is_some()) {
@@ -1855,6 +2106,12 @@ impl Model {
                     body.names.cached_construction = construction.get(&key).copied();
                 }
             }
+            // A state saved before its feature's kind named its family (`required_family`) is not
+            // known to be this build's result: never taken as this build's own. Another build's
+            // model, taken only to show at once, keeps it.
+            if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind)) {
+                return Err(bad("saved model: results saved before their family was numbered need reevaluation"));
+            }
             let state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
             if exact
                 && pose_only(f)
@@ -1884,11 +2141,13 @@ impl Model {
                 skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
                 stale: false,
                 fingerprint: prev,
+                results: saved_results(r, required_family(&f.kind)),
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
             };
+            skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
             // intentionally emit no such record.
@@ -1923,6 +2182,7 @@ impl Model {
                         &import_digests,
                         &constructions,
                         &component_digests,
+                        &feature_components,
                     );
                     pass1_component_keys.insert(f.id, reached);
                 }
@@ -1952,12 +2212,25 @@ impl Model {
         for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
         }
+        let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
         let unkept = results.iter().filter(|r| r.unkept).count();
         // A pose-only feature's fingerprint leaves its pose out, so its saved result may be from
         // another pose than `doc`'s: evaluated again, with what reads none of it kept (#12139).
         // One saved with the pose `doc` gives it is `doc`'s result as it is.
         let posed = doc.features.iter().zip(&results).any(|(f, r)| !r.skipped && pose_only(f) && !poses.contains_key(&f.id));
+        let skip_unkept_eval = final_only
+            && fingerprints_match
+            && unkept > 0
+            && !posed
+            && !any_errored
+            && doc.marker.is_none_or(|m| m >= doc.features.len())
+            && !has_capture_position
+            && !doc.has_driven_params()
+            && !has_unsettled_fold(doc)
+            && skipped_matches_doc
+            && final_state_kept(&results)
+            && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
         let mut model = Model {
             results,
             param_errors,
@@ -1973,7 +2246,14 @@ impl Model {
             poses,
             ..Model::default()
         };
-        if unkept > 0 || posed {
+        if skip_unkept_eval {
+            drop(pass1_cache);
+            log::info!(
+                "the saved model kept the final state ({} of {} features kept): adopting final state without evaluating omitted intermediate states",
+                model.results.len().saturating_sub(unkept),
+                model.results.len()
+            );
+        } else if unkept > 0 || posed {
             drop(pass1_cache);
             // The features whose state the file did not keep, each evaluated again from the state
             // before it: nothing else in the model is missing then.
@@ -2010,6 +2290,7 @@ impl Model {
                             &model.import_digests,
                             &constructions,
                             &component_digests,
+                            &feature_components,
                         );
                         model.component_keys.insert(f.id, reached);
                     }
@@ -2031,6 +2312,81 @@ impl Model {
     }
 }
 
+/// State-independent digest of every input that can change a document's evaluation, chained with
+/// each feature's saved fingerprint. Written by [`Model::saved_now`] and preserved by
+/// [`SavedModel::thinned_without`], so [`Model::adopt_final_only`] can prove that no feature,
+/// parameter, placement, import or saved feature fingerprint changed even after an omitted
+/// intermediate state.
+fn doc_evaluation_digest(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    import_digests: &ImportDigests,
+    ctx: u64,
+    feature_fingerprints: impl Iterator<Item = u64>,
+) -> u64 {
+    let marker = doc.marker.unwrap_or(usize::MAX);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ctx.hash(&mut h);
+    doc.marker.hash(&mut h);
+    doc.reserved_body_names.hash(&mut h);
+    doc.components.len().hash(&mut h);
+    for c in &doc.components {
+        hash_eval_component(c, &mut h);
+    }
+    doc.occurrences.len().hash(&mut h);
+    for o in &doc.occurrences {
+        (o.id, o.component, o.parent, &o.name).hash(&mut h);
+        for row in &o.transform {
+            for x in row {
+                x.to_bits().hash(&mut h);
+            }
+        }
+    }
+    serde_json::to_string(&doc.body_offsets).unwrap_or_default().hash(&mut h);
+    doc.features.len().hash(&mut h);
+    let mut prev_static = 0u64;
+    for (i, (f, saved_fp)) in doc.features.iter().zip(feature_fingerprints).enumerate() {
+        prev_static = fingerprint(doc, prev_static, f, vals, i >= marker, import_digests);
+        prev_static.hash(&mut h);
+        turns_digest(doc, vals, f).hash(&mut h);
+        blend_suppressed_makers_digest(doc, f).hash(&mut h);
+        saved_fp.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Whether `records` carries a `doc_fingerprint` matching `doc`, its evaluation inputs, and every
+/// feature's saved fingerprint.
+fn doc_fingerprint_matches(
+    records: &Json,
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    import_digests: &ImportDigests,
+    ctx: u64,
+    results: &[FeatureResult],
+) -> bool {
+    let Some(saved) = records.get("doc_fingerprint").and_then(|v| unhex(v).ok()) else {
+        return false;
+    };
+    saved == doc_evaluation_digest(doc, vals, import_digests, ctx, results.iter().map(|r| r.fingerprint))
+}
+
+/// Whether the final active (non-skipped) feature's state — and every trailing skipped feature
+/// after it — is kept in the saved model, so every `unkept` feature is strictly an intermediate
+/// state before the final kept state.
+fn final_state_kept(results: &[FeatureResult]) -> bool {
+    let Some(last_active) = results.iter().rposition(|r| !r.skipped) else {
+        return false;
+    };
+    results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
+}
+
+/// Whether `doc` holds any legacy sheet fold/jog whose staying side must still be settled from
+/// `model.state_before(f.id)` on open ([`Document::with_fold_sides`]).
+fn has_unsettled_fold(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+}
+
 /// A failing sketch's lost projections as its record keeps them.
 fn lost_records(lost: &[crate::LostProjection]) -> Json {
     Json::Array(
@@ -2038,6 +2394,89 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
             .map(|l| json!({"link": l.link, "what": l.what, "curves": l.curves, "points": l.points, "name": l.name, "from": l.from}))
             .collect(),
     )
+}
+
+/// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
+/// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
+/// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
+/// which reads a modelled thread as a plain hole by deleting its faces; the surfaces, lofts,
+/// meshes and repairs made by operations the router did not mark before. The evaluation adds it to
+/// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
+/// to hold ([`saved_results`]), so a design saved before evaluates it again once. One table for
+/// every such kind: add a line here, never a check of its own.
+///
+/// Not covered: the sheet metal kinds (`SheetBase`, `SheetFlange`, `SheetContour`, `SheetFold`,
+/// `SheetUnfold`, `SheetHem`, `SheetPerforate`, `SheetTab`, `SheetJog`, `SheetBead`) build most of
+/// their geometry in `feature-sheet-metal`, which is no kernel family; their planar region
+/// booleans (`planar_regions_boolean_with_history`) now mark boolean, but they have no line here,
+/// so a sheet saved before is not made again. Every other kind that reached a solidcore operation
+/// outside [`kernel::which`] does so through a facade now (`kernel::unrouted`, the surface
+/// operations and sheets) and has its line above.
+pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versions::Family> {
+    use kernel::result_versions::Family;
+    match kind {
+        FeatureKind::Sketch { .. } => Some(Family::Sketch),
+        FeatureKind::DeleteFace { .. }
+        | FeatureKind::SheetConvert { .. }
+        | FeatureKind::SheetSurfaceConvert { .. }
+        | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
+        // Surfaces and lofts made by operations the router did not mark before
+        // (`kernel::unrouted`, the surface operations and sheets): tags saved then name no family.
+        FeatureKind::Loft { .. }
+        | FeatureKind::Form { .. }
+        | FeatureKind::Patch { .. }
+        | FeatureKind::Stitch { .. }
+        | FeatureKind::ReverseNormal { .. }
+        | FeatureKind::SurfaceExtrude { .. }
+        | FeatureKind::SurfaceRevolve { .. }
+        | FeatureKind::SurfaceSweep { .. }
+        | FeatureKind::SurfaceLoft { .. }
+        | FeatureKind::SurfaceRuled { .. }
+        | FeatureKind::SurfaceBlend { .. }
+        | FeatureKind::SurfaceBoundary { .. }
+        | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
+        FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
+            Some(Family::Split)
+        }
+        // A join of many bodies (`union_apart`, `join_apart`) went round the router.
+        FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
+        // Meshes read and remade, and parts repaired: bodies built from records.
+        FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
+        _ => None,
+    }
+}
+
+/// Whether the saved record `r` was evaluated (not skipped) without naming `required`: under a
+/// tag that holds for this build yet leaves that family out (saved before its kind named it), or
+/// with no tag at all (saved before results were tagged). A failure is saved without a tag and
+/// keeps the state before it, which no family made: it does not lack one.
+fn lacks_required_family(r: &Json, required: Option<kernel::result_versions::Family>) -> bool {
+    let Some(family) = required else { return false };
+    let skipped = r.get("skipped").and_then(Json::as_bool).unwrap_or(false);
+    let errored = r.get("errored").and_then(Json::as_bool).unwrap_or(false);
+    if skipped || errored {
+        return false;
+    }
+    let Some(tag) = r.get("results") else { return true };
+    let numbers: Option<Vec<(&str, u64)>> = tag.as_object().and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
+    numbers.and_then(kernel::result_versions::from_tag).is_some_and(|used| !used.has(family))
+}
+
+/// The kernel families a saved feature record's tag names, when it holds for this build
+/// ([`kernel::result_versions::from_tag`]): `None` for a record without one, or another build's,
+/// or one evaluated without naming `required` ([`required_family`]). A record skipped
+/// (suppressed, past the marker) evaluated nothing and needs no family.
+fn saved_results(r: &Json, required: Option<kernel::result_versions::Family>) -> Option<kernel::result_versions::Used> {
+    let tag = r.get("results")?.as_object()?;
+    let numbers: Option<Vec<(&str, u64)>> = tag.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect();
+    let used = kernel::result_versions::from_tag(numbers?)?;
+    (!lacks_required_family(r, required)).then_some(used)
 }
 
 /// [`lost_records`] read back.
@@ -2076,8 +2515,24 @@ fn cache_adopted_result(
     import_digests: &ImportDigests,
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
+    feature_components: &super::FeatureComponents,
 ) -> u64 {
-    let key = EvalKey::new(eval_doc, vals, f, r.fingerprint, ctx, shared, before, import_digests, constructions, component_digests);
+    // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
+    // again for every feature that read a body, so adopting a large design cost its features
+    // squared.
+    let key = EvalKey::with_components(
+        eval_doc,
+        vals,
+        f,
+        r.fingerprint,
+        ctx,
+        shared,
+        before,
+        import_digests,
+        constructions,
+        component_digests,
+        feature_components,
+    );
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
@@ -2093,6 +2548,7 @@ fn cache_adopted_result(
         ms: r.ms,
         state: r.state.clone(),
         unchecked: None,
+        results: r.results,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2117,11 +2573,62 @@ fn cache_adopted_result(
     key.reached
 }
 
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
+
+    #[test]
+    fn sketch_text_starting_with_a_question_mark_keeps_the_saved_model() {
+        let mut doc = Document::new("sketch text");
+        let mut sketch = Sketch::default();
+        let source = solidcraft_sketch::LinkSource::Text {
+            text: "?A".into(),
+            at: Vec2::ZERO,
+            height: 8.0,
+            angle: 0.0,
+            font: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        let outline = solidcraft_sketch::text_geometry("?A", Vec2::ZERO, 8.0, 0.0).unwrap();
+        sketch.add_link(solidcraft_sketch::LinkKind::Text, source, &outline).unwrap();
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_eq!(model.cache_skip_reason(&doc), None);
+        let saved = model.saved(&doc).expect("sketch text allows a model cache");
+        Model::adopt(&doc, &saved).expect("open the saved model");
+    }
+
+    #[test]
+    fn a_legacy_face_name_on_a_nested_plane_still_prevents_caching() {
+        let mut doc = Document::new("legacy sketch plane");
+        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None, centred: false };
+        let plane = PlaneRef::Offset { base: Box::new(base), distance: "2".into() };
+        doc.add_feature(FeatureKind::Sketch { plane, sketch: Sketch::new() }, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
+
+    #[test]
+    fn an_align_frame_keeps_a_legacy_face_name_from_a_joint_origin() {
+        let mut doc = Document::new("align to face");
+        let align = serde_json::from_value(json!({
+            "type": "align", "bodies": ["Body1"], "from": [0, 0, 0], "to": [1, 0, 0],
+            "to_frame": {"type": "origin", "origin": {"occurrence": 0, "snap": {
+                "type": "face_center", "pick": [1, 0, 0], "face": "?F1:top"
+            }}}
+        }))
+        .unwrap();
+        doc.add_feature(align, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
     /// from its cache names them as the evaluation did.
@@ -2172,9 +2679,9 @@ mod tests {
         assert_eq!(sheet_pos, sheet_neg, "PartialEq treats 0.0 and -0.0 as equal");
         assert_ne!(neg_zero_positions(&sheet_pos), neg_zero_positions(&sheet_neg));
 
-        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos], ..ModelState::default() });
-        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()], ..ModelState::default() });
-        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg], ..ModelState::default() });
+        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos].into(), ..ModelState::default() });
+        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()].into(), ..ModelState::default() });
+        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg].into(), ..ModelState::default() });
 
         let mut w = Writer::default();
         assert_eq!(w.surface_sheets(&st_pos), Some(vec![0]));
@@ -2212,6 +2719,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2243,6 +2751,536 @@ mod tests {
         let legacy_block = st_legacy.bodies.first().expect("legacy block");
         let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
         assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
+    }
+
+    /// Each feature's saved result keeps the kernel families its evaluation used, with this build's
+    /// number for each (`kernel::result_versions`): a model read back holds them; a tag with
+    /// another build's number, or none, is not known to hold.
+    #[test]
+    fn a_saved_result_keeps_the_families_it_used_with_their_numbers() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("result versions");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let fillet = model.results[1].results.expect("evaluated here");
+        assert!(fillet.has(Family::Blend), "{:?}", fillet.families().collect::<Vec<_>>());
+        assert!(!fillet.has(Family::Exchange));
+
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"]["blend"], json!(version(Family::Blend)));
+        let adopted = Model::adopt(&doc, &saved).expect("adopt");
+        assert_eq!(adopted.results.iter().map(|r| r.results).collect::<Vec<_>>(), model.results.iter().map(|r| r.results).collect::<Vec<_>>());
+
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
+        other.records["features"][0].as_object_mut().expect("record").remove("results");
+        let adopted = Model::adopt(&doc, &other).expect("adopt another build's tags");
+        assert_eq!(adopted.results[0].results, None, "no tag");
+        assert_eq!(adopted.results[1].results, None, "another number");
+    }
+
+    /// A model another build saved is taken up to the first feature whose tag is not this build's:
+    /// that feature and those after it are evaluated again, the ones before keep the saved result.
+    #[test]
+    fn another_builds_model_is_taken_up_to_the_first_result_this_build_may_make_otherwise() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("result versions adopt");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+
+        // Every tag this build's: nothing evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // That build's fillets were another number: the fillet is evaluated again, the box kept.
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the fillet")).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the fillet");
+        assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some()));
+        let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
+        assert!((volume(&taken) - volume(&model)).abs() < 1e-6);
+
+        // A first feature without a tag leaves nothing to take.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][0].as_object_mut().expect("record").remove("results");
+        assert!(untagged.up_to_first_changed(&doc).is_none());
+    }
+
+    /// A Delete Face's saved result names the offset family, the family whose number its heals
+    /// raise. One saved before it did (0.62.0 and earlier: Delete Face ran no routed operation, so
+    /// its tag named no offset number and no raise of it ever made the result again) is evaluated
+    /// again once on open, the features before it kept; so is one saved under another offset
+    /// number. The 20 mm box with one edge rounded r2, the round deleted, is the box again.
+    #[test]
+    fn a_saved_delete_face_without_the_offset_family_is_made_again() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("delete face result versions");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            None,
+        )
+        .unwrap();
+        // The round's middle: its axis runs along x at y = 2, z = 18.
+        let on_round = Vec3::new(10.0, 2.0 - std::f64::consts::SQRT_2, 18.0 + std::f64::consts::SQRT_2);
+        doc.add_feature(FeatureKind::DeleteFace { faces: vec![crate::FacePick(on_round)], body: None, heal: true, grow: false }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-6).unwrap_or(0.0)).sum::<f64>();
+        assert!((volume(&model) - 8000.0).abs() < 1e-6, "{}", volume(&model));
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][2]["results"]["offset"], json!(version(Family::Offset)), "{}", saved.records["features"][2]);
+
+        // Saved by this build: nothing evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Saved before Delete Face named the offset family: it alone is evaluated again, and the
+        // result it makes now names it.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][2]["results"].as_object_mut().expect("tag").remove("offset");
+        let kept = untagged.up_to_first_changed(&doc).expect("kept up to the Delete Face");
+        assert!(kept.records["features"][1].get("state").is_some() && kept.records["features"][2].get("state").is_none());
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+        assert!(taken.results[2].results.is_some_and(|u| u.has(Family::Offset)));
+        assert!((volume(&taken) - 8000.0).abs() < 1e-6, "{}", volume(&taken));
+        // Saved again, it holds: the next open evaluates nothing.
+        let resaved = taken.saved(&doc).expect("saved again");
+        assert_eq!(Model::adopt(&doc, &resaved.up_to_first_changed(&doc).expect("kept")).expect("taken").last_recomputed, 0);
+
+        // Saved under another offset number: evaluated again too.
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][2]["results"]["offset"] = json!(version(Family::Offset) + 1);
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the Delete Face")).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+
+        // A feature of another kind needs no offset family: the fillet's tag holds without it.
+        assert!(saved.records["features"][1]["results"].get("offset").is_none());
+    }
+
+    /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
+    fn box_and_extruded_sketch(doc: &mut Document) -> u64 {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut sk = Sketch::new();
+        let p = [Vec2::new(30.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 20.0), Vec2::new(30.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(sketch),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        sketch
+    }
+
+    /// A sketch's saved result names the sketch solver's number (`Family::Sketch`), so a build
+    /// whose solver gives another result solves it again instead of keeping the saved solve, and
+    /// a design saved before sketches were numbered (an empty tag) has its sketches solved again
+    /// once. Here the saved solve is moved off what this build solves, standing for an older
+    /// solver's. One saved with this build's number keeps its solve. Meanwhile the model is shown
+    /// as saved: taking it as it is never refuses.
+    #[test]
+    fn a_sketch_saved_by_another_solver_is_solved_again() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("sketch result versions");
+        let sketch = box_and_extruded_sketch(&mut doc);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert!(model.results[1].results.expect("evaluated here").has(Family::Sketch));
+        assert!(!model.results[0].results.expect("evaluated here").has(Family::Sketch), "only sketches solve");
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"], json!({"sketch": version(Family::Sketch)}));
+
+        let first_x = |m: &Model| m.state().sketch(sketch).expect("solved").sketch.points[0].pos.x;
+        let here = first_x(&model);
+        // The saved model with its sketch's solve moved, as another solver left it, and `tag`.
+        let older = |tag: Json| {
+            let mut o = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+            for s in o.records["sketches"].as_array_mut().expect("sketches").iter_mut().filter(|s| s["feature"] == json!(sketch)) {
+                let mut sk: Sketch = serde_json::from_value(s["sketch"].clone()).expect("sketch");
+                sk.points[0].pos.x += 1.0;
+                s["sketch"] = serde_json::to_value(&sk).expect("sketch");
+            }
+            o.records["features"][1]["results"] = tag;
+            o
+        };
+
+        // Saved with this build's number: the solve is kept as saved, nothing evaluated.
+        let current = older(json!({"sketch": version(Family::Sketch)}));
+        let taken = Model::adopt(&doc, &current.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+        assert!((first_x(&taken) - (here + 1.0)).abs() < 1e-9);
+
+        // Saved before sketches were numbered, or by another solver: the sketch and what follows
+        // it are evaluated again, the box before it kept.
+        for tag in [json!({}), json!({"sketch": version(Family::Sketch) + 1})] {
+            let o = older(tag.clone());
+            let kept = o.up_to_first_changed(&doc).expect("kept up to the sketch");
+            assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none(), "{tag}");
+            let taken = Model::adopt(&doc, &kept).expect("taken");
+            assert_eq!(taken.last_recomputed, 2, "the sketch and the extrusion: {tag}");
+            assert!((first_x(&taken) - here).abs() < 1e-9, "solved by this build: {tag}");
+            assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some_and(|u| u.has(Family::Sketch) == (r.id == sketch))));
+            // An older tag is no reason to refuse the model as it was saved.
+            let shown = Model::adopt_from_another_build(&doc, &o).expect("shown as saved");
+            assert_eq!(shown.last_recomputed, 0);
+            assert!((first_x(&shown) - (here + 1.0)).abs() < 1e-9);
+            if tag == json!({}) {
+                // Saved before sketches were numbered: never taken as this build's own model.
+                assert!(Model::adopt(&doc, &o).is_err());
+            } else {
+                assert_eq!(Model::adopt(&doc, &o).expect("adopted").results[1].results, None, "{tag}: not known to hold");
+            }
+        }
+
+        // A sketch suppressed or past the marker solved nothing: it needs no sketch number.
+        let sketch_family = Some(Family::Sketch);
+        assert!(saved_results(&json!({"results": {}, "skipped": true}), sketch_family).is_some());
+        assert!(saved_results(&json!({"results": {}, "skipped": false}), sketch_family).is_none());
+        assert!(saved_results(&json!({"results": {}, "skipped": false}), None).is_some());
+    }
+
+    /// Delete Face and the sheet metal conversions (which read a modelled thread through a plate
+    /// as a plain hole by deleting its faces) remove faces through no routed operation, so their
+    /// tags name the offset family whatever they ran (`required_family`). A save from before, with
+    /// no offset in the tag, is evaluated again once by the rebuild and never taken as this build's
+    /// own model, while the window still shows it as saved.
+    #[test]
+    fn delete_face_and_sheet_conversions_name_the_offset_family() {
+        use kernel::result_versions::{Family, version};
+        let block = |doc: &mut Document, size: [&str; 3]| {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                    length: size[0].into(),
+                    width: size[1].into(),
+                    height: size[2].into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let mut opened = Document::new("delete face");
+        block(&mut opened, ["20", "20", "20"]);
+        opened
+            .add_feature(
+                FeatureKind::DeleteFace { faces: vec![crate::FacePick(Vec3::new(10.0, 10.0, 20.0))], body: None, heal: false, grow: false },
+                None,
+            )
+            .unwrap();
+        let mut plate = Document::new("recognized plate");
+        block(&mut plate, ["60", "40", "2"]);
+        let mut first = Model::new();
+        first.evaluate(&plate);
+        let body = crate::BodyName(first.state().bodies[0].name.clone());
+        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+
+        for doc in [&opened, &plate] {
+            let mut model = Model::new();
+            model.evaluate(doc);
+            assert!(
+                model.results.iter().all(|r| r.error.is_none()),
+                "{}: {:?}",
+                doc.name,
+                model.results.iter().map(|r| &r.error).collect::<Vec<_>>()
+            );
+            assert!(model.results[1].results.expect("evaluated here").has(Family::Offset), "{}", doc.name);
+            let saved = model.saved(doc).expect("saved model");
+            assert_eq!(saved.records["features"][1]["results"]["offset"], json!(version(Family::Offset)), "{}", doc.name);
+            assert_eq!(Model::adopt(doc, &saved.up_to_first_changed(doc).expect("kept")).expect("taken").last_recomputed, 0);
+
+            // As 0.62.0 saved it: the tag leaves offset out.
+            let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+            let tag = older.records["features"][1]["results"].as_object_mut().expect("tag");
+            tag.remove("offset");
+            let kept = older.up_to_first_changed(doc).expect("kept up to it");
+            assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none(), "{}", doc.name);
+            let taken = Model::adopt(doc, &kept).expect("taken");
+            assert_eq!(taken.last_recomputed, 1, "{}: only it is made again", doc.name);
+            assert!(taken.results[1].results.is_some_and(|u| u.has(Family::Offset)));
+            assert!(Model::adopt(doc, &older).is_err(), "{}: not this build's own model", doc.name);
+            assert_eq!(Model::adopt_from_another_build(doc, &older).expect("shown as saved").last_recomputed, 0);
+        }
+    }
+
+    /// A surface extruded from a sketch was made by an operation the router did not mark
+    /// (`kernel::extrude_sheet`), so 0.62.0 saved it with an empty tag that held under every
+    /// later build. It now names the make family, both from the operation and from
+    /// `required_family`; a save without it is made again once by the rebuild, never taken as
+    /// this build's own model, and still shown at once as saved.
+    #[test]
+    fn a_surface_extrude_names_the_make_family() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("surface extrude");
+        let mut sk = Sketch::new();
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SurfaceExtrude {
+                sketch: crate::SketchId(sketch),
+                profiles: Some(ProfileSel::All),
+                curves: Vec::new(),
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                to_next: false,
+                whole_curves: false,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert!(model.results[1].results.expect("evaluated here").has(Family::Make));
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"]["make"], json!(version(Family::Make)));
+
+        let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        older.records["features"][1]["results"] = json!({});
+        let kept = older.up_to_first_changed(&doc).expect("kept up to the surface");
+        assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none());
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the surface");
+        assert!(Model::adopt(&doc, &older).is_err());
+        assert_eq!(Model::adopt_from_another_build(&doc, &older).expect("shown as saved").last_recomputed, 0);
+
+        // Saved before results were tagged at all (no `results` key, not an empty one): refused
+        // the same way, and still shown at once from another build's model.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][1].as_object_mut().expect("record").remove("results");
+        assert!(Model::adopt(&doc, &untagged).is_err(), "a surface without a tag is not this build's result");
+        assert_eq!(Model::adopt_from_another_build(&doc, &untagged).expect("shown as saved").last_recomputed, 0);
+        let kept = untagged.up_to_first_changed(&doc).expect("kept up to the surface");
+        assert_eq!(Model::adopt(&doc, &kept).expect("taken").last_recomputed, 1, "only the surface");
+    }
+
+    /// A 3D sketch whose 3D wire solve failed in a 0.62.0 save (`report.wires.ok` not `true`, an
+    /// empty result tag) does not stand across builds in `up_to_first_changed`: its tag names no
+    /// sketch solve, so opening re-solves it with this solver while keeping the features before
+    /// it. One saved by this build keeps its solve, failed or not: the same solver fails it the
+    /// same way, and a solver fix raises the sketch number.
+    #[test]
+    fn another_builds_failing_3d_sketch_state_does_not_stand_on_open() {
+        use solidcraft_sketch::{WireConstraintKind, WireSpace};
+
+        let build_filleted_3d_sketch = || {
+            let mut sk = Sketch::new();
+            let p0 = Vec3::new(0.0, 0.0, -20.0);
+            let p1 = Vec3::new(0.0, 0.0, -10.0);
+            let p2 = Vec3::new(20.0, 0.0, -10.0);
+            let l0 = sk.add_drawn_wire_in(&[p0, p1], WireSpace::Component).unwrap();
+            let l1 = sk.add_drawn_wire_in(&[p1, p2], WireSpace::Component).unwrap();
+            sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+            for (r, pos) in [(format!("{l0}.start"), p0), (format!("{l0}.end"), p1), (format!("{l1}.end"), p2)] {
+                let wp = sk.wire_point(&r).unwrap();
+                sk.add_wire_constraint(WireConstraintKind::Fix { p: wp, at: pos, exprs: Default::default() }).unwrap();
+            }
+            let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+            sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc.clone(), value: 3.0 }, None, false).unwrap();
+            (sk, done.arc)
+        };
+
+        let (sk, arc_id) = build_filleted_3d_sketch();
+        let mut doc = Document::new("failing 3d sketch");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+
+        // Healthy 3D sketch: kept by up_to_first_changed, nothing re-evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Simulate a 0.62.0 save where the 3D wire solve failed (warning + wires.ok == false + stale
+        // arc coordinates, while keeping an empty `results` tag).
+        let mut failing = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        for sk_rec in failing.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+                sk_rec["report"]["wires"]["failing"] = json!(["k5"]);
+                for w in sk_rec["sketch"]["wires"].as_array_mut().unwrap() {
+                    if w["id"].as_str() == Some(arc_id.as_str()) {
+                        for pt in w["fit"].as_array_mut().unwrap() {
+                            for coord in pt.as_array_mut().unwrap() {
+                                *coord = json!(coord.as_f64().unwrap() + 5.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failing.records["features"][1]["warning"] = json!("the 3D sketch constraints conflict (k5)");
+
+        // Saved by this build's solver, the failure stands: the same solver fails it again.
+        let same_solver = failing.up_to_first_changed(&doc).expect("kept");
+        assert!(same_solver.records["features"][1].get("state").is_some());
+
+        failing.records["features"][1]["results"] = json!({});
+        let kept = failing.up_to_first_changed(&doc).expect("keeps box before failing sketch");
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the failing 3D sketch is evaluated again");
+        let taken_state = taken.state();
+        let solved_sk = taken_state.sketch(sk_id).expect("sketch");
+        let rep = solved_sk.report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        assert!(taken.result(sk_id).unwrap().warning.is_none());
+        let expected_fit = model.state().sketch(sk_id).unwrap().sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        let actual_fit = solved_sk.sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        assert_eq!(actual_fit.len(), expected_fit.len());
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.dist(*e) < 1e-6, "arc fit point mismatch: {a:?} vs {e:?}");
+        }
+
+        // A failing 3D sketch at index 0 leaves nothing to keep.
+        let (sk_only, _) = build_filleted_3d_sketch();
+        let mut first_doc = Document::new("failing first 3d sketch");
+        let first_sk_id =
+            first_doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_only }, None).unwrap();
+        let mut first_model = Model::new();
+        first_model.evaluate(&first_doc);
+        let mut first_saved = first_model.saved(&first_doc).expect("saved");
+        for sk_rec in first_saved.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(first_sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+            }
+        }
+        first_saved.records["features"][0]["results"] = json!({});
+        assert!(first_saved.up_to_first_changed(&first_doc).is_none());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
@@ -2285,7 +3323,10 @@ mod tests {
                     thin: None,
                     sketch: crate::SketchId(sketch),
                     profiles: ProfileSel::All,
-                    extent: serde_json::from_value(json!({"distance": "20"})).unwrap(),
+                    // (a 0.3 degree taper: a straight wall's round is built in closed form and
+                    // proved in every rigor, which leaves nothing to mark; this one is traced, and
+                    // its top edge stays within the pick's reach of (30, 20, 20))
+                    extent: serde_json::from_value(json!({"distance": "20", "taper": "0.3"})).unwrap(),
                     operation: Operation::NewBody,
                     targets: Vec::new(),
                 },
@@ -2305,6 +3346,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -2330,5 +3372,222 @@ mod tests {
             let proved_volume = volume(&adopted);
             assert!((fast_volume - proved_volume).abs() < 1e-6 * fast_volume, "the same round either way: {fast_volume} vs {proved_volume}");
         });
+    }
+
+    fn thinned_test_doc() -> Document {
+        let mut doc = Document::new("thinned cache test");
+        let add_box = |doc: &mut Document, corner: [f64; 3], l: &str, w: &str, h: &str| {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: corner.map(|v| crate::Expr::from(v.to_string())),
+                    length: l.into(),
+                    width: w.into(),
+                    height: h.into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let add_fillet = |doc: &mut Document, at: Vec3, radius: &str| {
+            doc.add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![crate::Position(at)],
+                    radius: radius.into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: crate::FilletTurn::Auto,
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        add_box(&mut doc, [0.0, 0.0, 0.0], "40", "30", "20");
+        add_fillet(&mut doc, Vec3::new(20.0, 0.0, 20.0), "2");
+        add_fillet(&mut doc, Vec3::new(20.0, 30.0, 20.0), "2");
+        add_fillet(&mut doc, Vec3::new(20.0, 0.0, 0.0), "2");
+        add_fillet(&mut doc, Vec3::new(20.0, 30.0, 0.0), "2");
+        add_box(&mut doc, [60.0, 0.0, 0.0], "15", "15", "15");
+        add_fillet(&mut doc, Vec3::new(67.5, 0.0, 15.0), "1.5");
+        let suppressed_id = add_box(&mut doc, [100.0, 0.0, 0.0], "5", "5", "5");
+        doc.feature_mut(suppressed_id).unwrap().suppressed = true;
+        doc
+    }
+
+    #[test]
+    fn adopt_final_only_reuses_thinned_final_state_without_reevaluation() {
+        let doc = thinned_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        assert_eq!(model.state().bodies.len(), 2);
+
+        let saved = model.saved(&doc).expect("saved model");
+        assert!(saved.records.get("doc_fingerprint").is_some());
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).expect("thin to final state");
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1);
+        assert_eq!(thinned.records.get("doc_fingerprint"), saved.records.get("doc_fingerprint"));
+
+        let full = Model::adopt(&doc, &thinned).expect("full adopt");
+        assert!(full.last_recomputed > 0, "full adopt reconstructs omitted intermediate states");
+        assert!(!full.has_unkept());
+        assert!(full.is_current(&doc));
+
+        let fast = Model::adopt_final_only(&doc, &thinned).expect("final-only adopt");
+        assert_eq!(fast.last_recomputed, 0, "final-only adopt must execute 0 feature re-evaluations");
+        assert!(fast.has_unkept());
+        assert!(!fast.is_current(&doc), "final-only model with unkept intermediates must not report is_current");
+        assert!(fast.saved(&doc).is_none(), "final-only model must not be saved back out with stand-in intermediates");
+
+        let full_st = full.state();
+        let fast_st = fast.state();
+        assert_eq!(fast_st.bodies.len(), full_st.bodies.len());
+        for (a, b) in fast_st.bodies.iter().zip(&full_st.bodies) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.feature, b.feature);
+            assert_eq!(a.body.face_count(), b.body.face_count());
+            assert_eq!(a.body.edge_count(), b.body.edge_count());
+            assert_eq!(a.body.vertex_count(), b.body.vertex_count());
+            assert_eq!(crate::naming::face_names(a), crate::naming::face_names(b));
+            let va = a.body.volume_at(1e-3).unwrap_or(0.0);
+            let vb = b.body.volume_at(1e-3).unwrap_or(0.0);
+            assert!((va - vb).abs() < 1e-6, "volume mismatch: {va} vs {vb}");
+        }
+    }
+
+    #[test]
+    fn adopt_final_only_falls_back_on_changed_feature_missing_final_or_error() {
+        let doc = thinned_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).expect("thin to final state");
+
+        // 1. Feature modified AFTER an unkept intermediate state -> falls back to full evaluation.
+        let mut changed_tail = doc.clone();
+        if let Some(FeatureKind::Fillet { radius, .. }) = changed_tail.features.get_mut(6).map(|f| &mut f.kind) {
+            *radius = crate::Expr::from("3");
+        }
+        let mut expected_tail = Model::new();
+        expected_tail.evaluate(&changed_tail);
+        let tail_fallback = Model::adopt_final_only(&changed_tail, &thinned).expect("changed tail falls back cleanly");
+        assert!(tail_fallback.last_recomputed > 0);
+        assert!(!tail_fallback.has_unkept());
+        let expected_vol: f64 = expected_tail.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum();
+        let fallback_vol: f64 = tail_fallback.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum();
+        assert!((fallback_vol - expected_vol).abs() < 1e-6, "stale final state was served: {fallback_vol} vs {expected_vol}");
+
+        // 2a. Saved feature fingerprint tampered AFTER an unkept state -> falls back to full evaluation.
+        let mut tampered_fp = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
+        tampered_fp.records["features"][5]["fingerprint"] = json!("0000000000000000");
+        let fp_fallback = Model::adopt_final_only(&doc, &tampered_fp).expect("tampered intermediate fp falls back cleanly");
+        assert!(fp_fallback.last_recomputed > 0);
+        assert!(!fp_fallback.has_unkept());
+
+        // 2b. Saved feature fingerprint tampered on kept final feature (with trailing suppressed feature) -> rejected in pass 1.
+        let mut tampered_final_fp = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
+        tampered_final_fp.records["features"][6]["fingerprint"] = json!("0000000000000000");
+        assert!(Model::adopt_final_only(&doc, &tampered_final_fp).is_err());
+
+        // 3. Feature modified BEFORE any unkept state -> rejected in pass 1.
+        let mut changed_head = doc.clone();
+        if let Some(FeatureKind::Box { length, .. }) = changed_head.features.first_mut().map(|f| &mut f.kind) {
+            *length = crate::Expr::from("50");
+        }
+        assert!(Model::adopt_final_only(&changed_head, &thinned).is_err());
+
+        // 4. Final active feature's state itself is missing -> falls back to full evaluation.
+        let mut missing_final = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
+        missing_final.records["features"][6].as_object_mut().unwrap().remove("state");
+        let missing_fallback = Model::adopt_final_only(&doc, &missing_final).expect("missing final falls back cleanly");
+        assert!(missing_fallback.last_recomputed > 0);
+        assert!(!missing_fallback.has_unkept());
+
+        // 5. Legacy thinned record without `doc_fingerprint` -> falls back conservatively.
+        let mut no_doc_fp = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
+        no_doc_fp.records.as_object_mut().unwrap().remove("doc_fingerprint");
+        let legacy_fallback = Model::adopt_final_only(&doc, &no_doc_fp).expect("missing doc_fingerprint falls back cleanly");
+        assert!(legacy_fallback.last_recomputed > 0);
+
+        // 6. Active rollback -> falls back conservatively.
+        let mut rolled_back = doc.clone();
+        rolled_back.marker = Some(3);
+        let mut rb_model = Model::new();
+        rb_model.evaluate(&rolled_back);
+        let rb_saved = rb_model.saved(&rolled_back).expect("rolled-back saved");
+        let rb_pieces: Vec<Vec<(usize, usize)>> = (0..rb_saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (rb_thinned, _, _) = rb_saved.thinned_without(&rb_pieces, 0, &[]).expect("thin rolled-back");
+        let rb_fallback = Model::adopt_final_only(&rolled_back, &rb_thinned).expect("rollback falls back cleanly");
+        assert!(rb_fallback.last_recomputed > 0);
+
+        // 7. Errored feature in thinned cache -> falls back and preserves error.
+        let mut err_doc = Document::new("errored thinned");
+        err_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "20".into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        err_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                    length: "0".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        err_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("40"), crate::Expr::from("0"), crate::Expr::from("0")],
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mut err_model = Model::new();
+        err_model.evaluate(&err_doc);
+        assert!(err_model.results[1].error.is_some());
+        let err_saved = err_model.saved(&err_doc).expect("partial saved");
+        let err_pieces: Vec<Vec<(usize, usize)>> = (0..err_saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (err_thinned, _, _) = err_saved.thinned_without(&err_pieces, 0, &[]).expect("thin partial");
+        let err_fallback = Model::adopt_final_only(&err_doc, &err_thinned).expect("errored falls back cleanly");
+        assert!(err_fallback.last_recomputed > 0);
+        assert_eq!(err_fallback.results[1].error, err_model.results[1].error);
+
+        // 8. When fingerprints are not asked to match (`another-build` mode), the final-only fast path must refuse.
+        let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
+        assert!(another_build.last_recomputed > 0);
+        assert!(!another_build.has_unkept());
     }
 }
