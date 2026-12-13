@@ -137,10 +137,14 @@ fn copies_dir() -> PathBuf {
 }
 
 /// A copy of the design container at `path` without its model cache (its `cache/` parts), under
-/// [`copies_dir`] with the same file name, or `None` when it has no cache.
+/// [`copies_dir`] with the same file name, or `None` when it has no cache (also a design file
+/// that holds JSON, not a container).
 fn without_cache(path: &Path) -> Result<Option<PathBuf>, String> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !solidcraft_engine::io::is_design_container(&bytes) {
+        return Ok(None);
+    }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
     if !archive.file_names().any(|name| name.is_ok_and(|name| name.starts_with("cache/"))) {
         return Ok(None);
