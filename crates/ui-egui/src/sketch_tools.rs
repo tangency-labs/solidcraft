@@ -3177,8 +3177,9 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let glyph = glyph_px(app.preferences.constraint_glyph_scale);
     let scale = glyph / GLYPH;
     GLYPH_PX.with(|g| g.set(glyph));
+    let view = (painter.ctx().viewport_id(), proj.rect);
     if ss.sketch.view.hide_constraints {
-        clear_glyphs();
+        clear_glyphs(view);
         crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
@@ -3189,7 +3190,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     if let Some(scale) = px_per_mm
         && !constraint_glyphs_visible_at_scale(scale, app.preferences.hide_constraint_glyphs_zoomed_out, || sketch_span_px(ss, proj))
     {
-        clear_glyphs();
+        clear_glyphs(view);
         crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
@@ -3434,7 +3435,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         // A label cut to fit beside the cursor shows only what fits in its chip.
         painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
     }
-    keep_view_glyphs((painter.ctx().viewport_id(), proj.rect), drawn.iter().chain(drawn_fixed.iter()).map(|(_, c)| *c).collect());
+    keep_view_glyphs(view, drawn.iter().chain(drawn_fixed.iter()).map(|(_, c)| *c).collect());
     GLYPHS.with(|g| *g.borrow_mut() = drawn);
     FIXED_GLYPHS.with(|g| *g.borrow_mut() = drawn_fixed);
 }
@@ -3529,8 +3530,11 @@ fn fixed_matches_selection(sk: &solidcraft_engine::sketch::Sketch, fixed: Fixed,
     })
 }
 
-/// Forget the glyphs drawn, when none draw this frame.
-fn clear_glyphs() {
+/// Forget the glyphs drawn, when none draw this frame: `view` then shows none, and Automatic
+/// placement no longer keeps clear of the ones it drew before (#29997 review). Other views keep
+/// theirs.
+fn clear_glyphs(view: GlyphView) {
+    keep_view_glyphs(view, Vec::new());
     GLYPHS.with(|g| g.borrow_mut().clear());
     FIXED_GLYPHS.with(|g| g.borrow_mut().clear());
 }
@@ -4282,6 +4286,30 @@ mod glyph_zoom_tests {
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Perpendicular { .. })), "Perpendicular missing");
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "PointOnCurve missing");
+    }
+
+    /// #29997 review: a view that drew glyphs and then hides them records none, so Automatic
+    /// placement no longer keeps clear of glyphs it does not show; another view keeps its own.
+    /// On the old code the hidden view's last glyphs stayed in its entry.
+    #[test]
+    fn a_view_that_hides_its_glyphs_keeps_none_for_placement() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]], "infer": true})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let drawn = super::GLYPHS_BY_VIEW.with(|v| v.borrow().iter().find(|(_, c)| !c.is_empty()).map(|(k, _)| *k));
+        let view = drawn.expect("the view drew the Horizontal glyph");
+        let other = (egui::ViewportId::from_hash_of("another window"), view.1);
+        super::keep_view_glyphs(other, vec![egui::pos2(10.0, 10.0)]);
+        h.app.run("sketch.options", json!({"show_constraints": false})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(super::glyph_rects_in(view, 15.0).is_empty(), "the hiding view keeps no glyphs");
+        assert_eq!(super::glyph_rects_in(other, 15.0).len(), 1, "the other window keeps its own");
     }
 
     #[test]

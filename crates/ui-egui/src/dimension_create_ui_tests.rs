@@ -737,6 +737,38 @@ fn a_quick_drag_released_before_a_fresh_press_in_one_frame_moves_the_value() {
     assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value moved to the first release: {from:?} -> {to:?}");
 }
 
+/// #29997 review: a quick value drag whose motion and release arrive in the same frame as a
+/// whole click elsewhere (move, release, press, release) moves the value to its own release.
+/// On the old code only the frame's last press and release were matched, a click with no
+/// motion, and the drag before it was lost: the value stayed put.
+#[test]
+fn a_quick_drag_batched_with_a_whole_click_after_it_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![]);
+    let far = p(0.0, 120.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(p(40.0, 0.0)),
+        primary(p(40.0, 0.0), false),
+        egui::Event::PointerMoved(far),
+        primary(far, true),
+        primary(far, false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value moved to the first release: {from:?} -> {to:?}");
+}
+
 /// #29997 review: a Middle click while Primary holds a value does not stop the value following
 /// Primary. egui clears its shared press origin and its drag on the Middle release, and the
 /// drag's start read both, so on the old code the value did not follow the pointer while held.

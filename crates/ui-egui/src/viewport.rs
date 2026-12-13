@@ -5694,14 +5694,23 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
         let before = presses.iter().find(|press| press.key == key).and_then(eligible);
         let mine = presses.iter().position(|press| press.key == key);
         if down {
-            if let Some(o) = origin {
-                let fresh = Press { key, origin: o, on_canvas, navigated: navigating };
-                match mine.and_then(|i| presses.get_mut(i)) {
-                    // the press already remembered keeps the canvas it began on, and stays
-                    // the view's once it drove it
-                    Some(press) if press.origin == o && !pressed_now => press.navigated |= navigating,
-                    Some(press) => *press = fresh,
-                    None => presses.push(fresh),
+            match mine.and_then(|i| presses.get_mut(i)) {
+                // The press already remembered keeps its origin and the canvas it began on, and
+                // stays the view's once it drove it, whatever egui's shared origin says: a Middle
+                // press moves that origin and its release clears it, and navigation while it is
+                // cleared still marks the press (#29997 review). Only a fresh Primary press
+                // replaces it.
+                Some(press) if !pressed_now => press.navigated |= navigating,
+                held => {
+                    // A fresh press starts where its event was; egui's shared origin is read only
+                    // for a press with no event seen this frame.
+                    if let Some(o) = pressed_at.or(origin) {
+                        let fresh = Press { key, origin: o, on_canvas, navigated: navigating };
+                        match held {
+                            Some(press) => *press = fresh,
+                            None => presses.push(fresh),
+                        }
+                    }
                 }
             }
         } else if let Some(o) = pressed_at {
@@ -5722,16 +5731,21 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
     })
 }
 
-/// Whether this frame's first Primary event is a release with a press after it: the release
-/// ends the press held from an earlier frame, and the press begins a gesture of its own.
-fn primary_release_then_press(ui: &egui::Ui) -> bool {
+/// Whether this frame's first Primary event is a release: it ends the press held from an
+/// earlier frame, whatever presses and releases follow it in the frame (gestures of their own).
+fn primary_first_event_is_release(ui: &egui::Ui) -> bool {
     ui.input(|i| {
-        let mut primary = i.events.iter().filter_map(|e| match e {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(*pressed),
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(!*pressed),
             _ => None,
-        });
-        primary.next() == Some(false) && primary.any(|pressed| pressed)
+        })
     })
+    .unwrap_or(false)
+}
+
+/// Whether a Primary press is among this frame's events.
+fn primary_pressed_in_frame(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. })))
 }
 
 /// Whether this frame's last Primary release ends the press remembered now: no Primary press
@@ -5773,7 +5787,15 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
         }
         last.and_then(|(pos, after_release)| (!i.pointer.primary_down() || after_release).then_some(pos))
     });
-    at.is_some_and(|p| resp.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(resp.layer_id) && !crate::shell::covered(app, p))
+    // The axis navigator over the canvas takes its own presses, as on the canvas's usual path,
+    // where its widget answers first (#29997 review).
+    let navigator = axis_rect(app, resp.rect);
+    at.is_some_and(|p| {
+        resp.rect.contains(p)
+            && ui.ctx().layer_id_at(p) == Some(resp.layer_id)
+            && !crate::shell::covered(app, p)
+            && !(navigator.is_positive() && navigator.contains(p))
+    })
 }
 
 /// Where Primary was first released this frame: the release that ends a press held from an
@@ -12245,7 +12267,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // on empty canvas) must not refuse it, even when its release comes in this same frame and
     // Primary is down again by the frame's end (#29997 review). It stays for the rest of a press.
     let declined_before = crate::dim_view::value_drag_declined(ui.ctx().viewport_id());
-    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }))) {
+    let pressed_in_frame = primary_pressed_in_frame(ui);
+    // The press that accepted the open value editor is the editor's, though the editor has
+    // closed since. The flag stays until Primary is up with no new press, so a fresh press whose
+    // release and press came batched in one frame is told apart here, and stays free to drag in
+    // the frames after (#29997 review).
+    let consumed = crate::dim_view::consumed_outside_press();
+    std::thread_local! {
+        static FRESH_AFTER_ACCEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    // whether the press held when this frame began is such a fresh press: its release, in this
+    // frame, ends a gesture of its own, not the accepting one
+    let held_was_fresh = consumed && FRESH_AFTER_ACCEPT.get();
+    if !consumed {
+        FRESH_AFTER_ACCEPT.set(false);
+    } else if pressed_in_frame && primary_first_event_is_release(ui) {
+        FRESH_AFTER_ACCEPT.set(true);
+    }
+    let editor_press = consumed && !FRESH_AFTER_ACCEPT.get();
+    if pressed_in_frame {
         crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
     }
     let (held_before, held_from) = remembered_primary_press(
@@ -12264,26 +12304,33 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && !held
         && crate::dim_view::dragged().is_none()
-        // The press the release ends: the one remembered now, when no press follows the release
-        // in this frame; the one held when the frame began, when the release comes first and a
-        // fresh press after it (that press is its own gesture, never paired with this release).
-        && let Some((a, r)) = if primary_release_ends_press(ui) {
-            (!crate::dim_view::value_drag_declined(ui.ctx().viewport_id())).then_some(held_from.zip(primary_released_at(ui))).flatten()
-        } else if primary_release_then_press(ui) {
-            (!declined_before).then_some(held_before.zip(primary_first_released_at(ui))).flatten()
-        } else {
-            None
-        }
-        && solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
-            .is_ok_and(|d| d.value > f64::from(click_reach))
-        && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
     {
-        let on_geometry =
-            matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-        if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
-            crate::dim_view::drag_to(app, to);
-            crate::dim_view::drag_end();
-            app.viewport.tool_click = false;
+        // Each press a release ends in this frame, in order, as its own gesture: the press held
+        // when the frame began, ended by the frame's first event; then the frame's last press,
+        // when a release follows it. A move, a release, a press and a release batched in one
+        // frame are two drags, and the first is not lost (#29997 review).
+        let released_first = primary_first_event_is_release(ui);
+        let first =
+            (released_first && !declined_before && (!consumed || held_was_fresh)).then(|| held_before.zip(primary_first_released_at(ui))).flatten();
+        let last =
+            (pressed_in_frame && primary_release_ends_press(ui) && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id()) && !editor_press)
+                .then(|| held_from.zip(primary_released_at(ui)))
+                .flatten();
+        for (a, r) in first.into_iter().chain(last) {
+            if solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
+                .is_ok_and(|d| d.value > f64::from(click_reach))
+                && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
+            {
+                let on_geometry = matches!(
+                    pick(app, &proj, a).into_iter().next(),
+                    Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. })
+                );
+                if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
+                    crate::dim_view::drag_to(app, to);
+                    crate::dim_view::drag_end();
+                    app.viewport.tool_click = false;
+                }
+            }
         }
     }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
@@ -13138,6 +13185,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // #2448's rule: a press that moves is a click where it is let go. The drag is taken only once
     // the pointer has moved past a click's reach: a press held still past egui's click timeout
     // also reports a drag, and its release must still open the value as a click.
+    // A drag started below by a press of this frame: a release earlier in the frame ended
+    // another press, and must neither move nor end it (#29997 review).
+    let mut started_in_frame = false;
     // Measured from the Primary press this canvas remembers, and started while Primary is down,
     // not from egui's shared press origin and drag: a Middle click while Primary holds the value
     // clears both, and the value would stop following the pointer (#29997 review).
@@ -13156,6 +13206,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && moved_from_press
         && crate::dim_view::dragged().is_none()
         && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
+        // the press that accepted the open value editor stays the editor's (#29997 review)
+        && !editor_press
         // only a press that never drove the view, kept across its frames: a Space pan whose
         // Space is let go while Primary is still held is no value drag (#29994 review)
         && let Some(a) = held_from
@@ -13164,6 +13216,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let on_geometry =
             matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
         if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
+            started_in_frame = true;
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
             app.viewport.tool_click = false;
@@ -13197,6 +13250,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // On the release frame the value goes where Primary was released: pointer motion later
             // in the same frame moves egui's pointer on, but not the value.
             && let Some(q) = primary_first_released_at(ui)
+                .filter(|_| !started_in_frame)
                 .or(drag_at)
                 .or(pointer.filter(|_| over_panel))
                 .and_then(|p| active_sketch_point(app, &proj, p))
@@ -13212,7 +13266,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         crate::dim_view::rebase_drag(from);
                         crate::dim_view::drag_to(app, q);
                     }
-                    None => crate::dim_view::rebase_drag(q),
+                    None => {
+                        // The pointer's way here is unknown (a pen or touch lift drops it with
+                        // the release): a release still takes the value to where it was let go,
+                        // then rebases (#29997 review).
+                        if ui.input(|i| i.pointer.primary_released()) {
+                            crate::dim_view::drag_to(app, q);
+                        }
+                        crate::dim_view::rebase_drag(q);
+                    }
                 }
             } else {
                 crate::dim_view::drag_to(app, q);
@@ -13229,7 +13291,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
         // While a dialog such as Report an Issue blocks the canvas's input, both buttons read up:
         // that is no release, and the drag stays until the input is the user's again.
-        if !crate::ui_kit::input_blocked() && ((owns && released) || (!down && !released)) {
+        if !crate::ui_kit::input_blocked() && ((owns && released && !(started_in_frame && down)) || (!down && !released)) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;
