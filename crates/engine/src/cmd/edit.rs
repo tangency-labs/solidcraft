@@ -660,18 +660,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = s.interference_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
