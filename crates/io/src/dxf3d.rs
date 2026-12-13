@@ -9,7 +9,7 @@ use cad_values::Vec3;
 use crate::sketch2d::MAX_ENTITIES as MAX_ENTITIES_3D;
 use crate::{IoError, Result};
 
-/// One 3D entity, in the file's units.
+/// One 3D entity, in millimetres (the file's `$INSUNITS` applied).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Geom3 {
     Point(Vec3),
@@ -81,6 +81,7 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
             }
             "LWPOLYLINE" => {
                 let z = num(body, 38);
+                let extrusion = extrusion_of(body);
                 let closed = (num(body, 70) as i64) & 1 == 1;
                 let mut pts = Vec::new();
                 let mut x = None;
@@ -89,7 +90,7 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
                         10 => x = v.trim().parse::<f64>().ok(),
                         20 => {
                             if let (Some(px), Ok(py)) = (x.take(), v.trim().parse::<f64>()) {
-                                pts.push(Vec3::new(px, py, z));
+                                pts.push(cad_geom::placement3::ocs_to_world(Vec3::new(px, py, z), extrusion));
                             }
                         }
                         _ => {}
@@ -103,6 +104,9 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
                 // Polygon and polyface meshes (16, 64) are surfaces, not wires.
                 let wire = flags & (16 | 64) == 0;
                 let closed = flags & 1 == 1;
+                // A 2D polyline's vertices are in its object coordinate system; a 3D one's (8)
+                // are world points.
+                let extrusion = if flags & 8 == 0 { extrusion_of(body) } else { Vec3::new(0.0, 0.0, 1.0) };
                 let mut pts = Vec::new();
                 at = end;
                 while at < groups.len() {
@@ -118,7 +122,7 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
                         if vflags & (16 | 128) == 0 {
                             let p = Vec3::new(num(v, 10), num(v, 20), num(v, 30));
                             if finite(p) {
-                                pts.push(p);
+                                pts.push(cad_geom::placement3::ocs_to_world(p, extrusion));
                             }
                         }
                     }
@@ -131,16 +135,31 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
             _ => at = end,
         }
     }
+    // Millimetres, as the 2D reader gives them: `$INSUNITS` says what the file's unit is.
+    let k = crate::dxf::units_scale(&groups);
+    if k != 1.0 {
+        cad_geom::placement3::scale_points(points_mut(&mut out), k);
+    }
     Ok(out)
+}
+
+/// An entity's extrusion direction (groups 210, 220, 230), (0, 0, 1) when it has none.
+fn extrusion_of(body: &[(i32, String)]) -> Vec3 {
+    if [210, 220, 230].iter().any(|c| body.iter().any(|g| g.0 == *c)) {
+        Vec3::new(num(body, 210), num(body, 220), num(body, 230))
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    }
 }
 
 fn finish_polyline(out: &mut Vec<Entity3>, mut pts: Vec<Vec3>, closed: bool, push: &dyn Fn(&mut Vec<Entity3>, Geom3) -> Result<()>) -> Result<()> {
     pts.dedup_by(|a, b| cad_geom::loop_flatten::within(*a, *b, 1e-12));
-    if closed
-        && let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied())
-        && !cad_geom::loop_flatten::within(first, last, 1e-12)
-    {
-        pts.push(first);
+    if closed && let Some(first) = pts.first().copied() {
+        // A closed loop ends on its first point exactly, so it is found as a loop.
+        match pts.last_mut() {
+            Some(last) if cad_geom::loop_flatten::within(*last, first, 1e-12) => *last = first,
+            _ => pts.push(first),
+        }
     }
     if pts.len() >= 2 { push(out, Geom3::Polyline(pts)) } else { Ok(()) }
 }
@@ -163,6 +182,27 @@ fn groups(text: &str) -> Vec<(i32, String)> {
         }
     }
     out
+}
+
+fn points_mut(geom: &mut [Entity3]) -> impl Iterator<Item = &mut Vec3> {
+    geom.iter_mut().flat_map(|e| match &mut e.geom {
+        Geom3::Point(p) => std::slice::from_mut(p).iter_mut(),
+        Geom3::Polyline(v) => v.iter_mut(),
+    })
+}
+
+/// The XY box of every point, as `(min, max)`; `None` when there are none.
+pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
+    cad_geom::placement3::xy_bounds(geom.iter().flat_map(|e| match &e.geom {
+        Geom3::Point(p) => std::slice::from_ref(p).iter(),
+        Geom3::Polyline(v) => v.iter(),
+    }))
+}
+
+/// Place the drawing: move `pivot` to the origin, turn by `angle` (radians, about Z), scale by `k`,
+/// then move by `offset` in X and Y.
+pub fn place_entities(geom: &mut [Entity3], pivot: [f64; 2], k: f64, angle: f64, offset: [f64; 2]) {
+    cad_geom::placement3::place_points(points_mut(geom), pivot, k, angle, offset);
 }
 
 /// Snap each closed polyline (first point = last) that is flat within `tol` onto a plane, so
@@ -219,6 +259,41 @@ mod tests {
 
     fn dxf(entities: &str) -> String {
         format!("0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+    }
+
+    fn points_of(g: &Geom3) -> Vec<(f64, f64, f64)> {
+        match g {
+            Geom3::Point(p) => vec![(p.x, p.y, p.z)],
+            Geom3::Polyline(v) => v.iter().map(|p| (p.x, p.y, p.z)).collect(),
+        }
+    }
+
+    fn near(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9
+    }
+
+    #[test]
+    fn the_files_units_are_applied_so_the_points_are_in_millimetres() {
+        let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n{}", dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n1\n"));
+        let pts = points_of(&read_dxf_3d(&text).unwrap()[0].geom);
+        assert!(near(pts[1], (25.4, 0.0, 25.4)), "{pts:?}");
+    }
+
+    #[test]
+    fn a_polyline_in_a_flipped_object_system_is_read_in_world_coordinates() {
+        // Extrusion (0, 0, -1), elevation 5: the vertex (1, 2) is the world point (-1, 2, -5).
+        let e = "0\nLWPOLYLINE\n90\n2\n70\n0\n38\n5\n210\n0\n220\n0\n230\n-1\n10\n1\n20\n2\n10\n3\n20\n2\n";
+        let pts = points_of(&read_dxf_3d(&dxf(e)).unwrap()[0].geom);
+        assert!(near(pts[0], (-1.0, 2.0, -5.0)) && near(pts[1], (-3.0, 2.0, -5.0)), "{pts:?}");
+    }
+
+    #[test]
+    fn a_closed_polyline_ends_exactly_on_its_first_point() {
+        // The last vertex is within 1e-12 of the first but not equal to it.
+        let e = "0\nLWPOLYLINE\n90\n4\n70\n1\n10\n0\n20\n0\n10\n1\n20\n0\n10\n1\n20\n1\n10\n0\n20\n5e-13\n";
+        let pts = points_of(&read_dxf_3d(&dxf(e)).unwrap()[0].geom);
+        assert_eq!(pts.len(), 4, "{pts:?}");
+        assert_eq!(pts.first(), pts.last(), "{pts:?}");
     }
 
     #[test]

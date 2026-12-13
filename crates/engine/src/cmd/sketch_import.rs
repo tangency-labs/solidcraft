@@ -548,6 +548,12 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`group` must be true or false")),
     };
     if !svg && want_3d(p, cmd)? {
+        if group {
+            return Err(bad(cmd, "`group` does not apply with `three_d`: the 3D lines come in ungrouped"));
+        }
+        if num(p, "simplify").is_some_and(|d| d != 0.0) {
+            return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
+        }
         let text = source_text(p, cmd, false)?;
         let mut geom3 = solidcraft_io::read_dxf_3d(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
         if let Some(names) = layer_names(p, cmd)? {
@@ -561,24 +567,45 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             }
             geom3.retain(|g| keep.contains(&g.layer));
         }
-        if geom3.is_empty() {
+        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
-        }
-        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
-        let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
-        let k = num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0);
+        };
+        // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
+        let sized_by = |key: &str, from: f64, to: f64| -> Result<Option<f64>> {
+            match num(p, key).filter(|v| v.is_finite() && *v > 0.0) {
+                None => Ok(None),
+                Some(_) if !(to - from > 1e-9) => Err(bad(cmd, format!("the drawing has no {key} to size by"))),
+                Some(v) => Ok(Some(v / (to - from))),
+            }
+        };
+        let k = match (sized_by("width", lo[0], hi[0])?, sized_by("height", lo[1], hi[1])?) {
+            (Some(k), _) | (None, Some(k)) => k,
+            (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
+        };
         let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        let pivot = match str_(p, "align") {
+            None | Some("origin") => [0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
+        };
+        // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+        let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
-        let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer, (k, angle, off))?;
+        let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         if flattened + left > 0
             && let Some(w) = reply.get_mut("warnings").and_then(Value::as_array_mut)
         {
             w.push(json!(format!(
-                "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more and stay as measured"
+                "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more or do not settle on a plane and stay as measured"
             )));
         }
         return Ok(reply);
+    }
+    if !svg && let Some(key) = ["layers", "by_layer", "flatten"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` needs `three_d: true`: a flat import reads every layer as one drawing")));
     }
     let (geom, (lo, hi), text, mut warnings) = read_drawing(p, cmd, svg)?;
     if !svg && solidcraft_io::read_dxf_3d(&text).is_ok_and(|g| solidcraft_io::spans_z(&g, 1e-6)) {
@@ -1359,6 +1386,27 @@ mod tests {
         let id = r["sketch"].as_u64().unwrap();
         assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// Options the 3D import cannot honour are refused, not ignored: a grouped or simplified 3D
+    /// import, and the layer options of a flat one.
+    #[test]
+    fn options_the_import_cannot_honour_are_refused() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n0\nENDSEC\n0\nEOF\n";
+        let refused = |extra: serde_json::Value| {
+            let mut p = json!({"text": dxf});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            Session::default().execute("sketch.insert_dxf", &p).unwrap_err().to_string()
+        };
+        assert!(refused(json!({"three_d": true, "group": true})).contains("group"));
+        assert!(refused(json!({"three_d": true, "simplify": 0.5})).contains("simplify"));
+        assert!(refused(json!({"layers": ["A"]})).contains("three_d"));
+        assert!(refused(json!({"flatten": 1})).contains("three_d"));
+        // Sized by width, the 3D import takes the same keys as the flat one.
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "width": 20, "align": "center"})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
     }
 
     #[test]

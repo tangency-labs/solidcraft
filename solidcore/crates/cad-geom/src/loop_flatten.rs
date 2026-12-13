@@ -5,9 +5,18 @@
 //! the corners of each loop that is flat within a tolerance onto the loop's best-fit plane and
 //! leaves every other loop as measured.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cad_values::Vec3;
+
+/// How far, in mm, a flattened loop's corners may lie from its plane after the joint solve. A
+/// planar 3D profile needs them within 1e-5, so the solve must reach well inside that.
+const PLANAR_RESIDUAL: f64 = 1e-6;
+
+/// Iterations of the joint projection before its residual is checked.
+const ITERATIONS: usize = 500;
+
+type Key = [u64; 3];
 
 /// Two points no further apart than `tol`.
 #[must_use]
@@ -25,120 +34,157 @@ pub fn newell_plane(ring: &[Vec3]) -> Option<(Vec3, Vec3)> {
         return None;
     }
     let n = ring.len() as f64;
-    let sum = ring
-        .iter()
-        .fold([0.0; 3], |a, p| [a[0] + p.x, a[1] + p.y, a[2] + p.z]);
-    let c = Vec3::new(sum[0] / n, sum[1] / n, sum[2] / n);
-    let mut nrm = [0.0f64; 3];
-    for i in 0..ring.len() {
-        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+    let sum = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| {
+        Vec3::new(a.x + p.x, a.y + p.y, a.z + p.z)
+    });
+    let c = Vec3::new(sum.x / n, sum.y / n, sum.z / n);
+    let mut nrm = Vec3::new(0.0, 0.0, 0.0);
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
         let (a, b) = (
-            [a.x - c.x, a.y - c.y, a.z - c.z],
-            [b.x - c.x, b.y - c.y, b.z - c.z],
+            Vec3::new(a.x - c.x, a.y - c.y, a.z - c.z),
+            Vec3::new(b.x - c.x, b.y - c.y, b.z - c.z),
         );
-        nrm[0] += a[1] * b[2] - a[2] * b[1];
-        nrm[1] += a[2] * b[0] - a[0] * b[2];
-        nrm[2] += a[0] * b[1] - a[1] * b[0];
+        nrm = Vec3::new(
+            nrm.x + a.y * b.z - a.z * b.y,
+            nrm.y + a.z * b.x - a.x * b.z,
+            nrm.z + a.x * b.y - a.y * b.x,
+        );
     }
-    let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+    let len = (nrm.x * nrm.x + nrm.y * nrm.y + nrm.z * nrm.z).sqrt();
     if !(len > 1e-9) {
         return None;
     }
-    Some((c, Vec3::new(nrm[0] / len, nrm[1] / len, nrm[2] / len)))
+    Some((c, Vec3::new(nrm.x / len, nrm.y / len, nrm.z / len)))
 }
 
-fn signed_distance(p: [f64; 3], c: Vec3, n: Vec3) -> f64 {
-    (p[0] - c.x) * n.x + (p[1] - c.y) * n.y + (p[2] - c.z) * n.z
+fn signed_distance(p: Vec3, c: Vec3, n: Vec3) -> f64 {
+    (p.x - c.x) * n.x + (p.y - c.y) * n.y + (p.z - c.z) * n.z
 }
 
-fn bits(p: Vec3) -> [u64; 3] {
+fn key(p: Vec3) -> Key {
     [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+}
+
+/// A loop that is flat within the tolerance: its corners (by the key of their measured place),
+/// and its plane.
+struct Flat {
+    ring: Vec<Key>,
+    c: Vec3,
+    n: Vec3,
+}
+
+/// The farthest any corner of `l` lies from its plane, at the corners' current places.
+fn residual(l: &Flat, pos: &HashMap<Key, Vec3>) -> f64 {
+    l.ring
+        .iter()
+        .filter_map(|k| pos.get(k))
+        .map(|p| signed_distance(*p, l.c, l.n).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Project every corner onto each plane it lies on and average, until nothing moves.
+fn settle(loops: &[Flat], start: &HashMap<Key, Vec3>) -> HashMap<Key, Vec3> {
+    let mut pos = start.clone();
+    for _ in 0..ITERATIONS {
+        let mut acc: HashMap<Key, (Vec3, u32)> = HashMap::new();
+        for l in loops {
+            for k in &l.ring {
+                let Some(p) = pos.get(k).copied() else {
+                    continue;
+                };
+                let d = signed_distance(p, l.c, l.n);
+                let on = Vec3::new(p.x - d * l.n.x, p.y - d * l.n.y, p.z - d * l.n.z);
+                let e = acc.entry(*k).or_insert((Vec3::new(0.0, 0.0, 0.0), 0));
+                e.0 = Vec3::new(e.0.x + on.x, e.0.y + on.y, e.0.z + on.z);
+                e.1 += 1;
+            }
+        }
+        let mut moved = 0.0f64;
+        for (k, (sum, count)) in &acc {
+            let c = f64::from(*count);
+            let new = Vec3::new(sum.x / c, sum.y / c, sum.z / c);
+            if let Some(p) = pos.get_mut(k) {
+                moved = moved
+                    .max((new.x - p.x).abs())
+                    .max((new.y - p.y).abs())
+                    .max((new.z - p.z).abs());
+                *p = new;
+            }
+        }
+        if moved < 1e-12 {
+            break;
+        }
+    }
+    pos
 }
 
 /// Snap each closed polyline (first point equals last, at least four points) that is flat within
 /// `tol` onto its best-fit plane, and return how many were flattened and how many were left as
-/// measured (deviating more than `tol`, or without area). `tol <= 0` changes nothing.
+/// measured (deviating more than `tol`, without area, or not settling onto a plane together with
+/// the loops they share corners with). `tol <= 0` changes nothing.
 ///
 /// The loops are flattened together: a corner that two loops share (identical coordinates) stays
 /// one point and settles where its loops' planes meet, by repeatedly projecting every corner onto
-/// each of its loops' planes and averaging. The settled corner is written to every polyline that
-/// has it, flattened or not, so shared corners stay joined.
+/// each of its loops' planes and averaging. When the planes cannot all be met, the loop that stays
+/// farthest from its plane is left as measured and the rest are solved again, until every loop
+/// kept lies on its plane to 1e-6 mm. The settled corner is written to every polyline that has
+/// it, flattened or not, so shared corners stay joined.
 pub fn flatten_closed_loops(polys: &mut [&mut Vec<Vec3>], tol: f64) -> (usize, usize) {
     if !(tol > 0.0) {
         return (0, 0);
     }
-    struct Flat {
-        ring: Vec<usize>,
-        c: Vec3,
-        n: Vec3,
-    }
-    let mut index: HashMap<[u64; 3], usize> = HashMap::new();
-    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut start: HashMap<Key, Vec3> = HashMap::new();
     let mut loops: Vec<Flat> = Vec::new();
     let mut left = 0usize;
     for v in polys.iter() {
         if v.len() < 4 || v.first() != v.last() {
             continue;
         }
-        let ring = &v[..v.len() - 1];
+        let ring = v.get(..v.len() - 1).unwrap_or_default();
         let Some((c, n)) = newell_plane(ring) else {
             left += 1;
             continue;
         };
-        if ring
-            .iter()
-            .any(|p| signed_distance([p.x, p.y, p.z], c, n).abs() > tol)
-        {
+        if ring.iter().any(|p| signed_distance(*p, c, n).abs() > tol) {
             left += 1;
             continue;
         }
-        let ids = ring
+        let keys = ring
             .iter()
             .map(|p| {
-                *index.entry(bits(*p)).or_insert_with(|| {
-                    pos.push([p.x, p.y, p.z]);
-                    pos.len() - 1
-                })
+                start.entry(key(*p)).or_insert(*p);
+                key(*p)
             })
             .collect();
-        loops.push(Flat { ring: ids, c, n });
+        loops.push(Flat { ring: keys, c, n });
     }
-    // Project every corner onto each plane it lies on and average, until nothing moves.
-    for _ in 0..500 {
-        let mut acc = vec![[0.0f64; 3]; pos.len()];
-        let mut count = vec![0u32; pos.len()];
-        for l in &loops {
-            let n = [l.n.x, l.n.y, l.n.z];
-            for &i in &l.ring {
-                let p = pos[i];
-                let d = signed_distance(p, l.c, l.n);
-                for k in 0..3 {
-                    acc[i][k] += p[k] - d * n[k];
-                }
-                count[i] += 1;
-            }
-        }
-        let mut moved = 0.0f64;
-        for i in 0..pos.len() {
-            if count[i] == 0 {
-                continue;
-            }
-            let c = f64::from(count[i]);
-            let new = [acc[i][0] / c, acc[i][1] / c, acc[i][2] / c];
-            for k in 0..3 {
-                moved = moved.max((new[k] - pos[i][k]).abs());
-            }
-            pos[i] = new;
-        }
-        if moved < 1e-12 {
-            break;
-        }
-    }
-    // Write the corners back into every polyline that has them, shared ones to the same place.
+    let pos = loop {
+        let pos = settle(&loops, &start);
+        let worst = loops
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, residual(l, &pos)))
+            .filter(|(_, r)| !(*r <= PLANAR_RESIDUAL))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        let Some(worst) = worst else { break pos };
+        let mut i = 0;
+        loops.retain(|_| {
+            i += 1;
+            i - 1 != worst
+        });
+        left += 1;
+    };
+    // Write the settled corners back into every polyline that has them, shared ones to the same
+    // place. Corners of loops that were left stay as measured unless a kept loop shares them.
+    let kept: HashSet<Key> = loops.iter().flat_map(|l| l.ring.iter().copied()).collect();
     for v in polys.iter_mut() {
         for p in v.iter_mut() {
-            if let Some(&i) = index.get(&bits(*p)) {
-                *p = Vec3::new(pos[i][0], pos[i][1], pos[i][2]);
+            let k = key(*p);
+            if kept.contains(&k)
+                && let Some(new) = pos.get(&k)
+            {
+                *p = *new;
             }
         }
     }
@@ -149,16 +195,28 @@ pub fn flatten_closed_loops(polys: &mut [&mut Vec<Vec3>], tol: f64) -> (usize, u
 mod tests {
     use super::*;
 
+    fn closed(points: &[(f64, f64, f64)]) -> Vec<Vec3> {
+        let mut v: Vec<Vec3> = points.iter().map(|&(x, y, z)| Vec3::new(x, y, z)).collect();
+        if let Some(first) = v.first().copied() {
+            v.push(first);
+        }
+        v
+    }
+
     fn rect(z: f64) -> Vec<Vec3> {
-        let c = [
+        closed(&[
             (0.0, 0.0, 0.0),
             (10.0, 0.0, 0.0),
             (10.0, 5.0, z),
             (0.0, 5.0, 0.0),
-        ];
-        let mut v: Vec<Vec3> = c.iter().map(|&(x, y, z)| Vec3::new(x, y, z)).collect();
-        v.push(v[0]);
-        v
+        ])
+    }
+
+    fn deviation(ring: &[Vec3]) -> f64 {
+        let (c, n) = newell_plane(ring).unwrap();
+        ring.iter()
+            .map(|p| signed_distance(*p, c, n).abs())
+            .fold(0.0, f64::max)
     }
 
     #[test]
@@ -166,11 +224,7 @@ mod tests {
         let (mut near, mut far) = (rect(0.4), rect(3.0));
         let r = flatten_closed_loops(&mut [&mut near], 0.5);
         assert_eq!(r, (1, 0));
-        let (c, n) = newell_plane(&near[..4]).unwrap();
-        assert!(
-            near.iter()
-                .all(|p| signed_distance([p.x, p.y, p.z], c, n).abs() < 1e-9)
-        );
+        assert!(deviation(&near[..4]) < 1e-9);
         let before = far.clone();
         assert_eq!(flatten_closed_loops(&mut [&mut far], 0.5), (0, 1));
         assert_eq!(far, before);
@@ -189,5 +243,52 @@ mod tests {
             Vec3::new(3.0, 4.0, 0.0),
             4.9
         ));
+    }
+
+    /// Two loops that share an edge and each bend the same way cannot both be met by the joint
+    /// projection: whatever is reported as flattened must lie on its plane, and the rest is left.
+    #[test]
+    fn loops_that_cannot_be_flattened_together_are_not_reported_as_flat() {
+        let mut a = closed(&[
+            (0.0, 0.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (10.0, 10.0, 0.0),
+            (0.0, 10.0, 0.4),
+        ]);
+        let mut b = closed(&[
+            (10.0, 0.0, 0.0),
+            (20.0, 0.0, 0.4),
+            (20.0, 10.0, 0.0),
+            (10.0, 10.0, 0.0),
+        ]);
+        let (flat, left) = flatten_closed_loops(&mut [&mut a, &mut b], 0.5);
+        assert_eq!(flat + left, 2, "every loop is either flattened or left");
+        let flattened = [&a, &b]
+            .iter()
+            .filter(|r| deviation(&r[..4]) < 1e-5)
+            .count();
+        assert!(
+            flattened >= flat,
+            "each loop reported flat lies on its plane: {flat} reported, {flattened} flat"
+        );
+    }
+
+    #[test]
+    fn loops_that_share_a_corner_stay_joined() {
+        let mut a = closed(&[
+            (0.0, 0.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (10.0, 10.0, 0.0),
+            (0.0, 10.0, 0.1),
+        ]);
+        let mut b = closed(&[
+            (10.0, 0.0, 0.0),
+            (10.0, 10.0, 0.0),
+            (10.0, 10.0, 5.0),
+            (10.0, 0.0, 5.0),
+        ]);
+        assert_eq!(flatten_closed_loops(&mut [&mut a, &mut b], 0.5), (2, 0));
+        assert!(deviation(&a[..4]) < 1e-6 && deviation(&b[..4]) < 1e-6);
+        assert_eq!(a.get(1), b.first(), "the shared corner is one point");
     }
 }

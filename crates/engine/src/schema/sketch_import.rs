@@ -115,13 +115,15 @@ pub struct InsertDrawingKeys {
     pub fixed: Option<bool>,
     /// DXF only. `true` reads the drawing in 3D: LINE, POINT, POLYLINE (3D vertices) and LWPOLYLINE
     /// keep their Z and come in as 3D lines and points in a 3D sketch (turned on for the sketch).
-    /// Arcs, circles, splines, text and blocks are left out. `scale`, `angle` (about Z) and `at`
-    /// ([x, y]) place it. Default: false, which flattens onto the sketch plane as before.
+    /// Arcs, circles, splines, text and blocks are left out. The file's `$INSUNITS` apply, and
+    /// `scale`, `width`, `height`, `angle` (about Z), `align` and `at` ([x, y]) place the drawing
+    /// as they do in 2D. `group` and `simplify` are refused with it. Default: false, which
+    /// flattens onto the sketch plane as before.
     #[serde(default)]
     pub three_d: Option<bool>,
-    /// DXF only. The layers to read, by name (any case): only the entities on them come in. A name
-    /// the file has no layer for is refused, and the message lists the layers it does have.
-    /// Default: every layer.
+    /// DXF with `three_d` only. The layers to read, by name (any case): only the entities on them
+    /// come in. A name the file has no layer for is refused, and the message lists the layers it
+    /// does have. Default: every layer.
     #[serde(default)]
     pub layers: Option<Vec<String>>,
     /// DXF 3D import only. `true` puts each layer in a 3D sketch of its own, named after the layer,
@@ -129,8 +131,8 @@ pub struct InsertDrawingKeys {
     /// always takes everything. Default: true.
     #[serde(default)]
     pub by_layer: Option<bool>,
-    /// DXF 3D import only. A closed polyline whose corners lie within this many mm of one plane is
-    /// snapped onto that plane (loops that share corners are flattened together and stay joined),
+    /// DXF 3D import only. A closed polyline whose corners lie within this many mm of one plane,
+    /// measured after the drawing is placed, is snapped onto that plane (loops that share corners are flattened together and stay joined),
     /// so it is found as a planar 3D loop; one further off is left as measured. Default: none (0):
     /// nothing is moved.
     #[serde(default)]

@@ -10,7 +10,6 @@
 
 pub(super) mod ink;
 
-use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -1682,14 +1681,7 @@ mod frame_tests;
 /// `by_layer` one per DXF layer named after it; an edited sketch is turned to 3D and takes it all.
 /// `layers` keeps only the named layers. `k` scales, `angle` (radians) turns about Z and `off`
 /// moves in the XY plane.
-pub(super) fn insert_drawing_3d(
-    s: &mut Session,
-    p: &Value,
-    cmd: &str,
-    geom: &[solidcraft_io::Entity3],
-    by_layer: bool,
-    place: (f64, f64, Vec2),
-) -> Result<Value> {
+pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[solidcraft_io::Entity3], by_layer: bool) -> Result<Value> {
     use crate::schema::sketch_import::{DrawingInserted, InsertedLayer};
     let fresh = s.active_sketch.is_none();
     let mut groups: Vec<(Option<String>, Vec<&solidcraft_io::Entity3>)> = Vec::new();
@@ -1711,7 +1703,7 @@ pub(super) fn insert_drawing_3d(
             let id = r.get("sketch").and_then(Value::as_u64);
             created = created.or(id);
         }
-        let (target, curves, solve) = insert_entities_3d(s, p, cmd, items, place)?;
+        let (target, curves, solve) = insert_entities_3d(s, p, cmd, items)?;
         first = first.or(Some(target));
         total_curves += curves;
         info = info.or(solve);
@@ -1749,7 +1741,6 @@ fn insert_entities_3d(
     p: &Value,
     cmd: &str,
     items: &[&solidcraft_io::Entity3],
-    (k, angle, off): (f64, f64, Vec2),
 ) -> Result<(u64, usize, Option<crate::schema::sketch_import::SketchSolve>)> {
     use solidcraft_io::Geom3;
     let target = sketch_store::target(s, p, cmd)?;
@@ -1758,12 +1749,7 @@ fn insert_entities_3d(
         Ok(())
     })?;
     let inverse = inverse_owner_frame(s, p, cmd)?;
-    let (sin, cos) = angle.det_sin_cos();
-    let place = |q: Vec3| {
-        let (x, y) = (q.x * k, q.y * k);
-        let world = Vec3::new(x * cos - y * sin + off.x, x * sin + y * cos + off.y, q.z * k);
-        solidcraft_doc::apply_point(&inverse, world)
-    };
+    let place = |q: Vec3| solidcraft_doc::apply_point(&inverse, q);
     let (n, info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let mut ids = Vec::new();

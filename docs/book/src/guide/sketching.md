@@ -186,13 +186,15 @@ move or copy them, or **Sketch Scale** (`sketch.scale`) in the same panel to res
 The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 `sketch.insert_dxf` also accept `at: [x, y]` and `scale` to position and size curves during import.
 
-A DXF from a 3D scanner or a survey has points at different heights. The import window flattens
-it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and polylines
-keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles, splines
-and text are left out. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Two more keys apply
-then: `layers` reads only the named layers, and `by_layer: false` puts everything in one sketch.
-Measured corners are never exactly flat, so `flatten: 2` snaps each closed loop that lies within
-2 mm of a plane onto that plane. Those loops can then be picked as profiles and extruded.
+A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
+flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
+polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. The file's
+units apply. Arcs, circles, splines and text are left out, and Insert as group and Simplify do not
+apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
+`layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
+`flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
+placed) onto that plane. Measured corners are never exactly flat, so without `flatten` SolidCraft
+finds none of them as planar 3D loops; with it, it finds the loops that are flat enough.
 
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible

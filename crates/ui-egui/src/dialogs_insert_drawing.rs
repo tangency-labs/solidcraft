@@ -348,8 +348,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     }
     fields.push(number("dialog:insert:scale", "Scale", &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "", true));
     fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
-    fields
-        .push(Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group).with_help(tr!("ui.insert_as_group_tip")).target("dialog:insert:group"));
+    let flat = !p.three_d;
+    fields.push(
+        Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group)
+            .enabled(flat)
+            .with_help(tr!("ui.insert_as_group_tip"))
+            .target("dialog:insert:group"),
+    );
     if p.command.ends_with("dxf") {
         fields.push(
             Field::toggle("three_d", tr!("ui.insert_keep_z"), &mut p.three_d).with_help(tr!("ui.insert_keep_z_tip")).target("dialog:insert:three_d"),
@@ -359,12 +364,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     let previous_simplify = p.simplify;
     fields.push(
         Field::accessory("auto", Accessory::LabeledToggle { label: "Auto", caption: "", value: &mut p.auto })
-            .enabled(p.auto_value.is_some())
+            .enabled(p.auto_value.is_some() && flat)
             .with_help(tr!("ui.insert_simplify_auto_tip"))
             .target("dialog:insert:auto"),
     );
     fields.push(
-        number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", true)
+        number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", flat)
             .with_help(tr!("ui.insert_simplify_tip")),
     );
     host.show(fields);
@@ -461,7 +466,12 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
         params["group"] = json!(true);
     }
     if p.three_d && p.command.ends_with("dxf") {
+        // The 3D lines come in as drawn and ungrouped: neither option applies.
         params["three_d"] = json!(true);
+        if let Some(map) = params.as_object_mut() {
+            map.remove("group");
+            map.remove("simplify");
+        }
     }
     if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
         if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
