@@ -2809,6 +2809,42 @@ fn a_weld_menu_acts_on_every_picked_weld() {
     assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [ids[0], ids[2]], "only the weld the menu was opened on");
 }
 
+/// W41: New Group on picked welds groups them in the Welds folder, a symbol's menu groups the
+/// symbols apart; a weld group's menu has no Show/Hide (its eye is its welds'); the folder's menu
+/// lists the welds by type and size and back, and a weld's kind reads "Fillet a4".
+#[test]
+fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|_| app.run("weld.create", json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    run(&mut app, Target::Weld { id: ids[0] }, "New Group");
+    run(&mut app, Target::WeldSymbol { id: ids[1] }, "New Group");
+    let groups: Vec<(&str, Vec<String>)> =
+        app.session.doc.browser_groups.iter().map(|g| (g.folder.as_str(), g.item_keys().map(str::to_string).collect())).collect();
+    assert_eq!(groups, [("welds", vec![ids[0].to_string(), ids[2].to_string()]), ("weld_symbols", vec![ids[1].to_string()])]);
+    let group = Target::Group { id: app.session.doc.browser_groups[0].id, scope: "c0".into() };
+    assert!(context_menu::items(&app, &group).iter().all(|i| i.id != "ui.folderVisible"), "a weld group shows by its eye");
+    assert_eq!(context_menu::check_target(&app, &group), Ok(()));
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    assert_eq!(context_menu::check_target(&app, &folder), Ok(()));
+    run(&mut app, folder.clone(), "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.contains("welds") && !app.tree.weld_kind_folders.contains("weld_symbols"));
+    run(&mut app, folder, "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.is_empty());
+    let mut w = app.session.doc.welds[0].clone();
+    let fillet = crate::i18n::tr_dyn("ui.weld.type.fillet");
+    w.settings.size.clear();
+    assert_eq!(crate::browser::weld_kind_label(&w), fillet);
+    w.settings.size.insert("a".into(), 4.0);
+    w.settings.size.insert("z".into(), 5.7);
+    assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4"));
+}
+
 #[test]
 fn appearance_submenu_swatches_apply_to_the_clicked_body_and_keep_library_action() {
     let mut app = sample_app();

@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("folder")
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<BrowserGroupMade>)
-        .params("folder?: bodies|sketches|construction; component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups)"),
+        .params("folder?: bodies|sketches|construction|welds|weld_symbols (welds and weld_symbols: items are weld ids, component 0); component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups)"),
     CommandSpec::new("browser.ungroup", "Ungroup", crate::checked!("browser.ungroup", ungroup))
         .icon("folder")
         .contract(&UNGROUP_CONTRACT)
@@ -282,12 +282,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+const FOLDERS: [&str; 5] = ["bodies", "sketches", "construction", "welds", "weld_symbols"];
 
 fn folder_of(p: &Value, cmd: &str) -> Result<String> {
     match str_(p, "folder") {
         Some(f) if FOLDERS.contains(&f) => Ok(f.to_string()),
-        _ => Err(bad(cmd, "`folder` must be bodies, sketches or construction")),
+        _ => Err(bad(cmd, "`folder` must be bodies, sketches, construction, welds or weld_symbols")),
     }
 }
 
@@ -394,6 +394,8 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
 fn known_items(s: &Session, component: u64, folder: &str, items: &[BrowserEntry], cmd: &str) -> Result<()> {
     let mut known: std::collections::HashSet<String> = match folder {
         "bodies" => s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect(),
+        // the design's welds, by id: they belong to no component
+        "welds" | "weld_symbols" => s.doc.welds.iter().filter(|_| component == 0).map(|w| w.id.to_string()).collect(),
         _ => s
             .doc
             .features
@@ -1615,6 +1617,7 @@ fn folder_has_items(s: &Session, component: u64, folder: &str) -> bool {
             "bodies" => s.model.state().bodies.iter().any(|b| s.doc.model_body_component(b) == component),
             "sketches" => s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::Sketch { .. })),
             "construction" => s.doc.features.iter().any(|f| f.component == component && f.kind.is_construction()),
+            // the Welds folder and the weld symbols fold under their own keys (`welds`, the Annotations folder's)
             _ => false,
         }
 }

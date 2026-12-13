@@ -46,6 +46,9 @@ pub struct WeldDialog {
     /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
     /// T345): sent back with the picks, never shown as one.
     start: Option<Value>,
+    /// One of the view's From/To or intermittent drag arrows is being dragged this frame: the
+    /// preview's beads are lit ghostly yellow while it is (W87).
+    pub(crate) arrow_dragged: bool,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -156,6 +159,16 @@ pub(crate) const PREVIEW_OPACITY: f64 = 0.5;
 /// picked ([`crate::viewport::weld_ghost`]), so every click goes to the part under them.
 pub(crate) fn is_open(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
+}
+
+/// The open Weld panel's preview beads by name while one of its drag arrows is being dragged
+/// (W87): the view lights them ghostly yellow, as a weld under the pointer.
+pub(crate) fn dragged_preview(app: &SolveApp) -> Vec<String> {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return Vec::new() };
+    if !state.arrow_dragged {
+        return Vec::new();
+    }
+    state.preview.0.lock().map(|held| held.beads.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
 }
 
 /// Whether `name` is a bead of the open Weld panel's preview ("W1 preview 1").

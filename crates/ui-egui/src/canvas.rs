@@ -2581,6 +2581,9 @@ fn drag_arrow_looked(
 /// the second, in the second arrow colour, runs on from there and drags its length.
 fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
+    // either arrow held: the preview is lit while it is dragged (W87)
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged = held("sc_weld_extent_start") || held("sc_weld_extent_length");
     let p = &mut state.panel;
     // a length picked on its own (6d) has its own arrows instead
     let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built() && p.section_picked.is_none()) else { return };
@@ -2664,6 +2667,9 @@ fn weld_section_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
 /// leaves it out.
 fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
+    // a length's arrows held light the preview too (W87), after the From/To arrows' ([`weld_extent_arrows`])
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged |= held("sc_weld_section_start") || held("sc_weld_section_length");
     let p = &mut state.panel;
     if p.section_runs.is_empty() {
         return;

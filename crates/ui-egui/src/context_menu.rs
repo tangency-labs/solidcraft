@@ -3008,6 +3008,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_weld::edit(app, id);
             }
         }
+        // a weld folder listed by type and size, or by the user's groups again (W41)
+        "ui.weldsByKind" => {
+            if let Some(folder) = p.get("folder").and_then(Value::as_str)
+                && !app.tree.weld_kind_folders.remove(folder)
+            {
+                app.tree.weld_kind_folders.insert(folder.to_string());
+            }
+        }
         // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
         "ui.weldVisible" => {
             let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
@@ -3745,8 +3753,10 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             // Notes alone show the root's (they are design-wide).
             let annotations =
                 folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            // the design's weld folders are there while it has a weld (W41)
+            let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
             component(*id)
-                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds)
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),

@@ -390,6 +390,24 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 2, "both come back in one undo step");
     }
+    /// W41: the browser's group commands group, move and order welds in the Welds folder and the
+    /// weld symbols; a key that is no weld is refused, and a deleted weld leaves its groups.
+    #[test]
+    fn weld_browser_groups() {
+        use solidcraft_doc::BrowserEntry;
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let mut weld = || s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap().to_string();
+        let (a, b) = (weld(), weld());
+        let g = s.execute("browser.group", &json!({"folder":"welds","items":[a],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+        s.execute("browser.move", &json!({"folder":"welds","items":[b],"group":g,"before":a})).unwrap();
+        let items = |s: &Session, g: u64| s.doc.browser_group(g).map(|g| g.items.clone()).unwrap_or_default();
+        assert_eq!(items(&s, g), [BrowserEntry::item(&b), BrowserEntry::item(&a)]);
+        let symbols = s.execute("browser.group", &json!({"folder":"weld_symbols","items":[b]})).unwrap()["group"].as_u64().unwrap();
+        assert_eq!(items(&s, g).len(), 2, "a symbol's group is apart from its weld's");
+        assert!(s.execute("browser.group", &json!({"folder":"welds","items":["999999"]})).is_err(), "no such weld");
+        s.execute("weld.delete", &json!({"ids":[b.parse::<u64>().unwrap()]})).unwrap();
+        assert_eq!((items(&s, g), items(&s, symbols)), (vec![BrowserEntry::item(&a)], Vec::new()), "a deleted weld leaves its groups");
+    }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
     #[test]
