@@ -3469,7 +3469,7 @@ impl ModelState {
     }
 
     /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
-    fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
+    pub fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
         let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
         for body in &self.bodies {
             by_name.entry(body.name.as_str()).or_insert(body);
@@ -3883,6 +3883,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
+        // Saved flanges predating a return turned outward keeping the rule's gap off the wall
+        // beside (#31196) rebuild once, so a design that comes out differently says so.
+        "sheet-return-gap-31196".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
