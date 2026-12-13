@@ -229,6 +229,11 @@ impl Host {
                     for (role, (width, height, pixels_per_point)) in early {
                         self.send(&mut events, &HostToGuest::PartPlaced { role, width, height, pixels_per_point });
                     }
+                    // The part of the panel the host's controls leave uncovered, said before the
+                    // guest said hello.
+                    if self.clear.is_some() {
+                        self.send_resize();
+                    }
                     events.push(HostEvent::Connected { app, tool_sets });
                 }
                 GuestToHost::SurfaceSet { surface, generation, width, height, textures } => {

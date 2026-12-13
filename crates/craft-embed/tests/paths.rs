@@ -662,8 +662,9 @@ impl eframe::App for ClearApp {
     }
 }
 
-/// The host says which part of the panel its own controls leave uncovered, with no change of
-/// size, and takes it back.
+/// The host says which part of the panel its own controls leave uncovered before the guest has
+/// said hello (as a host does that shows the panel at once), then takes it back and says it again
+/// with no change of size.
 #[test]
 fn the_uncovered_part_reaches_the_guest() {
     if craft_embed::is_embedded() {
@@ -674,11 +675,12 @@ fn the_uncovered_part_reaches_the_guest() {
 
     let Some(gpu) = host_gpu() else { return };
     let mut host = spawn(&gpu, "the_uncovered_part_reaches_the_guest", config(SIZE.0, SIZE.1, Vec::new()));
+    host.set_clear(Some(CLEAR));
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part, said before the guest's hello");
+    host.set_clear(None);
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the whole panel uncovered");
     host.set_clear(Some(CLEAR));
-    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part");
-    host.set_clear(None);
-    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the whole panel again");
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part again");
     close(&mut host);
 }
 
