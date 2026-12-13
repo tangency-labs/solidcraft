@@ -1400,6 +1400,27 @@ pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: 
     Ok(params)
 }
 
+/// What the `entities` of a `sketch.dimension` stand for in `sketch`, with nothing changed: that
+/// sketch holding the projections the command would add for the model references among them, and
+/// each entity's id there (the same ids the command gives them). `None` when one cannot be
+/// projected.
+pub fn dimension_operands(s: &Session, sketch: u64, entities: &[Value]) -> Option<(Sketch, Vec<String>)> {
+    let mut sk = sketch_store::read(&s.doc, sketch).ok()?.clone();
+    if entities.iter().any(model_ref) {
+        refresh(s, &s.doc, sketch, &mut sk);
+    }
+    let ids = entities
+        .iter()
+        .take(MAX_PROJECTED_ENTITIES)
+        .map(|v| match v.as_str() {
+            Some(id) => Some(id.to_string()),
+            None if model_ref(v) => project_ref(s, &s.doc, sketch, &mut sk, v, "sketch.dimension", LinkKind::Project).ok(),
+            None => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((sk, ids))
+}
+
 /// A dimension's entities may be model geometry (#7912): an `{edge: [x,y,z], body?}` or
 /// `{vertex: [x,y,z], body?}` among them is projected into the sketch first, as Project does,
 /// and stands for the projected curve (or point) in the entities returned.

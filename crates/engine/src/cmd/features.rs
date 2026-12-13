@@ -1606,7 +1606,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
     let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.record() == b.record())
+        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
     };
     let changed: Vec<&str> = st
         .bodies
@@ -2468,6 +2468,13 @@ fn thin_regions(
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the
 /// side(s), a second distance, a start offset, a taper, and from an object.
 pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> {
+    // `extent` is only the keyword; an object (the shape a feature stores) or any other value
+    // would be dropped unseen, with the distance and taper beside it used instead (#31759).
+    if p.get("extent").is_some_and(|v| {
+        !v.is_null() && !str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all") || e.eq_ignore_ascii_case("to_next"))
+    }) {
+        return Err(bad(cmd, "`extent` must be through_all or to_next; give the distance and taper at the top level (`distance`, `taper`)"));
+    }
     let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
@@ -6833,12 +6840,14 @@ pub(super) fn brief(text: &str) -> String {
 
 /// ISO 273's clearance holes for metric bolts: (size, close, normal, loose fit), M1.6 to M64.
 fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
-    const TABLE: [(f64, f64, f64, f64); 21] = [
+    const TABLE: [(f64, f64, f64, f64); 30] = [
         (1.6, 1.7, 1.8, 2.0),
         (2.0, 2.2, 2.4, 2.6),
         (2.5, 2.7, 2.9, 3.1),
         (3.0, 3.2, 3.4, 3.6),
+        (3.5, 3.7, 3.9, 4.2),
         (4.0, 4.3, 4.5, 4.8),
+        (4.5, 4.8, 5.0, 5.3),
         (5.0, 5.3, 5.5, 5.8),
         (6.0, 6.4, 6.6, 7.0),
         (8.0, 8.4, 9.0, 10.0),
@@ -6846,12 +6855,19 @@ fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
         (12.0, 13.0, 13.5, 14.5),
         (14.0, 15.0, 15.5, 16.5),
         (16.0, 17.0, 17.5, 18.5),
+        (18.0, 19.0, 20.0, 21.0),
         (20.0, 21.0, 22.0, 24.0),
+        (22.0, 23.0, 24.0, 26.0),
         (24.0, 25.0, 26.0, 28.0),
+        (27.0, 28.0, 30.0, 32.0),
         (30.0, 31.0, 33.0, 35.0),
+        (33.0, 34.0, 36.0, 38.0),
         (36.0, 37.0, 39.0, 42.0),
+        (39.0, 40.0, 42.0, 45.0),
         (42.0, 43.0, 45.0, 48.0),
+        (45.0, 46.0, 48.0, 52.0),
         (48.0, 50.0, 52.0, 56.0),
+        (52.0, 54.0, 56.0, 62.0),
         (56.0, 58.0, 62.0, 66.0),
         (60.0, 62.0, 66.0, 70.0),
         (64.0, 66.0, 70.0, 74.0),

@@ -13444,3 +13444,167 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
         failures.join("\n")
     );
 }
+
+/// #31833: two orthogonal crossing cylinders far from the origin whose intersection curve meets
+/// a cylinder seam must place the seam intersection vertex and its incident edge ends accurately
+/// so `CheckLevel::All` (specifically face test 36, seam near-miss) accepts the valid solid and
+/// its volume matches the exact cross-section integral.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent exact volume oracle, not ops computing geometry
+fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
+    const SEAM_ANGLE: f64 = 0.6131;
+    let cyl_extruded = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, len: f64| {
+        let arc = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: SEAM_ANGLE,
+            end: SEAM_ANGLE + TAU,
+        };
+        extrude(&[arc], axis, len, 0.0, DraftCorner::default(), true).unwrap()
+    };
+
+    // Exact intersection volume of orthogonal cylinders:
+    //   A: radius r1 along X centered on (y=0, z=0)
+    //   B: radius r2 along Y centered on (x=0, z=dz)
+    // Cross-section at height z is a rectangle 2*sqrt(r1^2 - z^2) by 2*sqrt(r2^2 - (z-dz)^2).
+    // Substitution z = mid + half * sin(theta) removes endpoint square-root singularities.
+    let exact_inter_vol = |r1: f64, r2: f64, dz: f64| -> f64 {
+        let z_lo = (-r1).max(dz - r2);
+        let z_hi = r1.min(dz + r2);
+        let mid = 0.5 * (z_lo + z_hi);
+        let half = 0.5 * (z_hi - z_lo);
+        let n = 2000usize;
+        let h = PI / (n as f64);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let theta = -0.5 * PI + (i as f64) * h;
+            let z = mid + half * det::sin(theta);
+            let a = (r1 * r1 - z * z).max(0.0).sqrt();
+            let b = (r2 * r2 - (z - dz) * (z - dz)).max(0.0).sqrt();
+            let integrand = 4.0 * a * b * half * det::cos(theta);
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * integrand;
+        }
+        sum * h / 3.0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let len = 30.0;
+    let r1 = 5.0;
+
+    // All 7 far-from-origin corpus cases from #31833 (plus origin control).
+    let cases: &[(&str, [f64; 3], f64, f64, BooleanOp)] = &[
+        (
+            "origin dr=-2e-5 intersect",
+            [0.0, 0.0, 0.0],
+            -2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=-2e-5 intersect",
+            far,
+            -2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=+2e-5 intersect",
+            far,
+            2e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=-1e-5 intersect",
+            far,
+            -1e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        (
+            "far dr=+1e-5 intersect",
+            far,
+            1e-5,
+            0.0,
+            BooleanOp::Intersect,
+        ),
+        ("far dr=-2e-5 cut", far, -2e-5, 0.0, BooleanOp::Subtract),
+        ("far dr=+1e-5 cut", far, 1e-5, 0.0, BooleanOp::Subtract),
+        (
+            "far dz=+1e-5 intersect",
+            far,
+            0.0,
+            1e-5,
+            BooleanOp::Intersect,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+                .unwrap();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for &(label, offset, dr, dz, op) in cases {
+            let r2 = r1 + dr;
+            let base_a = [offset[0] - 0.5 * len, offset[1], offset[2]];
+            let base_b = [offset[0], offset[1] - 0.5 * len, offset[2] + dz];
+            let a = cyl_extruded(base_a, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], r1, len);
+            let b = cyl_extruded(base_b, [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], r2, len);
+            let v_a = PI * r1 * r1 * len;
+            let v_inter = exact_inter_vol(r1, r2, dz);
+            let want_vol = match op {
+                BooleanOp::Intersect => v_inter,
+                BooleanOp::Subtract => v_a - v_inter,
+                BooleanOp::Union => unreachable!(),
+            };
+            match boolean(a, b, op) {
+                Ok(Some(res)) => {
+                    let chk = res.check(CheckLevel::All).unwrap();
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid:\n{}", chk.text));
+                        continue;
+                    }
+                    let want_solids = if matches!(op, BooleanOp::Subtract) && dr > 0.0 {
+                        // A larger cutting cylinder severs the smaller cylinder into two halves.
+                        2
+                    } else {
+                        1
+                    };
+                    let solids = res.solid_count().unwrap();
+                    if solids != want_solids {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: expected {want_solids} solid(s), got {solids}"
+                        ));
+                        continue;
+                    }
+                    let vol = res.volume(1e-7).unwrap();
+                    if !vol.is_finite() || (vol - want_vol).abs() > 1e-3 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                        ));
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: empty result")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#31833 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
