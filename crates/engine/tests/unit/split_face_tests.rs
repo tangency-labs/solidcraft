@@ -523,6 +523,13 @@ fn split_face_by_a_top_level_sketch_on_a_moved_and_turned_part() {
     // Four sides of 1200, the bottom of 3600, and the top's two pieces.
     assert_eq!(a.len(), 7, "{a:?}");
     assert!(a.iter().filter(|x| close(**x, 1200.0)).count() == 5 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
+    // Moving the part afterwards, 10 mm along its own y, slides the top under the drawn line,
+    // which now crosses it 10 mm from its edge: 600 and 3000 mm², split again where the line is
+    // drawn rather than the old split moving away with the part.
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [10. * y.x, 10. * y.y, 10. * y.z], "space": "world"}));
+    let a = body_faces(&mut s, "Plate");
+    assert_eq!(a.len(), 7, "{a:?}");
+    assert!(close(a[0], 600.0) && a.iter().filter(|x| close(**x, 1200.0)).count() == 4 && close(a[5], 3000.0) && close(a[6], 3600.0), "{a:?}");
 }
 
 /// `split-face-root-sketch-moved-part-0.62.0.sc` was saved by SolidCraft 0.62.0 from the design
