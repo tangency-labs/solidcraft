@@ -53,6 +53,8 @@ mod feature_refs;
 mod flush_join;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
+pub use face_anchor::feature_face_anchor_bodies;
+pub use face_anchor::feature_face_anchor_targets;
 pub mod format;
 mod format_offsets;
 pub mod forms;
@@ -809,6 +811,8 @@ mod feature_walk_tests;
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
+#[cfg(test)]
+mod param_lookup_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
 #[cfg(test)]
