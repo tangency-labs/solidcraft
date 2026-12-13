@@ -136,33 +136,40 @@ fn box_with_a_spike(back: f64, off: f64, tolerance: f64) -> faces::Solid {
     planar_solid(vertices, &[&[0, 2, 3, 1], &[4, 5, 7, 6], &[0, 1, 8, 5, 4], &[1, 5, 8], &[2, 6, 7, 3], &[0, 4, 6, 2], &[1, 3, 7, 5]], tolerance)
 }
 
-/// #31225: SMLib's check of the reconstructed solid as the import leaves it with the body. A
-/// solid that fails a test beyond the warnings is refused, naming the test and the Standard
-/// method as the way round, instead of a body every later feature refuses; one that fails only
-/// warnings of its curves (a kink at a knot), or passes, is kept. The failed tests are those
-/// RPI-TOP.STL's solid gave. A spike like the one that failed Test #34 there, built into a box
-/// ([`box_with_a_spike`]), is folded by the import's heal and passes, so the failure is set as
-/// the box's known check here.
+/// #31225: a solid whose check fails a test beyond the warnings is refused, naming the test
+/// and the Standard method as the way round, instead of a body every later feature refuses; one
+/// that fails only warnings of its curves (a kink at a knot), or passes, is kept. The failed
+/// tests are those RPI-TOP.STL's solid gave, set as the known check of a box: a small solid
+/// that fails them is not to be had (see the next test).
 #[test]
 fn a_closed_solid_that_fails_the_check_is_refused_with_the_standard_method_as_the_way_round() {
+    use solidcore_record::Vec3;
     let checked = |text: &str| {
-        let body = solid_from_faces(&box_with_a_spike(0.22, 0.003, 1e-6)).unwrap();
+        let body = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let failures = text.lines().count();
         crate::validation::know(&body, |k| k.check = Some(solidcraft_smlib::CheckReport { failures, text: text.into() }));
         usable(body)
     };
     let coincident = "SmFace::Test #34 Face has partially Coincident Edges: Face has partially Coincident Edges. [owner SmFace]";
+    let seam = "SmFace::Test #36 Face Near missing Seam: Face Surface Seam has suspicious Edge near seam [owner SmFace]";
     let kink = "SmBSplineCurve::Test #8 Bad CurveKink: 3D BSplineCurve Warning: Kink at interior knot (offset=0.9994289, tolerance=0.9998477) [owner SmBSplineCurve] [edge 6]";
-    for text in [coincident.to_string(), format!("{coincident}\n{kink}")] {
+    for (text, named) in [(coincident.to_string(), "Face has partially Coincident Edges"), (format!("{kink}\n{seam}"), "Face Near missing Seam")] {
         let Err(KernelError::Invalid(why)) = checked(&text) else { panic!("a solid failing {text:?} is refused") };
-        assert!(why.contains("Face has partially Coincident Edges"), "{why}");
+        assert!(why.contains(named), "{why}");
         assert!(why.contains("Standard method"), "{why}");
     }
     assert!(checked(kink).is_ok(), "a kink at a knot alone is a warning: the solid is kept");
     assert!(checked("").is_ok(), "a check that passes keeps the solid");
-    // the spiked box itself: the import folds the spike, the check passes and the solid builds
-    let body = solid_from_faces(&box_with_a_spike(0.22, 0.003, 1e-6)).unwrap();
-    assert_eq!(crate::validation::failing_check(&body).unwrap(), crate::validation::Checked::Passed);
-    let volume = body.volume_at(1e-6).unwrap();
-    assert!((volume - 1000.0).abs() < 1e-3, "volume {volume}");
+}
+
+/// A spike like the one that failed Test #34 in RPI-TOP.STL's solid (#31225), in a box: the
+/// import's heal folds it, the check passes, and the solid builds as before, with its volume.
+#[test]
+fn a_spike_the_import_heals_still_builds() {
+    for tolerance in [1e-6, 0.01] {
+        let body = solid_from_faces(&box_with_a_spike(0.22, 0.003, tolerance)).unwrap();
+        assert_eq!(crate::validation::failing_check(&body).unwrap(), crate::validation::Checked::Passed, "tolerance {tolerance}");
+        let volume = body.volume_at(1e-6).unwrap();
+        assert!((volume - 1000.0).abs() < 1e-3, "tolerance {tolerance}: volume {volume}");
+    }
 }
