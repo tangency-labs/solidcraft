@@ -903,7 +903,16 @@ fn whole_body_overlap_contradicted(volume: f64, centroid: cad_values::Vec3, (va,
             return Some(format!("not checked: the shared part equals the whole smaller body, and sampling its material points failed ({e})"));
         }
     };
-    let outer_classes = outer.classify_points(&interior).ok()?;
+    // A failed or cancelled classification leaves the claim unverified, like failed sampling above; no
+    // exact body reaches this error in a test without a stub kernel.
+    let outer_classes = match outer.classify_points(&interior) {
+        Ok(classes) => classes,
+        Err(e) => {
+            return Some(format!(
+                "not checked: the shared part equals the whole smaller body, and classifying its material points against the other body failed ({e})"
+            ));
+        }
+    };
     let all_outside = outer_classes.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside);
     let exact_whole_with_outside_centroid = !all_outside
         && volume >= smaller_vol * (1.0 - 1e-4)
