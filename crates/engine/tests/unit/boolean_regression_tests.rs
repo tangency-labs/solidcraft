@@ -5237,6 +5237,171 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
     );
 }
 
+/// Mirroring an open 5-face box across its open boundary plane with `combine: true` closes the
+/// shell into a watertight closed surface body (area 600, volume 0, 1 shell, 0 open edges)
+/// instead of failing with `portable B-rep: shell count`; `surface.stitch` then turns it into a
+/// 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_open_surface_closes_shell_31037() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    assert!(s.model.state().body("OpenBox").unwrap().is_surface());
+
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface(), "mirrored combined shell should stay a surface body");
+        assert!(mb.is_closed_sheet(), "mirrored combined shell should be a closed sheet");
+        assert!(!mb.is_closed(), "mirrored combined shell should not be a solid yet");
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        assert_eq!(mb.body.material_region_count(), 0);
+        assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+        let bb = mb.body.exact_bounds().unwrap();
+        assert!((bb.min.x + 5.0).abs() < 1e-4 && (bb.max.x - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.y + 5.0).abs() < 1e-4 && (bb.max.y - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.z + 5.0).abs() < 1e-4 && (bb.max.z - 5.0).abs() < 1e-4, "bbox={bb:?}");
+    }
+    let measured = s.execute("inspect.measure", &json!({"bodies": ["OpenBox"]})).unwrap();
+    assert_eq!(measured["bodies"][0]["closed"].as_bool(), Some(false), "{measured}");
+    assert!(measured["bodies"][0]["volume_mm3"].is_null(), "{measured}");
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(!mb.is_closed_sheet());
+    assert!(mb.is_closed());
+    assert_eq!(mb.body.shell_count(), 1);
+    assert_eq!(mb.body.material_region_count(), 1);
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring a reversed open 5-face box across its open boundary plane with `combine: true`
+/// closes as a surface body and `surface.stitch` orients it outward with positive volume (#31037).
+#[test]
+fn mirror_combine_reversed_open_surface_closes_as_sheet_and_stitches_outward() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("surface.reverse_normal", &json!({"body": "OpenBox"})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 5-face box whose open boundary is past the mirror plane (`x = -1`, mirrored
+/// across `YZ`) with `combine: true` closes as a surface body, and `surface.stitch` turns it into
+/// a 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_crossing_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [-1, -5, -5], "length": 6, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[-1, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 4-face tube across its boundary plane with `combine: true` stays an open
+/// surface body (#31037).
+#[test]
+fn mirror_combine_open_tube_stays_open() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "Tube", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "Tube", "faces": [[0, 0, 0], [5, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["Tube"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("Tube").unwrap();
+    assert!(mb.is_surface(), "open tube should remain a surface body");
+    assert!(!mb.is_closed_sheet(), "open tube must not report as a closed sheet");
+    assert!(mb.body.open_edge_count().unwrap() > 0);
+    assert_eq!(mb.body.face_count(), 4);
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
+/// as a surface body, and `surface.stitch` turns it into a valid 10x10x10 solid (#31037).
+#[test]
+fn circular_pattern_join_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.pattern.circular", &json!({"bodies": ["OpenBox"], "axis": "Z", "count": 2, "angle": "360 deg", "join": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
 /// Refs #12785: refilling a hex pocket must preserve a side hole ending at its corner.
 /// The hole ends at x=-r, outside the hex except for its corner. After filling,
 /// volume is just the block less the cylinder of length 50.145-r.

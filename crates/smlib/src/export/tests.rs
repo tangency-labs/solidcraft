@@ -1142,4 +1142,63 @@ mod long_spline_tests {
         assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.0)], 0.01).is_err());
         assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.01)], 0.01).is_ok());
     }
+
+    #[test]
+    fn closed_all_void_sheet_union_exports_round_trips_and_stitches_to_solid() {
+        use crate::sweeps::Curve;
+        use crate::{CheckLevel, MEASURE_ACCURACY};
+        let open_half_box = |x0: f64, x1: f64, open_min_x: bool| -> Brep {
+            let quad = |pts: [[f64; 3]; 4]| -> Brep {
+                let curves: Vec<Curve> = (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect();
+                Brep::planar_faces(&curves).unwrap()
+            };
+            let (y0, y1, z0, z1) = (-5.0, 5.0, -5.0, 5.0);
+            let mut faces = vec![
+                quad([[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+                quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+                quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
+                quad([[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+            ];
+            if open_min_x {
+                faces.push(quad([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]));
+            } else {
+                faces.push(quad([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]));
+            }
+            let refs: Vec<&Brep> = faces.iter().collect();
+            Brep::union_all(&refs).unwrap()
+        };
+
+        let right = open_half_box(0.0, 5.0, true);
+        let left = open_half_box(-5.0, 0.0, false);
+        let joined = right.boolean(&left, crate::BooleanOp::Union).unwrap().unwrap();
+        let record = joined.to_native().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        assert_eq!(record.faces.len(), 6);
+        assert_eq!(record.edges.len(), 12);
+        assert_eq!(record.vertices.len(), 8);
+        assert_eq!(record.regions.len(), 2);
+        assert!(!record.regions[0].void && record.regions[1].void);
+        assert!(record.material_regions().is_empty());
+
+        let back = Brep::from_record(&record, true).unwrap();
+        let back_rec = back.to_native().unwrap();
+        assert_eq!(back_rec.regions, record.regions);
+        assert_eq!(back_rec.shells, record.shells);
+        assert_eq!(back_rec.faces.len(), 6);
+        assert_eq!(back_rec.edges.len(), 12);
+        assert_eq!(back_rec.vertices.len(), 8);
+        assert!(back.check(CheckLevel::All).unwrap().is_valid());
+        let sheet_mass = back.mass_properties(MEASURE_ACCURACY).unwrap();
+        assert!((sheet_mass.area - 600.0).abs() < 1e-4, "area={}", sheet_mass.area);
+        assert!(sheet_mass.volume.abs() < 1e-9, "volume={}", sheet_mass.volume);
+
+        let (stitched, closed) = back.stitch(1e-6).unwrap();
+        assert!(closed);
+        let stitched_rec = stitched.to_native().unwrap();
+        assert_eq!(stitched_rec.regions.len(), 2);
+        assert!(!stitched_rec.regions[0].void && !stitched_rec.regions[1].void);
+        let solid_mass = stitched.mass_properties(MEASURE_ACCURACY).unwrap();
+        assert!((solid_mass.volume - 1000.0).abs() < 1e-4, "volume={}", solid_mass.volume);
+        assert!((solid_mass.area - 600.0).abs() < 1e-4, "area={}", solid_mass.area);
+    }
 }
