@@ -6638,6 +6638,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-arrange"
+version = "0.55.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-feature-cam"
 version = "0.63.0"
 dependencies = [

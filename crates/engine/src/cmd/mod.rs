@@ -32,6 +32,7 @@ pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub(crate) mod assemble_mode;
+mod arrange;
 pub mod assembly_stability;
 mod bend_notes;
 mod board_import;
@@ -898,6 +899,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(arrange::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
