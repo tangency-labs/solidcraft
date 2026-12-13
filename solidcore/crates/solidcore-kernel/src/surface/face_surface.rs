@@ -814,8 +814,18 @@ fn recognise_placed_revolution_from_net(
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
+    // A whole turn keeps its angle 0 on the net's own sweep start, the generator as derived
+    // (#27204): the face's seam edges run along that meridian, so turned to the canonical
+    // half-plane the surface's seam would cross the face, and its completion fails where that
+    // half-plane is off a knot line of the net. A part of a turn (one of the halves #25659 merges)
+    // keeps the canonical half-plane, so the halves' records stay the same.
+    let whole_turn = (sd.u_max() - sd.u_min()).abs() >= 360.0 - 1e-6;
     let rec = Record::PlacedRevolution {
-        profile: Box::new(profile),
+        profile: Box::new(if whole_turn {
+            profile_curve.clone()
+        } else {
+            profile
+        }),
         origin: [origin.x, origin.y, origin.z],
         axis: [axis.x, axis.y, axis.z],
         matrix: identity,
@@ -1241,8 +1251,8 @@ fn normalised_analytic_record(support: AnalyticSupport, ref_pt: Vec3) -> Option<
     }
 }
 
-/// Canonical revolution frame `(origin, axis)` and meridian curve rotated about `(origin, axis)`
-/// into a deterministic half-plane fixed solely by `axis`.
+/// Revolution frame with its origin beside the profile, its axis oriented deterministically,
+/// and its meridian rotated into a deterministic half-plane fixed solely by the axis.
 fn canonical_revolution(
     raw_origin: Vec3,
     raw_axis: Vec3,
@@ -1257,7 +1267,10 @@ fn canonical_revolution(
             break;
         }
     }
-    let origin = raw_origin - axis * raw_origin.dot(axis);
+    // Keep the axis origin beside the profile. Moving it towards the world origin
+    // makes the radial subtraction cancel two large axial vectors for a small,
+    // distant part. Translation along an axis does not change its revolution.
+    let origin = raw_origin;
     let seed = if axis.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {

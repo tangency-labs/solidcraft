@@ -815,6 +815,7 @@ fn state() -> FilletExecutive<Handle> {
         classify_only: false,
         roll_over_pass: false,
         concave_overflow_trim: true,
+        keep_edges: true,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -824,6 +825,7 @@ fn state() -> FilletExecutive<Handle> {
         fit_radius: -1.0,
         fit_edge: None,
         fit_kind: FitKind::Radius,
+        fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
     }

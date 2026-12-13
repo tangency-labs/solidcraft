@@ -96,13 +96,16 @@ pub enum Error {
     /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
     /// and why there is no room, when the refusal names them. `builds` says whether the blend
     /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
-    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// estimate once, with the blend's own contract, and name it only where it builds; a
+    /// round whose refusal has a bound, `below`, is built first at the size next under the
+    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds), or the
     /// size is the kernel's estimate of the largest that fits, not shown to build (building is
     /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
         /// The size: one the blend built at (`builds`), else the kernel's estimate of the
-        /// largest that fits; 0 where a blend of one size was built at that estimate and
-        /// refused, so no size is named.
+        /// largest that fits; 0 where a blend of one size was built at that estimate (and,
+        /// for a round with a bound, at the size next under it) and refused, so no size is
+        /// named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -114,6 +117,10 @@ pub enum Error {
         why: Option<RoomReason>,
         /// Whether the blend was built at `size`.
         builds: bool,
+        /// The kernel's open bound the size was taken under, where its refusal has one (the
+        /// size at which a rail of the blend first reaches a boundary of its face, say): no
+        /// size at or past it fits. The kernel's estimate is this less its fit margin.
+        below: Option<f64>,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -860,6 +867,10 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // the crossing bosses' insets meet at every wall under `below`, never at it
+                OffsetRefusal::BossInsetsPart { below, .. } => {
+                    resize(*below, Wall, Bound::AtMost, false, None)
+                }
                 // a thread land first closes inside `limit`: a magnitude below its lower end keeps
                 // every land open (the refusal's own advice)
                 OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
@@ -947,12 +958,15 @@ pub enum OpenLoop {
         /// Whether they are the second operand's.
         in_other: bool,
     },
-    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
-    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
+    /// face imprint certifies, or give the edge a tolerance that covers its length (the
+    /// kernel's `BooleanFailure::EdgeMergeOverreaches`; validity §8 and invariant 7).
     EdgeOverreaches {
-        /// The tolerance covering the gap would need.
+        /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        /// The certified bound it is past: the two inputs' tolerances summed, or a
+        /// certified upper bound on the edge's covered length (the tolerance that would
+        /// cover it, not its measured length).
         limit: f64,
     },
 }
@@ -988,6 +1002,15 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The largest wall that fits.
         largest: f64,
+    },
+    /// An inward shell's wall at which the insets of two bosses whose sides cross miss each
+    /// other (solidcraft#18284): where the sides cross there is no edge of the offset left.
+    /// Every wall thinner than `below` keeps the insets crossing; `below` itself does not.
+    BossInsetsPart {
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
     },
     /// Loops of the face's offset cross in a way the offset does not resolve: how.
     LoopsCross {
@@ -1161,6 +1184,11 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "the wall reaches half the width between two opposite faces of a boss; the \
                  largest wall that fits is {largest}"
+            ),
+            OffsetRefusal::BossInsetsPart { below, .. } => write!(
+                f,
+                "the wall parts the insets of two bosses whose sides cross, so there is no \
+                 offset where the sides meet; a wall must be thinner than {below}"
             ),
             OffsetRefusal::LoopsCross { crossing } => write!(
                 f,
@@ -1498,6 +1526,11 @@ pub enum FitKind {
     Leg,
     /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
+    /// The sagitta of the first half of a bead's face of two halves, at the first leg's toe
+    /// (`solidcore_ops::bead::BeadFace`).
+    SagittaFirstHalf,
+    /// The sagitta of the second half of a bead's face of two halves, at the second leg's toe.
+    SagittaSecondHalf,
 }
 
 impl RoomReason {
@@ -1566,6 +1599,8 @@ impl FitKind {
             FitKind::Chord => "chord width",
             FitKind::Leg => "leg",
             FitKind::Sagitta => "sagitta",
+            FitKind::SagittaFirstHalf => "first half's sagitta",
+            FitKind::SagittaSecondHalf => "second half's sagitta",
         }
     }
 
@@ -1579,6 +1614,8 @@ impl FitKind {
             FitKind::Chord => FitMeasure::Chord,
             FitKind::Leg => FitMeasure::Leg,
             FitKind::Sagitta => FitMeasure::Sagitta,
+            FitKind::SagittaFirstHalf => FitMeasure::SagittaFirstHalf,
+            FitKind::SagittaSecondHalf => FitMeasure::SagittaSecondHalf,
         }
     }
 }
@@ -1649,12 +1686,24 @@ impl std::fmt::Display for Error {
                 kind,
                 builds: true,
                 ..
-            } => {
-                write!(f, "too large: it builds at a {kind:?} of {size}")
-            }
-            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
-                write!(f, "too large: the largest {kind:?} that fits is {size}")
-            }
+            } => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: it builds at a {} of {size}", kind.word())
+                }
+                _ => write!(f, "too large: it builds at a {kind:?} of {size}"),
+            },
+            // a half's sagitta in words, naming the half; the other kinds as they always read
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: the largest {} that fits is {size}", kind.word())
+                }
+                _ => write!(f, "too large: the largest {kind:?} that fits is {size}"),
+            },
+            // a half with no size named still names the half
+            Error::TooLarge {
+                kind: kind @ (FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf),
+                ..
+            } => write!(f, "too large: the {}", kind.word()),
             Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
@@ -1723,18 +1772,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
             ),
-            Error::Profile(r) => write!(
-                f,
-                "planar profile refused: {}",
-                match r {
-                    solidcore::prism::profile::ProfileRefusal::Budget =>
-                        "a loop not closed, empty, or past the segment budget",
-                    solidcore::prism::profile::ProfileRefusal::LineOrArc =>
-                        "lines and circular arcs must be finite and of some length",
-                    solidcore::prism::profile::ProfileRefusal::FreeForm =>
-                        "free-form segments must be finite and of some length",
-                }
-            ),
+            Error::Profile(r) => write!(f, "planar profile refused: {r}"),
             Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
@@ -2763,6 +2801,7 @@ mod remedy_tests {
                     face: None,
                     why: None,
                     builds: true,
+                    below: None,
                 },
                 Some(closed(1.5, Distance, Bound::AtMost, None)),
             ),
@@ -2774,6 +2813,7 @@ mod remedy_tests {
                     face: None,
                     why: Some(RoomReason::BallDoesNotFit),
                     builds: false,
+                    below: None,
                 },
                 Some(closed(1.5, FitMeasure::Chord, Bound::AtMost, None)),
             ),
@@ -2786,6 +2826,7 @@ mod remedy_tests {
                     face: None,
                     why: None,
                     builds: false,
+                    below: None,
                 },
                 SOME_SIZE,
             ),

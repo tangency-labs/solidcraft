@@ -14,12 +14,13 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::{FontId, Stroke, vec2};
 use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, Tie, weld_tie};
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::kernel::Body;
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
@@ -51,8 +52,9 @@ pub(crate) struct Shown {
 }
 
 thread_local! {
-    /// The welds as last worked out, keyed by the design and the model they were worked out on.
-    static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// The welds as last worked out, keyed by the design and the model they were worked out on
+    /// (held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
@@ -106,8 +108,8 @@ fn convention(record: &WeldRecord) -> weld::Convention {
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc
@@ -157,8 +159,7 @@ pub(crate) fn kept_ties() -> Vec<u64> {
     TIES.with(|c| c.borrow().keys().copied().collect())
 }
 
-/// Forgets every tie, so that the next pass finds them all again.
-#[cfg(test)]
+/// Forgets every tie and lets go of the parts it was found from: the next pass finds them all again.
 pub(crate) fn forget_ties() {
     TIES.with(|c| c.borrow_mut().clear());
 }
@@ -180,7 +181,12 @@ pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
 /// weld panel's drawing of the symbol from the elbow along the screen's x.
 pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     DRAWN.with(|d| d.borrow_mut().clear());
-    if app.session.doc.welds.is_empty() || crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
+    if app.session.doc.welds.is_empty() {
+        // `worked` may not run for a design with no weld: the parts held for the last ones go here.
+        forget_ties();
+        return;
+    }
+    if crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
         return;
     }
     let t = Tokens::get();
