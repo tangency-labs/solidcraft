@@ -1,15 +1,14 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind};
+use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
-use solidcraft_engine::drawing_view::Filter;
+use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
 
-use super::view_bodies::{Bodies, Row};
+use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
@@ -239,7 +238,9 @@ pub(super) struct ViewEdit {
     /// The view's scale, visual style, tangent edges, assembly state and base orientation the
     /// fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>),
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
+    name: String,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -252,15 +253,6 @@ pub(super) struct ViewEdit {
     /// `hide_bodies` and `shows`. Hide in This View, Undo or a model change under the open panel
     /// reads it again.
     read_from: Option<ReadFrom>,
-}
-
-#[derive(PartialEq)]
-struct ReadFrom {
-    revision: u64,
-    source: Option<OccurrencePaths>,
-    hide: Option<OccurrencePaths>,
-    hide_bodies: Option<HiddenBodies>,
-    shows: Shows,
 }
 
 /// Edit View's Shows (#22107). As shown in the design is `shows: "design"`; All bodies and Chosen
@@ -295,17 +287,8 @@ impl ShowsChoice {
 /// source keeps, ticked as its `hide` and `hide_bodies` leave them. A component is named as the
 /// Browser names its occurrence.
 fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies> {
-    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
-    let source = Filter::new(from.source.as_deref(), &[], &[]);
-    let listed: Vec<(Vec<u64>, String)> = read["bodies"]
-        .as_array()?
-        .iter()
-        .filter_map(|body| Some((serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?, body["body"].as_str()?.to_owned())))
-        .filter(|(path, body)| source.keeps(path, body))
-        .collect();
-    let session = &app.session;
-    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
-    Some(Bodies::new(listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default(), name))
+    let listed = view_bodies::listed(app, view, from.source.as_deref())?;
+    Some(view_bodies::bodies(app, &listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default()))
 }
 
 /// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
@@ -404,11 +387,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let display = (settings.visual_style.value, settings.tangent_edges.value);
-            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction)
+            let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
+            let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -421,7 +406,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction);
+    let read = (scale, style, tangent, exploded, base_direction, name.clone());
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -429,6 +414,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         };
         ViewEdit {
             view,
+            name: name.clone(),
             orientation,
             angle,
             scale: scale.to_string(),
@@ -456,6 +442,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         let mut valid = true;
+        // Its name (#24734): empty shows, greyed out, the name the app gives it.
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.view"));
+        let (_, field) = ui_kit::row(ui, tr!("ui.drawing_panel.name"), |ui| ui_kit::text_field_reserving(ui, &mut edit.name, &given_name, 0.0));
+        crate::scenario::publish_target("drawing:edit:name", field.rect);
+        if app.drawing_workspace.rename_view.take() == Some(view) {
+            field.request_focus();
+        }
+        clip_to_bytes(&mut edit.name, MAX_VIEW_NAME_BYTES);
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
@@ -566,6 +560,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
+    if edit.name.trim() != name {
+        settings.insert("name".into(), json!(edit.name.trim()));
+    }
     if let Some(original) = current_direction
         && let Some(named) = edit.orientation
         && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
@@ -1423,5 +1420,13 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let mut print = !sheet.excluded.print;
     if ui_kit::checkbox(ui, tr!("ui.drawing_panel.print_sheet"), &mut print).changed() {
         change_sheet(app, sheet.id, "excluded", json!({"print": !print}));
+    }
+}
+
+/// `text` cut to at most `most` bytes, at a character's edge, so a pasted name can't make Apply refuse.
+fn clip_to_bytes(text: &mut String, most: usize) {
+    if text.len() > most {
+        let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
+        text.truncate(end);
     }
 }

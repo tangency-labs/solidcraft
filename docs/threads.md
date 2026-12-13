@@ -206,6 +206,16 @@ face along the thread, not one per half turn. A hole saved before opens with its
 (`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
 keeps them.
 
+A tapped hole with a modelled parallel thread is drilled at the size its thread sets the wall to,
+with its drill point where the tap drill's is, so the thread has no face to move: a second tapped
+hole across the first one is threaded too, where moving its wall to the first hole's radius was
+refused (#28931). The thread is planned on that wall, so a thread down to the drill point ends where
+the wall at size meets the point: a little deeper than the drilled wall did when the size is under
+the drill (M6 drilled 5 mm, at 4.917 mm: (2.5 − 4.917 / 2) / tan 59° = 0.025 mm deeper), a little
+higher when it is over it (M6 6H, at 5.035 mm). A hole saved before opens drilled and then set to
+size, as it was made (`drilled_then_sized`,
+`crates/doc/src/format/pending/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
