@@ -14,7 +14,6 @@
 //! server: `{"id":1,"method":"engine.execute","params":{"command":"solid.box","params":{…}}}`.
 //! Without them the channel still opens, on the default port, unless Preferences turns it off.
 //! See `solidcraft_ui_egui::control` and docs/control-protocol.md.
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![deny(unsafe_code)]
 
@@ -1890,7 +1889,14 @@ fn end_process() -> ! {
     std::process::exit(0)
 }
 
-fn main() -> eframe::Result {
+/// A kernel built outside this tree, added before [`run`] for `SOLIDCRAFT_KERNEL`, `--kernel` and
+/// `--kernel-route` to choose by name, in the window and in the CLI this binary also is
+/// ([`solidcraft_cli::register_kernel`], `docs/design/kernel-layer.md` §3).
+pub use solidcraft_cli::register_kernel;
+
+/// Runs the desktop app, or the CLI when started as `solidcraft-cli` or with `--cli`: the whole
+/// `solidcraft` program. A binary that adds its own kernel ([`register_kernel`]) calls this after.
+pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
