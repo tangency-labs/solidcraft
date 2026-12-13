@@ -749,3 +749,16 @@ fn negative_distance_cut_from_cube_face_makes_a_through_hole() {
     assert!((bodies[0]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
     assert_eq!(bodies[0]["face_types"]["cylinder"], json!(1));
 }
+
+#[test]
+fn an_extent_that_is_not_a_keyword_is_refused_not_dropped() {
+    // The shape `timeline.inspect` shows, and a stray word: both used to be ignored (#31759).
+    for extent in [json!({"distance":8,"taper":"5 deg"}), json!("bogus")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Square"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let err = s.execute("solid.extrude", &json!({"sketch":"Square","distance":8,"extent":extent})).unwrap_err().to_string();
+        assert!(err.contains("`extent` must be through_all or to_next"), "{err}");
+    }
+}
