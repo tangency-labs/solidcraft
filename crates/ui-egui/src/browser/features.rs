@@ -1118,6 +1118,20 @@ mod tests {
         assert!(h.app.session.visibility.hidden_bodies.is_empty());
     }
 
+    /// #31675: V on a selected feature row hides and shows the bodies it made, as its eye does.
+    #[test]
+    fn v_on_a_selected_feature_row_hides_the_bodies_it_made() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+        h.app.tree.expanded.insert("c0/features".into());
+        h.settle();
+        h.step(&json!({"click":{"handle":"row:Box1"}})).unwrap();
+        h.step(&json!({"key":"V"})).unwrap();
+        assert_eq!(h.app.session.visibility.hidden_bodies, ["Plate"]);
+        h.step(&json!({"key":"V"})).unwrap();
+        assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    }
+
     /// A construction plane feature row has an eye to show and hide it in the viewport.
     #[test]
     fn a_construction_plane_feature_row_has_an_eye_to_show_and_hide_it() {

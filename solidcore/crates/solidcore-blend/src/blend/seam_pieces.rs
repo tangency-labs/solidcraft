@@ -1379,17 +1379,18 @@ fn within_corner_reach(
 }
 
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the
-/// most, at least 1, over each other edge X of the chain at `v` that shares a face with `e` (a
-/// corner of the chain), of cot(a / 2), a the angle at `v` between `e` and X leaving it. Only
-/// the chain's own edges count: an edge not blended there (a seam, a wall's edge where the
-/// chain ends) bounds no blend that runs on along `e`. A ball of radius r against the two
-/// walls the edges bound, upright on the face both lie on, sits on the angle's bisector and
-/// touches each edge r cot(a / 2) from `v`: past r where the edges meet at less than a right
-/// angle (a pocket's side wall meeting a round boss at 48.19 degrees, 2.236 r). An edge that
-/// leaves `v` along `e` within `ang_tol_deg` (a cusp: a line running tangentially into an arc,
-/// the face between them narrowing to nothing, solidcraft#22151) makes no wedge for the ball,
-/// and the blend corner's Roll-over takes it; it adds nothing, nor does an edge whose tangent
-/// there cannot be evaluated. The factor is therefore at most cot(`ang_tol_deg` / 2).
+/// most, at least 1, over each other edge X at `v` that shares a face with `e`:
+/// - for another edge X of the chain (a corner of the chain), cot(a / 2), where a is the angle at
+///   `v` between `e` and X leaving it: a ball of radius r against the two walls sits on the
+///   bisector and touches each edge r cot(a / 2) from `v` (solidcraft#30374);
+/// - for an unblended side edge X on a shared face (a rim or end edge meeting `e` at an acute
+///   angle a < 45°), cot(a): a rail at offset r from `e` crosses X at r cot(a) from `v`
+///   (solidcraft#31695).
+///
+/// An edge that leaves `v` along `e` within `ang_tol_deg` (a cusp: a line running tangentially
+/// into an arc, the face between them narrowing to nothing, solidcraft#22151) makes no wedge for
+/// the ball, and the blend corner's Roll-over takes it; it adds nothing, nor does an edge whose
+/// tangent there cannot be evaluated. The factor is therefore at most cot(`ang_tol_deg` / 2).
 ///
 /// # Errors
 /// Those of the topology walks and an evaluation's cancellation.
@@ -1409,22 +1410,25 @@ fn corner_reach_factor(
     let on_e = edge::faces(b, e, None)?;
     let mut factor: f64 = 1.0;
     for x in vertex::edges(b, v, None)? {
-        if x == e
-            || !edges.contains(&x)
-            || !edge::faces(b, x, None)?.iter().any(|f| on_e.contains(f))
-        {
+        if x == e || !edge::faces(b, x, None)?.iter().any(|f| on_e.contains(f)) {
             continue;
         }
         let Some(tx) = leaving(k, b, x, v)? else {
             continue;
         };
-        // cot(a / 2) = sqrt((1 + cos a) / (1 - cos a)), the tangents of unit length
+        // cot(a / 2) = sqrt((1 + cos a) / (1 - cos a)) for a blended corner edge,
+        // cot(a) = cos a / sqrt(1 - cos^2 a) for an unblended acute side edge.
         let c = te.dot(tx).clamp(-1.0, 1.0);
         if c <= 0.0 || c >= cusp {
             // a right angle or wider: the ball reaches r or less along the piece; or a cusp
             continue;
         }
-        factor = factor.max(((1.0 + c) / (1.0 - c)).sqrt());
+        let reach_scale = if edges.contains(&x) {
+            ((1.0 + c) / (1.0 - c)).sqrt()
+        } else {
+            c / (1.0 - c * c).sqrt()
+        };
+        factor = factor.max(reach_scale);
     }
     Ok(factor)
 }
@@ -1477,4 +1481,97 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
         return Ok(None);
     };
     cone_seam_in_vertex_gap(k, b, &[f], &surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::create_wedge;
+
+    #[test]
+    fn corner_reach_factor_scales_acute_unblended_side_edges_by_cot_angle() -> Result<()> {
+        let mut kernel = Kernel::default();
+        // Triangular prism in XY: base [0, 3] along X, slanted edge (0, 0) -> (3, 1),
+        // meeting at origin with angle a = atan(1 / 3) => cot(a) = 3, cot(a / 2) = 3 + sqrt(10).
+        let wedge = create_wedge(
+            &mut kernel,
+            Point3::ZERO,
+            [3.0, 1.0, 2.0],
+            [3.0, 3.0],
+            [0.0, 2.0],
+        )?;
+        let origin_v = wedge
+            .vertices()
+            .ids()
+            .find(|&v| {
+                wedge
+                    .vertex(v)
+                    .is_ok_and(|vt| vt.point.distance(Point3::ZERO) < 1e-6)
+            })
+            .expect("origin vertex");
+        let base_e = vertex::edges(&wedge, origin_v, None)?
+            .into_iter()
+            .find(|&e| {
+                leaving(&kernel, &wedge, e, origin_v)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| (t - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6)
+            })
+            .expect("base edge along +X");
+        let slant_e = vertex::edges(&wedge, origin_v, None)?
+            .into_iter()
+            .find(|&e| {
+                leaving(&kernel, &wedge, e, origin_v)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.x > 0.5 && t.y > 0.2)
+            })
+            .expect("slanted edge");
+
+        let unblended = corner_reach_factor(&kernel, &wedge, base_e, origin_v, &[base_e], 1.0)?;
+        assert!(
+            (unblended - 3.0).abs() < 1e-9,
+            "expected cot(atan(1/3)) = 3.0 for unblended acute side edge, got {unblended}"
+        );
+        let blended =
+            corner_reach_factor(&kernel, &wedge, base_e, origin_v, &[base_e, slant_e], 1.0)?;
+        let expected_blended = 3.0 + 10.0_f64.sqrt();
+        assert!(
+            (blended - expected_blended).abs() < 1e-9,
+            "expected cot(a/2) = {expected_blended} for blended acute corner, got {blended}"
+        );
+
+        // At a 60-degree wedge (base 1, height sqrt(3)), cot(60°) < 1 so unblended stays 1.0.
+        let wide = create_wedge(
+            &mut kernel,
+            Point3::ZERO,
+            [1.0, 3.0_f64.sqrt(), 2.0],
+            [1.0, 1.0],
+            [0.0, 2.0],
+        )?;
+        let wide_v = wide
+            .vertices()
+            .ids()
+            .find(|&v| {
+                wide.vertex(v)
+                    .is_ok_and(|vt| vt.point.distance(Point3::ZERO) < 1e-6)
+            })
+            .expect("wide origin vertex");
+        let wide_base = vertex::edges(&wide, wide_v, None)?
+            .into_iter()
+            .find(|&e| {
+                leaving(&kernel, &wide, e, wide_v)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| (t - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6)
+            })
+            .expect("wide base edge");
+        let wide_unblended =
+            corner_reach_factor(&kernel, &wide, wide_base, wide_v, &[wide_base], 1.0)?;
+        assert!(
+            (wide_unblended - 1.0).abs() < 1e-9,
+            "expected 1.0 when unblended angle >= 45°, got {wide_unblended}"
+        );
+        Ok(())
+    }
 }

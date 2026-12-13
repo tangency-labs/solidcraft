@@ -6,7 +6,8 @@
 //! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
 //! earlier round refused naming the size that builds, its sizing's work bounded
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
-//! side continued (owner 2026-12-06: overflow builds).
+//! side continued (owner 2026-12-06: overflow builds); a concave chamfer at least as wide as
+//! the floor it runs along, built flush with the continued outer wall (#24779).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -786,5 +787,111 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
         let polls = counted.polls().unwrap();
         assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
         assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+}
+
+/// A tube (radii 3 and 6, z from -10 to 0, revolved so its seam is away from the slot) with a
+/// slot x in [5, 7], z in [-4, 0] cut across it: the slot's floor z = -4 is the circle's
+/// segment past x = 5, 1 wide at y = 0, closing at |y| = sqrt(11).
+fn slotted_revolved_tube() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{revolve, Curve as Seg};
+    let pts = [
+        [0.0, 3.0, 0.0],
+        [0.0, 6.0, 0.0],
+        [0.0, 6.0, -10.0],
+        [0.0, 3.0, -10.0],
+    ];
+    let profile: Vec<Seg> = (0..4)
+        .map(|i| Seg::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 4],
+        })
+        .collect();
+    let tube = revolve(
+        &profile,
+        [0.0; 3],
+        [0.0, 0.0, -1.0],
+        std::f64::consts::TAU,
+        true,
+    )
+    .unwrap();
+    let slot = make_box([5.0, -8.0, -4.0], [2.0, 16.0, 5.0]).unwrap();
+    boolean(tube, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #24779: the slot's inner wall x = 5 meets its floor z = -4 in a concave edge; chamfered C
+/// at 45 degrees, the section at y adds C w - w^2 / 2 (the triangle of legs C, cut at the
+/// floor's width w = sqrt(36 - y^2) - 5 by the outer wall), so the chamfer adds
+/// int over |y| <= sqrt(11) of C min(C, w) - min(C, w)^2 / 2. With s = sqrt(36 - y^2), the
+/// antiderivative of (C + 5) s - 5 C - 30.5 + y^2 / 2 (that is C w - w^2 / 2) is
+/// F(y) = (C + 5) (y s + 36 asin(y / 6)) / 2 - (5 C + 30.5) y + y^3 / 6; for C >= 1 (w <= C
+/// everywhere: the floor is consumed) the chamfer adds 2 F(sqrt(11)), and for C < 1 it adds
+/// 2 (C^2 yc / 2 + F(sqrt(11)) - F(yc)), yc = sqrt(36 - (5 + C)^2) where w = C. The body is
+/// 270 pi less 4 (36 acos(5 / 6) - 5 sqrt(11)), the slot's cut. Before, every C from the
+/// floor's width (1) up was refused as a concave overflow; now the chamfer face runs out to
+/// the outer wall, continued, and replaces the floor (6 faces). Below the width it is built as
+/// before (7 faces). A hair under (0.99999) the floor left beside the chamfer is under 1e-5
+/// wide (|y| < yc = 0.011): the chamfer takes the floor's place as from 1 up (6 faces), its edge
+/// on the outer wall split where that sliver's two ends meet the floor's rim (14 edges and 10
+/// vertices, two more of each than from 1 up), its volume still the C < 1 form (the sliver's
+/// share is about 1e-12).
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let a = det::sqrt(11.0);
+    let base = 270.0 * pi - 4.0 * (36.0 * det::acos(5.0 / 6.0) - 5.0 * a);
+    let f = |y: f64, c: f64| {
+        let s = det::sqrt(36.0 - y * y);
+        (c + 5.0) * (y * s + 36.0 * det::asin(y / 6.0)) / 2.0 - (5.0 * c + 30.5) * y
+            + y * y * y / 6.0
+    };
+    let want = |c: f64| {
+        if c >= 1.0 {
+            base + 2.0 * f(a, c)
+        } else {
+            let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+            base + 2.0 * (c * c * yc / 2.0 + f(a, c) - f(yc, c))
+        }
+    };
+    let up = [0.0, 0.0, 1.0];
+    let at_45 = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+    for (c, faces) in [(0.5, 7), (0.9999, 7), (1.0, 6), (1.2, 6), (1.5, 6)] {
+        let b = slotted_revolved_tube();
+        let v0 = b.volume(1e-12).unwrap();
+        assert!((v0 - base).abs() < 1e-9, "{v0} vs {base}");
+        let e = edge_at(&b, [5.0, 0.0, -4.0]);
+        chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+        assert_eq!(b.counts().unwrap()[0], faces, "C {c}: faces");
+    }
+    // The equal-distance chamfer is the same face.
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    blend(&b, Blend::Chamfer, &[e], &[1.2], &[], Corners::Filled).unwrap();
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        (v - want(1.2)).abs() < 1e-9,
+        "blend C 1.2: {v} vs {}",
+        want(1.2)
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // A hair under the floor's width: the sliver of floor left is under 1e-5 wide, and the
+    // chamfer takes its place, its edge on the outer wall split at the sliver's two ends.
+    let c = 0.99999;
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+    let v = b.volume(1e-12).unwrap();
+    assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+    assert_eq!(b.counts().unwrap(), [6, 14, 10], "C {c}: counts");
+    let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+    for y in [-yc, yc] {
+        vertex_at(&b, [5.0 + c, y, -4.0]);
     }
 }
