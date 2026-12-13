@@ -622,7 +622,7 @@ fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Res
 /// The model before sketch `id` in the frame its links and its plane are resolved in: the
 /// attached face's frame for a sketch on a face, else its component's. The further placements
 /// `named` names (`Block (Part:2)`) are in it too, where they are (#9957).
-fn state_for_sketch<'a>(
+pub(super) fn state_for_sketch<'a>(
     s: &Session,
     doc: &Document,
     id: u64,
@@ -806,7 +806,7 @@ pub(super) fn wire_context(
 }
 
 /// Keep candidate feature edits while overlaying uncommitted occurrence placements.
-fn placed_candidate<'a>(s: &Session, doc: &'a Document) -> std::borrow::Cow<'a, Document> {
+pub(super) fn placed_candidate<'a>(s: &Session, doc: &'a Document) -> std::borrow::Cow<'a, Document> {
     if s.pending_moves.is_empty() {
         return std::borrow::Cow::Borrowed(doc);
     }
