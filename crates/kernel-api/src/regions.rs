@@ -2,7 +2,7 @@
 //! general to any kernel. A region is its outer loop and its holes ([`Region2`]), each a chain
 //! of lines, circular arcs and free-form segments in the plane's coordinates.
 
-use crate::{Backend, BoolOp, Loop2, Region2, Seg2, Vec2};
+use crate::{Backend, BoolOp, Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// Where a point lies against a planar region ([`Regions::region_place`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,17 @@ pub enum PlaneDirection {
     },
 }
 
+/// A planar face of a body lying in a plane ([`Regions::planar_faces_on`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOn {
+    /// The face's index in the body's record.
+    pub face: usize,
+    /// The face's outward unit normal.
+    pub outward: Vec3,
+    /// The face as regions in the plane's coordinates, holes included.
+    pub regions: Vec<Region2>,
+}
+
 /// A kernel's planar region operations.
 pub trait Regions: Backend {
     /// `a` combined with `b` by `op`, exactly: every boundary of the result is a piece of a
@@ -57,4 +68,18 @@ pub trait Regions: Backend {
     /// `None` for a coordinate, radius or angle that is not finite, a conic whose weight is not
     /// finite and positive, an enclosure that is not finite, or an empty loop.
     fn region_reach_lower(&self, region: &Region2, from: Vec2, along: PlaneDirection) -> Option<f64>;
+
+    /// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with
+    /// its outward unit normal and its regions in the plane's coordinates, in the record's face
+    /// order. An error for a mesh body, a `tolerance` that is not positive and finite, and a face
+    /// on the plane whose outward side is not decided or whose edges are not read exactly.
+    fn planar_faces_on(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<PlanarFaceOn>, Self::Error>;
+
+    /// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined end
+    /// to end within `tolerance` and holes placed. An error for a mesh body, a section that is not
+    /// read exactly, does not close or whose loops' places are not decided.
+    fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
+
+    /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
+    fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;
 }

@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,9 +22,16 @@ pub const MAX_REPLY: u64 = 64 << 20;
 /// How long a reply may take: kernel operations (booleans, fillets) on big parts can take a while.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the app may take to answer a request sent [`Request::once`]: a little longer than its
-/// control server waits for a long request (3600 s), so its "still running" reply arrives first.
-pub const ONCE_TIMEOUT: Duration = Duration::from_secs(3720);
+/// How much longer than the app's own wait a client waits, so the app's "still running" reply
+/// arrives first.
+pub const PATIENT_MARGIN: Duration = Duration::from_secs(120);
+
+/// How long the app may take to answer a request sent [`Request::once`]: its control server's
+/// wait for a long request ([`crate::server::LONG_WAIT`]) and [`PATIENT_MARGIN`].
+pub const ONCE_TIMEOUT: Duration = Duration::from_secs(crate::server::LONG_WAIT.as_secs() + PATIENT_MARGIN.as_secs());
+
+/// How long the app may take to answer `control.capabilities`, which its server answers at once.
+const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long connecting to the app may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -123,13 +130,16 @@ pub struct Request {
     /// being written any error is final, as the app may have run it. Otherwise a request that
     /// finds its connection lost is sent once more on a fresh one (the app may have restarted).
     pub once: bool,
+    /// Pure read-only inspection query that may execute even while an earlier request on this
+    /// connection is still pending in the app.
+    pub read_only: bool,
 }
 
 impl Request {
     /// `method` with `params`, named "`method`" in messages, taken to change the document, sent
     /// again once on a fresh connection when its connection was lost.
     pub fn new(method: &str, params: Value) -> Self {
-        Request { method: method.to_string(), params, what: format!("`{method}`"), effect: Effect::Changes, once: false }
+        Request { method: method.to_string(), params, what: format!("`{method}`"), effect: Effect::Changes, once: false, read_only: false }
     }
 }
 
@@ -176,6 +186,9 @@ enum Waited {
     Cancelled,
 }
 
+/// Per-connection owner identifier counter for authorizing out-of-band side-channel cancellation.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
 /// A connection to the app listening at an address. It connects when a call needs it, so a
 /// client started before the app reaches it once it runs.
 pub struct Connection {
@@ -188,6 +201,8 @@ pub struct Connection {
     /// Counts the connections made, so a caller can tell a fresh one from the one it asked.
     serial: u64,
     next_id: u64,
+    /// Stable per-client owner key sent with requests so a side-channel can cancel its own request.
+    owner: String,
     /// The token given, when one was. Otherwise each request looks the token up again, since
     /// every launch of the app makes a new one.
     explicit_token: Option<String>,
@@ -204,6 +219,9 @@ pub struct Connection {
     progress_interval: Duration,
     /// Optional out-of-band cancellation flag checked during `control.pending` waits.
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// The app's patient wait on the connection with this serial, once a read timed out there
+    /// (`None`: the app answers "still running" within the client's own timeout).
+    patient: Option<(u64, Option<Duration>)>,
 }
 
 impl Connection {
@@ -211,6 +229,7 @@ impl Connection {
     /// token found the usual way ([`App::client_token`]); not connected yet.
     pub fn new(app: App, addr: &str, token: Option<&str>) -> Self {
         let port = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+        let owner = format!("{}-{}", std::process::id(), NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
         Self {
             app,
             document: "design",
@@ -219,6 +238,7 @@ impl Connection {
             conn: None,
             serial: 0,
             next_id: 1,
+            owner,
             explicit_token: token.map(str::to_string),
             outstanding: None,
             settled: None,
@@ -227,7 +247,13 @@ impl Connection {
             progress_sink: None,
             progress_interval: SINK_PROGRESS_EVERY,
             cancel_flag: None,
+            patient: None,
         }
+    }
+
+    /// Stable owner identifier for this [`Connection`].
+    pub fn owner(&self) -> &str {
+        &self.owner
     }
 
     /// What the app calls its document in messages ("design", the default).
@@ -374,7 +400,7 @@ impl Connection {
     pub fn request_line(&mut self, method: &str, params: Value) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        let mut msg = json!({"id": id, "method": method, "params": params});
+        let mut msg = json!({"id": id, "method": method, "params": params, "owner": self.owner});
         if let Some(t) = self.app.client_token(self.port, self.explicit_token.as_deref()) {
             msg["token"] = json!(t.token);
         }
@@ -385,29 +411,73 @@ impl Connection {
     /// first when not connected. Any failure closes the connection (a timed-out read leaves a
     /// late reply on the stream).
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
+        self.roundtrip_waiting(line, false)
+    }
+
+    /// [`Connection::roundtrip`]; with `patient`, a read that times out goes on while the app's
+    /// patient wait lasts ([`Connection::patient_left`]).
+    fn roundtrip_waiting(&mut self, line: &str, patient: bool) -> std::io::Result<String> {
         if self.conn.is_none() {
             self.connect()?;
         }
-        let Some((reader, writer)) = self.conn.as_mut() else { return Err(std::io::Error::other("not connected")) };
+        let Some((_, writer)) = self.conn.as_mut() else { return Err(std::io::Error::other("not connected")) };
+        let started = Instant::now();
         // One write: a request that loses its newline still reaches the app as a request.
         let sent = writer.write_all(format!("{line}\n").as_bytes()).and_then(|()| writer.flush());
         if let Err(e) = sent {
             self.disconnect();
             return Err(e);
         }
-        let mut reply = String::new();
-        let n = match reader.by_ref().take(MAX_REPLY).read_line(&mut reply) {
-            Ok(n) => n,
-            Err(e) => {
-                self.disconnect();
-                return Err(e);
+        let mut reply = Vec::new();
+        let mut extended = false;
+        let read = loop {
+            let Some((reader, _)) = self.conn.as_mut() else { break Err(std::io::Error::other("not connected")) };
+            let left = MAX_REPLY.saturating_sub(u64::try_from(reply.len()).unwrap_or(MAX_REPLY));
+            match reader.by_ref().take(left).read_until(b'\n', &mut reply) {
+                Ok(n) if n == 0 || !reply.ends_with(b"\n") => {
+                    break Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+                }
+                Ok(_) => break String::from_utf8(reply).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                Err(e) if patient && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                    let Some(left) = self.patient_left(started) else { break Err(e) };
+                    self.set_read_timeout(left);
+                    extended = true;
+                }
+                Err(e) => break Err(e),
             }
         };
-        if n == 0 || !reply.ends_with('\n') {
+        if read.is_err() {
             self.disconnect();
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+        } else if extended {
+            self.set_read_timeout(READ_TIMEOUT);
         }
-        Ok(reply)
+        read
+    }
+
+    /// How much longer a request sent at `started` may wait for its reply when this connection's
+    /// app holds every request up to its patient wait before saying it is still running (the
+    /// Assistant's endpoint: a person may have to allow the request): that wait and
+    /// [`PATIENT_MARGIN`], as [`ONCE_TIMEOUT`] is for a batch. `None` on any other connection, or
+    /// once that time is up.
+    fn patient_left(&mut self, started: Instant) -> Option<Duration> {
+        let wait = match self.patient {
+            Some((serial, wait)) if serial == self.serial => wait,
+            _ => {
+                let wait = self.ask_patient_wait();
+                self.patient = Some((self.serial, wait));
+                wait
+            }
+        }?;
+        wait.saturating_add(PATIENT_MARGIN).checked_sub(started.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    /// The app's patient wait (`patient_wait_ms` in `control.capabilities`), asked on a
+    /// connection of its own, since this one waits for its reply. A connection to the same
+    /// listener is as patient as this one.
+    fn ask_patient_wait(&self) -> Option<Duration> {
+        let mut side = Connection::new(self.app, &self.addr, self.explicit_token.as_deref());
+        let capabilities = side.quick("control.capabilities", json!({}), CAPABILITIES_TIMEOUT).ok()?;
+        capabilities.get("patient_wait_ms").and_then(Value::as_u64).map(Duration::from_millis)
     }
 
     fn roundtrip_with_timeout(&mut self, line: &str, timeout: Option<Duration>) -> std::io::Result<String> {
@@ -417,16 +487,19 @@ impl Connection {
         if let Some(t) = timeout {
             self.set_read_timeout(t);
         }
-        let reply = self.roundtrip(line);
+        let reply = self.roundtrip_waiting(line, true);
         if timeout.is_some() {
             self.set_read_timeout(READ_TIMEOUT);
         }
         reply
     }
 
+    /// Set on the socket the replies are read from. On Windows a cloned socket keeps its own
+    /// receive timeout, so setting it on the writer left every read at the [`READ_TIMEOUT`] taken
+    /// at connect time: a batch gave up after 300 s while the app went on running it.
     fn set_read_timeout(&self, t: Duration) {
-        if let Some((_, writer)) = &self.conn {
-            writer.set_read_timeout(Some(t)).ok();
+        if let Some((reader, _)) = &self.conn {
+            reader.get_ref().set_read_timeout(Some(t)).ok();
         }
     }
 
@@ -502,12 +575,15 @@ impl Connection {
     /// # Errors
     /// As [`Connection::ask`]; [`CallError::Refused`].
     pub fn cancel(&mut self, params: Value) -> Result<Value, CallError> {
-        if self.conn.is_none() {
+        // `{connection, id?}` names another connection's request (`control.running`): asked even
+        // before this client has sent one, and it leaves this client's own request alone.
+        let others = params.get("connection").is_some_and(|c| !c.is_null());
+        if self.conn.is_none() && !others {
             return Ok(json!({"cancelled": null, "note": "nothing to cancel: no request of this client is running in the app"}));
         }
         let v = self.ask("control.cancel", params)?;
         let r = outcome(&v).map_err(CallError::Refused);
-        if r.is_ok() {
+        if r.is_ok() && !others {
             self.outstanding = None;
         }
         r
@@ -663,14 +739,38 @@ impl Connection {
     /// # Errors
     /// As [`Connection::exchange`].
     pub fn exchange_with_timeout(&mut self, request: Request, retry_busy: bool, read_timeout: Option<Duration>) -> Result<Value, CallError> {
-        let Request { method, params, what, effect, once } = request;
-        if method != "control.running" {
+        self.exchange_inner(request, retry_busy, read_timeout, None)
+    }
+
+    /// [`Connection::exchange`] on the current socket. Use after checking a capability that a
+    /// replacement app might lack. A lost socket fails the request without reconnecting.
+    ///
+    /// # Errors
+    /// As [`Connection::exchange`], with [`CallError::Lost`] if the checked connection is gone.
+    pub fn exchange_on_current(&mut self, request: Request, retry_busy: bool) -> Result<Value, CallError> {
+        self.exchange_inner(request, retry_busy, None, Some(self.serial()))
+    }
+
+    fn exchange_inner(
+        &mut self,
+        request: Request,
+        retry_busy: bool,
+        read_timeout: Option<Duration>,
+        connection: Option<u64>,
+    ) -> Result<Value, CallError> {
+        let Request { method, params, what, effect, once, read_only } = request;
+        if method != "control.running" && !read_only {
             self.settle_earlier()?;
         }
         let again = retry_busy.then(|| params.clone());
         let sent = Instant::now();
         let line = self.request_line(&method, params);
-        let reply = if once {
+        let reply = if let Some(serial) = connection {
+            if self.conn.is_none() || self.serial() != serial {
+                return Err(CallError::Lost(format!("the app connection changed before {what} was sent")));
+            }
+            self.roundtrip_with_timeout(&line, read_timeout)
+        } else if once {
             // A fresh connection (an idle one may have been closed by an app restart; connecting
             // again sends nothing).
             self.connect().or_else(|_| self.connect()).and_then(|()| {
@@ -692,6 +792,11 @@ impl Connection {
         let v = Self::parse(&reply)?;
         // Timed out in the app, still running: wait for its result on this connection.
         if v.get("running").and_then(Value::as_bool) == Some(true) {
+            if read_only && self.outstanding.is_some() {
+                return Err(CallError::StillRunning(format!(
+                    "{STILL_RUNNING} {what} is still running in the app; the earlier request remains pending"
+                )));
+            }
             self.outstanding = Some(Outstanding { what: what.clone(), effect: Some(effect), since: sent });
             let msg = format!(
                 "{what} is still running in the app after {} s; waiting up to {} s more for it",
@@ -722,7 +827,7 @@ impl Connection {
         {
             self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
             self.settle_earlier()?;
-            return self.exchange_with_timeout(Request { method, params, what, effect, once }, false, read_timeout);
+            return self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection);
         }
         Ok(v)
     }

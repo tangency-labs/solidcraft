@@ -15,7 +15,7 @@ use crate::test_support::run_all;
 fn example() -> (PathBuf, Installed) {
     let dir = std::env::temp_dir().join(format!("solidcraft-generator-dialog-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut part = Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("parameters.add", &json!({"name": "length", "expression": "40 mm"})).unwrap();
     part.execute("solid.box", &json!({"length": "length", "width": 7, "height": 3, "body_name": "Nut"})).unwrap();
     part.execute("file.save", &json!({"path": dir.join("tnut.sc")})).unwrap();
@@ -113,9 +113,11 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         g.code = "TN-40".into();
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 rows(&app, ui, g);
-            });
+            })
+            .textures_delta
+            .clear();
         };
         frame(Vec::new());
         frame(Vec::new());

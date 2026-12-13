@@ -1,19 +1,10 @@
 //! Planar face fills, edge directions and vertex normals for OSD export.
-use solidcore_kernel::Vec3;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_mesh::Mesh;
 use solidcore_record::{
-    Vec3 as Point,
+    Vec3,
     brep::{Brep, Curve, Loop, Shell, Surface},
 };
-use solidcore_tess::Mesh;
-
-fn vector(p: Point) -> Vec3 {
-    Vec3::new(p.x, p.y, p.z)
-}
-
-fn normalized(v: Vec3) -> Option<Vec3> {
-    let length = v.length();
-    (length > 1e-9 && length.is_finite()).then(|| v / length)
-}
 
 fn plane_normal(surface: &Surface) -> Option<Vec3> {
     match *surface {
@@ -62,10 +53,10 @@ pub fn polygon_mesh(rec: &Brep) -> Option<Mesh> {
             *forward.get_mut(use_.face as usize)? = use_.forward;
         }
     }
-    let vertex = |i: u32| rec.vertices.get(i as usize).map(|p| Point::from(p.point));
+    let vertex = |i: u32| rec.vertices.get(i as usize).map(|p| Vec3::from(p.point));
     for (id, face) in rec.faces.iter().enumerate() {
-        let natural = normalized(plane_normal(&face.surface)?)?;
-        let normal = if *forward.get(id)? { natural } else { -natural }.to_array();
+        let natural = plane_normal(&face.surface)?.normalized()?;
+        let normal = if *forward.get(id)? { natural } else { -natural };
         let mut rings = Vec::with_capacity(face.loops.len());
         for boundary in &face.loops {
             let Loop::Edges { edges } = boundary else {
@@ -78,11 +69,11 @@ pub fn polygon_mesh(rec: &Brep) -> Option<Mesh> {
             }
             rings.push(ring);
         }
-        let (points, triangles) = crate::sheets::triangulate_trims(rings, normal)?;
+        let (points, triangles) = crate::sheets::triangulate_trims(rings, normal.into())?;
         let base = u32::try_from(mesh.positions.len()).ok()?;
         mesh.normals
-            .extend(std::iter::repeat_n(Point::from(normal), points.len()));
-        mesh.positions.extend(points.into_iter().map(Point::from));
+            .extend(std::iter::repeat_n(normal, points.len()));
+        mesh.positions.extend(points.into_iter().map(Vec3::from));
         let face_id = u32::try_from(id).ok()?;
         for [a, b, c] in triangles {
             mesh.triangles.push([
@@ -116,7 +107,7 @@ pub fn covers_planar_faces(
         let Some(points) = mesh.tri(tri) else {
             return false;
         };
-        let [a, b, c] = points.map(vector);
+        let [a, b, c] = points;
         let Some(area) = areas.get_mut(face as usize) else {
             return false;
         };
@@ -133,18 +124,18 @@ pub fn covers_planar_faces(
 /// An invalid index is reported at its triangle without allocating a second copy of the mesh.
 pub fn fill_triangles(
     mesh: &Mesh,
-) -> impl ExactSizeIterator<Item = Option<[(Point, [f32; 3]); 3]>> + '_ {
+) -> impl ExactSizeIterator<Item = Option<[(Vec3, [f32; 3]); 3]>> + '_ {
     mesh.triangles.iter().map(|tri| {
         let pts = mesh.tri(tri)?;
-        let [a, b, c] = pts.map(vector);
-        let flat = normalized((b - a).cross(c - a)).unwrap_or(Vec3::ZERO);
+        let [a, b, c] = pts;
+        let flat = (b - a).cross(c - a).normalized().unwrap_or(Vec3::ZERO);
         Some(std::array::from_fn(|i| {
             let n = mesh
                 .normals
                 .get(tri[i] as usize)
-                .and_then(|n| normalized(vector(*n)))
+                .and_then(|n| n.normalized())
                 .unwrap_or(flat);
-            (pts[i], n.to_array().map(|x| x as f32))
+            (pts[i], <[f64; 3]>::from(n).map(|x| x as f32))
         }))
     })
 }
@@ -153,7 +144,7 @@ pub fn fill_triangles(
 pub fn plane_boundaries(
     rec: &Brep,
     face_id: usize,
-    normal: Point,
+    normal: Vec3,
 ) -> impl Iterator<Item = Result<[f64; 9], &'static str>> + '_ {
     rec.faces
         .get(face_id)
@@ -181,8 +172,10 @@ pub fn plane_boundaries(
                     .ok_or("Invalid OSD boundary vertex")
             };
             let (a, b) = (vertex(a)?, vertex(b)?);
-            let dir =
-                normalized(vector(normal).cross(b - a)).ok_or("Collapsed OSD boundary edge")?;
+            let dir = normal
+                .cross(b - a)
+                .normalized()
+                .ok_or("Collapsed OSD boundary edge")?;
             Ok([a.x, a.y, a.z, b.x, b.y, b.z, dir.x, dir.y, dir.z])
         })
 }
@@ -209,8 +202,10 @@ pub fn planar_inwards(record: &Brep) -> Vec<Option<[f64; 3]>> {
                     continue;
                 };
                 let tangent = Vec3::from(*end) - Vec3::from(*start);
-                *slot = normalized(normal.cross(if entry.forward { tangent } else { -tangent }))
-                    .map(Vec3::to_array);
+                *slot = normal
+                    .cross(if entry.forward { tangent } else { -tangent })
+                    .normalized()
+                    .map(Into::into);
             }
         }
     }

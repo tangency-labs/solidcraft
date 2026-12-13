@@ -1,6 +1,5 @@
 //! Exercise the visible plugin ceiling fields and rasterise their actual egui meshes.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, Event, Key, Modifiers, PointerButton, TextureId};
 use serde_json::json;
@@ -40,6 +39,7 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
                 title: "Machining jobs".into(),
                 zones: vec![DockZone::Bottom],
                 initially_visible: true,
+                default_height: None,
                 layout: Layout {
                     root: 0,
                     nodes: vec![
@@ -140,6 +140,9 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
 #[test]
 fn visible_resource_fields_confirm_exact_integers_and_refuse_invalid_ok() {
     let mut h = Harness::new();
+    // An empty plugins folder: plugins installed on this computer would lengthen the page and push
+    // the limits below the visible part.
+    h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
     h.call("ui.resize", json!({"width":1100,"height":1500}));
     h.call("ui.prefs", json!({"language":"en","open":"Plugins"}));
     h.app.home.open = false;

@@ -34,7 +34,7 @@ impl Stream {
     }
 
     fn record(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() > super::osd::MAX_BYTES.saturating_sub(self.bytes.len()) {
+        if data.len() > super::osd::MAX_ASSEMBLY_BYTES.saturating_sub(self.bytes.len()) {
             return Err(IoError::Invalid("OSD assembly exceeds 64 MiB. Choose fewer bodies or a coarser mesh quality.".into()));
         }
         self.bytes.extend_from_slice(data);

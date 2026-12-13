@@ -1,6 +1,30 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+use crate::ui_kit::toast::{
+    self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
+    countdown_arc,
+};
+
+fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
+    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
+    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
+}
+
+fn paint_toast_with(
+    ui: &egui::Ui,
+    free: Rect,
+    text: String,
+    lead: ToastLead,
+    actions: &[(&str, ToastKind)],
+) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
+    let place = match ToastPlace::current(ui.ctx()) {
+        ToastPlace::Corner => toast::Place::Corner,
+        ToastPlace::Centre => toast::Place::Centre,
+    };
+    toast::show(ui, free, place, text, lead, actions, Default::default()).map(|shown| (shown.rect, shown.clicked, shown.buttons))
+}
+
 fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
 }
@@ -42,6 +66,80 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
         crate::viewport_details::description(&h.app, &effect);
     }
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
+}
+
+/// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
+/// unit, and keeps the other: a bare number would be read in the design's unit.
+#[test]
+fn thickness_details_edit_each_limit_in_mm() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("inspect.thickness", json!({"min":2})).unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.settings.len(), 3);
+    assert_eq!(details.key.len(), 3);
+    // Without a thickest wall the card shows where the colours end: twice the thinnest.
+    assert!(matches!(details.settings[1].value, V::Check(false)));
+    assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
+    // Checking the limit makes that end the thickest wall.
+    assert_eq!(crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(true)).unwrap(), json!({"min": "2 mm", "max": "4 mm"}));
+    let inch = V::Length { value: 25.4, units: "in".into(), decimals: 2 };
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
+    assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    let effect = h.app.session.status_items().remove(0);
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
+    assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
+    // Unchecking the limit takes the thickest wall away and keeps the thinnest.
+    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
+    assert_eq!(params, json!({"min": "2 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+}
+
+#[test]
+fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
+    use crate::ui_kit::DetailValue as V;
+    use solidcraft_engine::SurfaceAnalysis;
+
+    let mut h = Harness::new();
+    h.app.run("inspect.overhang", json!({"direction":[1,-2,3],"angle_tolerance_deg":0.05})).unwrap();
+    let before = h.app.session.analysis.unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.key.len(), 1);
+    assert!(details.key[0].label.contains("45.05"), "the key uses the effective angle");
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "angle", &V::Number { value: 60.0, min: 0.0, max: 90.0, suffix: "°".into() }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    let SurfaceAnalysis::Overhang { direction, .. } = before else { panic!("expected Overhang Analysis") };
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0, angle_tolerance_deg: 0.05 }) if (after - direction).len() < 1e-12
+        ),
+        "changing the angle keeps the direction and tolerance"
+    );
+
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let V::Choice { options, .. } = details.settings.into_iter().find(|field| field.id == "direction").unwrap().value else {
+        panic!("expected the six build directions")
+    };
+    let selected = options.iter().position(|option| option == "−Z").unwrap();
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "direction", &V::Choice { options, selected }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction, angle: 60.0, angle_tolerance_deg: 0.05 }) if direction == Vec3::new(0.0, 0.0, -1.0)
+        ),
+        "reversing the build direction keeps the angle and tolerance"
+    );
 }
 
 #[test]
@@ -217,6 +315,42 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
         let steps = usize::from(command == "inspect.section");
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before.0, before.1 + steps));
         assert!(h.app.dialog.is_none());
+    }
+}
+
+/// #25933: with value stepping on, the wheel over the Section details' Offset (it holds the
+/// keyboard as the card opens) steps it as the arrow keys do, and the camera does not zoom. Off, it
+/// does nothing.
+#[test]
+fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [true, false] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        // The card opens with the Offset field holding the keyboard.
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!(offset(&h) > 4.0, "a notch up steps the focused Offset, got {}", offset(&h));
+            let up = offset(&h);
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!(offset(&h) < up, "notches down step it back");
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
     }
 }
 
@@ -786,6 +920,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
     }
 }
 
+/// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
+/// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
+/// nothing, so the export seemed to end silently.
+#[test]
+fn a_refused_export_of_many_meshes_shows_its_refusal() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("solidcraft-many-meshes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 312 tetrahedra, an OBJ object (a mesh body) each, as a mesh model imported from 3DS.
+    let mut obj = String::new();
+    for k in 0..312 {
+        let (x, y, b) = ((k % 20) * 3, (k / 20) * 3, 4 * k);
+        obj += &format!("o Mesh{:03}\nv {x} {y} 0\nv {} {y} 0\nv {x} {} 0\nv {x} {y} 1\n", k + 1, x + 1, y + 1);
+        for [p, q, r] in [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]] {
+            obj += &format!("f {} {} {}\n", b + p, b + q, b + r);
+        }
+    }
+    let path = dir.join("many.obj");
+    std::fs::write(&path, obj).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    let refused = h.app.run("file.export", json!({"path": dir.join("many.step").to_string_lossy()})).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    h.frames(2);
+    let (text, _, error) = h.app.status.clone().unwrap();
+    assert!(error && text.contains("Convert Mesh"), "{text}");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the refusal shows in the toast: {text}");
+    assert!(refused.contains("the 312 bodies to export are all meshes") && refused.contains("and 309 more"), "{refused}");
+}
+
 #[test]
 fn toast_stays_in_free_content_above_history_and_navigation() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
@@ -1336,7 +1499,7 @@ fn comb_options_draw_the_combs_shown_again() {
     let combs = shown_combs(&h.app);
     assert_eq!(combs.len(), 1, "{:?}", h.app.status);
     assert_eq!(combs[0].len(), 40);
-    let tooth = |c: &[[solidcore_record::Vec3; 2]]| c[0][0].dist(c[0][1]);
+    let tooth = |c: &[[cad_values::Vec3; 2]]| c[0][0].dist(c[0][1]);
     let auto = tooth(&combs[0]);
     assert!(auto > 0.0);
     let slider = |name: &str| crate::scenario::rect_of(&format!("dialog:slider_track:{name}")).unwrap_or_else(|| panic!("no slider {name}"));
@@ -1392,7 +1555,7 @@ fn combs_shown_together_share_one_scale() {
     let ratio = |h: &Harness| {
         let combs = shown_combs(&h.app);
         assert_eq!(combs.len(), 2, "{:?}", h.app.status);
-        let tooth = |c: &[[solidcore_record::Vec3; 2]]| c[0][0].dist(c[0][1]);
+        let tooth = |c: &[[cad_values::Vec3; 2]]| c[0][0].dist(c[0][1]);
         tooth(&combs[0]) / tooth(&combs[1])
     };
     assert!((ratio(&h) - 2.0).abs() < 1e-9, "{}", ratio(&h));
@@ -1861,6 +2024,8 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),
         ("inspect.curvature_map", json!({"radius":12}), "R 12.00 mm", true),
+        ("inspect.thickness", json!({"min":2}), "≥ 2.00 mm", true),
+        ("inspect.thickness", json!({"min":2,"max":5}), "2.00 mm … 5.00 mm", true),
         ("inspect.continuity", json!({"edges":[[5,0,0]],"samples":5}), "1 edges", false),
     ] {
         h.app.run(command, params).unwrap();
@@ -2107,7 +2272,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.preferences.escape_closes_analyses = escape_closes;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
@@ -2207,7 +2372,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
         // One tap, like ui.key, rather than a held Escape that makes the next press a repeat.
         let mut escape = crate::test_support::key(egui::Key::Escape);
         escape.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
-        let _output = h.ctx.run_ui(
+        let mut output = h.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(h.ctx.content_rect()),
                 time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2224,6 +2389,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
                 }
             },
         );
+        output.textures_delta.clear();
         assert!(passes >= 2, "the frame must actually repeat its layout");
         assert_eq!(h.app.session.status_items(), before, "{owner} owns one Escape over every pass");
         assert!(!h.app.prefs_window.shell.open && h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open);
@@ -2346,7 +2512,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
     let mut tap = crate::test_support::key(egui::Key::Escape);
     tap.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
     let mut passes = 0;
-    let _output = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(ctx.content_rect()),
             time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2364,6 +2530,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
             }
         },
     );
+    output.textures_delta.clear();
     assert!(passes >= 2, "the policy transition must actually cross a layout re-pass");
 }
 
@@ -2947,6 +3114,51 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
 }
 
 #[test]
+fn section_popup_opened_beside_a_command_dialog_edits_live_and_keeps_the_dialog() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[10,10,10],"length":20,"width":20,"height":20,"body_name":"Cutter"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":3})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.combine");
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Block"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"browser": "Cutter"}})).unwrap();
+    h.frames(1);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty() && !d.inputs[1].items.is_empty()), "Combine took target and tool");
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| (d.active, d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()));
+    let before = picks(&h);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    h.step(&json!({"click":{"handle":format!("viewport_status:{}:key",item.id)}})).unwrap();
+    h.frames(4);
+    assert!(h.app.viewport_status.open_key.is_some(), "the chevron opens the details beside the dialog");
+    assert!(crate::scenario::rect_of("viewport_status:card").is_some());
+    assert!(h.app.dialog.is_some());
+    assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx), "opening the popup leaves the dialog's focus alone");
+    assert_eq!(picks(&h), before, "the dialog keeps its picks and active input");
+    let owner = crate::viewport_status::identity(&effect);
+    let edit = V::Length { value: 8.0, units: "mm".into(), decimals: 2 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("offset".into(), edit));
+    h.frames(2);
+    assert!((h.app.session.section[0].origin.z - 8.0).abs() < 1e-9, "the offset changed live: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(picks(&h), before);
+    assert!(h.app.viewport_status.open_key.is_some());
+    // Enter in the popup's field commits that field only; the dialog is not applied or closed.
+    h.step(&json!({"click":{"handle":"details:field:offset"}})).unwrap();
+    h.step(&json!({"text":"6"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!((h.app.session.section[0].origin.z - 6.0).abs() < 1e-9, "Enter applied the offset: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some(), "Enter in the popup field must not apply the command dialog");
+    assert_eq!(picks(&h), before, "and the picks stay");
+    assert_eq!(h.app.session.doc.features.len(), 2, "Combine did not run");
+}
+
+#[test]
 fn summary_menu_keeps_tool_owned_row_clear_available() {
     let mut h = summary_three_effects();
     h.app.run("inspect.continuity", json!({"clear":true})).unwrap();
@@ -3209,6 +3421,162 @@ fn a_long_note_wraps_inside_its_box() {
     assert!(note.text_rect.expand(0.5).contains_rect(drawn), "painted text {drawn:?} inside box {:?}", note.text_rect);
 }
 
+/// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
+fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
+    let list = h.app.session.execute("note.list", &json!({})).unwrap();
+    list["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| {
+            let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
+            (n["id"].as_u64().unwrap_or(0), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+        })
+        .collect()
+}
+
+/// A 40 x 30 x 10 block, its top face at z = 10, seen from the iso view at 1280 x 720.
+fn notes_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
+    h.run(&json!([{"call": "ui.resize", "params": {"width": 1280, "height": 720}}, {"call": "ui.view", "params": {"view": "iso"}}])).unwrap();
+    h.settle();
+    h
+}
+
+/// Add Note (#1631): a click on a face places the anchor at the point clicked, the text is typed
+/// in the box at the callout (Shift+Enter for a new line), and Enter adds the note with
+/// `note.add`, one undo step.
+#[test]
+fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"expect": {"dialog": "Note("}},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Check clearance"},
+        {"key": "Enter", "shift": true},
+        {"text": "with the lid"},
+        {"key": "Enter"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Enter adds the note and leaves the tool");
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let (_, at, text, hidden) = &notes[0];
+    assert_eq!(text, "Check clearance\nwith the lid");
+    assert!(!hidden);
+    // On the top face, under the click: z is the face's, x and y the clicked point to within a pixel.
+    assert!((at[2] - 10.0).abs() < 1e-6, "{at:?}");
+    assert!((at[0] - 15.0).abs() < 0.5 && (at[1] - 10.0).abs() < 0.5, "{at:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(listed_notes(&mut h).is_empty());
+}
+
+/// Esc leaves Add Note and nothing behind, even with text typed.
+#[test]
+fn esc_cancels_add_note_and_leaves_nothing() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Not this one"},
+        {"key": "Escape"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Esc leaves the tool");
+    assert!(listed_notes(&mut h).is_empty());
+    assert_eq!(h.app.session.undo.len(), undo, "no undo step");
+}
+
+/// Add Note from the command search or a key, without a pick, waits for one instead of failing,
+/// and a programmatic `note.add` still opens nothing.
+#[test]
+fn add_note_from_search_waits_for_a_point_and_scripts_open_nothing() {
+    let mut h = notes_block();
+    h.app.start("note.add");
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Note(_))), "the tool waits for its point");
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no error: {:?}", h.app.status);
+    crate::dialogs::cancel(&mut h.app);
+    let reply = h.call("engine.execute", json!({"command": "note.add", "params": {"anchor": [1, 2, 3], "text": "From a script"}}));
+    assert!(reply["result"]["note"].is_u64(), "{reply}");
+    h.settle();
+    assert!(h.app.dialog.is_none(), "a programmatic call opens no tool");
+}
+
+/// A note's callout: a double-click edits its text in place (`note.update`); selected, Delete
+/// removes it (`note.delete`); undo brings it back; its right-click menu offers Edit, Hide and
+/// Delete, and Hide keeps it saved but undrawn.
+#[test]
+fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
+    let mut h = notes_block();
+    h.app.run("note.add", json!({"anchor": [20.0, 15.0, 10.0], "text": "Old text"})).unwrap();
+    h.settle();
+    let id = listed_notes(&mut h)[0].0;
+    let callout = json!({"handle": format!("note:{id}")});
+
+    // Double-click: the text is edited at the callout, Enter saves it, one undo step.
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"click": callout.clone()}, {"click": callout.clone(), "double": true}])).unwrap();
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::Note(k) if k.note == Some(id))),
+        "a double-click edits the note"
+    );
+    h.run(&json!([{"key": "A", "cmd": true}, {"text": "New text"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let notes = listed_notes(&mut h);
+    assert_eq!((notes.len(), notes[0].2.as_str(), notes[0].1), (1, "New text", [20.0, 15.0, 10.0]), "the text changes, the anchor stays");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+
+    // A click selects the note on its own; Delete removes it; undo brings it back.
+    h.run(&json!([{"click": callout.clone()}])).unwrap();
+    assert_eq!(h.app.viewport.notes.selected, Some(id));
+    assert!(h.app.session.selection.is_empty(), "the face under the callout is not picked");
+    h.run(&json!([{"key": "Delete"}])).unwrap();
+    h.settle();
+    assert!(listed_notes(&mut h).is_empty(), "Delete removes the selected note");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(listed_notes(&mut h).len(), 1, "undo restores it");
+
+    // The right-click menu: Edit Note, Hide and Delete.
+    let items: Vec<String> =
+        crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).into_iter().map(|i| i.id).filter(|i| i != "-").collect();
+    assert_eq!(items, ["ui.editNote", "ui.hideNote", "ui.deleteNote"]);
+    let hide = crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).remove(1);
+    crate::context_menu::run_item(&mut h.app, &hide, egui::Pos2::ZERO);
+    h.settle();
+    assert!(listed_notes(&mut h)[0].3, "Hide keeps the note, hidden");
+    assert!(h.at(&callout).is_err(), "a hidden note has no callout");
+}
+
+/// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
+/// at the exact place right-clicked, so typing and Enter add the note there.
+#[test]
+fn add_note_here_anchors_at_the_right_clicked_point() {
+    let mut h = notes_block();
+    let [x, y] = h.at(&json!({"world": [10, 20, 10]})).unwrap();
+    h.run(&json!([{"move": [x, y]}, {"click": [x, y], "button": "right"}])).unwrap();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(items.iter().any(|i| i.id == "ui.addNoteHere"), "Add Note Here over the model");
+    let picked = h.call("ui.menuPick", json!({"item": "ui.addNoteHere"}));
+    assert!(picked["ok"].as_bool().unwrap_or(false), "{picked}");
+    h.run(&json!([{"text": "Here"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let at = notes[0].1;
+    assert!((at[2] - 10.0).abs() < 1e-6 && (at[0] - 10.0).abs() < 0.5 && (at[1] - 20.0).abs() < 0.5, "{at:?}");
+    assert_eq!(notes[0].2, "Here");
+}
+
 /// #8120: while isolating, with no Isolate slot on the navigation bar, a status pill names the
 /// Isolation and how much it hid; its close exits the isolation, and Escape never does.
 #[test]
@@ -3325,4 +3693,94 @@ fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fa
     h.app.set_status("Posted on a fresh app", false);
     h.frame();
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
+}
+
+/// Project to Surface keeps a curve picked from another sketch lit in the selection colour, as it
+/// does a curve of the open sketch, through the right-click that ends the picks (#15083).
+#[test]
+fn a_curve_picked_from_another_sketch_stays_lit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+    // On XZ the sketch's y runs along world -Z: l0 runs x -8..8 at z 10, y 40.
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.app.viewport.hover = None;
+    let proj = display_proj(&h.app);
+    let sel = Tokens::view().sel_edge;
+    let middle = proj.to_screen(cad_values::Vec3::new(0.0, 40.0, 10.0)).unwrap();
+    fn lit(shape: &Shape, sel: Color32, at: Pos2) -> bool {
+        let near =
+            |pts: &[Pos2]| pts.windows(2).any(|w| ((w[0].x + w[1].x) / 2.0 - at.x).abs() < 20.0 && ((w[0].y + w[1].y) / 2.0 - at.y).abs() < 20.0);
+        match shape {
+            Shape::LineSegment { points, stroke } => stroke.color == sel && stroke.width >= 3.0 && near(points),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == sel) && p.stroke.width >= 3.0 && near(&p.points),
+            Shape::Vec(shapes) => shapes.iter().any(|s| lit(s, sel, at)),
+            _ => false,
+        }
+    }
+    let paint = |h: &Harness| {
+        let tool = h.app.tool.clone().unwrap();
+        draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj))
+    };
+    assert!(!paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "nothing is picked yet");
+    h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l0"}).to_string());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
+    h.app.tool.as_mut().unwrap().picks.push("|".into());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
+}
+
+#[test]
+fn notices_stack_status_above_safe_graphics_in_both_placements() {
+    for place in [ToastPlace::Corner, ToastPlace::Centre] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.toast_place = place;
+        h.app.safe_graphics = true;
+        h.frames(3);
+        let alone = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        h.app.set_status("Opened", false);
+        h.frames(2);
+        let bottom = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        let top = crate::scenario::rect_of("toast").unwrap();
+        assert_eq!(alone, bottom);
+        assert!((bottom.top() - top.bottom() - Tokens::get().space_8).abs() < 0.01);
+        let alignment = match place {
+            ToastPlace::Corner => bottom.right() - top.right(),
+            ToastPlace::Centre => bottom.center().x - top.center().x,
+        };
+        assert!(alignment.abs() < 0.01);
+    }
+}
+
+#[test]
+fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    crate::viewport_status_fixture::control(&mut h.app, &json!({"preset":"row"})).unwrap();
+    h.app.viewport.gpu_preparing = true;
+    let reply = h.call("ui.describe", json!({"module":"viewport_overlay"}));
+    let module = &reply["result"]["modules"][0];
+    assert_eq!(module["role"], "viewport_overlay");
+    let children = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    let zebra = children.iter().find(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/status/")).unwrap();
+    assert_eq!(zebra["kind"]["status_item"]["value"]["msg"]["id"], "ui.viewport_status_stripes");
+    assert_eq!(zebra["hints"]["anchor"], json!({"viewport":"top_centre"}));
+    let statuses: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/fixture/")).collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["id"], "viewport_overlay/fixture/zebra");
+    assert_eq!(statuses[1]["kind"]["status_item"]["value"]["user"], "Z 20 mm");
+    assert!(statuses.iter().all(|n| n["hints"]["anchor"] == json!({"viewport":"top_centre"})));
+    let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
+    assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
+    assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
 }

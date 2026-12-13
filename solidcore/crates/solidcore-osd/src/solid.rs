@@ -1,6 +1,6 @@
 use super::Mesh;
+use cad_geom::det;
 use i_overlay::{core::fill_rule::FillRule, float::simplify::SimplifyShape};
-use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Tri = [usize; 3];

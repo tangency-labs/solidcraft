@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::brep::{Loop, OrientedEdge};
 use solidcraft_doc::drawing::{self, Drawing};
-use solidcraft_doc::{Document, Feature, FeatureKind};
+use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
+use solidcraft_kernel::api::record::brep::{Loop, OrientedEdge};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&RESTORE_CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("checkpoint: id; forget?: bool (true = drop it without going back). Goes back to it, undo history included. Restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
+        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
     CommandSpec::new("timeline.compute_all", "Compute All", crate::checked!("timeline.compute_all", compute_all))
         .at("SOLID", "MODIFY")
         .icon("compute")
@@ -243,7 +243,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
@@ -378,24 +378,52 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Whether the sketch being edited is as it was when it was opened: nothing was done in it, so
+/// the newest undo step is the one before it was opened, not one of its own.
+fn sketch_edit_untouched(s: &Session) -> bool {
+    let Some(entry) = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && !s.sheet_sketching()) else {
+        return false;
+    };
+    entry.edit_redo_len == Some(s.redo.len())
+        && s.undo.len() == entry.undo_len
+        && match (&entry.undo_top, s.undo.last()) {
+            (Some(top), Some(last)) => std::sync::Arc::ptr_eq(top, &last.doc),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+    // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
+    // step before it and take the last feature back (#29572): it closes the editing instead.
+    if sketch_edit_untouched(s) {
+        let spec = super::find_command("sketch.cancel").ok_or_else(|| EngineError::UnknownCommand("sketch.cancel".into()))?;
+        spec.run_nested(s, &json!({}))?;
+        s.refresh();
+        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
+    }
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
+    let steps = prev.steps;
     let now = go_to(s, prev, "edit.undo")?;
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, param_warnings: Vec::new() })
+    s.trim_step_evaluations();
+    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.redo, s.history_part()).ok_or_else(|| nothing(s, "redo"))?;
     let next = s.redo.get(at).cloned().ok_or_else(|| nothing(s, "redo"))?;
+    let steps = next.steps;
     let now = go_to(s, next, "edit.redo")?;
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
-    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
+    s.trim_undo_history();
+    s.trim_step_evaluations();
+    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, redone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AssistantParams> = crate::schema::TypedContract::new();
@@ -470,8 +498,23 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 /// drawing the design had as it is now: each part's steps are undone in that part only. Neither
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
-fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
-    let was = Snapshot { part: snap.part, section: snap.section.as_ref().map(|_| s.section_state()), ..Snapshot::of(s, &snap.label) };
+fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+    // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
+    // undoing it again) takes the results it has.
+    let was = Snapshot {
+        part: snap.part,
+        steps: snap.steps,
+        section: snap.section.as_ref().map(|_| s.section_state()),
+        evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
+            s.model.kept_evaluation()
+        } else {
+            None
+        },
+        ..Snapshot::of(s, &snap.label)
+    };
+    // And the step's own, offered to the evaluation that takes the session there (`execute`
+    // takes the offer back once it has run).
+    let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
     let mut snap = match snap.part {
         Some(id) => Snapshot {
             doc: drawing_from(&s.doc, &snap.doc, id),
@@ -534,6 +577,9 @@ fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
     s.clear_selection();
+    if let Some(kept) = &offered {
+        s.model.offer(kept);
+    }
     // A new document is evaluated by `execute`, and a drawing's change evaluates nothing.
     if display_only {
         s.refresh_display();
@@ -546,23 +592,33 @@ fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 /// `doc` with its drawing `id` as `step` has it.
 fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
     let mut doc = doc.clone();
-    if let Some(then) = step.drawing(id)
-        && !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(then, now))
-    {
-        let doc = Arc::make_mut(&mut doc);
-        doc.put_drawing(then.clone());
+    if let Some(then) = step.drawing(id) {
+        // Bodies renamed since the step keep their references.
+        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
+            Arc::make_mut(&mut doc).put_drawing(then);
+        }
     }
     doc
 }
 
-/// The model's step `step` with each of its drawings as `now` has it.
+/// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
+/// step does.
 fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
-    let current = |d: &Arc<Drawing>| now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n));
-    if step.drawings.iter().any(|d| current(d).is_some()) {
+    let current = |d: &Arc<Drawing>| {
+        let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
+        match now.drawing_as_named_in(n, &step) {
+            // The step's own `Arc` when only the rename differs, so the step's design is reused.
+            Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
+            None => Some(n.clone()),
+        }
+    };
+    let changed: Vec<_> = step.drawings.iter().map(current).collect();
+    if changed.iter().any(Option::is_some) {
         let mut drawings = step.drawings.clone();
-        for d in &mut drawings {
-            if let Some(n) = current(d) {
-                *d = n.clone();
+        for (d, n) in drawings.iter_mut().zip(changed) {
+            if let Some(n) = n {
+                *d = n;
             }
         }
         drawing::sort(&mut drawings);
@@ -591,24 +647,20 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )
     };
+    let keep = bool_(p, "keep") == Some(true);
     if bool_(p, "forget") == Some(true) {
+        if keep {
+            return Err(bad(cmd, "`forget` drops the checkpoint and `keep` keeps it: give one of them"));
+        }
         s.drop_checkpoint(id);
         return done(false, false);
     }
-    let form_restored = s.restore_checkpoint_with_form(id)?;
+    let form_restored = s.restore_checkpoint_keeping(id, keep)?;
     done(true, form_restored)
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -616,7 +668,7 @@ fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
 pub(super) fn feature_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64> {
     match v {
         Some(Value::Number(n)) => n.as_u64().and_then(|id| s.doc.feature(id)).map(|f| f.id).ok_or_else(|| bad(cmd, format!("no feature `{n}`"))),
-        Some(Value::String(name)) => s.doc.resolve_feature_name(name).map(|f| f.id).map_err(|e| bad(cmd, e.to_string())),
+        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).map(|f| f.id).map_err(|e| bad(cmd, e.to_string())),
         _ => Err(bad(cmd, "`feature` must be an id or name")),
     }
 }
@@ -686,6 +738,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `selection.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -736,7 +791,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing = super::newly_failing_features(s, &worked);
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -755,7 +813,10 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
     let old = s.doc.feature(id).map(|f| f.name.clone()).ok_or_else(|| bad(cmd, "feature"))?;
-    if s.doc.features.iter().any(|f| f.name == name && f.id != id) {
+    // A name belongs to the component that holds the feature (#11258): the name another
+    // component holds is free here, and the name this component holds is refused.
+    let component = s.doc.feature(id).map(|f| f.component).unwrap_or(0);
+    if s.doc.features.iter().any(|f| f.name == name && f.id != id && f.component == component) {
         return Err(bad(cmd, format!("another feature is called `{name}`")));
     }
     if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. })) {
@@ -773,10 +834,9 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     for f in doc.features.iter_mut() {
         f.kind.remap_refs(&sketches, &names);
     }
-    doc.rename_feature_keys(&old, name);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
-        if let Sel::Plane { name: n } = sel
+        if let Sel::Plane { name: n, .. } = sel
             && *n == old
         {
             *n = name.to_string();
@@ -960,7 +1020,7 @@ fn folders_with(
 pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<u64>, cmd: &str) -> Result<u64> {
     // Folder names are 1…128 characters, as `timeline.rename_group` takes them.
     let name: String = name.trim().chars().take(128).collect();
-    let name = if name.is_empty() { format!("Folder{}", s.doc.timeline_groups.len() + 1) } else { name };
+    let name = if name.is_empty() { free_folder_name(&s.doc) } else { name };
     let id = s.doc_mut().allocate_id()?;
     let (folders, broken) = folders_with(&s.doc, solidcraft_doc::TimelineGroup { id, name, parent, features, joints }, &[]);
     if let Some(broken) = broken {
@@ -968,6 +1028,16 @@ pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints
     }
     s.doc_mut().timeline_groups = folders;
     Ok(id)
+}
+
+/// A new folder's name: `Folder` and the number one past the folders, or the first number after
+/// it no folder's name has.
+fn free_folder_name(doc: &solidcraft_doc::Document) -> String {
+    let folders = &doc.timeline_groups;
+    (folders.len().saturating_add(1)..)
+        .map(|n| format!("Folder{n}"))
+        .find(|name| folders.iter().all(|folder| folder.name != *name))
+        .unwrap_or_else(|| "Folder".into())
 }
 
 /// The id a folder that is only being tried out goes by.
@@ -1004,7 +1074,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) if name.chars().count() <= 128 => name.to_string(),
         Some(_) => return Err(bad(cmd, "`name` must be 1…128 characters")),
-        None => format!("Folder{}", s.doc.timeline_groups.len() + 1),
+        None => free_folder_name(&s.doc),
     };
     let id = s.doc_mut().allocate_id()?;
     let parent = match p.get("parent") {
@@ -1297,6 +1367,8 @@ fn feature_ids(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     Ok(ids)
 }
 
+type BodyNamePins = (u64, Vec<String>, Vec<usize>, Option<solidcraft_doc::PatternBodyLayout>);
+
 /// The names the features from the first of `ids` to be suppressed on made, for those that made a
 /// body numbered by the counter (`BodyN`). Counted bodies take the next free number each time the
 /// design is computed, so once a feature that made one is suppressed, every counted body after it
@@ -1305,15 +1377,27 @@ fn feature_ids(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
 /// renamed (#1109). The suppressed feature keeps its own too: the counter passes the names of
 /// suppressed features by, so a body made meanwhile does not take `Body1` and lose it again when
 /// the feature is back.
-fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<(u64, Vec<String>, Vec<usize>)> {
+fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
     let made = |f: &Feature| -> Vec<String> {
-        s.model.result(f.id).map(|r| r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect()).unwrap_or_default()
+        // The material a cut kept (#29393) has its names in a list of its own, pinned with the rest.
+        s.model
+            .result(f.id)
+            .map(|r| r.state.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).map(|b| b.name.clone()).collect())
+            .unwrap_or_default()
     };
     let makes_counted = |f: &Feature| (0..made(f).len()).any(|i| super::browser::counted(f, i));
     let first = s.doc.features.iter().position(|f| ids.contains(&f.id) && !f.suppressed && makes_counted(f));
     let Some(at) = first else { return Vec::new() };
-    let left_out = |f: &Feature| s.model.result(f.id).map(|r| r.state.pattern_left_out(f.id).to_vec()).unwrap_or_default();
-    s.doc.features.iter().skip(at).filter(|f| makes_counted(f)).map(|f| (f.id, made(f), left_out(f))).collect()
+    s.doc
+        .features
+        .iter()
+        .skip(at)
+        .filter(|f| makes_counted(f))
+        .filter_map(|f| {
+            let state = &s.model.result(f.id)?.state;
+            Some((f.id, made(f), state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
+        })
+        .collect()
 }
 
 fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1343,9 +1427,9 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     let keep = if want { counted_names_from(s, &ids) } else { Vec::new() };
     // One command, so one undo step however many features it changes.
     let doc = s.doc_mut();
-    for (id, made, left_out) in &keep {
+    for (id, made, left_out, layout) in &keep {
         if let Some(f) = doc.feature_mut(*id) {
-            f.pin_body_names(made, left_out);
+            f.pin_body_names(made, left_out, layout.as_ref());
         }
     }
     for id in &ids {
@@ -1642,23 +1726,39 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 }
 
 /// `profiles` (also a loft section's) given as the feature commands take it (`"all"`,
-/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes.
-fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
-    let conv = |v: &mut Value| -> Result<()> {
-        if let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) {
-            let sel = super::features::profiles(&json!({"profiles": pv}), cmd)?;
-            let sv = serde_json::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
-            if let Some(o) = v.as_object_mut() {
-                o.insert("profiles".into(), sv);
+/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes. A
+/// list that mixes forms is read with its sketch (the one `set` gives, else the feature's), as the
+/// feature commands read it, and becomes a mixed selection of its entries ([`solidcraft_doc::ProfileSel::Mixed`]).
+fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> Result<Value> {
+    fn conv(s: &mut Session, v: &mut Value, before: Option<&Value>, cmd: &str) -> Result<()> {
+        let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };
+        let given = json!({"profiles": pv});
+        let sel = match super::features::profiles(&given, cmd) {
+            Ok(sel) => sel,
+            Err(e) => {
+                if super::features::mixed_picks(pv, cmd)?.is_none() {
+                    return Err(e);
+                }
+                let sketch = match v.get("sketch").or_else(|| before.and_then(|b| b.get("sketch"))) {
+                    Some(sk) => super::features::sketch_id(s, Some(sk), cmd, "sketch")?,
+                    None => return Err(bad(cmd, "a `profiles` list that mixes index, point and curve picks needs the feature's sketch")),
+                };
+                // The regions are read from the model as it is, with every edit before this one.
+                s.flush_deferred_edits();
+                super::features::sketch_profiles(s, &given, sketch, cmd)?
             }
+        };
+        let sv = serde_json::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("profiles".into(), sv);
         }
         Ok(())
-    };
+    }
     let mut set = set.clone();
-    conv(&mut set)?;
+    conv(s, &mut set, Some(before), cmd)?;
     if let Some(secs) = set.get_mut("sections").and_then(Value::as_array_mut) {
-        for sec in secs.iter_mut().take(10_000) {
-            conv(sec)?;
+        for (k, sec) in secs.iter_mut().take(10_000).enumerate() {
+            conv(s, sec, before.get("sections").and_then(|b| b.get(k)), cmd)?;
         }
     }
     Ok(set)
@@ -1668,38 +1768,89 @@ fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
 /// the name and suppression, which timeline.rename and timeline.suppress change.
 const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
 
-/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes
-/// (#1134): each name in the merged definition resolves to the feature's id, refused when it
-/// finds no feature, as the commands that take names refuse it.
-fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &str) -> Result<()> {
+/// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
+/// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
+fn typed_like(set: &mut Value, stored: &Value, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let (Value::Object(o), Value::Object(stored)) = (set, stored) else { return };
+    if !o.contains_key("type")
+        && o.get("name").is_some_and(Value::is_string)
+        && let Some(kind) = stored.get("type").and_then(Value::as_str).filter(|k| matches!(*k, "construction" | "axis" | "construct_point"))
+    {
+        o.insert("type".into(), json!(kind));
+    }
+    for (key, x) in o.iter_mut() {
+        if let Some(y) = stored.get(key) {
+            typed_like(x, y, depth + 1);
+        }
+    }
+}
+
+/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes,
+/// axes and points (#1134, #28953): each name in the merged definition resolves to the feature's
+/// id, refused when it finds no feature, as the commands that take names refuse it.
+fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, component: u64, cmd: &str) -> Result<()> {
     match v {
         Value::Object(o) => {
-            if o.get("type").and_then(Value::as_str) == Some("construction") {
-                // Only a construction plane's name becomes an id: a revolve axis with the same
-                // shape names a construction axis, which is still keyed by name.
-                if let Some(name) = o.get("name").and_then(Value::as_str)
-                    && let Some(f) = doc.find_feature(name).filter(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. }))
-                {
-                    o.remove("name");
-                    o.insert("feature".into(), json!(f.id));
+            // A construction plane or axis (`construction`), or a construction axis or point a
+            // construction feature is built from, by its name. An axis called X, Y or Z, or a
+            // datum key, is an origin axis, as the commands read it.
+            let origin = |name: &str| {
+                matches!(name.to_ascii_uppercase().as_str(), "X" | "Y" | "Z") || solidcraft_doc::construct::DatumRef::parse_key(name).is_some()
+            };
+            let wanted: Option<fn(&FeatureKind) -> bool> = match o.get("type").and_then(Value::as_str) {
+                Some("construction") => Some(|k| matches!(k, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. })),
+                Some("axis") => Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. })),
+                Some("construct_point") => Some(|k| matches!(k, FeatureKind::ConstructionPoint { .. })),
+                _ => None,
+            };
+            if let Some(wanted) = wanted {
+                if let Some(name) = o.get("name").and_then(Value::as_str).filter(|name| !origin(name)) {
+                    let found = doc.find_one_feature_in(name, Some(component), |f| wanted(&f.kind)).map_err(|ids| {
+                        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        bad(cmd, format!("several construction features are called `{name}` (ids {ids}): give its id"))
+                    })?;
+                    if let Some(f) = found {
+                        let id = f.id;
+                        o.remove("name");
+                        o.insert("feature".into(), json!(id));
+                    }
                 }
                 return Ok(());
             }
+            if matches!(o.get("type").and_then(Value::as_str), Some("rectangular" | "circular" | "path"))
+                && let Some(skip) = o.get("skip")
+            {
+                crate::params::pattern_skip(skip).map_err(|why| bad(cmd, why))?;
+            }
+            if let Some(skips) = o.get_mut("skip_members") {
+                let _ = crate::params::pattern_skip_members(skips).map_err(|why| bad(cmd, why))?;
+                if let Some(entries) = skips.as_array_mut() {
+                    for item in entries {
+                        if let Some(name) = item.get(1).and_then(Value::as_str) {
+                            let id = doc.seed_feature_in(name, component).map_err(|e| bad(cmd, e.to_string()))?.id;
+                            item[1] = json!(id);
+                        }
+                    }
+                }
+            }
             for (_, x) in o.iter_mut() {
-                resolve_feature_names(x, doc, cmd)?;
+                resolve_feature_names(x, doc, component, cmd)?;
             }
             if let Some(Value::Array(seeds)) = o.get_mut("features") {
                 for s in seeds.iter_mut() {
                     if let Value::String(name) = s {
                         let name = name.clone();
-                        let id = doc.seed_feature(&name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                        let id = doc.seed_feature_in(&name, component).map_err(|e| bad(cmd, e.to_string()))?;
                         *s = json!(id.id);
                     }
                 }
             }
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names(x, doc, cmd)),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names(x, doc, component, cmd)),
         _ => Ok(()),
     }
 }
@@ -1713,6 +1864,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("step", "the imported STEP text"),
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
+            ("records", "the imported B-rep records (a linked design's bodies)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1735,14 +1887,26 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    let mut def = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
+    // as JSON for a large linked assembly. They are taken out before serialising, not after.
+    let without_records = match &f.kind {
+        FeatureKind::Import { records: Some(_), .. } => {
+            let mut light = f.clone();
+            if let FeatureKind::Import { records, .. } = &mut light.kind {
+                *records = None;
+            }
+            Some(light)
+        }
+        _ => None,
+    };
+    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     if let Some(o) = def.as_object_mut() {
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() {
+            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
@@ -1775,6 +1939,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
+        note: r.and_then(solidcraft_doc::FeatureResult::info_note),
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }
@@ -1801,6 +1966,20 @@ fn take_cleared_hole_direction(mut set: Value, kind: &FeatureKind, cmd: &str) ->
         }
         _ => Ok((set, false)),
     }
+}
+
+/// A clearance hole's `clearance` records the bolt it was sized for (#17948): an edit of it alone
+/// would leave the hole and its recess at the old bolt's sizes. A new bolt goes through
+/// `timeline.redefine`, which sizes them again; `timeline.edit` changes the hole's own numbers, and
+/// `clearance: null` takes the record away (as a thread given to the hole does).
+fn refuse_hole_clearance_edit(set: &Value, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if matches!(kind, FeatureKind::Hole { .. }) && set.get("clearance").is_some_and(|c| !c.is_null()) {
+        return Err(bad(
+            cmd,
+            "`clearance` is the bolt the hole was sized for: give a new size with `timeline.redefine` (`solid.hole`'s `clearance`, `fit` and `head`), which sizes the hole and its recess again; `timeline.edit` changes the hole's `diameter` and `hole` sizes",
+        ));
+    }
+    Ok(())
 }
 
 /// A hole made with length expressions keeps them in `at`; its `position` is the point they
@@ -1852,13 +2031,47 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let id = feature_id(s, p.get("feature"), cmd)?;
     let set = p.get("set").filter(|v| v.is_object()).ok_or_else(|| bad(cmd, "`set` must be an object of fields"))?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // A feature's name, its suppression and the component that holds it are not its definition:
+    // their own commands change them, with their checks (a name taken, a feature others read).
+    // One given at the value it has is no change.
+    for (field, now, command) in [
+        ("name", Value::from(f.name.as_str()), "timeline.rename"),
+        ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
+        ("component", Value::from(f.component), "component.move_features"),
+    ] {
+        if set.get(field).is_some_and(|given| *given != now) {
+            return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
+        }
+    }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
+    // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
+    // extrudes, frame members, captured positions and copies read it throughout, so they do.
+    let reads_model_throughout = matches!(
+        f.kind,
+        FeatureKind::Extrude { .. }
+            | FeatureKind::FrameMember { .. }
+            | FeatureKind::CapturePosition { .. }
+            | FeatureKind::Pattern { .. }
+            | FeatureKind::Mirror { .. }
+            | FeatureKind::Move { .. }
+    );
+    let defer = s.defers_edit_refresh() && !reads_model_throughout;
+    if reads_model_throughout {
+        s.flush_deferred_edits();
+    }
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
+    refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
-    let mut set = numbers_as_expressions(command_profiles(&set, cmd)?, &before);
+    let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
+    let align = matches!(f.kind, FeatureKind::Align { .. });
+    let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
+    let repick_align =
+        align && (align_picks.iter().any(Option::is_some) || super::features_more::ALIGN_WAY_KEYS.iter().any(|k| set.get(k).is_some()));
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
     let mut flips = Vec::new();
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
@@ -1869,6 +2082,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             });
         }
     }
+    // Names become ids before the fields are checked: `def.a.name` is read as `def.a.feature`.
+    // A part of a reference (`axis.name`) is of the kind the stored reference is.
+    typed_like(&mut set, &before, 0);
+    resolve_feature_names(&mut set, &s.doc, f.component, cmd)?;
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
@@ -1880,7 +2097,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         object.remove("mirror_outward");
     }
-    resolve_feature_names(&mut v, &s.doc, cmd)?;
+    resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
@@ -1915,6 +2132,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    if repick_align {
+        super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
+    }
+    // An Endplate Connector's mark, variant and ends are checked against the other types and the
+    // model by its command, so only a redefine changes them.
+    if let (
+        FeatureKind::FrameEndPlate { mark, variant, ends, .. },
+        FeatureKind::FrameEndPlate { mark: new_mark, variant: new_variant, ends: new_ends, .. },
+    ) = (&f.kind, &nf.kind)
+        && (mark != new_mark || variant != new_variant || ends != new_ends)
+    {
+        return Err(bad(cmd, "an Endplate Connector's mark, variant and ends change with timeline.redefine"));
+    }
     // A modelled thread of a design saved before modelled threads set their face to the thread's
     // size keeps its face as drawn until it is edited: an edit that changes the Thread or the
     // tapped Hole makes it as one made now, at the thread's size. No edit sets the mark.
@@ -1922,6 +2152,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         && let FeatureKind::Thread { face_as_drawn, .. } | FeatureKind::Hole { face_as_drawn, .. } = &mut nf.kind
     {
         *face_as_drawn = false;
+    }
+    // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: was, drilled_then_sized: drilled, .. },
+        FeatureKind::Hole { half_turn_flanks, drilled_then_sized, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *half_turn_flanks = *was;
+        *drilled_then_sized = *drilled;
     }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
@@ -1958,6 +2198,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             *saved_drill_for = None;
         }
     }
+    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948).
+    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind {
+        *clearance = None;
+    }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
@@ -1980,13 +2224,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }
+    super::features::normalize_pattern_exclusions(s, &mut nf.kind, nf.component, &s.model.state_before(id), Some(&f.kind), cmd, false)?;
     if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &nf.kind {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
         nf.component = *to;
     }
+    // Cell Grid refuses what its command refuses: a voronoi field on another shape would be stored
+    // and ignored. A design that already holds one can still have its other fields edited.
+    super::cell_grid::check_edit(&f.kind, &mut nf.kind, set)?;
     // Tab and Slot refuses, before evaluation, what its command refuses (design 11.1), against
     // the model the feature is added to.
     if matches!(nf.kind, FeatureKind::TabSlot { .. }) {
+        s.flush_deferred_edits();
         super::tab_slot::check(s, &s.model.state_before(id), &nf.kind)?;
     }
     // A plate the edit adds gets its key here, as the command gives one: from `next_plate_key`,
@@ -2021,6 +2270,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked edges"));
         }
+        s.flush_deferred_edits();
         let before = s.model.state_before(id);
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
@@ -2033,6 +2283,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
+            s.flush_deferred_edits();
             nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
                 &s.doc,
                 &s.model.state_before(id),
@@ -2048,6 +2299,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
         }
+        s.flush_deferred_edits();
         let spot = match at {
             Some(exprs) => {
                 let mut v = [0.0; 3];
@@ -2078,6 +2330,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
+                s.flush_deferred_edits();
                 nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
             }
         }
@@ -2094,6 +2347,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
+                s.flush_deferred_edits();
                 nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
             }
         }
@@ -2109,12 +2363,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "bend edges"));
         } else {
+            s.flush_deferred_edits();
             nf.edge_names = solidcraft_doc::sheet::bend_edge_names(&s.model.state_before(id), body, &solidcraft_doc::plain(a));
         }
     }
     // Profiles picked by index or point are kept by their curves, as when the feature was made.
     let old_profiles = f.kind.profile_sels();
     if nf.kind.profile_sels() != old_profiles {
+        s.flush_deferred_edits();
         let st = s.model.state();
         let unbuilt_sketch = nf.kind.profile_sels().into_iter().any(|(sketch, sel)| {
             !matches!(sel, solidcraft_doc::ProfileSel::All)
@@ -2128,6 +2384,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
     if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {
+        s.flush_deferred_edits();
         nf.profile_frame = super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind);
     }
     // A body Pattern's copy names move with the bodies they copy (#12114). Names the edit gives
@@ -2147,7 +2404,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                     .map(|r| {
                         let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
                         let left_out = r.state.pattern_left_out(id);
-                        f.pattern_pins(&made, left_out).map_or(made, |(names, _)| names)
+                        f.pattern_pins(&made, left_out, r.state.pattern_body_layout(id)).map_or(made, |(names, _)| names)
                     })
                     .unwrap_or_default();
                 if !pinned.is_empty() && pinned.len() != nf.body_names.len() {
@@ -2157,6 +2414,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.keep_pattern_names_with_sources(old);
         }
     }
+    // Before the names: a point that keeps or loses its reference names a face or not.
+    keep_object_refs(
+        &f,
+        &mut nf,
+        [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref"), sets_path(set, "extent.to2_ref")],
+    );
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -2167,8 +2430,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
+            s.flush_deferred_edits();
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
             nf.plain_face_names = false;
+        }
+    }
+    // Hole edits refuse out-of-range drill tip angles and through-all counterbore / head-clearance
+    // depths that reach the far exit face (#9088), matching `solid.hole` while leaving saved
+    // designs untouched when evaluated directly.
+    if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
+        super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
+        if !unbuilt_before && super::features::hole_needs_through_recess_check(&nf.kind) {
+            s.flush_deferred_edits();
+            super::features::check_hole_through_recess(s, &s.model.state_before(id), &nf, cmd)?;
         }
     }
     // A new To or From Object pick measures against the placements shown now (#16732).
@@ -2179,6 +2453,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if has_object && unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         }
+        s.flush_deferred_edits();
         let before = s.model.state_before(id);
         super::component::pin_picked_placements_in(s, &mut nf.kind, nf.component, &before);
     }
@@ -2198,20 +2473,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
-    let copy_sources_of = |kind: &FeatureKind| match kind {
-        FeatureKind::Pattern { bodies, components, occurrences, join, .. }
-            if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() && (!*join || bodies.len() == 1) =>
-        {
-            Some(solidcraft_doc::plain(bodies))
-        }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        _ => None,
-    };
-    let copy_sources = copy_sources_of(&nf.kind);
+    let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        copy_sources_of(&f.kind)
+        super::features::copy_sources_of(&f.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
@@ -2301,6 +2565,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
+        if input_names_read_model(&f) || input_names_read_model(&nf) {
+            s.flush_deferred_edits();
+        }
         nf.param_names = matching_input_names(s, &f, &nf);
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
@@ -2328,7 +2595,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.doc_mut().name_feature_inputs(id);
     }
+    if defer && copy_sources.is_none() {
+        // Evaluated with the rest of the run; its error, if any, is the batch's then.
+        s.defer_edit(id);
+        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), param_warnings: Vec::new() });
+    }
     s.refresh();
+    // The edits of its run before it are evaluated with it: one of them failing fails the run.
+    if let Some(e) = s.take_deferred_edit_error() {
+        return Err(EngineError::Other(e));
+    }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
@@ -2355,7 +2631,7 @@ fn sets_path(set: &Value, path: &str) -> bool {
 /// Complete a partial script pick without changing the stored selection type or reinterpreting
 /// an existing index-and-point pair. Unlike Measure, selection keeps the exact face/edge index:
 /// it must not merge a cylinder's patches or a circular rim's arcs into a different item.
-fn selection_item(s: &Session, value: Value) -> Result<Sel> {
+pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
     let (face, PartialPick { body, index, point }) = match read_item(value).map_err(|e| bad("select.set", e))? {
         SelectItem::Exact(sel) => return Ok(sel),
         SelectItem::Pick { face, pick } => (face, pick),
@@ -2413,12 +2689,16 @@ pub(crate) fn listed_bodies(shown: impl Iterator<Item = Sel>) -> Option<Vec<Sel>
     (listed.len() <= MAX_SELECTION).then_some(listed)
 }
 
-fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let items = p.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
     if items.len() > MAX_SELECTION {
         return Err(bad("select.set", "too many items"));
     }
     let mut sel: Vec<Sel> = Vec::new();
+    // The world's body names, read at the first item that names a body and then looked up, not
+    // searched, per item (searching cost items × bodies). Nothing changes the session in the loop.
+    let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
+    let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -2428,10 +2708,20 @@ fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
             // A selection may not name a body that isn't there: left selected it would delete
             // nothing, or the next body to take that name (#9737).
             other => {
-                if let Some(name) = other.body_name()
-                    && s.world_state()?.body(name).is_none()
-                {
-                    return Err(bad("select.set", format!("no body `{name}`")));
+                if let Some(name) = other.body_name() {
+                    if world.get().is_none() {
+                        let _ = world.set(s.world_state()?);
+                    }
+                    let names = names.get_or_init(|| {
+                        #[cfg(test)]
+                        select_set_probes::count(|c| c.bodies_visited += world.get().map_or(0, |w| w.bodies.len() as u64));
+                        world.get().into_iter().flat_map(|w| w.bodies.iter().map(|b| b.name.as_str())).collect()
+                    });
+                    #[cfg(test)]
+                    select_set_probes::count(|c| c.bodies_visited += 1);
+                    if !names.contains(name) {
+                        return Err(bad("select.set", format!("no body `{name}`")));
+                    }
                 }
             }
         }
@@ -2459,13 +2749,86 @@ fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     // Named items replace the whole-body scope (only once every item checked out, so a refused
     // select leaves the selection as it was).
     s.selection_all_bodies = false;
+    // An item already listed is not listed again: the listed items by hash, each new one compared
+    // (`==`) with those of its hash only, not with the whole list (items²).
+    let mut listed: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+    for (at, x) in s.selection.iter().enumerate() {
+        listed.entry(sel_hash(x)).or_default().push(at);
+    }
     for x in sel {
-        if !s.selection.contains(&x) {
+        let same_hash = listed.entry(sel_hash(&x)).or_default();
+        #[cfg(test)]
+        select_set_probes::count(|c| c.items_compared += same_hash.len() as u64);
+        if !same_hash.iter().any(|&at| s.selection.get(at) == Some(&x)) {
+            same_hash.push(s.selection.len());
             s.selection.push(x);
         }
     }
     s.refresh_display();
     reply("select.set", SelectSetResult { selected: s.selection.len(), param_warnings: Vec::new() })
+}
+
+/// A hash of a selection item that agrees with its `==`: equal items hash the same. A point's
+/// coordinates are hashed by their bits with `-0.0` as `0.0`, since the two are equal; a NaN is
+/// equal to nothing, so its hash does not matter. The hash only sorts items into buckets: `==`
+/// still decides whether two are the same.
+fn sel_hash(x: &Sel) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn point(p: &cad_values::Vec3, h: &mut impl Hasher) {
+        for v in [p.x, p.y, p.z] {
+            (if v == 0.0 { 0 } else { v.to_bits() }).hash(h);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(x).hash(&mut h);
+    match x {
+        Sel::Occurrence { path } => path.hash(&mut h),
+        Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
+        Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
+            name.hash(&mut h)
+        }
+        Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
+            (body, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::Vertex { body, point: p } => {
+            body.hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::PointCloudPoint { cloud, index, point: p } => {
+            (cloud, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::Feature { id } => id.hash(&mut h),
+        Sel::Drawing { drawing, object } => (drawing, object).hash(&mut h),
+        Sel::SketchCurve { id, sketch } => (id, sketch).hash(&mut h),
+        Sel::PlacedSketchPoint { sketch, id, path } => (sketch, id, path).hash(&mut h),
+        Sel::ExternalSketchCurve { sketch, id } | Sel::ExternalSketchPoint { sketch, id } => (sketch, id).hash(&mut h),
+        Sel::Profile { sketch, index } => (sketch, index).hash(&mut h),
+    }
+    h.finish()
+}
+
+/// What `select.set` checks, counted per thread to prove its cost in tests: bodies visited to
+/// check that a named body is there, and listed items compared with a new one.
+#[cfg(test)]
+pub(crate) mod select_set_probes {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Probes {
+        pub bodies_visited: u64,
+        pub items_compared: u64,
+    }
+    thread_local!(static PROBES: std::cell::Cell<Probes> = const { std::cell::Cell::new(Probes { bodies_visited: 0, items_compared: 0 }) });
+    pub(crate) fn count(f: impl FnOnce(&mut Probes)) {
+        PROBES.with(|p| {
+            let mut c = p.get();
+            f(&mut c);
+            p.set(c);
+        });
+    }
+    pub(crate) fn take() -> Probes {
+        PROBES.with(|p| p.replace(Probes::default()))
+    }
 }
 
 fn select_filter(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -2662,6 +3025,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
                 .chain(&on.notes)
+                .chain(&on.tables)
                 .filter(|object| d.has_object(**object))
                 .take(MAX_SELECTION + 1)
                 .map(|object| Sel::Drawing { drawing: open, object: *object })
@@ -2687,10 +3051,10 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
             None => {
                 // The shown bodies, listed, as on any design; past the cap a list would be refused
                 // (and slow to show), so they are selected as a scope: see
-                // `Session::selection_all_bodies`.
-                let hidden = &s.visibility.hidden_bodies;
+                // `Session::selection_all_bodies`. Shown as the scope counts it: a hidden
+                // placement, folder or group hides its bodies too.
                 let st = s.world_state()?;
-                match listed_bodies(st.bodies.iter().filter(|b| !hidden.contains(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
+                match listed_bodies(st.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
                     Some(listed) => listed,
                     None => {
                         whole_bodies = true;
@@ -2941,7 +3305,7 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
 /// followed by the next use round its face's loop; where that edge is inside the set, the walk
 /// crosses to the edge's other use and goes on round that face's loop. So two loops that only
 /// meet at a vertex are two walks. `uses` holds every use of an edge in the set's loops.
-fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
+fn boundary_walks(record: &solidcraft_kernel::api::record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
     let loop_of = |f: usize, l: usize| match record.faces.get(f).and_then(|face| face.loops.get(l)) {
         Some(Loop::Edges { edges }) => edges.as_slice(),
         _ => &[],
@@ -2989,7 +3353,11 @@ fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, 
 /// Features that worked in `before` and fail in `after`: (name, error). When `include_left_out`
 /// is true, body patterns that newly leave out a source body they copied before are reported too
 /// (so a timeline reorder cannot silently drop pattern copies with a warning and zero errors).
-fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, include_left_out: bool) -> Vec<(String, String)> {
+pub(super) fn newly_broken(
+    before: &solidcraft_doc::Model,
+    after: &solidcraft_doc::Model,
+    include_left_out: &dyn Fn(u64) -> bool,
+) -> Vec<(String, String)> {
     after
         .results
         .iter()
@@ -2998,7 +3366,7 @@ fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, i
             if let Some(e) = r.error.clone() {
                 return Some((r.name.clone(), e));
             }
-            if !include_left_out || r.skipped {
+            if !include_left_out(r.id) || r.skipped {
                 return None;
             }
             let prev_left = prev.state.pattern_left_out(r.id);
@@ -3034,8 +3402,12 @@ fn newly_broken_in_history_with_left_out(
     after: &solidcraft_doc::Model,
     include_left_out: bool,
 ) -> Vec<(String, String)> {
+    // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
+    // plates it hasn't, not copies a pattern dropped.
+    let include_left_out =
+        |id: u64| include_left_out && !after_doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. }));
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
-        return newly_broken(before, after, include_left_out);
+        return newly_broken(before, after, &include_left_out);
     }
     let whole = |doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model| {
         let mut doc = doc.clone();
@@ -3051,10 +3423,10 @@ fn newly_broken_in_history_with_left_out(
     // history before it needn't be built again (#9917: each build ran every boolean after the
     // marker, half a minute on a large design).
     let after = whole(after_doc, after);
-    if after.results.iter().all(|r| r.error.is_none() && (!include_left_out || r.state.pattern_left_out(r.id).is_empty())) {
+    if after.results.iter().all(|r| r.error.is_none() && (!include_left_out(r.id) || r.state.pattern_left_out(r.id).is_empty())) {
         return Vec::new();
     }
-    newly_broken(&whole(before_doc, before), &after, include_left_out)
+    newly_broken(&whole(before_doc, before), &after, &include_left_out)
 }
 
 /// Whether `after_doc` differs from `before_doc` only in sketch constraints and dimensions (and
@@ -3295,7 +3667,7 @@ fn reorder_features(
 /// without parsing the name; or, for an edge with no name, its pick point exactly, the only key
 /// such a reference has (docs/design/persistent-naming-proposal.md, change 1). Two picks are the
 /// same edge when they name the same edge, never by how near their points are.
-fn edge_token(names: &[String], k: usize, point: solidcore_record::Vec3) -> String {
+fn edge_token(names: &[String], k: usize, point: cad_values::Vec3) -> String {
     match names.get(k).filter(|n| !n.is_empty()) {
         Some(name) => format!("name{}:{name}", name.len()),
         None => format!("point:{},{},{}", point.x.to_bits(), point.y.to_bits(), point.z.to_bits()),
@@ -3364,6 +3736,23 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             }
         }
     }
+    // A corner's gap is keyed by the corner's unordered line set, so taking one corner away
+    // cannot give its name to a later corner's gap. The corners are walked before the frame's
+    // own gap, so the first gaps are theirs.
+    if let FeatureKind::FrameMember { corners, .. } = kind {
+        let mut gaps = corners.iter().filter(|c| c.gap.is_some()).map(|c| {
+            let mut lines: Vec<&str> = c.lines().collect();
+            lines.sort_unstable();
+            format!("frame.member.corner.{lines:?}")
+        });
+        for (key, _) in &mut keys {
+            if key == "Gap"
+                && let Some(identity) = gaps.next()
+            {
+                *key = identity;
+            }
+        }
+    }
     if let FeatureKind::Fillet { style, .. } = kind {
         if let Some((key, _)) = keys.first_mut() {
             *key = "fillet.radius".into();
@@ -3377,6 +3766,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             solidcraft_doc::FilletStyle::Spline { .. } => {
                 for (i, (key, _)) in keys.iter_mut().enumerate().skip(1) {
                     *key = format!("fillet.control.{i}");
+                }
+            }
+            solidcraft_doc::FilletStyle::TwoDistance { .. } => {
+                if let Some((key, _)) = keys.get_mut(1) {
+                    *key = "fillet.distance2".into();
                 }
             }
             solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
@@ -3445,8 +3839,19 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
     keys
 }
 
+/// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
+/// it, which in a deferred batch run must first evaluate the edits before it.
+fn input_names_read_model(f: &Feature) -> bool {
+    let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+    match &f.kind {
+        FeatureKind::SheetFlange { .. } => f.edge_names.is_empty(),
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
+        _ => false,
+    }
+}
+
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
-fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
+pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
     // Older designs can have reference picks without stored edge names. Resolve the missing
     // names against the same model as the edit so both sides identify the edge the same way.
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
@@ -3501,7 +3906,12 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
             param_names[i] = old_inputs.remove(k).3.clone();
         }
     }
-    let requires_exact_key = |key: &str| edge_of_key(key).is_some() || key.starts_with("capture_position.") || key.starts_with("reference.edge");
+    let requires_exact_key = |key: &str| {
+        edge_of_key(key).is_some()
+            || key.starts_with("capture_position.")
+            || key.starts_with("reference.edge")
+            || key.starts_with("frame.member.corner.")
+    };
     // A name follows the material it was given to, not the order of the list. When a segment input's
     // key misses (a stretch deleted or merged, so the survivor's fractions are new), it is matched to
     // the old input of the same label and kind that carries the same expression first: the survivor
@@ -3568,19 +3978,61 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
     param_names
 }
 
-/// An extrude's To and From references (#8527) through an edit. The Extrude dialog reopens a
-/// reference as the point stored with it and sends that point back unchanged: the same point
-/// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
-/// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
-fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
-    let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
+/// An extrude's To, From and second side's To references, and a revolve's or a hole's To
+/// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
+/// the point stored with it and send that point back unchanged: the same point keeps the
+/// reference, so the feature still follows it. Another point replaces it. An edit that gives a
+/// reference itself, or clears it, says what it is: `given` holds that for To, From and the second
+/// side's To. A point that keeps its reference names no face, so the name made for it goes.
+/// `new`'s names must already follow `new`'s picks as they are before the references come back.
+fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
-    if !given[0] {
-        b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
-    }
-    if !given[1] {
-        b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+    match (&old.kind, &mut new.kind) {
+        (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) => {
+            let named = b.named_picks();
+            if !given[0] {
+                b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
+            }
+            if !given[1] {
+                b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+            }
+            if !given[2] {
+                b.to2_ref = if same(a.to2, b.to2) { a.to2_ref.clone() } else { None };
+            }
+            let now = b.named_picks();
+            // The names follow the picks: To, From, then the second side's To. The last slot first,
+            // so the slots before it stay put.
+            let from_at = usize::from(named[0]);
+            let to2_at = from_at + usize::from(named[1]);
+            if named[2] && !now[2] && to2_at < new.face_names.len() {
+                new.face_names.remove(to2_at);
+            }
+            if named[1] && !now[1] && from_at < new.face_names.len() {
+                new.face_names.remove(from_at);
+            }
+            if named[0] && !now[0] && !new.face_names.is_empty() {
+                new.face_names.remove(0);
+            }
+        }
+        (FeatureKind::Revolve { to: a, to_ref: was, .. }, FeatureKind::Revolve { to: b, to_ref: is, .. }) if !given[0] => {
+            let named = b.is_some() && is.is_none();
+            *is = if same(*a, *b) { was.clone() } else { None };
+            // A revolve's only face pick is `to`, so its name is the first.
+            if named && is.is_some() && !new.face_names.is_empty() {
+                new.face_names.remove(0);
+            }
+        }
+        (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, points, .. }) if !given[0] => {
+            let named = is.is_none() && b.is_some();
+            *is = if same(*a, *b) { was.clone() } else { None };
+            // The names follow the picks: the position, when it is one, then To.
+            let to_at = usize::from(points.is_none());
+            if named && is.is_some() && to_at < new.face_names.len() {
+                new.face_names.remove(to_at);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3689,6 +4141,36 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 }
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
+/// A feature that makes one body and is redefined with a new `body_name` renames that body as
+/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
+/// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
+    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+        return;
+    };
+    let Some(f) = s.doc.feature(id) else {
+        return;
+    };
+    if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
+        return;
+    }
+    let made: Vec<String> = s
+        .model
+        .result(id)
+        .filter(|r| r.error.is_none() && !r.skipped)
+        .map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect())
+        .unwrap_or_default();
+    if let [body] = made.as_slice()
+        && body != name
+    {
+        // A refused rename may have changed some names already: the document goes back as it was.
+        let before = s.doc.clone();
+        if super::browser::rename_one(s, cmd, body, name, false).is_err() {
+            s.doc = before;
+        }
+    }
+}
+
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3703,6 +4185,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
@@ -3716,6 +4199,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "sheet.hardware"
                 | "sheet.fold"
                 | "sheet.path_flange"
+                | "sheet.jog"
                 | "sheet.tab"
                 | "sheet.bead"
                 | "sheet.unfold"
@@ -3728,6 +4212,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "plastic.snap_fit"
                 | "plastic.rest"
                 | "frame.end_cap"
+                | "frame.end_plate"
                 | "frame.rotate_member"
                 | "frame.gusset"
                 | "frame.member"
@@ -3740,8 +4225,31 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+    rename_the_one_body_first(s, cmd, id, &params);
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // What the edit does to the component an extrude belongs to (New Component).
+    let ownership = if matches!(
+        (cid, &old.kind),
+        ("solid.extrude", FeatureKind::Extrude { .. })
+            | ("solid.revolve", FeatureKind::Revolve { .. })
+            | ("solid.sweep", FeatureKind::Sweep { .. })
+            | ("solid.loft", FeatureKind::Loft { .. })
+            | ("solid.box", FeatureKind::Box { .. })
+            | ("solid.cylinder", FeatureKind::Cylinder { .. })
+            | ("solid.sphere", FeatureKind::Sphere { .. })
+            | ("solid.torus", FeatureKind::Torus { .. })
+            | ("solid.cone", FeatureKind::Cone { .. })
+            | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
+            | ("surface.thicken", FeatureKind::Thicken { .. })
+            | ("solid.coil", FeatureKind::Coil { .. })
+    ) {
+        super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
+    } else {
+        super::extrude_component::Change::Stay(None)
+    };
     if matches!(old.kind, FeatureKind::Stitch { form_seam: Some(_), .. }) {
         return Err(bad(cmd, "remove the refined Weld and create a new seam to change its source rims"));
     }
@@ -3756,6 +4264,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         parameters.entry("convention").or_insert_with(|| json!(convention));
     }
+    // The Stitch dialog does not send this script option. Preserve it unless explicitly changed.
+    if let FeatureKind::Stitch { allow_open: true, .. } = &old.kind
+        && cid == "surface.stitch"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("allow_open").or_insert_with(|| json!(true));
+    }
+    // A stored length is sent through the command again, which reads a bare number in the
+    // design's units; a stored bare number is millimetres, so say so.
+    let millimetres = s.doc.units.trim() != "mm";
+    let stored_length = |e: &solidcraft_doc::Expr| {
+        if millimetres && solidcraft_doc::expr::is_bare_number(e) { json!(format!("{} mm", e.trim())) } else { json!(e) }
+    };
     // The Surface Extrude window has no start offset to show or send, so an edit that names
     // none keeps the stored one instead of moving the walls back to the sketch plane. An edit
     // that names one still replaces it.
@@ -3764,27 +4285,142 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(start) = &extent.start_offset
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("start_offset").or_insert_with(|| json!(start));
+        parameters.entry("start_offset").or_insert_with(|| stored_length(start));
     }
-    if let FeatureKind::Revolve { convention, join_profile_arcs, .. } = &old.kind
+    // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
+    // Extrude window none for a second side: an edit that names neither keeps the stored ones,
+    // while it still tapers, or still goes the same way by a length.
+    if let FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } = &old.kind
+        && matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("surface.extrude", FeatureKind::SurfaceExtrude { .. }))
+        && let Some(parameters) = params.as_object_mut()
+    {
+        if let Some(corner) = &extent.corner
+            && parameters.get("taper").is_some_and(|t| !t.is_null())
+        {
+            parameters.entry("corner").or_insert_with(|| json!(corner));
+        }
+        // The other names the command takes for a direction count as that direction.
+        let same_way = parameters.get("direction").and_then(Value::as_str).is_none_or(|d| {
+            let named = match d.to_ascii_lowercase().as_str() {
+                "one_side" => "positive".to_string(),
+                "reverse" | "flip" => "negative".to_string(),
+                other => other.to_string(),
+            };
+            json!(extent.direction).as_str().is_some_and(|stored| stored.eq_ignore_ascii_case(&named))
+        });
+        if cid == "surface.extrude"
+            && same_way
+            && let Some(distance2) = &extent.distance2
+            && !["to", "to_next", "through_all", "distance2"].iter().any(|key| parameters.contains_key(*key))
+        {
+            parameters.insert("distance2".into(), stored_length(distance2));
+            if let Some(taper2) = &extent.taper2 {
+                parameters.entry("taper2").or_insert_with(|| json!(taper2));
+            }
+        }
+    }
+    if let FeatureKind::Extrude { thin: Some(thin), .. } = &old.kind
+        && cid == "solid.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
+    }
+    if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
+        && cid == "solid.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Rib { whole_curves, .. } = &old.kind
+        && (cid == "solid.rib" || cid == "solid.web")
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+        && cid == "surface.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
+        && cid == "solid.split_body"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    // Split Body's dialog omits the script's body-local name selector. Keep it when the split
+    // still targets the same body. An explicit point or null takes precedence.
+    if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
+        && cid == "solid.split_body"
+        && str_(&params, "body") == Some(body.as_ref())
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_name_at").or_insert_with(|| json!(point));
+    }
+    if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("convention").or_insert_with(|| json!(convention));
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
+        parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
-    if let FeatureKind::SurfaceRevolve { faced, stays_surface, .. } = &old.kind
+    // The Revolve dialog reopens a To reference as the point stored with it and sends that point
+    // back (#8527; the frames step has already put a component's point back as stored). The
+    // trial turns to the reference itself, as the revolve will. As a plain point the stored point
+    // would be refused when the redefine moves the axis through it, though the plane still holds
+    // the axis.
+    if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
+        && cid == "solid.revolve"
+        && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && let Ok(reference) = serde_json::to_value(&r.0)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("to".into(), reference);
+    }
+    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
+        && cid == "surface.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     if let FeatureKind::SurfaceLoft { faced, .. } = &old.kind
         && cid == "surface.loft"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
+    }
+    // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
+    // the sections, so it carries over whatever they become.
+    let stored_continuity = match &old.kind {
+        FeatureKind::Loft { continuity, .. } if cid == "solid.loft" => Some(*continuity),
+        FeatureKind::SurfaceLoft { continuity, .. } if cid == "surface.loft" => Some(*continuity),
+        _ => None,
+    };
+    if let Some(continuity) = stored_continuity
+        && continuity != [solidcraft_kernel::Continuity::G0; 2]
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
+    // continuity stays as it was, so its result does not move; one that picks other continuity
+    // gets square ends, as a new one does.
+    if let FeatureKind::SurfaceLoft { continuity, sampled_ends: true, .. } = &old.kind
+        && cid == "surface.loft"
+        && super::features::loft_continuity_param(&params, cid).is_ok_and(|asked| asked == *continuity)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("sampled_ends").or_insert(json!(true));
     }
     // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
     // where the loft's sections stay as they were, in order: a connector's points name the curves
@@ -3856,11 +4492,53 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
     }
-    if let FeatureKind::Thread { continuous_flanks, .. } = &old.kind
+    // The Extend window has no box for growing the target (#31077): an edit that names none keeps
+    // it while the extension still goes up to a whole body (a face, a plane or a distance can't
+    // take it).
+    if let FeatureKind::SurfaceExtend { extend_target: true, .. } = &old.kind
+        && cid == "surface.extend"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
+    {
+        parameters.entry("extend_target").or_insert_with(|| json!(true));
+    }
+    // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
+    if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind
+        && cid == "surface.offset"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("tolerance").or_insert_with(|| json!(tolerance));
+    }
+    // The Unfold window has no input for the fixed point: an edit that names none keeps it while
+    // the body is the same. `fixed: null` takes it away.
+    if let FeatureKind::SheetUnfold { body, refold: false, fixed: Some(fixed) } = &old.kind
+        && cid == "sheet.unfold"
+        && let Some(parameters) = params.as_object_mut()
+        && {
+            let named = parameters.get("body").and_then(Value::as_str);
+            // An unfold that named no body works on the only one there is. With the marker before
+            // the unfold, the model lacks what the unfold saw, so nothing is assumed.
+            let built = s.doc.marker.is_none_or(|marker| idx < marker);
+            named == body.as_ref().map(|b| b.0.as_str())
+                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+        }
+    {
+        parameters.entry("fixed").or_insert_with(|| json!(fixed));
+    }
+    // An edit keeps the stored `grow`.
+    if let FeatureKind::DeleteFace { grow, .. } = &old.kind
+        && cid == "face.delete"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("grow").or_insert_with(|| json!(grow));
+    }
+    if let FeatureKind::Thread { continuous_flanks, cone_tip, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
+        // An older thread keeps its ends' ring cut, and so the names saved on its faces.
+        parameters.entry("cone_tip").or_insert_with(|| json!(cone_tip));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
     // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
@@ -3898,6 +4576,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
+    if let FeatureKind::Hole { from_position: true, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("from_position").or_insert_with(|| json!(true));
+    }
+    // The Hole dialog reopens a To reference as the point stored with it and sends that point
+    // back (#8527). The trial drills to the reference itself: a plane's stored point is its
+    // origin, which can lie behind the hole, so as a plain point it would be refused. A hole kept
+    // in its component's frame is shown where the component puts it; the point sent is read in
+    // that frame, as `hole_with` reads it.
+    let sent_to = |to: cad_values::Vec3, in_component: bool| {
+        if in_component && crate::frames::mapped() {
+            solidcraft_doc::mat_inverse(&s.active_component_frame()).map(|inverse| solidcraft_doc::apply_point(&inverse, to))
+        } else {
+            Some(to)
+        }
+    };
+    if let FeatureKind::Hole { to: Some(stored), to_ref: Some(r), position_in_component, .. } = &old.kind
+        && cid == "solid.hole"
+        && params
+            .get("to")
+            .and_then(crate::params::vec3)
+            .and_then(|to| sent_to(to, *position_in_component))
+            .is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && let Ok(reference) = serde_json::to_value(&r.0)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("to".into(), reference);
+    }
     // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
     // A redefine that gives a different direction is the user's explicit direction: it is kept as
     // given, so the flag is not carried over. The same direction (the Hole window sends the
@@ -3908,6 +4616,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("mirror_outward").or_insert_with(|| json!(true));
+        // An edit that names no direction keeps the stored one, so a start in the air still finds
+        // the face its axis leaves (the command snaps a start only along a direction it is given).
+        if parameters.get("direction").is_none_or(Value::is_null)
+            && let Ok((_, dir)) = super::features::dir_expr_now(s, stored.clone(), "direction", "solid.hole")
+        {
+            parameters.insert("direction".into(), json!([dir.x, dir.y, dir.z]));
+        }
     }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
     // its position (#21556).
@@ -4019,13 +4734,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
+    // touches: the old participants are no scope of its, and none are kept.
+    let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
+        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty());
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("participants").or_insert_with(|| json!(old.participants));
+        let kept = if all_touched { json!([]) } else { json!(old.participants) };
+        parameters.entry("participants").or_insert(kept);
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
@@ -4048,9 +4769,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = kept.clone().unwrap_or_default();
     trial.model.keep(Some(shared.clone()));
     trial.active_component = old.component;
-    if let FeatureKind::FrameEndCap { ends, .. } = &old.kind
-        && let Some(anchor) = ends.first().and_then(|e| super::sketch::face::anchor(&e.plane))
-    {
+    // An extrude leaving the component it started is rebuilt where it goes.
+    if let super::extrude_component::Change::Leave { to, .. } = &ownership {
+        trial.active_component = *to;
+        trial.active_occurrence_path = None;
+    }
+    let first_end = match &old.kind {
+        FeatureKind::FrameEndCap { ends, .. } => ends.first().map(|e| &e.plane),
+        FeatureKind::FrameEndPlate { ends, .. } => ends.first().map(|e| &e.plane),
+        _ => None,
+    };
+    if let Some(anchor) = first_end.and_then(super::sketch::face::anchor) {
         trial.active_occurrence_path = (!anchor.author_path.is_empty()).then(|| anchor.author_path.clone());
     }
     if let FeatureKind::FrameGusset { supports, .. } = &old.kind
@@ -4074,22 +4803,64 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // feature leaves auxiliary history after the rewritten original.
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = true;
+        // An Endplate Connector lets go of its ends and mark here, so its constructor doesn't
+        // take them for another's; [`keep_end_plate_ends`] gives them back.
+        if let FeatureKind::FrameEndPlate { ends, mark, .. } = &mut slot.kind {
+            ends.clear();
+            mark.clear();
+        }
     }
     trial.doc_mut().marker = Some(idx + 1);
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // An Edge Flange's window sends back the points its edges were picked at. A change before
+    // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
+    // names, and so does an edit that sends the same points (#31498). A point the edit moved is
+    // the edit's own pick, and so is every point of an edit that names another body.
+    if let FeatureKind::SheetFlange { edges: stored, body, .. } = &old.kind
+        && cid == "sheet.flange"
+        && let named = params.get("body").and_then(Value::as_str).map(str::to_owned)
+        && named.as_deref().is_none_or(|named| body.as_ref().is_none_or(|b| b.0 == named))
+        && let Some(sent) = params.get_mut("edges").and_then(Value::as_array_mut)
+    {
+        let within = named.as_deref().or(body.as_ref().map(|b| b.0.as_str()));
+        let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| within.is_none_or(|n| n == b.name)).collect();
+        for ((item, e), name) in sent.iter_mut().zip(stored).zip(&old.edge_names) {
+            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}: an object with any
+            // of an edge's keys is an edge, as `sheet::flange_edge` reads it, and one without its
+            // `point` is left for the constructor to refuse.
+            let edge = item.as_object().is_some_and(|o| ["point", "angle", "height", "segments"].iter().any(|k| o.contains_key(*k)));
+            let point = if edge { item.get_mut("point") } else { Some(&mut *item) };
+            let Some(point) = point.filter(|p| crate::params::vec3(p).is_some_and(|p| p.dist(e.point.0) < 1e-9)) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(now) = bodies.iter().find_map(|b| solidcraft_doc::naming::find_edge(b, name, e.point.0).ok()) {
+                *point = json!([now.x, now.y, now.z]);
+            }
+        }
+    }
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
         parameters.remove("name");
     }
+    trial.pattern_edit = Some(id);
+    // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
+    // constructor only makes the feature (its picks are read from the model before it), instead
+    // of also building a temporary copy that is thrown away (the round built twice per edit).
+    let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
+    trial.construct_only = blend;
     let r = {
         // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
         // the complete definition, or captures a face directly in the authoring frame.
         let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
-    }?;
+    };
+    trial.construct_only = false;
+    trial.pattern_edit = None;
+    let r = r?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).
         Some(_) => bad(
@@ -4116,13 +4887,25 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
-    // A box moved or pasted into a turned component keeps its turn through an edit of its size:
-    // the edit rebuilds it square to the component, which would swing it (and its holes) back.
-    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. }) = (&old.kind, &mut new.kind) {
+    // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
+    // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
+    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
+    | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
+    {
         *after = *before;
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: before, drilled_then_sized: drilled_before, .. },
+        FeatureKind::Hole { half_turn_flanks: after, drilled_then_sized: drilled_after, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+        *drilled_after = *drilled_before;
     }
     // The older design's drill the edit keeps (above), with its mark.
     if let Some((drill, size, follows)) = saved_drill
@@ -4190,36 +4973,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *sketch = Some(*before);
         *profiles = picked.clone();
     }
-    // An old design's Join To Object keeps the body it runs to apart through an edit (#8151).
-    // An edit that says otherwise (the dialog's choice) changes it. An edit that makes a Join
-    // To Object out of an extrude that had none takes the new rule (#19671): what the old
-    // extent had to say about the body it runs to was about nothing.
-    if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind)
-        && (after.to.is_some() || after.to2.is_some())
+    // A Join To Object keeps its rule for the bodies it runs to through an edit that doesn't
+    // say: an older design's still joins them whatever its targets say (#6424), and one from
+    // before #6424 still leaves them apart (#8151). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929).
+    if let (
+        FeatureKind::Extrude { extent: before, operation: Operation::Join, .. },
+        FeatureKind::Extrude { extent: after, operation: Operation::Join, .. },
+    ) = (&old.kind, &mut new.kind)
         && (before.to.is_some() || before.to2.is_some())
+        && (after.to.is_some() || after.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;
-    }
-    // A Pattern on Path saved before the rotation-minimising frame keeps its copies where they
-    // were through an edit that leaves its orientation as it was; choosing the orientation again
-    // gives the frame every pattern made now has.
-    if let (
-        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { orient: was, follow_frame: before, .. }, .. },
-        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { orient: is, follow_frame: after, .. }, .. },
-    ) = (&old.kind, &mut new.kind)
-        && was == is
-    {
-        *after = *before;
-    }
-    // A Pattern on Path saved before its copies were measured from where the bodies sit keeps
-    // that through an edit (#22097). One made now keeps measuring from the bodies.
-    if let (
-        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: before, .. }, .. },
-        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: after, .. }, .. },
-    ) = (&old.kind, &mut new.kind)
-    {
-        *after = *before;
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
@@ -4233,8 +4999,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
     }
     let given = match &new.kind {
-        FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
-        _ => [false; 2],
+        FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
+        FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
+        _ => [false; 3],
     };
     keep_object_refs(&old, &mut new, given);
     // A boundary surface's loop of sketch curves and its curve network are one command's two
@@ -4306,16 +5074,59 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Vec<_>>();
             Some((names, removed))
         }
-        _ => None,
+        _ => keep_end_plate_ends(&old, &mut new, &params, &r, &trial.doc.reserved_body_names).map_err(|e| bad(cmd, e))?,
     };
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
     }
+    let left_frame = new.profile_frame;
+    let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
+    let copy_sources = super::features::copy_sources_of(&new.kind);
+    let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
+        super::features::copy_sources_of(&old.kind)
+            .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
+            .map(|pairs| pairs.into_iter().collect())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
+        && params.get("body_name").is_none()
+        && params.get("body_names").is_none()
+        && old.pins_every_body_name()
+        && !old.pattern_names_in_order
+    {
+        s.model
+            .result(id)
+            .filter(|r| r.error.is_none() && !r.skipped)
+            .map(|r| {
+                let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+                let left_out = r.state.pattern_left_out(id);
+                old.pattern_pins(&made, left_out, r.state.pattern_body_layout(id)).map_or(made, |(names, _)| names)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
+    let keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
-            slot.body_names = new.body_names.clone();
-            slot.requested_body_names = new.requested_body_names.clone();
+            if keep_removed {
+                // A cut that keeps what it removes names the kept bodies (#29393), in their own
+                // list: the pieces it splits a body into keep their names. An edit that leaves
+                // `keep_removed` out made its trial without it, whose `body_names` also hold the
+                // names it gave the pieces: only the names the edit asked for are the kept ones.
+                (slot.kept_names, slot.requested_kept_names) = if new.keep_removed {
+                    (new.kept_names.clone(), new.requested_kept_names.clone())
+                } else {
+                    (new.requested_body_names.clone(), new.requested_body_names.clone())
+                };
+            } else {
+                slot.body_names = new.body_names.clone();
+                slot.requested_body_names = new.requested_body_names.clone();
+            }
         }
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
@@ -4328,6 +5139,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.body_names.clear();
         }
         slot.kind = new.kind;
+        if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
+            if params.get("body_names").is_some() {
+                slot.pattern_names_in_order = slot.pins_every_body_name();
+            } else if params.get("body_name").is_none() {
+                if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
+                    slot.body_names = pattern_pinned;
+                }
+                slot.keep_pattern_names_with_sources(old_bodies);
+            }
+        }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
@@ -4335,6 +5156,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.param_names = param_names;
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;
+        }
+        slot.keep_removed = keep_removed;
+        // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
+        if params.get("touching").is_some_and(|v| !v.is_null()) {
+            slot.touching = new.touching;
         }
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
@@ -4346,16 +5172,58 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             trial.pending_joint_bases.remove(&jid);
         }
     }
+    // A face given as the profile made its sketch after the slot: the feature reads it, so it
+    // goes before (#29619).
+    let made_for_it: Vec<u64> = trial
+        .doc
+        .feature(id)
+        .map(|f| f.kind.input_sketches())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .collect();
+    if !made_for_it.is_empty()
+        && let Some(at) = trial.doc.feature_index(id)
+    {
+        super::component_link::move_features_to(trial.doc_mut(), &made_for_it, at);
+    }
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
+    super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    // What the blend's own build alone computed, reported with the rest (#5694).
+    let mut built_alone = 0;
+    let mut blend_warning = None;
+    if blend {
+        // The blend first, alone, with the marker just past it, as its constructor's build was:
+        // the edit's check, also where the history marker is before the feature (a window's edit
+        // rolls back to it), and a refused edit returns before the features after it are built
+        // for nothing. Its result is kept (the shared cache), so the evaluation that shows the
+        // edit takes it instead of building the round again.
+        let marker = trial.doc.marker;
+        if let Some(place) = trial.doc.feature_index(id).map(|index| index.saturating_add(1)) {
+            trial.doc_mut().marker = Some(place);
+            trial.refresh();
+            built_alone = trial.model.last_recomputed;
+            trial.doc_mut().marker = marker;
+            if let Some(res) = trial.model.result(id) {
+                if let Some(e) = res.error.clone() {
+                    return Err(EngineError::of_feature(res, e));
+                }
+                blend_warning = res.warning.clone();
+            }
+        }
+    }
     trial.refresh();
-    if let Some(e) = trial.model.result(id).and_then(|r| r.error.clone()) {
-        return Err(EngineError::Other(e));
+    if let Some(res) = trial.model.result(id)
+        && let Some(e) = res.error.clone()
+    {
+        // A blend's only build is this one: its failure is the constructor's, with its code.
+        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
-    let rebuilt = trial.model.last_recomputed;
+    let rebuilt = built_alone + trial.model.last_recomputed;
     let reused = trial.model.last_restored;
     let original_ids: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|feature| feature.id).collect();
     let added_ids: std::collections::BTreeSet<u64> =
@@ -4390,11 +5258,31 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{}: {error}", feature.name)));
         }
     }
+    // A copy constructor (`solid.pattern.*`, `solid.mirror`, `solid.move` copy) runs on the rolled-back
+    // trial with no knowledge of previous copy sources; restore pre-edit per-body maps before swapping
+    // so `copy_keeps_appearance_for` below preserves overrides on unchanged copies and propagates
+    // re-seeded appearance changes through the full timeline.
+    if copy_sources.is_some() {
+        let doc = trial.doc_mut();
+        doc.materials = s.doc.materials.clone();
+        doc.appearances.bodies = s.doc.appearances.bodies.clone();
+        doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
+        doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
+        doc.collision_shapes = s.doc.collision_shapes.clone();
+    }
     s.pending_moves = trial.pending_moves;
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    // The component left behind may have been the active one, and gone with the edit.
+    if let super::extrude_component::Change::Leave { from, to } = &ownership
+        && s.active_component == *from
+        && !s.doc.components.iter().any(|c| c.id == *from)
+    {
+        s.active_component = *to;
+        s.active_occurrence_path = None;
+    }
     s.model.keep(Some(shared));
     s.refresh();
     s.model.keep(kept);
@@ -4405,6 +5293,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
+    if !rolled_back && let Some(sources) = copy_sources {
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+    }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.
     let legacy_scale = rolled_back && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Scale { keeps_thread_records: true, .. }));
@@ -4413,6 +5304,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         built.doc_mut().marker = None;
         built.refresh();
         built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back && blend {
+        // (its constructor built nothing: the warning its own build met at its place)
+        blend_warning
     } else if rolled_back {
         r.get("warning").and_then(Value::as_str).map(str::to_string)
     } else {
@@ -4431,9 +5325,95 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         rolled_back,
         warning,
         note,
+        // The ends an Endplate Connector's constructor left out, and why.
+        left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
+}
+
+/// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is
+/// given, each kept end (the same member line and face) its number unless one is given, and its
+/// stored names in that end's slots (2·i for its plate, 2·i + 1 for its face plate). A new end is
+/// numbered past every number the type has. The stored names and the removed ends' names, as a
+/// cap's (`None` for another feature), or why the numbers clash.
+fn keep_end_plate_ends(
+    old: &Feature,
+    new: &mut Feature,
+    params: &Value,
+    made: &Value,
+    reserved: &std::collections::BTreeSet<String>,
+) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, String> {
+    let (FeatureKind::FrameEndPlate { mark: was, ends: before, .. }, FeatureKind::FrameEndPlate { mark, ends: after, .. }) =
+        (&old.kind, &mut new.kind)
+    else {
+        return Ok(None);
+    };
+    if params.get("mark").is_none() {
+        mark.clone_from(was);
+    }
+    // The picks the constructor kept, in order: whether each was given a number.
+    let left_out: Vec<u64> =
+        made.get("left_out").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("index").and_then(Value::as_u64)).collect();
+    let picks = params.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let given: Vec<bool> = picks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !left_out.contains(&(*i as u64)))
+        .map(|(_, p)| p.get("number").is_some_and(|n| !n.is_null()))
+        .collect();
+    let given = |k: usize| given.get(k).copied().unwrap_or(false);
+    let key = |e: &solidcraft_doc::end_plate::End| (e.member.clone(), super::sketch::face::anchor(&e.plane).map(|a| a.target.key()));
+    let matched: Vec<Option<usize>> = after.iter().map(|e| before.iter().position(|b| key(b) == key(e))).collect();
+    // Past the numbers of removed ends too, whose names are kept back.
+    let prefix = format!("{mark}.");
+    let removed_numbers =
+        reserved.iter().filter_map(|n| n.strip_prefix(&prefix)).filter_map(|n| n.strip_suffix(" FP").unwrap_or(n).parse::<u32>().ok());
+    let mut top = before
+        .iter()
+        .map(|e| e.number)
+        .chain(after.iter().enumerate().filter(|(k, _)| given(*k)).map(|(_, e)| e.number))
+        .chain(removed_numbers)
+        .max()
+        .unwrap_or(0);
+    for (k, (e, m)) in after.iter_mut().zip(&matched).enumerate() {
+        if given(k) {
+            continue;
+        }
+        match m.and_then(|j| before.get(j)) {
+            Some(b) => e.number = b.number,
+            None => {
+                top = top.saturating_add(1);
+                e.number = top;
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(e) = after.iter().find(|e| !seen.insert(e.number)) {
+        return Err(format!("two ends are numbered {}", e.number));
+    }
+    let slot = |k: usize| old.body_names.get(k).cloned().unwrap_or_default();
+    let mut names = Vec::with_capacity(2 * after.len());
+    for (e, m) in after.iter().zip(&matched) {
+        for side in 0..2 {
+            let name = match m.and_then(|j| before.get(j).map(|b| (j, b))) {
+                // A name the mark and number made is made again from the new ones.
+                Some((j, b)) => {
+                    let name = slot(2 * j + side);
+                    let made = name == format!("{was}.{}", b.number) || name == format!("{was}.{} FP", b.number);
+                    if made && (*mark != *was || e.number != b.number) { String::new() } else { name }
+                }
+                None => String::new(),
+            };
+            names.push(name);
+        }
+    }
+    while names.last().is_some_and(String::is_empty) {
+        names.pop();
+    }
+    let removed =
+        (0..before.len()).filter(|j| !matched.contains(&Some(*j))).flat_map(|j| [slot(2 * j), slot(2 * j + 1)]).filter(|n| !n.is_empty()).collect();
+    Ok(Some((names, removed)))
 }
 
 fn dependents(s: &mut Session, p: &Value) -> Result<Value> {

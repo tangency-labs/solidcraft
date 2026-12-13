@@ -195,6 +195,11 @@ pub fn find_infinite_region(
             Some(bounds) => bounds,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
+        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
+            if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
+                return Ok(Some(region));
+            }
+        }
         let ray_start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
         let mut direction = Vec3::new(1.0, 1.0, 1.0);
         let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
@@ -407,6 +412,103 @@ pub fn find_infinite_region(
     ))
 }
 
+/// Use the extra witness only for bodies with an exact offset screw wall.
+fn has_offset_screw_wall(b: &Brep) -> bool {
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .and_then(Surface::procedural_sweep)
+            .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+    })
+}
+
+/// With two closed face shells of one solid, try a short ray from outside the body box
+/// towards the interior of a nearby plane. The first face hit still determines the exterior.
+/// A missed or ambiguous ray leaves the original search in charge.
+fn exterior_from_planar_face(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    regions: &[RegionId],
+) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::probe;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+
+    let [a, c] = regions else { return Ok(None) };
+    let [a] = b.region(*a)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    let [c] = b.region(*c)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    for &shell in [a, c] {
+        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
+            return Ok(None);
+        }
+    }
+
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut best = None;
+    // Look only near the outside of the box so the witness ray is short.
+    // These limits affect the choice of ray, never the region classification.
+    let max_travel = bounds.max_length() * 0.1;
+    let mut closest = max_travel;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(s) = surface(b, face)? else { continue };
+        let SurfaceKind::Plane(plane) = s.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let normal = frame.z_axis();
+        let origin = frame.origin();
+        for axis in axes {
+            if normal.dot(axis).abs() < 0.999_999_999_999 {
+                continue;
+            }
+            for outward in [axis, -axis] {
+                let bound = bounds.max().dot(outward).max(bounds.min().dot(outward));
+                let gap = (bound - origin.dot(outward)).abs();
+                if gap < closest {
+                    closest = gap;
+                    best = Some((face, bound, outward));
+                }
+            }
+        }
+    }
+    let Some((face, bound, outward)) = best else {
+        return Ok(None);
+    };
+    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let margin = (32.0 * tolerance).max(1.0e-5 * (1.0 + bounds.max_dimension()));
+    let travel = bound - point.dot(outward) + margin;
+    if !(0.0..=max_travel + margin).contains(&travel) {
+        return Ok(None);
+    }
+    let start = point + travel * outward;
+    if start.dot(outward) <= bound + tolerance {
+        return Ok(None);
+    }
+    let hit = crate::error::native_failure(query.ray_fire_live(
+        k,
+        b,
+        start,
+        -outward,
+        tolerance,
+        Some(travel + margin),
+    ))?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
     crate::topology::brep::p1::regions(b, None)
 }
@@ -429,7 +531,7 @@ fn brep_ray_fire<O>(
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
 ) -> Result<bool> {
-    let fired = query.ray_fire_live(k, b, start, direction, tolerance);
+    let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
     match crate::error::native_failure(fired)? {
         Some(hit) => {
             state.region = hit.region;
@@ -1500,6 +1602,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         let tolerance = b.edge(edge_id)?.tolerance;
         ignore_status(edge::set_tolerance(b, new_edge, tolerance, true, true))?;
         ignore_status(vertex::set_tolerance(b, new_vertex, tolerance, true, true))?;
+        carry_trim_cover_raise(b, edge_id, new_edge, new_vertex)?;
         insert_brep_entity(b, EntityRef::Edge(new_edge))?;
         insert_brep_entity(b, EntityRef::Vertex(new_vertex))?;
         state.with_env(k, |env| {
@@ -1542,6 +1645,31 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             vertex: Some(new_vertex),
         })
     })
+}
+
+/// (not upstream) The split `edge`'s cover raise ([`crate::topology::TrimCoverRaises`]) goes to
+/// its new piece and vertex while each holds the raised tolerance, so fits along them match.
+fn carry_trim_cover_raise(
+    b: &mut Brep,
+    edge: EdgeId,
+    new_edge: EdgeId,
+    new_vertex: VertexId,
+) -> Result<()> {
+    let Some(&(before, after)) = b.trim_cover_raises().edges.get(&edge) else {
+        return Ok(());
+    };
+    if b.edge(edge)?.tolerance.to_bits() != after.to_bits() {
+        return Ok(());
+    }
+    let mut record = b.trim_cover_raises().clone();
+    if b.edge(new_edge)?.tolerance.to_bits() == after.to_bits() {
+        record.edges.insert(new_edge, (before, after));
+    }
+    if b.vertex(new_vertex)?.tolerance.to_bits() == after.to_bits() {
+        record.vertices.insert(new_vertex, (before, after));
+    }
+    b.set_trim_cover_raises(record);
+    Ok(())
 }
 
 /// Inputs for `MakeEdgeInFaceWithVU`. Optional geometry is owned, as the native
@@ -1846,9 +1974,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         b.edgeuse_mut(bottom)?.drop_curve_fail = fail_copy;
         original_trim_owner = Some(top);
     }
-    let distance = (max_dist * max_dist + deviation * deviation).sqrt();
-    b.edge_mut(edge_id)?.tolerance =
-        crate::math::max3(distance, input.curve_zone_tol_3d, b.tolerance());
+    b.edge_mut(edge_id)?.tolerance = crate::math::max3(
+        (max_dist * max_dist + deviation * deviation).sqrt(),
+        input.curve_zone_tol_3d,
+        b.tolerance(),
+    );
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     insert_brep_entity(b, EntityRef::Edge(edge_id))?;
     let mut output = EdgeInFaceOutput {
@@ -2558,18 +2688,28 @@ fn redistribute_inner_loops(
     let missing_original = lu::is_missing_seam_at_vertices(k, b, original_outer)?;
     let missing_new = lu::is_missing_seam_at_vertices(k, b, new_outer)?;
     let classify_to_original = !missing_original;
-    let mut loops = fp2::loops(b, face, false, None)?;
+    let loops = fp2::loops(b, face, false, None)?;
 
     // Not upstream (WR-527, #1526/#1527): on a plane, or on a cone or cylinder whose outer
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
     // is not in the new face and stays: only when every edge has a box.
     let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
+    // Not upstream (#12063): the same holds for the face that keeps the original record.
+    // Each inner loop lies in one of the two faces (the cut runs between the loops, not
+    // through them), so a loop sampled outside the box of this face's outer loop is in
+    // the new face and moves without being classified. Where the cut takes a small piece
+    // off a face holding many loops, the new face is often the large rest: its box holds
+    // every loop, and every loop moves, each classified, at every cut.
+    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
 
-    let mut i = 1;
-    while let Some(&loop_) = loops.get(i) {
+    // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
+    // moves is decided from its own sample point against the two faces' outer loops (both
+    // classifications are `outer_only`, the boxes are those of the outer loops), which a
+    // move of an inner loop does not change: one pass over the loops the face had makes
+    // the same moves in the same order, without classifying the loops that stay again.
+    for &loop_ in loops.iter().skip(1) {
         if loop_ == new_loop || loop_ == start_loop {
-            i += 1;
             continue;
         }
         let edges = lu::loop_edges(b, loop_)?;
@@ -2586,80 +2726,67 @@ fn redistribute_inner_loops(
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below
         if new_outer_box.is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0)) {
-            i += 1;
             continue;
         }
-        // (the SolidCraft fork's work count)
-        k.work_counters.add_loop_classified();
-        let target = if classify_to_original { face } else { new_face };
-        let other = if classify_to_original { new_face } else { face };
-        let mut pc = PointClassification::<EntityRef>::new(tolerance);
-        let need_move = if missing_new && missing_original {
-            // Both statuses and the drop's success flag are ignored natively; the
-            // statuses are passed on here (WR-658).
-            computed_uv_domain(k, b, face)?;
-            let new_domain = computed_uv_domain(k, b, new_face)?;
-            let surface = required(b.face(face)?.surface.as_ref(), "split face without surface")?;
-            let uv = surface
-                .drop_point::<crate::topology::ObjectHandle>(
-                    k,
-                    point,
-                    &surface.natural_uv_domain_with_nurb(k)?,
-                    &crate::surface::surface::p5::DropPointOptions::default(),
-                )?
-                .result_uv;
-            new_domain.contains_point(uv, 0.0)
+        // (#12063) a move - the test point is outside the kept face's outer loop box, even
+        // at the retry tolerance below
+        let need_move = if kept_outer_box
+            .is_some_and(|bbox| !bbox.contains_point(point, tolerance * 100.0))
+        {
+            true
         } else {
-            classify_with_retries(
-                k,
-                b,
-                FacePointInput {
-                    face: target,
-                    point,
-                    tolerance,
-                    intersect_boundaries: false,
-                    guess: None,
-                    outer_only: true,
-                },
-                classify_to_original,
-                &mut pc,
-            )?;
-            if classify_to_original && pc.point_class() == PointClassType::Unknown {
-                true
-            } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
-                let target_edges = face_outer_edges(b, target)?;
-                let other_edges = face_outer_edges(b, other)?;
-                let no_nesting = target_edges.is_empty()
-                    || other_edges.is_empty()
-                    || target_edges.iter().any(|e| other_edges.contains(e));
-                if no_nesting {
-                    false
-                } else {
-                    classify_with_retries(
+            // (the SolidCraft fork's work count)
+            k.work_counters.add_loop_classified();
+            let target = if classify_to_original { face } else { new_face };
+            let other = if classify_to_original { new_face } else { face };
+            let mut pc = PointClassification::<EntityRef>::new(tolerance);
+            if missing_new && missing_original {
+                // Both statuses and the drop's success flag are ignored natively; the
+                // statuses are passed on here (WR-658).
+                computed_uv_domain(k, b, face)?;
+                let new_domain = computed_uv_domain(k, b, new_face)?;
+                let surface =
+                    required(b.face(face)?.surface.as_ref(), "split face without surface")?;
+                let uv = surface
+                    .drop_point::<crate::topology::ObjectHandle>(
                         k,
-                        b,
-                        FacePointInput {
-                            face: other,
-                            point,
-                            tolerance,
-                            intersect_boundaries: false,
-                            guess: None,
-                            outer_only: true,
-                        },
-                        classify_to_original,
-                        &mut pc,
-                    )?;
-                    if pc.point_class() == PointClassType::Unknown {
+                        point,
+                        &surface.natural_uv_domain_with_nurb(k)?,
+                        &crate::surface::surface::p5::DropPointOptions::default(),
+                    )?
+                    .result_uv;
+                new_domain.contains_point(uv, 0.0)
+            } else {
+                classify_with_retries(
+                    k,
+                    b,
+                    FacePointInput {
+                        face: target,
+                        point,
+                        tolerance,
+                        intersect_boundaries: false,
+                        guess: None,
+                        outer_only: true,
+                    },
+                    classify_to_original,
+                    &mut pc,
+                )?;
+                if classify_to_original && pc.point_class() == PointClassType::Unknown {
+                    true
+                } else if classify_to_original && pc.point_class() != PointClassType::Unknown {
+                    let target_edges = face_outer_edges(b, target)?;
+                    let other_edges = face_outer_edges(b, other)?;
+                    let no_nesting = target_edges.is_empty()
+                        || other_edges.is_empty()
+                        || target_edges.iter().any(|e| other_edges.contains(e));
+                    if no_nesting {
                         false
                     } else {
-                        let edge =
-                            *required(other_edges.first(), "nested other face without edge")?;
-                        (point, tolerance) = edge_sample(k, b, edge)?;
                         classify_with_retries(
                             k,
                             b,
                             FacePointInput {
-                                face: target,
+                                face: other,
                                 point,
                                 tolerance,
                                 intersect_boundaries: false,
@@ -2669,13 +2796,34 @@ fn redistribute_inner_loops(
                             classify_to_original,
                             &mut pc,
                         )?;
-                        pc.point_class() != PointClassType::Unknown
+                        if pc.point_class() == PointClassType::Unknown {
+                            false
+                        } else {
+                            let edge =
+                                *required(other_edges.first(), "nested other face without edge")?;
+                            (point, tolerance) = edge_sample(k, b, edge)?;
+                            classify_with_retries(
+                                k,
+                                b,
+                                FacePointInput {
+                                    face: target,
+                                    point,
+                                    tolerance,
+                                    intersect_boundaries: false,
+                                    guess: None,
+                                    outer_only: true,
+                                },
+                                classify_to_original,
+                                &mut pc,
+                            )?;
+                            pc.point_class() != PointClassType::Unknown
+                        }
                     }
+                } else {
+                    // With a missing seam, an inside-new-face classification moves
+                    // the loop; UNKNOWN keeps it (the rest of that branch is debug).
+                    pc.point_class() != PointClassType::Unknown
                 }
-            } else {
-                // With a missing seam, an inside-new-face classification moves
-                // the loop; UNKNOWN keeps it (the rest of that branch is debug).
-                pc.point_class() != PointClassType::Unknown
             }
         };
         if need_move {
@@ -2683,18 +2831,6 @@ fn redistribute_inner_loops(
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
             fp1::remove_loop(b, face, loop_)?;
             fp1::insert_loop(b, new_face, loop_)?;
-            let refreshed = fp2::loops(b, face, false, None)?;
-            if refreshed.len() >= loops.len() {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "inner-loop transfer made no progress",
-                ));
-            }
-            loops = refreshed;
-            // C++ resets its for-loop index to zero, then increments it.
-            i = 1;
-        } else {
-            i += 1;
         }
     }
     Ok(())
@@ -2879,7 +3015,7 @@ fn cone_outer_loop_lifts_to_disk_or_err(
             .edgeuse(eu)?
             .drop_curve_fail
             .as_deref()
-            .is_some_and(|f| f.fail_status != crate::error::SM_SUCCESS);
+            .is_some_and(|f| f.outcome != crate::surface::surface::p2::DropOutcome::Dropped);
         let Some(edge) = eu1::edge(b, eu)? else {
             return Ok(false);
         };
@@ -3292,6 +3428,97 @@ fn drop_curve(
 mod tests {
     use super::*;
     use crate::math::det;
+
+    /// A split edge's kept-trim cover raise goes to the new edge and vertex (#22002), so the
+    /// new piece fits at `before` as the edge did, not at the raised tolerance it was given.
+    #[test]
+    fn a_split_cover_raised_edge_gives_its_raise_to_the_new_edge_and_vertex() {
+        use crate::topology::edgeuse::p3::fit_tolerance;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let before = b.edge(e).unwrap().tolerance;
+        let after = 1e-3;
+        assert!(before < after, "{before:e}");
+        edge::set_tolerance(&mut b, e, after, true, true).unwrap();
+        let mut raises = crate::topology::TrimCoverRaises::default();
+        raises.edges.insert(e, (before, after));
+        b.set_trim_cover_raises(raises);
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        assert_eq!(fit, before);
+
+        let interval = b.edge(e).unwrap().interval;
+        let (first, second, vertex) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            e,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let new_edge = [first, second]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != e)
+            .unwrap();
+        let vertex = vertex.unwrap();
+        assert_eq!(b.edge(new_edge).unwrap().tolerance, after);
+
+        let raises = b.trim_cover_raises();
+        assert_eq!(raises.edges.get(&e), Some(&(before, after)));
+        assert_eq!(
+            raises.edges.get(&new_edge),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(
+            raises.vertices.get(&vertex),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
+    }
+
+    #[test]
+    fn short_planar_ray_classifies_the_exterior_of_a_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn curved_solid_uses_the_general_exterior_ray() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
+    }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
@@ -4033,6 +4260,108 @@ mod tests {
             grown >= 2.0 * gap * (1.0 - 1e-12),
             "tolerance {grown} for an end gap {gap}"
         );
+    }
+
+    /// An off-face line drop on a box face: the line lies twice the summed certificates
+    /// above the face (within the drop's own tolerance), so the drop grows the edge to
+    /// cover its measured distance. Returns the output, the bound the two inputs certify
+    /// and the edge's tolerance after the drop.
+    fn off_face_drop() -> Result<(EdgeInFaceOutput, f64, f64)> {
+        use crate::topology::edgeuse::p1 as eu1;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        b.set_editing_enabled(true);
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&e| eu1::face(&b, e).is_ok_and(|f| f.is_some()))
+            .unwrap();
+        let Some(face) = eu1::face(&b, eu).unwrap() else {
+            return Err(SolidError::invalid_input(OP, "box edgeuse without a face"));
+        };
+        let Some(opposite) =
+            eu1::cw_edgeuse(&b, eu1::cw_edgeuse(&b, eu).unwrap().unwrap()).unwrap()
+        else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "box edgeuse without an opposite",
+            ));
+        };
+        let (near, far) = (
+            eu1::vertexuse(&b, eu).unwrap().unwrap(),
+            eu1::vertexuse(&b, opposite).unwrap().unwrap(),
+        );
+        let vertex_of = |b: &Brep, vu: VertexuseId| b.vertexuse(vu).unwrap().vertex.unwrap();
+        let (p, q) = (
+            vertex::point(&b, vertex_of(&b, near)).unwrap(),
+            vertex::point(&b, vertex_of(&b, far)).unwrap(),
+        );
+        let crate::surface::surface::SurfaceKind::Plane(plane) =
+            b.face(face).unwrap().surface.as_ref().unwrap().kind()
+        else {
+            return Err(SolidError::invalid_input(OP, "box face is not a plane"));
+        };
+        // The bound the drop certifies is the curve's and the face's tolerances summed;
+        // lift the line twice that, still within the drop's largest tolerance (300 times
+        // the face's), so the drop measures it rather than giving up.
+        let curve_zone_tol_3d = crate::geom::tol::zone_tol3d(k, 1e-7);
+        let bound = crate::geom::tol::constructed_gap_bound(
+            k,
+            curve_zone_tol_3d,
+            b.face(face).unwrap().tolerance,
+        );
+        let lift = plane.evaluate_normal() * (2.0 * bound);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let key_of = |e: EntityRef| crate::topology::loopuse::notify_ref(e);
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let curve_ref = |e: EdgeId, type_code: i64| crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey(1000 + u64::from(e.index())),
+            type_code,
+        };
+        // no UV trim: the insertion drops the curve onto the face
+        let made = make_edge_in_face_with_vu(
+            k,
+            &mut b,
+            EdgeInFaceInput {
+                face: Some(face),
+                vertices: [Some(near), Some(far)],
+                curve: Some(Curve::from(crate::curve::line::Line::from_points(
+                    p + lift,
+                    q + lift,
+                    3,
+                ))),
+                uv_trim: None,
+                drop_fail: None,
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                orientation: OrientType::Same,
+                curve_zone_tol_3d,
+            },
+            &mut env,
+            &curve_ref,
+        );
+        let made = made?;
+        let tolerance = b.edge(made.edge)?.tolerance;
+        Ok((made, bound, tolerance))
+    }
+
+    #[test]
+    fn an_off_face_curve_grows_the_edge_to_cover_the_drop() {
+        match off_face_drop() {
+            Ok((_, bound, tolerance)) => assert!(
+                tolerance >= 2.0 * bound * (1.0 - 1e-9),
+                "edge tolerance {tolerance} does not cover the {:.3e} gap",
+                2.0 * bound
+            ),
+            Err(e) if e.is_unported_or_cancelled() => {}
+            Err(e) => panic!("a drop was refused: {e:?}"),
+        }
     }
 
     #[test]

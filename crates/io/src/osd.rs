@@ -7,21 +7,101 @@ use solidcraft_kernel::osd::{
     bores, bosses, interface, planar, repair, revolution, rim, sheets, solid, turned,
 };
 
-// An assembly is decoded one drawing at a time. Individual drawings still
-// have the kernel decoder's independent input limit.
-pub const MAX_BYTES: usize = 4 * solidcraft_kernel::osd::MAX_BYTES;
+// Large single drawings have a separate, bounded mesh path. Assemblies still
+// use the reconstruction budget per drawing and the original combined limit.
+pub const MAX_BYTES: usize = solidcraft_kernel::osd::MAX_MESH_BYTES;
+pub(super) const MAX_ASSEMBLY_BYTES: usize = 4 * solidcraft_kernel::osd::MAX_BYTES;
 
 /// Read the selected representation and report any recovery or retained open geometry.
 pub fn read(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Value), String> {
+    solidcraft_kernel::guard("OSD import", || Ok(read_document(bytes, file, solid))).map_err(|error| error.to_string())?
+}
+
+fn read_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Value), String> {
+    if bytes.len() > MAX_BYTES {
+        return Err("OSD exceeds the 80 MiB import limit".into());
+    }
     if let Some(parts) = drawing_parts(bytes) {
+        if bytes.len() > MAX_ASSEMBLY_BYTES {
+            return Err("OSD assembly exceeds the 64 MiB import limit".into());
+        }
         if parts.is_empty() {
             return Err(format!("OSD exceeds the limit of {} bodies", solidcraft_kernel::IMPORT_MAX_BODIES));
         }
         return read_parts(bytes, file, solid, &parts);
     }
+    if bytes.len() > solidcraft_kernel::osd::MAX_BYTES {
+        return large_mesh_document(bytes, file, solid);
+    }
     let (design, report) = design(bytes, file, solid)?;
     let doc = Document::from_json(&design.to_string()).map_err(|e| e.to_string())?;
     Ok((doc, report))
+}
+
+// Keep the large arrays out of the JSON feature builder. In particular, a
+// million triangles can carry nine million floating-point normal components.
+fn large_mesh_document(bytes: &[u8], file: &str, solid: bool) -> Result<(Document, Value), String> {
+    let name = std::path::Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("OSD");
+    let groups = solidcraft_kernel::osd::decode_large_mesh(bytes, name)?;
+    let mut meshes = Vec::with_capacity(groups.len());
+    let mut count = 0;
+    for group in groups {
+        count += group.triangles.len() / 3;
+        meshes.push(solidcraft_doc::MeshData {
+            name: group.name,
+            positions: group.positions.into_iter().map(f64::from).collect(),
+            triangles: group.triangles.into_iter().map(u32::try_from).collect::<Result<_, _>>().map_err(|_| "OSD vertex index out of range")?,
+            corner_normals: group.corner_normals.into_iter().map(f64::from).collect(),
+            fan_diagonals: Default::default(),
+            color: group.color.map(|rgb| rgb.map(|c| c as f32)),
+        });
+    }
+    let mut doc = Document::new(name);
+    let component = doc.add_component(Some(name), 0).map_err(|e| e.to_string())?;
+    let names = meshes.iter().map(|mesh| mesh.name.clone()).collect();
+    let kind = solidcraft_doc::FeatureKind::MeshImport { file: file.into(), meshes };
+    let id = doc.add_feature_in(kind, Some(name), component).map_err(|e| e.to_string())?;
+    doc.feature_mut(id).ok_or("Missing OSD mesh feature")?.body_names = names;
+    let mut items = Vec::new();
+    if solid {
+        items.push(json!({
+            "severity": "degraded", "subject": name, "code": "large_drawing_mesh",
+            "title": "Retained the source mesh",
+            "message": "This drawing exceeds the 16 MiB solid reconstruction limit. Its triangles were imported as a mesh."
+        }));
+    }
+    Ok((doc, json!({"summary": format!("Imported {count} triangles"), "items": items})))
+}
+
+#[cfg(test)]
+#[test]
+fn large_osd_mesh_keeps_colours_and_normals_and_reports_a_solid_fallback() {
+    // Exercise the direct document builder without a multi-megabyte fixture.
+    let mut bytes = vec![0_u8; 170];
+    let signature = b"+SprutCAM: OpenGL stream file (version 2.00)";
+    bytes[..signature.len()].copy_from_slice(signature);
+    bytes[101..106].copy_from_slice(&[2, 0, 0, 0, 6]);
+    bytes.push(7);
+    for i in 0..16 {
+        bytes.extend(if i % 5 == 0 { 1_f64 } else { 0_f64 }.to_le_bytes());
+    }
+    bytes.extend([5, 1, 0, 4, 0, 0, 0]);
+    for (op, xyz) in [(4, [1_f32, 0., 0.]), (2, [0., 0., 1.]), (3, [0., 0., 0.]), (3, [2., 0., 0.]), (3, [0., 2., 0.])] {
+        bytes.push(op);
+        bytes.extend(xyz.into_iter().flat_map(f32::to_le_bytes));
+    }
+    bytes.extend([1, 5, 0]);
+    let (doc, report) = large_mesh_document(&bytes, "plate.osd", true).unwrap();
+    assert_eq!(report["items"][0]["code"], "large_drawing_mesh");
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &doc.features[0].kind else {
+        panic!("Expected an imported mesh");
+    };
+    assert_eq!(meshes.len(), 1);
+    assert_eq!(meshes[0].color, Some([1., 0., 0.]));
+    assert_eq!(&*meshes[0].triangles, &[0, 1, 2]);
+    assert_eq!(&*meshes[0].corner_normals, &[0., 0., 1., 0., 0., 1., 0., 0., 1.]);
+    let (_, explicit) = large_mesh_document(&bytes, "plate.osd", false).unwrap();
+    assert_eq!(explicit["items"], json!([]));
 }
 
 // A new fill pass after a completed outline starts a separate drawing. Inspect

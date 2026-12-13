@@ -624,6 +624,10 @@ impl CurveKind {
     }
 }
 
+/// A curve value's geometry as [`Curve::geometry_mark`] took it.
+#[derive(Debug)]
+pub(crate) struct GeometryMark(CurveMemo);
+
 /// A curve (`SmCurve`): its concrete kind and the object owning it (`m_pOwner`:
 /// an edge, edge use, face or another curve).
 #[derive(Debug)]
@@ -1124,6 +1128,21 @@ impl Curve {
     #[must_use]
     pub fn content_id(&self) -> Option<crate::geom::content::ContentId> {
         crate::geom::content::content_id(self)
+    }
+
+    /// Not upstream (#28544): a mark of this curve value's geometry. It stays this
+    /// curve's ([`Curve::has_geometry_mark`]) until the geometry is edited through
+    /// `&mut` (every edit starts a new memo) or the curve is replaced by another; a clone
+    /// carries it. The mark holds the curve's memo, so it is never another curve's.
+    #[must_use]
+    pub(crate) fn geometry_mark(&self) -> GeometryMark {
+        GeometryMark(self.memo.share())
+    }
+
+    /// Whether `mark` is this curve's [`Curve::geometry_mark`]: no edit since it was taken.
+    #[must_use]
+    pub(crate) fn has_geometry_mark(&self, mark: &GeometryMark) -> bool {
+        self.memo.is_shared_with(&mark.0)
     }
 
     /// The concrete kind, mutable.
@@ -2227,6 +2246,41 @@ impl Curve {
         scale: Option<Vec3>,
     ) -> Result<()> {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
+    }
+
+    /// Not upstream (#22596): this curve's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]): the owner and identity stay, the
+    /// memo empties as a transform empties it.
+    pub(crate) fn restore_kind(&mut self, kind: CurveKind) {
+        self.memo = CurveMemo::new();
+        self.kind = kind;
+    }
+
+    /// Whether [`Curve::transform`] is this kind's own edit of its own data: a line, a conic
+    /// section or a B-spline. `false` for a kind with no transform (the base `SM_ERR`: Hermite,
+    /// conic, iso, offset) and for a kind that moves through other geometry it holds (a
+    /// composite's pieces, a projection's or a curve on a surface's surface, a volume's), whose
+    /// move is that geometry's to refuse. Read by a caller that must know before it moves a
+    /// copy whether the move is the curve's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        match &self.kind {
+            CurveKind::BSpline(_)
+            | CurveKind::Hyperbola(_)
+            | CurveKind::Ellipse(_)
+            | CurveKind::Parabola(_)
+            | CurveKind::Line(_) => true,
+            CurveKind::Hermite(_)
+            | CurveKind::Conic(_)
+            | CurveKind::Iso(_)
+            | CurveKind::Offset(_)
+            | CurveKind::Composite(_)
+            | CurveKind::Projected(_)
+            | CurveKind::CrvInVolume(_)
+            | CurveKind::CrvOnSurf(_)
+            | CurveKind::TangentField(_) => false,
+        }
     }
 
     pub(crate) fn transform_at_depth(

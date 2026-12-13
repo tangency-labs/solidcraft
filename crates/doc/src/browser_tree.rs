@@ -72,37 +72,41 @@ impl Document {
         out
     }
 
-    /// The items in a group and in the groups inside it.
-    pub fn group_item_keys(&self, id: u64) -> Vec<String> {
-        let inside = self.browser_groups.iter().filter(|g| self.group_within(g.id, id));
-        inside.flat_map(|g| g.item_keys().map(str::to_string)).collect()
-    }
-
     /// The group holding the item directly, in a component's folder.
     pub fn group_of_item(&self, component: u64, folder: &str, key: &str) -> Option<&BrowserGroup> {
         self.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.has_item(key))
     }
 
-    /// The browser folder a model body sits in: the names of the groups from the top of its
-    /// component's Bodies folder down to the one holding it, joined by `/` (`Frame/Rails`), or
-    /// `None` for a body in no group. A placed copy is in its definition's group.
-    pub fn model_body_folder(&self, body: &crate::ModelBody) -> Option<String> {
+    /// The names of the browser body groups from the top of the body's component folder down to
+    /// the group holding it (empty for a body in no group). A placed copy is in its definition's
+    /// group.
+    pub fn model_body_group_path(&self, body: &crate::ModelBody) -> Vec<String> {
         if !self.browser_groups.iter().any(|g| g.folder == "bodies") {
-            return None;
+            return Vec::new();
         }
-        let mut at = self.group_of_item(self.model_body_component(body), "bodies", body.definition_name())?;
-        let mut names = vec![at.name.as_str()];
-        for _ in 0..MAX_GROUP_NESTING {
+        let Some(mut at) = self.group_of_item(self.model_body_component(body), "bodies", body.definition_name()) else {
+            return Vec::new();
+        };
+        let mut names = vec![at.name.clone()];
+        for _ in 1..MAX_GROUP_NESTING {
             match at.parent.and_then(|p| self.browser_group(p)) {
                 Some(g) => {
-                    names.push(g.name.as_str());
+                    names.push(g.name.clone());
                     at = g;
                 }
                 None => break,
             }
         }
         names.reverse();
-        Some(names.join("/"))
+        names
+    }
+
+    /// The browser folder a model body sits in: the names of the groups from the top of its
+    /// component's Bodies folder down to the one holding it, joined by `/` (`Frame/Rails`), or
+    /// `None` for a body in no group. A placed copy is in its definition's group.
+    pub fn model_body_folder(&self, body: &crate::ModelBody) -> Option<String> {
+        let names = self.model_body_group_path(body);
+        (!names.is_empty()).then(|| names.join("/"))
     }
 
     /// Only the browser's groups and order changed (a group made, nested, moved into, ordered):

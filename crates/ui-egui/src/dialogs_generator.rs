@@ -10,8 +10,9 @@ use solidcraft_engine::generator::{Package, Refusal, RefusalKind, Resolved, inst
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
+use crate::dialogs::tool_body::ToolBody;
 use crate::selection::SelInput;
-use crate::ui_kit::{Text, choice_row, text, text_row, value_row};
+use crate::tool_form::{Content, Field};
 
 /// What the dialog holds.
 #[derive(Clone, Debug, Default)]
@@ -67,37 +68,37 @@ fn options(kind: &FieldKind) -> Option<Vec<String>> {
     }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
         let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        text(ui, &tr!(app, "ui.generator.none", folder = &folder), Text::Hint("generator_none"));
+        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.none", folder = &folder))]);
         return false;
     }
     k.package = k.package.min(packages.len().saturating_sub(1));
     let names: Vec<&str> = packages.iter().map(|p| p.package.name.as_str()).collect();
-    choice_row(ui, tr!(app, "ui.generator.generator"), "generator_package", &mut k.package, &names);
+    host.show([Field::choice("generator_package", tr!(app, "ui.generator.generator"), &mut k.package, &names)]);
     let Some(chosen) = packages.get(k.package) else { return false };
     let g: &Package = &chosen.package;
     if !g.description.is_empty() {
-        text(ui, &g.description, Text::Note("generator_description"));
+        host.show([Field::content("generator_description", Content::Note(&g.description))]);
     }
-    let (enter, _) = text_row(ui, tr!(app, "ui.generator.code"), &mut k.code, tr!(app, "ui.generator.code_hint"));
+    let enter = host.show([Field::text("generator_code", tr!(app, "ui.generator.code"), &mut k.code, tr!(app, "ui.generator.code_hint"))]);
     let stale = !matches!(&k.reading, Some((i, c, _)) if *i == k.package && *c == k.code);
     if stale {
         k.reading = Some((k.package, k.code.clone(), g.parse(&k.code)));
     }
     if k.code.trim().is_empty() {
-        text(ui, tr!(app, "ui.generator.type_a_code"), Text::Hint("generator_type_a_code"));
+        host.show([Field::hint("generator_type_a_code", tr!(app, "ui.generator.type_a_code"))]);
         return enter;
     }
     match k.reading.as_ref().map(|r| &r.2) {
         Some(Ok(r)) => {
             if r.code != k.code.trim() {
-                value_row(ui, tr!(app, "ui.generator.written_as"), &r.code);
+                host.show([Field::value("generator_written_as", tr!(app, "ui.generator.written_as"), &r.code)]);
             }
             if let Some(t) = g.templates.get(r.template) {
-                value_row(ui, tr!(app, "ui.generator.template"), t.template.source());
+                host.show([Field::value("generator_template", tr!(app, "ui.generator.template"), t.template.source())]);
             }
             // A choice field can be changed here: the code is written again from the fields.
             let mut edited: Option<(String, String)> = None;
@@ -112,7 +113,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
                         let mut at = list.iter().position(|o| *o == current).unwrap_or(0);
                         let before = at;
                         let labels: Vec<&str> = list.iter().map(String::as_str).collect();
-                        choice_row(ui, name, &format!("generator_field_{name}"), &mut at, &labels);
+                        host.show([Field::choice(&format!("generator_field_{name}"), name, &mut at, &labels)]);
                         if at != before
                             && let Some(new) = list.get(at)
                         {
@@ -120,7 +121,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
                         }
                     }
                     None => {
-                        value_row(ui, name, &shown(value));
+                        host.show([Field::value(&format!("generator_field_{name}"), name, &shown(value))]);
                     }
                 }
             }
@@ -132,25 +133,25 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
                 }
             }
             if let Some(row) = &r.configuration {
-                value_row(ui, tr!(app, "ui.generator.configuration"), row);
+                host.show([Field::value("generator_configuration", tr!(app, "ui.generator.configuration"), row)]);
             }
             if !r.parameters.is_empty() {
                 let line = r.parameters.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
-                value_row(ui, tr!(app, "ui.generator.parameters"), &line);
+                host.show([Field::value("generator_parameters", tr!(app, "ui.generator.parameters"), &line)]);
             }
             if let Some(d) = &r.description {
-                value_row(ui, tr!(app, "ui.generator.makes"), d);
+                host.show([Field::value("generator_makes", tr!(app, "ui.generator.makes"), d)]);
             }
             if let Some(line) = row_line(r) {
-                value_row(ui, tr!(app, "ui.generator.source"), &line);
+                host.show([Field::value("generator_source", tr!(app, "ui.generator.source"), &line)]);
             }
-            for w in &r.warnings {
-                text(ui, w, Text::Note("generator_warning"));
+            for (i, warning) in r.warnings.iter().enumerate() {
+                host.show([Field::warning(&format!("generator_warning_{i}"), warning)]);
             }
         }
         Some(Err(Refusal { kind, message })) => {
             let why = if *kind == RefusalKind::NotModelled { tr!(app, "ui.generator.not_modelled") } else { tr!(app, "ui.generator.refused") };
-            text(ui, &format!("{why} {message}"), Text::Error("generator_refused"));
+            host.show([Field::error_status("generator_refused", &format!("{why} {message}"))]);
         }
         None => {}
     }

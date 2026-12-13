@@ -11,12 +11,18 @@
 //! stand in; the kernel turns the pointer into the angle arrow's angle. This module only finds the
 //! pointer on those polylines on screen and writes the dialog's `connectors` and `leave`, which go
 //! to the command as they are.
+//!
+//! A handle dropped where the loft is refused (its walls may fold, or it turns into a section's
+//! plane) goes back to where its drag began once the preview says so, and the dialog says why.
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::tool_form::{Accessory, Field};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
+use cad_geom::det::DetMath;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -79,6 +85,24 @@ pub(crate) struct LoftShape {
     /// Each end's typed angle and strength (`[end][0 angle, 1 strength]`), with the value each
     /// text was last written for: the text follows the value while it is not what was typed.
     typed: [[(String, Option<f64>); 2]; 2],
+    /// What the drag in progress goes back to where the loft is refused at its drop: the
+    /// connectors and end leaves when it began (or when the drop before it began, while that
+    /// one was not answered), and how many drags that takes back.
+    before_drag: Option<(Kept, usize)>,
+    /// The last drop, until the preview answers for it.
+    dropped: Option<Dropped>,
+}
+
+/// The dialog's stored connectors and end leaves, each `None` when it has none.
+type Kept = [Option<Value>; 2];
+
+/// A drop the preview has not answered for yet: what goes back where the loft is refused, the
+/// loft parameters it was dropped at, and how many drags led there (each an Undo step).
+#[derive(Clone, Debug)]
+struct Dropped {
+    before: Kept,
+    params: Value,
+    drags: usize,
 }
 
 /// The question the handles answer: the loft command and its parameters, read against the
@@ -366,10 +390,10 @@ pub(crate) fn add_from_menu(app: &mut SolveApp) {
 
 /// The first and the last section's Angle and Strength rows, while their arrows show: typed
 /// values move the arrows, dragged arrows rewrite the text. True when Enter was pressed in one.
-pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
+pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let doc = &app.session.doc;
     let mut enter = false;
-    notes(ui, d);
+    notes(host, d);
     for end in 0..2 {
         let labels = if end == 0 { ["ui.loft_start_angle", "ui.loft_start_strength"] } else { ["ui.loft_end_angle", "ui.loft_end_strength"] };
         for field in 0..2 {
@@ -409,8 +433,11 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             };
             let label = labels.get(field).copied().unwrap_or_default();
             let hint = if field == 0 { "0 deg" } else { "1" };
-            let (pressed, _) = crate::ui_kit::checked_row(ui, label, &mut text, hint, warning.as_deref());
-            enter |= pressed;
+            let mut focused = false;
+            enter |= host.show([Field::accessory(
+                label,
+                Accessory::ValidatedExpression { label, value: &mut text, placeholder: hint, warning: warning.as_deref(), focused: &mut focused },
+            )]);
             if text != slot.0 {
                 if let Some(v) = read(&text).filter(|v| *v != current) {
                     if field == 0 {
@@ -431,26 +458,27 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 /// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
 /// Stored connectors the engine left out (a curve their section no longer has) have no dot to
 /// reset, so a button removes them (Undo brings them back).
-fn notes(ui: &mut egui::Ui, d: &mut Dialog) {
+fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
     if let Some(n) = sections
         && stored
         && connector_list(&d.extra, n).is_empty()
     {
-        crate::ui_kit::status_line(ui, tr!("ui.loft_connectors_unused"), crate::ui_kit::StatusTone::Warning);
+        host.show([Field::warning("unused_connectors", tr!("ui.loft_connectors_unused"))]);
     }
-    for problem in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems) {
-        crate::ui_kit::status_line(ui, problem, crate::ui_kit::StatusTone::Warning);
+    for (i, problem) in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems).enumerate() {
+        host.show([Field::warning(&format!("connector_problem_{i}"), problem)]);
     }
     if let Some(why) = &d.loft_shape.notice {
-        crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
+        host.show([Field::warning("loft_notice", why)]);
     }
     let (count, lost) = unplaced(d);
     if !lost.is_empty() {
-        let response = crate::ui_kit::button(ui, tr!("ui.loft_remove_lost_connectors"), crate::ui_kit::Button::Small);
-        crate::scenario::publish_target("dialog:loft_remove_lost_connectors", response.rect);
-        if response.clicked() {
+        let mut remove = false;
+        host.show([Field::action("remove_lost_connectors", tr!("ui.loft_remove_lost_connectors"), true, &mut remove)
+            .target("dialog:loft_remove_lost_connectors")]);
+        if remove {
             let before = d.extra.clone();
             let kept: Vec<Value> =
                 connector_list(&d.extra, count).into_iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, c)| c).collect();
@@ -584,10 +612,20 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     d.loft_shape.grips.clear();
     d.loft_shape.near = None;
     d.loft_shape.ends_shown = [[false; 2]; 2];
-    let Some(asked) = loft_params(app, d) else {
+    let Some(mut asked) = loft_params(app, d) else {
         d.loft_shape.drag = None;
         return;
     };
+    // A drop the loft is refused at goes back before the handles are asked again, so the reason
+    // shows with the values put back.
+    let refused = settle_drop(app, d, &asked);
+    if refused.is_some() {
+        let Some(again) = loft_params(app, d) else {
+            d.loft_shape.drag = None;
+            return;
+        };
+        asked = again;
+    }
     // Other sections end a drag. The stored connectors stay in the dialog: the command gets
     // none while they do not fit the sections (the rows say so), and Undo of the pick that
     // changed them finds them as they were.
@@ -600,6 +638,9 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
+    if let Some(why) = refused {
+        d.loft_shape.notice = Some(tr!("ui.loft_drop_refused", reason = &why).to_string());
+    }
     if shown.outlines.len() < 2 {
         d.loft_shape.drag = None;
         return;
@@ -621,12 +662,64 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             }
         }
     }
+    let (was_dragging, before) = (d.loft_shape.drag.is_some(), kept(&d.extra));
     let mut held = false;
     connectors(ui, painter, proj, d, &shown, &mut held);
     arrows(ui, painter, proj, d, &shown, &mut held);
     if !held {
         d.loft_shape.drag = None;
     }
+    match (was_dragging, d.loft_shape.drag.is_some()) {
+        // A drag begins. Over a drop not answered yet, it goes back as far as that one would.
+        (false, true) => {
+            d.loft_shape.before_drag = Some(d.loft_shape.dropped.take().map_or((before, 0), |dropped| (dropped.before, dropped.drags)));
+        }
+        // A drop that changed something waits for the preview's answer.
+        (true, false) => {
+            if let Some((before, drags)) = d.loft_shape.before_drag.take()
+                && before != kept(&d.extra)
+                && let Some(now) = loft_params(app, d)
+            {
+                d.loft_shape.dropped = Some(Dropped { before, params: now.params, drags: drags + 1 });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The dialog's stored connectors and end leaves.
+fn kept(extra: &Map<String, Value>) -> Kept {
+    [extra.get(CONNECTORS).cloned(), extra.get(LEAVE).cloned()]
+}
+
+/// Put `kept` back as the dialog's stored connectors and end leaves.
+fn put_back(extra: &mut Map<String, Value>, kept: Kept) {
+    for (key, value) in [CONNECTORS, LEAVE].into_iter().zip(kept) {
+        match value {
+            Some(value) => extra.insert(key.into(), value),
+            None => extra.remove(key),
+        };
+    }
+}
+
+/// The preview's answer to the last drop, once it has one for the parameters the drop left
+/// (`asked`): where the loft is refused, the connectors and end leaves go back to where the drag
+/// began, its Undo steps go, and the reason comes back. Other parameters since (a value typed,
+/// a pick, Undo) or no preview forget the drop.
+fn settle_drop(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<String> {
+    let dropped = d.loft_shape.dropped.as_ref().filter(|_| d.loft_shape.drag.is_none())?;
+    if dropped.params != asked.params || !d.preview_enabled {
+        d.loft_shape.dropped = None;
+        return None;
+    }
+    let why = app.preview.answer()?.err().map(str::to_string);
+    let dropped = d.loft_shape.dropped.take()?;
+    let why = why?;
+    put_back(&mut d.extra, dropped.before);
+    for _ in 0..dropped.drags {
+        crate::dialog_drag_undo::taken_back(d);
+    }
+    Some(why)
 }
 
 /// The connectors' dots and lines, the outline place a right-click adds one at, and their drags.
@@ -681,7 +774,7 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
             }
             let rect = egui::Rect::from_center_size(pos, vec2(GRIP, GRIP));
             d.loft_shape.grips.push(rect);
-            let r = ui.interact(rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
+            let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
             let dragging = r.dragged_by(egui::PointerButton::Primary);
             let tip = if conn.stored.is_some() { tr!("ui.loft_connector_stored_tip") } else { tr!("ui.loft_connector_default_tip") };
             let r = if dragging { r } else { r.backing_on_hover_text(tip) };
@@ -808,8 +901,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let (angle, strength) = leave_of(&d.extra, e);
         let angle = if angle_ok { angle } else { 0.0 };
         let turn = angle.to_radians();
-        let dir = l * turn.cos() + o * turn.sin();
-        let across = o * turn.cos() - l * turn.sin();
+        let dir = l * turn.det_cos() + o * turn.det_sin();
+        let across = o * turn.det_cos() - l * turn.det_sin();
         let base = px * ARROW_PX;
         let shown_len = (base * strength).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
@@ -825,7 +918,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             // Strength: dragged along its own line.
             let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
             d.loft_shape.grips.push(srect);
-            let sr = ui.interact(srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
+            let sr = crate::motion::handle(ui, srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
             let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
             s_hot = sr.hovered() || s_dragging;
             let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
@@ -867,7 +960,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         if angle_ok {
             let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
             d.loft_shape.grips.push(arect);
-            let ar = ui.interact(arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
+            let ar = crate::motion::handle(ui, arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
             let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
             let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
             if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {
@@ -911,8 +1004,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         }
         // Drawn as they are after this frame's drag.
         let turn = angle_now.to_radians();
-        let dir = l * turn.cos() + o * turn.sin();
-        let across = o * turn.cos() - l * turn.sin();
+        let dir = l * turn.det_cos() + o * turn.det_sin();
+        let across = o * turn.det_cos() - l * turn.det_sin();
         let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };

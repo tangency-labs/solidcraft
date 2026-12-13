@@ -20,6 +20,11 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 pub const MAX_BYTES: usize = 16 << 20;
+/// Mesh-only decoding avoids the topology and analytical reconstruction tables.
+pub const MAX_MESH_BYTES: usize = 80 << 20;
+const MAX_TRIANGLES: usize = 1_500_000;
+const MAX_POINTS: usize = 1_500_000;
+const MAX_OUTLINE_VERTICES: usize = 1_500_000;
 const HEADER: &[u8] = b"+SprutCAM: OpenGL stream file (version 2.00)";
 
 fn take<const N: usize>(r: &mut Cursor<&[u8]>) -> Result<[u8; N], String> {
@@ -58,50 +63,18 @@ impl Mesh {
         }
     }
 
-    fn finish(
-        &mut self,
-        mode: u32,
-        vertices: &[Corner],
-        attrs: &mut Attributes,
-    ) -> Result<(), String> {
-        let mut emit = |a: Corner, b: Corner, c: Corner| {
-            let before = self.indices.len();
-            self.triangle(a.id, b.id, c.id);
-            if self.indices.len() > before {
-                self.colors
-                    .push(if a.color == b.color && b.color == c.color {
-                        a.color
-                    } else {
-                        None
-                    });
-                attrs.normals.extend([a.normal, b.normal, c.normal]);
-            }
-        };
-        match mode {
-            3 => (), // line strip
-            4 if vertices.len().is_multiple_of(3) => {
-                for t in vertices.as_chunks::<3>().0 {
-                    emit(t[0], t[1], t[2]);
-                }
-            }
-            5 => {
-                for (i, t) in vertices.windows(3).enumerate() {
-                    emit(t[i % 2], t[1 - i % 2], t[2]);
-                }
-            }
-            6 => {
-                for t in vertices.windows(3) {
-                    emit(vertices[0], t[1], t[2]);
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "Invalid primitive {mode} with {} vertices",
-                    vertices.len()
-                ));
-            }
+    fn emit(&mut self, a: Corner, b: Corner, c: Corner, attrs: &mut Attributes) {
+        let before = self.indices.len();
+        self.triangle(a.id, b.id, c.id);
+        if self.indices.len() > before {
+            self.colors
+                .push(if a.color == b.color && b.color == c.color {
+                    a.color
+                } else {
+                    None
+                });
+            attrs.normals.extend([a.normal, b.normal, c.normal]);
         }
-        Ok(())
     }
 }
 
@@ -111,6 +84,23 @@ pub fn decode(
     if data.len() > MAX_BYTES {
         return Err("OSD exceeds the 16 MiB import limit".into());
     }
+    decode_stream(data, false)
+}
+
+/// Read one large drawing without building topology or retaining its outline.
+/// The same primitive decoder handles both paths. Output is grouped by RGB.
+pub fn decode_large_mesh(data: &[u8], name: &str) -> Result<Vec<attributes::MeshGroup>, String> {
+    if data.len() > MAX_MESH_BYTES {
+        return Err("OSD exceeds the 80 MiB mesh import limit".into());
+    }
+    let (mesh, _, _, attrs) = decode_stream(data, true)?;
+    attributes::into_mesh_groups(mesh, attrs, name)
+}
+
+fn decode_stream(
+    data: &[u8],
+    mesh_only: bool,
+) -> Result<(Mesh, Vec<bores::Circle>, Vec<bores::Circle>, Attributes), String> {
     if !(data.starts_with(HEADER)
         || data.starts_with(b"+ The CAM: OpenGL stream file (version 2.00)"))
     {
@@ -136,12 +126,19 @@ pub fn decode(
     let mut attrs = Attributes::default();
     let mut color = None;
     let mut normal = None;
+    let mut line_first = None;
     let mut line_last = None;
     let mut group_start = 0;
     let mut mode = None;
     let mut outline_pass = false;
     let mut boundary = Vec::new();
-    let mut vertices = Vec::new();
+    // Keep at most two corners even for a very long or unterminated draw.
+    let mut first = None;
+    let mut second = None;
+    let mut odd_strip = false;
+    let mut draw_start = 0;
+    let mut submitted = 0;
+    let mut outline_vertices = 0;
     while r.position() < data.len() as u64 {
         let offset = r.position();
         // Some streams pad the last outline plane to a later offset with zeroes.
@@ -158,17 +155,31 @@ pub fn decode(
             0 if mode.is_none() => {
                 boundary.clear();
                 let m = u32::from_le_bytes(take(&mut r)?);
-                if !(3..=6).contains(&m) {
+                if !(1..=6).contains(&m) {
                     return Err(format!("Unsupported primitive {m} at {offset}"));
                 }
                 mode = Some(m);
-                vertices.clear();
+                first = None;
+                second = None;
+                odd_strip = false;
+                draw_start = mesh.indices.len();
+                line_first = None;
                 line_last = None;
             }
             1 if mode.is_some() => {
-                let before = mesh.indices.len();
-                mesh.finish(mode.take().unwrap_or_default(), &vertices, &mut attrs)?;
-                if mesh.indices.len() > before {
+                // GL_LINE_LOOP closes implicitly. Empty loops occur between
+                // valid outlines and must not consume vertices of either one.
+                if mode == Some(2)
+                    && let (Some(first), Some(last)) = (line_first, line_last)
+                    && first != last
+                {
+                    attrs.outline.insert(attributes::edge(last, first));
+                }
+                if mode == Some(4) && first.is_some() {
+                    return Err(format!("Incomplete OSD triangle at byte {offset}"));
+                }
+                mode = None;
+                if !mesh_only && mesh.indices.len() > draw_start {
                     attrs.draw_ends.push(mesh.indices.len() / 3);
                 }
             }
@@ -180,20 +191,62 @@ pub fn decode(
                         return Err(format!("Invalid vertex at {offset}"));
                     }
                 }
-                if mode != Some(3) {
+                if let Some(draw @ 4..=6) = mode {
                     let p = placement.point(p.map(f64::from)).map(|v| v as f32);
                     if !p.iter().all(|v| v.is_finite()) {
                         return Err(format!("Invalid placed vertex at {offset}"));
                     }
-                    vertices.push(Corner {
+                    let corner = Corner {
                         id: mesh.vertex(p),
                         color,
                         normal,
-                    });
+                    };
+                    if mesh.points.len() > MAX_POINTS {
+                        return Err("OSD exceeds the mesh vertex limit".into());
+                    }
+                    let Some(a) = first else {
+                        first = Some(corner);
+                        continue;
+                    };
+                    let Some(b) = second else {
+                        second = Some(corner);
+                        continue;
+                    };
+                    // Count before discarding zero-area triangles: they still advance strip parity.
+                    submitted += 1;
+                    if submitted > MAX_TRIANGLES {
+                        return Err("OSD exceeds the mesh triangle limit".into());
+                    }
+                    if odd_strip {
+                        mesh.emit(b, a, corner, &mut attrs);
+                    } else {
+                        mesh.emit(a, b, corner, &mut attrs);
+                    }
+                    match draw {
+                        4 => (first, second) = (None, None),
+                        5 => {
+                            first = Some(b);
+                            second = Some(corner);
+                            odd_strip = !odd_strip;
+                        }
+                        _ => second = Some(corner), // GL_TRIANGLE_FAN keeps its centre.
+                    }
                 } else {
+                    outline_vertices += 1;
+                    if outline_vertices > MAX_OUTLINE_VERTICES {
+                        return Err("OSD exceeds the outline vertex limit".into());
+                    }
+                    if mesh_only {
+                        continue;
+                    }
                     let k = attributes::key(p.map(f64::from));
-                    if let Some(prev) = line_last {
+                    line_first.get_or_insert(k);
+                    if let Some(prev) = line_last.take() {
                         attrs.outline.insert(attributes::edge(prev, k));
+                        if mode == Some(1) {
+                            // GL_LINES starts a new pair after each segment.
+                            continue;
+                        }
                     }
                     line_last = Some(k);
                 }
@@ -243,7 +296,7 @@ pub fn decode(
                 for x in &mut v {
                     *x = f64::from_le_bytes(take(&mut r)?);
                 }
-                if v.iter().all(|x| x.is_finite()) {
+                if !mesh_only && v.iter().all(|x| x.is_finite()) {
                     if !outline_pass {
                         boundary.push([
                             placement.point([v[0], v[1], v[2]]),
@@ -260,6 +313,9 @@ pub fn decode(
                 let mut a = [0.; 13];
                 for x in &mut a {
                     *x = f64::from_le_bytes(take(&mut r)?);
+                }
+                if mesh_only {
+                    continue;
                 }
                 let start = [a[7], a[8], a[9]];
                 let mut full = a;
@@ -309,7 +365,7 @@ mod tests {
     #[test]
     fn export_uses_vertex_normals_or_the_oriented_triangle_and_checks_face_coverage() {
         use solidcore_record::Vec3;
-        let mut mesh = solidcore_tess::Mesh {
+        let mut mesh = cad_mesh::Mesh {
             positions: vec![
                 Vec3::new(0., 0., 0.),
                 Vec3::new(2., 0., 0.),
@@ -409,6 +465,131 @@ mod tests {
             area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.;
         }
         assert_eq!(area, 8.);
+    }
+
+    #[test]
+    fn mesh_only_preserves_placement_normals_and_colour_groups() {
+        let mut bytes = triangle();
+        bytes[267..275].copy_from_slice(&12.5_f64.to_le_bytes());
+        let draw = bytes.split_off(299);
+        bytes.extend([5, 1]);
+        let triple = |op, xyz: [f32; 3]| {
+            std::iter::once(op).chain(xyz.into_iter().flat_map(f32::to_le_bytes))
+        };
+        bytes.extend(triple(4, [1., 0., 0.]));
+        bytes.extend(&draw[..5]);
+        bytes.extend(triple(2, [0., 0., 1.]));
+        bytes.extend(&draw[5..]);
+        let groups = decode_large_mesh(&bytes, "Part").unwrap();
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.name, "Part");
+        assert_eq!(group.positions, [12.5, 0., 0., 13.5, 0., 0., 12.5, 1., 0.]);
+        assert_eq!(group.triangles, [0, 1, 2]);
+        assert_eq!(group.corner_normals, [0., 0., 1.].repeat(3));
+        assert_eq!(group.color, Some([1., 0., 0.]));
+
+        bytes.extend(triple(4, [0., 0., 1.]));
+        bytes.extend(&draw);
+        let groups = decode_large_mesh(&bytes, "Part").unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].color, Some([0., 0., 1.]));
+        assert_eq!(groups[1].color, Some([1., 0., 0.]));
+        for g in groups {
+            assert_eq!(g.triangles, group.triangles);
+            assert_eq!(g.positions, group.positions);
+            assert_eq!(g.corner_normals, group.corner_normals);
+        }
+        bytes.push(10);
+        assert!(decode_large_mesh(&bytes, "Part").is_err());
+    }
+
+    #[test]
+    fn streaming_draws_keep_strip_parity_across_a_collapsed_triangle_and_reset_at_the_fan() {
+        let mut bytes = triangle();
+        bytes.truncate(299);
+        for (mode, points) in [
+            (
+                5_u32,
+                &[[0., 0.], [1., 0.], [2., 0.], [2., 1.], [3., 1.]][..],
+            ),
+            (6, &[[0., 0.], [1., 0.], [2., 1.], [3., 1.]][..]),
+        ] {
+            bytes.push(0);
+            bytes.extend(mode.to_le_bytes());
+            for &[x, y] in points {
+                bytes.push(3);
+                for v in [x, y, 0_f32] {
+                    bytes.extend(v.to_le_bytes());
+                }
+            }
+            bytes.push(1);
+        }
+        let (mesh, _, _, attrs) = decode(&bytes).unwrap();
+        assert_eq!(mesh.indices, [2, 1, 3, 2, 3, 4, 0, 1, 3, 0, 3, 4]);
+        assert_eq!(attrs.draw_ends, [2, 4]);
+        // A two-vertex strip has no fill, even if its vertices lie far away.
+        bytes.extend([0, 5, 0, 0, 0]);
+        for x in [900_f32, 901.] {
+            bytes.push(3);
+            bytes.extend(x.to_le_bytes());
+            bytes.extend([0; 8]);
+        }
+        bytes.push(1);
+        let groups = decode_large_mesh(&bytes, "Part").unwrap();
+        assert_eq!(groups[0].triangles, mesh.indices);
+        assert_eq!(groups[0].positions.len(), 3 * mesh.points.len());
+        assert!(groups[0].corner_normals.is_empty());
+        bytes.extend([0, 4, 0, 0, 0, 3]);
+        bytes.extend([0; 12]);
+        bytes.push(1);
+        assert!(decode_large_mesh(&bytes, "Part").is_err());
+    }
+
+    #[test]
+    fn line_pairs_loops_and_strips_keep_their_own_edges_and_leave_the_fill_intact() {
+        let a = [0_f32, 0., 0.];
+        let b = [1., 0., 0.];
+        let c = [1., 1., 0.];
+        let d = [0., 1., 0.];
+        let mut bytes = triangle();
+        bytes.extend([5, 0]);
+        let mut draw = |mode: u32, points: &[[f32; 3]]| {
+            bytes.push(0);
+            bytes.extend(mode.to_le_bytes());
+            for point in points {
+                bytes.push(3);
+                for x in point {
+                    bytes.extend(x.to_le_bytes());
+                }
+            }
+            bytes.push(1);
+        };
+        draw(1, &[a, b, c, d]);
+        draw(2, &[]);
+        draw(2, &[a, d, [0., 2., 0.]]);
+        draw(3, &[b, [2., 0., 0.], [3., 0., 0.]]);
+        let (mesh, _, _, attrs) = decode(&bytes).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.points, [a, b, d]);
+        let edge = |p: [f32; 3], q: [f32; 3]| {
+            attributes::edge(
+                attributes::key(p.map(f64::from)),
+                attributes::key(q.map(f64::from)),
+            )
+        };
+        assert_eq!(
+            attrs.outline,
+            std::collections::HashSet::from([
+                edge(a, b),
+                edge(c, d),
+                edge(a, d),
+                edge(d, [0., 2., 0.]),
+                edge([0., 2., 0.], a),
+                edge(b, [2., 0., 0.]),
+                edge([2., 0., 0.], [3., 0., 0.]),
+            ])
+        );
     }
 
     #[test]

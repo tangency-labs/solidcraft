@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Menú contextual · mantén premido para o menú radial",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Superficies curvas",
-  "prefs.cut_preview_tint_help": "Unha vista previa énchea o material que retira unha operación, e a forma que substitúe, cun fantasma vermello translúcido. Se está desactivado, eses recheos son totalmente transparentes e só se debuxan os seus contornos.",
   "prefs.dark_parts_shading_help": "Sombrea a vista en luz lineal cunha luz de recheo suave do ceo, para que as caras escuras manteñan un degradado en vez de volverse negras",
   "prefs.dialog_buttons": "Botóns dos diálogos",
   "prefs.dialogs": "Diálogos",

@@ -345,7 +345,9 @@ fn iso_arc_exact(k: &Kernel, curve: &BSplineCurve, scaled_zero: f64) -> Result<O
 /// must be within `scaled_zero` of the plane square to it through the start of the first
 /// segment at least half as wide as the widest (#17462). A very
 /// short arc's legs and point angles amplify coordinate rounding past the tolerance; its
-/// chord, weight and plane distances do not. The other checks are [`iso_arc_exact`]'s. Used only where [`iso_arc_exact`]'s circles make no
+/// chord, weight and plane distances do not, nor does the middle point's offset from the
+/// chord's bisector, which is checked in place of equal legs. The other checks are
+/// [`iso_arc_exact`]'s. Used only where [`iso_arc_exact`]'s circles make no
 /// cylinder, so a form that was recognised keeps its circles to the last bit.
 ///
 /// # Errors
@@ -386,17 +388,21 @@ fn iso_arc_from_chord(
         }
         let (q0, q1, q2) = (to_euclid(a), to_euclid(b), to_euclid(c));
         let (leg0, leg1, chord) = (q1 - q0, q2 - q1, q2 - q0);
-        if (leg0.length() - leg1.length()).abs() > scaled_zero {
-            return Ok(None);
-        }
         // the legs made unit before their cross product: a short arc's legs are short, and
         // the product of their lengths would fall under the unit vector's absolute floor
-        let (Ok(tangent), Ok(next)) = (leg0.unitize(), leg1.unitize()) else {
+        let (Ok(tangent), Ok(next), Ok(along)) = (leg0.unitize(), leg1.unitize(), chord.unitize())
+        else {
             return Ok(None);
         };
         // the half sweep, from the leg and the chord
         let half = det::atan2(tangent.cross(chord).length(), tangent.dot(chord));
+        // The middle point's offset along the chord moves the curve off its circle by at most
+        // off sin(half) w / (1 + w), where unequal legs would amplify a far centre's rounding.
         let weight = b.w / (a.w * c.w).sqrt();
+        let off = (q1 - (q0 + chord * 0.5)).dot(along);
+        if off.abs() * det::sin(half) * weight / (1.0 + weight) > scaled_zero {
+            return Ok(None);
+        }
         if (weight - det::cos(half)).abs() > EFF_ZERO_SQRT {
             return Ok(None);
         }
@@ -778,7 +784,9 @@ impl Cone {
     /// the span, more than all of it where the cone runs on past this one's end to its apex),
     /// anchored at the end that survives, the generator's NURB interval set to match and the
     /// polar converter rebuilt: every point of the kept cone keeps its parameter, at the
-    /// surviving end's radius plus the radii's change.
+    /// surviving end's radius plus the radii's change. With it whether those three steps
+    /// succeeded: their status is ignored as upstream ignores it, and where one failed the
+    /// kept cone's points need not keep their parameters.
     ///
     /// # Errors
     ///
@@ -792,7 +800,7 @@ impl Cone {
         mut new_bot_radius: f64,
         mut new_top_radius: f64,
         off_z_dist: f64,
-    ) -> Result<Self> {
+    ) -> Result<(Self, bool)> {
         let origin = self.rev.position.origin();
         let x_axis = self.rev.position.x_axis();
         let y_axis = self.rev.position.y_axis();
@@ -873,7 +881,7 @@ impl Cone {
         };
 
         // update the pOffCone NurbDomain (status ignored)
-        ignore_status(off_cone.reparameterize(k, &tgt_nurb_domain))?;
+        let domain_set = ignored(off_cone.reparameterize(k, &tgt_nurb_domain))?.is_some();
 
         // adjust the GenCurve Nurb domain to be a properly trimmed subset of the
         // input NurbDomain (status ignored)
@@ -893,12 +901,12 @@ impl Cone {
             .with_status(SM_ERR_NULL_POINTER)
             .into_error()
         })?;
-        ignore_status(gen.edit_parameterization(k, &tgt_gen_nurb_ivl))?;
+        let generator_set = ignored(gen.edit_parameterization(k, &tgt_gen_nurb_ivl))?.is_some();
 
         // rebuild the PolarCurve to make sure all is coordinated (status ignored)
-        ignore_status(off_cone.rebuild_cone_polar_converter(k))?;
+        let polar_set = ignored(off_cone.rebuild_cone_polar_converter(k))?.is_some();
 
-        Ok(off_cone)
+        Ok((off_cone, domain_set && generator_set && polar_set))
     }
 
     /// Not upstream (#21188): this cone moved `shift` along its axis and run on to its apex
@@ -907,7 +915,9 @@ impl Cone {
     /// one's, and more toward the apex. The offset of a cone moved toward its axis is such a
     /// cone, moved by the offset over the sine of the semi-angle; a face whose edges the
     /// offset's parameters put past its apex lies whole on this one. `None` for a cylinder
-    /// (no apex) or radii that do not narrow toward one end.
+    /// (no apex), radii that do not narrow toward one end, or where the reparameterisation
+    /// that keeps the parameters failed. The full turn keeps them only on a cone whose NURB
+    /// is that turn's: [`Self::moved_parameter_gap`] bounds it (solidcore#3472).
     ///
     /// # Errors
     ///
@@ -925,8 +935,127 @@ impl Cone {
         // the apex lies past the narrower end: past the bottom where it is narrower
         let collapsed_at_base = bot < top;
         let height = self.height(k)?;
-        self.truncated_at_apex(k, height, collapsed_at_base, bot, top, shift)
-            .map(Some)
+        let (moved, kept) =
+            self.truncated_at_apex(k, height, collapsed_at_base, bot, top, shift)?;
+        Ok(kept.then_some(moved))
+    }
+
+    /// Not upstream (solidcore#3472): a bound on how far `moved`'s NURB point at each parameter
+    /// of this cone's NURB domain lies from this cone's NURB point there moved `shift` along
+    /// its axis, read from the two NURBs alone; for [`Self::moved_along_axis_to_apex`], which
+    /// builds a full turn and reparameterises it onto this domain, so the parameters keep
+    /// their points only where this cone's NURB is that full turn's (not on a cone that
+    /// sweeps less, starts at another angle or was trimmed).
+    ///
+    /// PROVEN: where both NURBs share the swap, the degree, the knots and the weights of the
+    /// sweep direction (exactly), and each runs the generator as one linear span (degree 1,
+    /// knots `[a, a, b, b]`, `moved`'s holding this one's to `EFF_ZERO` of its span, the rows
+    /// read on as lines past it) with each sweep row's two weights
+    /// equal, a point at the sweep parameter `u` and generator parameter `t` is
+    /// `Σ c_i(u) X_i(t)`: `c_i = N_i w_i / Σ N_j w_j` the same non-negative coefficients
+    /// summing to 1 on both (weights positive), `X_i(t)` the row's Euclidean ends
+    /// interpolated at `t`. So the gap `moved − (this + shift z)` is `Σ c_i D_i(t)` with
+    /// `D_i(t) = X'_i(t) − X_i(t) − shift z` affine in `t`: at most the largest `|D_i|` at
+    /// this cone's two generator ends. Each coordinate of a computed `D_i` is within about
+    /// `30 u S` of the exact one (`u = ε / 2`, `S` the largest coordinate read: the quotients
+    /// `H / w`, the interpolation's ratio, product and sums, the shift), so the largest is
+    /// grown by `4 ε` of itself for the norm, by `64 ε S` and by `4 √MIN_POSITIVE` for squares
+    /// that underflow. `None` where any of that does not hold (also for a NURB reparameterised
+    /// in another way, its sweep knots a rounding apart: refused, so the caller keeps its
+    /// cone), the net mixes rational and plain rows, a weight is not positive, a point is 2D
+    /// or a value not a number.
+    #[must_use]
+    pub fn moved_parameter_gap(&self, moved: &Self, shift: f64) -> Option<f64> {
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        // (sweep degree, generator degree, sweep knots, generator knots, sweep count)
+        fn split(
+            n: &crate::nurbs::srf_basic::Surface,
+            swap: bool,
+        ) -> (usize, usize, &[f64], &[f64], usize) {
+            let (p, q) = n.degrees();
+            let (rows, cols, _, _) = n.array_sizes();
+            if swap {
+                (q, p, n.v_knots(), n.u_knots(), cols + 1)
+            } else {
+                (p, q, n.u_knots(), n.v_knots(), rows + 1)
+            }
+        }
+        let swap = self.rev.swap_uv;
+        let (own, net) = (self.rev.base.gw_nurb()?, moved.rev.base.gw_nurb()?);
+        // (one rationality for the whole net, as its evaluation reads it)
+        if moved.rev.swap_uv != swap || own.is_rational() != net.is_rational() {
+            return None;
+        }
+        let (degree, own_gen_degree, knots, own_gen, count) = split(own, swap);
+        let (moved_degree, gen_degree, moved_knots, gen, moved_count) = split(net, swap);
+        // (`==` on the slices: exact, and a knot not a number is unequal)
+        if degree != moved_degree
+            || own_gen_degree != 1
+            || gen_degree != 1
+            || knots != moved_knots
+            || count != moved_count
+        {
+            return None;
+        }
+        let ends = |g: &[f64]| match *g {
+            [a0, a, b, b1] if a0 == a && b == b1 && a < b => Some((a, b)),
+            _ => None,
+        };
+        let ((a, b), (a2, b2)) = (ends(own_gen)?, ends(gen)?);
+        let at = |n: &crate::nurbs::srf_basic::Surface, i: usize, j: usize| {
+            if swap {
+                n.cpt(j, i).ok()
+            } else {
+                n.cpt(i, j).ok()
+            }
+        };
+        let euclid = |c: CPoint, w: f64| Vec3::new(c.x, c.y, c.z) * (1.0 / w);
+        let step = shift * self.rev.position.z_axis();
+        let (mut gap, mut size) = (0.0_f64, step.x.abs().max(step.y.abs()).max(step.z.abs()));
+        // this cone's generator ends on `moved`'s span, which holds them (to `EFF_ZERO`: a
+        // cone that already ends at its apex is run on to it again, its end a rounding off)
+        let lambda = (a - a2) / (b2 - a2);
+        let mu = (b - a2) / (b2 - a2);
+        if !(lambda >= -EFF_ZERO && mu <= 1.0 + EFF_ZERO) {
+            return None;
+        }
+        for i in 0..count {
+            let (o0, o1, m0, m1) = (
+                at(own, i, 0)?,
+                at(own, i, 1)?,
+                at(net, i, 0)?,
+                at(net, i, 1)?,
+            );
+            // (exact: the same weight on all four, or all four not rational with the net)
+            if !(o0.w == o1.w && o0.w == m0.w && o0.w == m1.w) || (o0.w == NOW) == own.is_rational()
+            {
+                return None;
+            }
+            if [o0, o1, m0, m1].iter().any(|c| c.z == NOZ) {
+                return None;
+            }
+            let w = if o0.w == NOW { 1.0 } else { o0.w };
+            if !(w > 0.0 && w.is_finite()) {
+                return None;
+            }
+            let (x0, x1, y0, y1) = (euclid(o0, w), euclid(o1, w), euclid(m0, w), euclid(m1, w));
+            for (x, l) in [(x0, lambda), (x1, mu)] {
+                let d = (y0 + (y1 - y0) * l - x - step).length();
+                // (not a number refuses: `max` would drop it)
+                if !d.is_finite() {
+                    return None;
+                }
+                gap = gap.max(d);
+            }
+            for v in [x0, x1, y0, y1] {
+                size = size.max(v.x.abs().max(v.y.abs()).max(v.z.abs()));
+            }
+        }
+        // (`4 √MIN_POSITIVE` for squares in the norm that underflow)
+        let bound = gap * (1.0 + 4.0 * f64::EPSILON)
+            + 64.0 * f64::EPSILON * size
+            + 4.0 * f64::MIN_POSITIVE.sqrt();
+        bound.is_finite().then_some(bound)
     }
 
     /// Not upstream (`SmSurface::OffsetCollapses`, WR-464): whether the offset by
@@ -1017,7 +1146,7 @@ impl Cone {
                     new_top_radius,
                     off_z_dist,
                 )
-                .map(Some);
+                .map(|(cone, _)| Some(cone));
         }
 
         // copy the cone
@@ -1305,13 +1434,25 @@ impl Cone {
             bot.frame.x_axis()
         };
 
-        // get STEP YAxis from XAxis and StepZAxis
+        // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
+        // canonical Z axis when keeping the end arc's X axis would tilt the generator
+        // off the form by a noticeable fraction of the model tolerance over the height
+        // (for instance rational-weight rounding on a small-radius arc far from the
+        // origin, #29848); otherwise keep the arc's own X axis bit for bit.
         let step_z_axis = if inside_out {
             -nurb_z_axis
         } else {
             nurb_z_axis
         };
-        let y_axis = step_z_axis.cross(x_axis);
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(step_z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = step_z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(step_z_axis), y)
+            } else {
+                (x_axis, step_z_axis.cross(x_axis))
+            };
 
         // when top and bot radius values are nearly equal - make them exactly equal
         if (bot.radius - top.radius).abs() < EFF_ZERO * (1.0 + bot.radius) {
@@ -1546,14 +1687,13 @@ impl Cone {
         } else {
             (top_corner, centre_line.unitize_or_z())
         };
-        let circles_x = top.frame.x_axis();
-        let circles_start = centre + bot.radius * circles_x;
+        let circles_start = centre + bot.radius * top.frame.x_axis();
         let circles_far = circles_start + centre_line.length() * circle_z;
         let rounding = f64::EPSILON * 16.0 * (1.0 + corner.max_dimension() + far.max_dimension());
         let (origin, x_axis, z_axis, height) = if (circles_start - corner).length() <= rounding
             && (circles_far - far).length() <= rounding
         {
-            (centre, circles_x, circle_z, centre_line.length())
+            (centre, top.frame.x_axis(), circle_z, centre_line.length())
         } else {
             let origin = centre + (corner - centre).dot(z_axis) * z_axis;
             let Ok(x_axis) = (corner - origin).unitize() else {
@@ -1561,8 +1701,22 @@ impl Cone {
             };
             (origin, x_axis, z_axis, height)
         };
-
-        let y_axis = z_axis.cross(x_axis);
+        // `new_cylinder_bounded` builds its canonical frame from (X, Y) and rebuilds Z as
+        // `X × Y`. Because `y_axis = z_axis × x_axis` is orthogonal to `x_axis`, any component
+        // of `x_axis` along `z_axis` (such as rational-weight rounding on a small-radius arc
+        // far from the origin, #29848) tilts the canonical Z axis by `|x_axis · z_axis|` rad
+        // and swings the far end of the generator by `height * |x_axis · z_axis|`. Orthogonalize
+        // `x_axis` against `z_axis` only when that drift exceeds a small fraction of the model
+        // tolerance so well-placed cylinders keep their exact bits.
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(z_axis), y)
+            } else {
+                (x_axis, z_axis.cross(x_axis))
+            };
         // Try to eliminate some numerical inaccurracies (the top radius is not used
         // further)
         let equal_radii = (bot.radius - top.radius).abs() < pt_tol;
@@ -2702,6 +2856,84 @@ mod tests {
             .is_none());
     }
 
+    /// An imported DXF's arc of radius 914 mm over 0.042 degrees, its middle point 2e-10 mm off
+    /// the chord's bisector (legs 4.1e-10 apart), extruded: a cylinder that lies on its form.
+    #[test]
+    fn a_nearly_straight_extruded_arc_is_a_cylinder_on_its_form() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::implicit::{lies_on, AnalyticSupport};
+        let k = kernel();
+        let w = 0.999_999_932_288_002_3;
+        let arc = [
+            (-0.726_592_329_545_042, -0.663_054_545_454_542_7, 1.0),
+            (-0.957_803_291_296_617_6, -0.418_702_097_341_421_05, w),
+            (-1.189_194_034_090_625_5, -0.174_519_886_363_658_4, 1.0),
+        ];
+        let net = arc
+            .into_iter()
+            .map(|(x, y, w)| {
+                vec![
+                    CPoint::new(x * w, y * w, 0.6 * w, w),
+                    CPoint::new(x * w, y * w, w, w),
+                ]
+            })
+            .collect();
+        let length = 2.0 * 3.68e-4 * 914.0;
+        let nurb = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, length, length, length],
+            vec![0.0, 0.0, 0.4, 0.4],
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(nurb, false);
+        let cone = Cone::is_nurb_surface_cylinder(&k, &form, 1.0)
+            .unwrap()
+            .expect("a cylinder");
+        let surface = crate::surface::surface::Surface::from(cone);
+        let support = AnalyticSupport::of(&surface).expect("an analytic surface");
+        assert!(lies_on(&form, &support.implicit()).unwrap(), "{support:?}");
+        let (AnalyticSupport::Cylinder { placement, radius }
+        | AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            ..
+        }) = support
+        else {
+            panic!("{support:?}");
+        };
+        assert!((radius - 914.0).abs() < 1.0, "{radius}");
+        let axis = placement.z_axis();
+        assert!(axis.x.abs() < 1e-15 && axis.y.abs() < 1e-15, "{axis:?}");
+    }
+
+    /// A rational quadratic of half sweep 78 degrees whose middle point is moved along the chord
+    /// by twice the point zero: within the chord test's bound, so the arc is recovered.
+    #[test]
+    fn a_wide_arc_with_its_middle_point_off_the_bisector_is_a_chord_arc() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let k = kernel();
+        let (r, half) = (10.0_f64, 78.0_f64.to_radians());
+        let (sin, cos) = det::sin_cos(half);
+        let w = cos;
+        let (x, y) = (r * cos, r * sin);
+        let zero = EFF_ZERO * 100.0 * (1.0 + 2.0 * y);
+        let arc = [(x, -y, 1.0), (r / w, 2.0 * zero, w), (x, y, 1.0)];
+        let points = arc
+            .into_iter()
+            .map(|(x, y, w)| CPoint::new(x * w, y * w, 0.0, w))
+            .collect();
+        let nurb = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let curve = BSplineCurve::from_nurb(nurb, 3, false);
+        let arc = iso_arc_from_chord(&k, &curve, zero, Some(Vec3::new(0.0, 0.0, 1.0)))
+            .unwrap()
+            .expect("an arc");
+        assert!((arc.radius - r).abs() < 1e-9, "{}", arc.radius);
+    }
+
     /// #16488: a form whose rows are not exact translates. A unit-radius arc of 1 rad about
     /// the x axis, extruded 1 mm along x, whose top row is turned about the axis by `turn`.
     /// The recogniser holds the arcs' X axes to `EFF_ZERO_SQRT` radians, so a turn of half
@@ -3649,12 +3881,13 @@ mod tests {
     #[test]
     fn a_cone_moved_along_its_axis_to_its_apex_keeps_its_parameters() {
         let k = kernel();
-        for inside in [false, true] {
+        for (swap, inside) in [(false, false), (false, true), (true, false), (true, true)] {
             for (bot, top) in [(4.0, 2.0), (2.0, 4.0), (1.0, 2.0)] {
-                let cone = canonical(&k, bot, top, 2.0, false, inside);
+                let cone = canonical(&k, bot, top, 2.0, swap, inside);
                 let dom0 = cone.rev().base().natural_uv_domain();
                 for shift in [-4.2, 1.5] {
-                    let at = format!("bot {bot} top {top} inside {inside} shift {shift}");
+                    let at =
+                        format!("bot {bot} top {top} swap {swap} inside {inside} shift {shift}");
                     let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
                     assert!(
                         moved.bot_radius().abs() < 1e-12 || moved.top_radius().abs() < 1e-12,
@@ -3667,11 +3900,14 @@ mod tests {
                         dom0.is_contained_by(&dom, 1e-12),
                         "{at}: {dom0:?} in {dom:?}"
                     );
-                    let want = dom0.v_interval().length() * f64::max(bot, top) / (bot - top).abs();
+                    // the generator runs along u where the parameters are swapped
+                    let generator =
+                        |d: &Extent2d| if swap { d.u_interval() } else { d.v_interval() };
+                    let want = generator(&dom0).length() * f64::max(bot, top) / (bot - top).abs();
                     assert!(
-                        (dom.v_interval().length() - want).abs() < 1e-9,
+                        (generator(&dom).length() - want).abs() < 1e-9,
                         "{at}: span {:?}, to the apex {want}",
-                        dom.v_interval()
+                        generator(&dom)
                     );
                     for (s, t) in [(0.37, 0.0), (0.37, 0.5), (0.9, 1.0)] {
                         let uv = dom0.evaluate(s, t);
@@ -3687,6 +3923,82 @@ mod tests {
             .moved_along_axis_to_apex(&k, 1.0)
             .unwrap()
             .is_none());
+    }
+
+    /// solidcore#3472: [`Cone::moved_parameter_gap`] bounds how far the cone moved along its
+    /// axis to its apex lies from this one moved, at the same parameters. On a full turn from
+    /// 0° (as built, swapped, inside out, or reversed and rebuilt) the moved cone is this
+    /// one's points moved, to the rounding. On a quarter turn, on a full turn that starts at
+    /// another angle, and on a full turn trimmed to a part, the moved cone is a full turn
+    /// reparameterised onto this cone's NURB domain, its parameters at other angles: the
+    /// bound is more than 1 (the points are up to about 8 apart, radii 4 and 2) or there is
+    /// none.
+    #[test]
+    fn the_moved_cone_keeps_its_parameters_only_on_the_full_turn_it_is_built_as() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = kernel();
+        let bounded = |start: f64, end: f64, swap: bool, inside: bool| {
+            let mut c = Cone::new_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                4.0,
+                2.0,
+                start,
+                end,
+                2.0,
+                swap,
+                inside,
+                false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let mut kept = vec![
+            canonical(&k, 4.0, 2.0, 2.0, false, false),
+            canonical(&k, 2.0, 4.0, 2.0, true, true),
+            bounded(0.0, 360.0, false, true),
+        ];
+        for p in [SurfParamType::U, SurfParamType::V] {
+            let mut s = Surface::from(canonical(&k, 4.0, 2.0, 2.0, false, false));
+            s.reverse(&k, p).unwrap();
+            let SurfaceKind::Cone(c) = s.kind() else {
+                panic!("not a cone");
+            };
+            kept.push((**c).clone());
+        }
+        let mut lost = vec![
+            bounded(0.0, 90.0, false, false),
+            bounded(0.0, 90.0, true, false),
+            bounded(30.0, 200.0, false, true),
+            bounded(-180.0, 180.0, false, false),
+        ];
+        let mut s = Surface::from(canonical(&k, 4.0, 2.0, 2.0, false, false));
+        let d = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut part = Extent2d::from_bounds(0.1, d.min().y, 0.4, d.max().y);
+        s.trim_with_domain(&k, &mut part).unwrap();
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("not a cone");
+        };
+        lost.push((**c).clone());
+        for shift in [-4.2, 1.5] {
+            for (n, cone) in kept.iter().enumerate() {
+                let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
+                let gap = cone.moved_parameter_gap(&moved, shift);
+                assert!(
+                    gap.is_some_and(|g| g < 1e-12),
+                    "full turn {n}, shift {shift}: {gap:?}"
+                );
+            }
+            for (n, cone) in lost.iter().enumerate() {
+                let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
+                let gap = cone.moved_parameter_gap(&moved, shift);
+                assert!(
+                    gap.is_none_or(|g| g > 1.0),
+                    "part or other start {n}, shift {shift}: {gap:?}"
+                );
+            }
+        }
     }
 
     /// tangency-labs/solidcraft#15165: a truncated cone (bot 1, top 2, height 3) offset
@@ -4144,5 +4456,107 @@ mod tests {
                 "{origin:?} r={radius} end={end_ang}: {failed:?}"
             );
         }
+    }
+
+    /// A tall small-radius cylinder or cone far from the origin (#29848): rational-weight
+    /// rounding on the arc's middle control point (`~1-2 ULP` of the world coordinate) is
+    /// divided by the small radius when forming `top.frame.x_axis()`, leaving a small
+    /// component along the axis. Keeping the canonical Z axis aligned with the ruling (and
+    /// the cone axis) prevents `new_cylinder_bounded` / `new_bounded` from tilting the
+    /// generator off the NURBS form over the tall height (`SmSurfOfRevolution::Test #10`).
+    #[test]
+    fn tall_thin_cylinder_and_cone_far_from_origin_keep_axis_and_pass_assert_valid() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::surface::surface::Surface;
+
+        let k = kernel();
+        // Axis-aligned (from offsetting a r=3000.01 fillet inward by 3000.0 at 60 m scale)
+        // and oblique-axis tall thin cylinders.
+        let oblique_z = Vec3::new(0.6, 0.8, 0.0);
+        let oblique_x = Vec3::new(-0.8, 0.6, 0.0);
+        let oblique_y = oblique_z.cross(oblique_x);
+        let cases = [
+            (
+                "axis-aligned offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z,
+            ),
+            (
+                "oblique offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                oblique_x,
+                oblique_y,
+                oblique_z,
+            ),
+        ];
+        for (label, origin, x, y, expected_z) in cases {
+            let mut outer = Cone::new_cylinder_bounded(
+                origin, x, y, 3000.01, 0.0, 90.0, 22000.0, false, false, false,
+            );
+            outer.make_nurb(&k).unwrap();
+            let inner = outer
+                .create_offset_surface(&k, -3000.0, 0.0)
+                .unwrap()
+                .expect("offset cylinder");
+            let nurbs = inner.rev().base().clone();
+            let found = Cone::is_nurb_surface_cylinder(&k, &nurbs, 1.0)
+                .unwrap()
+                .expect("recognised cylinder");
+            let found_z = found.rev().position().z_axis();
+            assert!(
+                (found_z - expected_z).length() < 1e-12,
+                "{label}: axis tilted: {found_z:?} vs {expected_z:?}"
+            );
+            let surface = Surface::from(found);
+            let mut reports = AssertArray::new();
+            let valid = surface
+                .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+            assert!(
+                valid && failed.is_empty(),
+                "{label}: assert_valid failed: {failed:?}"
+            );
+        }
+
+        // Tall narrow cone far from the origin recognised by `is_nurb_surface_cone`.
+        let mut outer_cone = Cone::new_bounded(
+            Point3::new(56999.99, 36999.99, 3000.0),
+            Vec3::X,
+            Vec3::Y,
+            3000.01,
+            3000.02,
+            0.0,
+            90.0,
+            22000.0,
+            false,
+            false,
+            false,
+        );
+        outer_cone.make_nurb(&k).unwrap();
+        let inner_cone = outer_cone
+            .create_offset_surface(&k, -3000.0, 0.0)
+            .unwrap()
+            .expect("offset cone");
+        let found_cone = Cone::is_nurb_surface_cone(&k, inner_cone.rev().base(), 1.0)
+            .unwrap()
+            .expect("recognised cone");
+        let found_cone_z = found_cone.rev().position().z_axis();
+        assert!(
+            (found_cone_z - Vec3::Z).length() < 1e-10,
+            "cone axis tilted: {found_cone_z:?}"
+        );
+        let cone_surface = Surface::from(found_cone);
+        let mut reports = AssertArray::new();
+        let valid = cone_surface
+            .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+            .unwrap();
+        let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+        assert!(
+            valid && failed.is_empty(),
+            "cone assert_valid failed: {failed:?}"
+        );
     }
 }

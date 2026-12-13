@@ -7,12 +7,12 @@
 //! reaches the design through SolidCraft's MCP server instead), and terminal login, so an agent
 //! that needs one describes a command for the user to run rather than asking for a key.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// One advertised value, with an optional human-readable group label.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConfigChoice {
     pub value: String,
     pub name: String,
@@ -20,8 +20,8 @@ pub struct ConfigChoice {
     pub group: Option<String>,
 }
 /// A supported ACP select option; identifiers and categories belong to the agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
@@ -277,13 +277,16 @@ pub fn plan_text(call: &Value) -> Option<String> {
 }
 
 /// The MCP server the agent starts to reach the design: `solidcraft-cli mcp --connect` bridged to
-/// this app's control port. The server finds the port's token in the token file the app wrote
+/// this app's control port. `cli` is usually SolidCraft's own executable, with `--cli` first in
+/// `cli_args` ([`super::bridge_cli`]). The server finds the port's token in the token file the app wrote
 /// (docs/control-protocol.md), so the token never travels through the agent, and it keeps its
 /// folder limits (docs/mcp.md): only folders the user explicitly allowed in `allow_paths`, never
 /// `--allow-any-path`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpBridge {
     pub cli: std::path::PathBuf,
+    /// Arguments before `mcp`: `--cli` when `cli` is the app's own executable.
+    pub cli_args: Vec<String>,
     pub port: u16,
     pub allow_paths: Vec<std::path::PathBuf>,
 }
@@ -298,7 +301,7 @@ impl McpBridge {
             .token_path(self.port)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .and_then(absolute_path);
-        let mut args = vec!["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)];
+        let mut args = self.mcp_args();
         for dir in &self.allow_paths {
             let text = dir.to_string_lossy();
             let trimmed = text.trim();
@@ -314,11 +317,17 @@ impl McpBridge {
             "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
         })
     }
+    /// The arguments that start the MCP server: [`Self::cli_args`], then `mcp --connect`.
+    pub fn mcp_args(&self) -> Vec<String> {
+        let mut args = self.cli_args.clone();
+        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
+        args
+    }
     /// The same bridge for an agent inside WSL: the CLI as WSL sees it. It still runs on the
     /// Windows side (WSL starts Windows programs itself), so the port and `--allow-path` folders
     /// stay as Windows paths.
     pub fn in_wsl(&self) -> McpBridge {
-        McpBridge { cli: wsl_path(&self.cli), port: self.port, allow_paths: self.allow_paths.clone() }
+        McpBridge { cli: wsl_path(&self.cli), cli_args: self.cli_args.clone(), port: self.port, allow_paths: self.allow_paths.clone() }
     }
 }
 
@@ -363,14 +372,21 @@ fn bridge_env(xdg_data_home: Option<std::ffi::OsString>, control_dir: Option<std
 /// What every session is told about where it is. An agent with no route for it in
 /// [`session_new_params`] doesn't get it.
 pub const SYSTEM_NOTE: &str = "You are running inside SolidCraft, a parametric 3D CAD application, as the user's assistant. \
-The open design is reachable through the `solidcraft-app` MCP server: use its tools (list_commands, batch, execute, inspect_design, \
-measure, screenshot, set_parameter, undo, skill_reference) to read and change the design the user is looking at, and verify with \
+The open design is reachable through the `solidcraft-app` MCP server. Call each of its tools by exactly the name your tool list \
+gives it: in Claude Code that is the full name (`mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on), \
+not the short name this note and the server's instructions use; where your list gives the short name, use that. Its tools (find_commands, call_command, batch, inspect_design, measure, \
+body_topology, screenshot, pending, skill_reference) read and change the design the user is looking at; verify with \
 measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
-SKILL.md has the workflow, its reference.md the command shapes and this version's traps), work the numbers out first, and after \
-each stage compare `measure` with them. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
+SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
+building, write down the checks the result must pass with the numbers you expect (critical dimensions and fits, hole positions, \
+walls, clearance, joint travel, manufacturability), then build, run them, fix and repeat until all pass (`skill_reference` for \
+`solidcraft-checking`, file `reference/check-loop.md`, maps each check to a command). Before each command say what it should \
+change and compare with what it did; after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), \
+name the cause in one line and fix that. Report the results, say plainly what still fails, and never say done without a \
+passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
-tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
-For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use execute with command `assistant.review_hole` \
+tools. Read a file or folder with your own read tools only when the user attached it by path or allowed its folder in Preferences; to read another, ask the user to attach it. \
+For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use call_command with id `assistant.review_hole` \
 and params {target: exact body name, position: [x,y,z] on its face, diameter, depth?}. All numbers are in millimetres; omit depth for through all. \
 Call it on its own. It waits for the person to review the cut in the model or cancel. The result of an applied review is the actual Hole result; \
 do not drill it again or bypass a cancellation. Use the normal `solid.hole` for fully specified edits without review. \
@@ -379,19 +395,56 @@ On a drawing, make section views and their section lines with `drawing.view.sect
 view, cannot be selected as section lines or dimensions, and do not update the model. If a drawing object has no command, say so \
 and explain the limitation instead of drawing an imitation. Keep answers short.";
 
-/// The most of the user's custom instructions (#8220) a session gets, in characters: the
-/// Preferences field takes no more, and a longer text from an edited settings file is cut here.
-pub const INSTRUCTIONS_LIMIT: usize = 4000;
+/// The most of the user's custom instructions (#8220, raised in #28300) a session gets, in
+/// characters: the Preferences field takes no more, and a longer text from an edited settings
+/// file is cut here.
+pub const INSTRUCTIONS_LIMIT: usize = 8_000;
+
+/// Trimmed custom instructions capped at [`INSTRUCTIONS_LIMIT`].
+pub fn normalized_instructions(instructions: &str) -> String {
+    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
+    text.trim_end().to_owned()
+}
 
 /// [`SYSTEM_NOTE`] with the user's custom instructions (#8220) after it. Blank instructions leave
 /// the note as it is.
 pub fn system_note(instructions: &str) -> String {
-    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
-    let text = text.trim_end();
+    let text = normalized_instructions(instructions);
     if text.is_empty() {
         return SYSTEM_NOTE.to_string();
     }
     format!("{SYSTEM_NOTE}\n\nThe user's custom instructions, set in SolidCraft's preferences:\n{text}")
+}
+
+/// Note prepended to the next prompt of a running ACP session when the user edits or clears
+/// custom instructions in SolidCraft's preferences (#30782).
+pub fn instructions_update_note(instructions: &str) -> String {
+    let text = normalized_instructions(instructions);
+    if text.is_empty() {
+        "[SolidCraft preferences update] The user cleared their custom instructions in SolidCraft's preferences. Disregard any earlier custom instructions for the rest of this conversation.".to_string()
+    } else {
+        format!(
+            "[SolidCraft preferences update] The user updated their custom instructions in SolidCraft's preferences. Follow these updated custom instructions for the rest of this conversation (replacing any earlier custom instructions):\n{text}"
+        )
+    }
+}
+
+/// Prepend an [`instructions_update_note`] to `parts` without mutating the visible transcript.
+pub fn prepend_instructions_update(parts: &[super::backend::PromptPart], instructions: &str) -> Vec<super::backend::PromptPart> {
+    use super::backend::PromptPart;
+    let note = instructions_update_note(instructions);
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    match parts.split_first() {
+        Some((PromptPart::Text(first), rest)) => {
+            out.push(PromptPart::Text(format!("{note}\n\n{first}")));
+            out.extend(rest.iter().cloned());
+        }
+        _ => {
+            out.push(PromptPart::Text(note));
+            out.extend(parts.iter().cloned());
+        }
+    }
+    out
 }
 
 /// The Claude Code adapter's own tools that reach the computer rather than the design: turned off
@@ -965,8 +1018,99 @@ fn usage_update(u: &Value) -> Option<super::backend::Usage> {
     let input_tokens = pick(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "used"]);
     let output_tokens = pick(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
     let context_window = pick(&["contextWindow", "context_window", "size", "maxTokens", "max_tokens"]);
-    let usage = super::backend::Usage { input_tokens, output_tokens, context_window };
+    let compact_window = pick(&["compactWindow", "compact_window", "autoCompactWindow", "auto_compact_window"]).filter(|&w| w > 0);
+    let usage = super::backend::Usage { input_tokens, output_tokens, context_window, compact_window };
     (!usage.is_empty()).then_some(usage)
+}
+
+/// Auto-compaction overrides configured by the user for Claude Code (`~/.claude/settings.json`,
+/// `~/.claude/settings.local.json`, or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeCompactSettings {
+    pub auto_compact_window: Option<u64>,
+    pub autocompact_pct: Option<u64>,
+}
+
+fn parse_pct_value(v: &Value) -> Option<u64> {
+    let n = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (1..=100).contains(&n).then_some(n)
+}
+
+/// Parse `autoCompactWindow` and `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` from one Claude settings
+/// JSON document; invalid JSON or out-of-range values are ignored.
+pub fn parse_claude_compact_settings(text: &str) -> ClaudeCompactSettings {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return ClaudeCompactSettings::default() };
+    let auto_compact_window = v.get("autoCompactWindow").and_then(Value::as_u64).filter(|&w| w > 0);
+    let autocompact_pct = v.pointer("/env/CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").and_then(parse_pct_value);
+    ClaudeCompactSettings { auto_compact_window, autocompact_pct }
+}
+
+/// Read Claude Code's compaction settings from `dir/settings.json`, overlaid by
+/// `dir/settings.local.json` and an optional process `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` value.
+pub fn read_claude_compact_settings_from(dir: &std::path::Path, env_pct_override: Option<&str>) -> ClaudeCompactSettings {
+    let mut cfg = ClaudeCompactSettings::default();
+    for file in ["settings.json", "settings.local.json"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+            let next = parse_claude_compact_settings(&text);
+            if next.auto_compact_window.is_some() {
+                cfg.auto_compact_window = next.auto_compact_window;
+            }
+            if next.autocompact_pct.is_some() {
+                cfg.autocompact_pct = next.autocompact_pct;
+            }
+        }
+    }
+    if let Some(raw) = env_pct_override
+        && let Ok(pct) = raw.trim().parse::<u64>()
+        && (1..=100).contains(&pct)
+    {
+        cfg.autocompact_pct = Some(pct);
+    }
+    cfg
+}
+
+/// Claude Code's effective compaction settings on this computer (`CLAUDE_CONFIG_DIR` or
+/// `~/.claude`, plus `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+pub fn claude_compact_settings() -> ClaudeCompactSettings {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|home| home.join(".claude"))
+    });
+    let env_pct = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    match dir {
+        Some(dir) => read_claude_compact_settings_from(&dir, env_pct.as_deref()),
+        None => {
+            let mut cfg = ClaudeCompactSettings::default();
+            if let Some(raw) = env_pct.as_deref()
+                && let Ok(pct) = raw.trim().parse::<u64>()
+                && (1..=100).contains(&pct)
+            {
+                cfg.autocompact_pct = Some(pct);
+            }
+            cfg
+        }
+    }
+}
+
+/// Effective auto-compaction window for a model whose raw context window is `model_window`.
+/// Returns `Some(cap)` only when the configured limit is strictly smaller than `model_window`.
+pub fn effective_compact_window(model_window: u64, cfg: &ClaudeCompactSettings) -> Option<u64> {
+    if model_window == 0 {
+        return None;
+    }
+    let mut cap = model_window;
+    if let Some(w) = cfg.auto_compact_window.filter(|&w| w > 0) {
+        cap = cap.min(w);
+    }
+    if let Some(pct) = cfg.autocompact_pct.filter(|&p| (1..100).contains(&p)) {
+        let pct_cap = cap.saturating_mul(pct) / 100;
+        if pct_cap > 0 {
+            cap = cap.min(pct_cap);
+        }
+    }
+    (cap < model_window).then_some(cap)
 }
 
 /// The answer to a permission request: the option picked, or `None` for "cancelled".
@@ -1050,6 +1194,30 @@ mod tests {
         assert!(is_bridge_tool(&format!("mcp__{BRIDGE_NAME}__batch"), Some("other")));
     }
 
+    /// #29607: a Claude Code agent called the bridge's `inspect_design` by its short name, which
+    /// no tool of its list has. The note says to use exactly the name the agent's tool list gives:
+    /// the full name in Claude Code, the short one where the list has it (an API endpoint's
+    /// conversation gets the same note, and its tools are `inspect_design`, `batch`). It names
+    /// only tools the bridge lists (`solidcraft_mcp::CORE_TOOLS`): Claude Code calls nothing else.
+    #[test]
+    fn the_note_names_the_bridges_tools_as_the_agent_calls_them() {
+        for tool in ["inspect_design", "batch"] {
+            assert!(SYSTEM_NOTE.contains(&format!("`mcp__{BRIDGE_NAME}__{tool}`")), "{tool}");
+        }
+        assert!(SYSTEM_NOTE.contains("by exactly the name your tool list gives it"));
+        assert!(SYSTEM_NOTE.contains("where your list gives the short name, use that"));
+        assert!(!SYSTEM_NOTE.contains("never by the short name"));
+        for tool in
+            ["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"]
+        {
+            assert!(SYSTEM_NOTE.contains(tool), "{tool}");
+        }
+        for unlisted in ["list_commands", "set_parameter", "undo", "use execute"] {
+            assert!(!SYSTEM_NOTE.contains(unlisted), "{unlisted}");
+        }
+        assert!(SYSTEM_NOTE.contains("call_command with id `assistant.review_hole`"));
+    }
+
     /// #20731: the note sends drawing work to the real commands and says to explain a limitation
     /// rather than imitate a section line or a dimension with free lines or text.
     #[test]
@@ -1104,7 +1272,7 @@ mod tests {
 
     #[test]
     fn the_session_gets_the_bridged_mcp_server_without_a_token_or_any_path() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         let p = session_new_params(std::path::Path::new("/home/u/designs"), Some(&b), &json!({}), SYSTEM_NOTE, true);
         let s = &p["mcpServers"][0];
         assert_eq!(s["name"], BRIDGE_NAME);
@@ -1127,6 +1295,7 @@ mod tests {
     fn the_bridged_mcp_server_forwards_configured_allow_paths() {
         let b = McpBridge {
             cli: "/opt/solidcraft/solidcraft-cli".into(),
+            cli_args: Vec::new(),
             port: 41234,
             allow_paths: vec![" /work/cad ".into(), "".into(), "/work/shared".into()],
         };
@@ -1144,7 +1313,7 @@ mod tests {
     /// recognised (#16458).
     #[test]
     fn claude_code_gets_only_the_chats_server_and_named_tools() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         for (bridge, claude) in [(Some(&b), true), (None, true), (None, false)] {
             let p = session_new_params(std::path::Path::new("/tmp"), bridge, &json!({}), SYSTEM_NOTE, claude);
             let options = &p["_meta"]["claudeCode"]["options"];
@@ -1200,6 +1369,8 @@ mod tests {
         let note = system_note("\n  Use M3 screws.\nPrint flat side down.  \n");
         assert!(note.starts_with(SYSTEM_NOTE), "{note}");
         assert!(note.ends_with("preferences:\nUse M3 screws.\nPrint flat side down."), "{note}");
+        let over_old_limit = system_note(&"ż".repeat(6_000));
+        assert_eq!(over_old_limit.chars().filter(|c| *c == 'ż').count(), 6_000);
         let note = system_note(&"ż".repeat(INSTRUCTIONS_LIMIT + 10));
         assert_eq!(note.chars().filter(|c| *c == 'ż').count(), INSTRUCTIONS_LIMIT);
     }
@@ -1223,17 +1394,22 @@ mod tests {
         assert_eq!(wsl("/home/u/designs"), "/home/u/designs");
         assert_eq!(wsl(r"\\server\share\x"), r"\\server\share\x");
 
-        let b =
-            McpBridge { cli: r"C:\Program Files\SolidCraft\solidcraft-cli.exe".into(), port: 41234, allow_paths: vec![r"D:\Projects\CAD".into()] };
+        let b = McpBridge {
+            cli: r"C:\Program Files\SolidCraft\solidcraft.exe".into(),
+            cli_args: vec!["--cli".into()],
+            port: 41234,
+            allow_paths: vec![r"D:\Projects\CAD".into()],
+        };
         let p = session_new_params(&wsl_path(std::path::Path::new(r"C:\Users\u\work")), Some(&b.in_wsl()), &json!({}), SYSTEM_NOTE, true);
         assert_eq!(p["cwd"], "/mnt/c/Users/u/work");
-        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft-cli.exe");
-        assert_eq!(p["mcpServers"][0]["args"], json!(["mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
+        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft.exe");
+        assert_eq!(p["mcpServers"][0]["args"], json!(["--cli", "mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
     }
 
     #[test]
     fn absolute_path_preserves_absolute_paths() {
-        let path = std::path::PathBuf::from("/tmp/solidcraft/control");
+        // `/tmp/...` has no drive letter, so Windows reads it as relative.
+        let path = std::env::temp_dir().join("solidcraft").join("control");
         assert_eq!(absolute_path(path.clone()), Some(path));
     }
 
@@ -1422,7 +1598,12 @@ mod tests {
             parse(std_acp),
             Some(Incoming::Usage {
                 session: "s1".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(12_400), output_tokens: None, context_window: Some(200_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(12_400),
+                    output_tokens: None,
+                    context_window: Some(200_000),
+                    compact_window: None,
+                },
             })
         );
         let detailed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"usage_update","inputTokens":3500,"outputTokens":420,"contextWindow":128000}}}"#;
@@ -1430,19 +1611,58 @@ mod tests {
             parse(detailed),
             Some(Incoming::Usage {
                 session: "s2".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(3_500), output_tokens: Some(420), context_window: Some(128_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(3_500),
+                    output_tokens: Some(420),
+                    context_window: Some(128_000),
+                    compact_window: None,
+                },
             })
         );
-        let nested = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"usage_update","usage":{"prompt_tokens":900,"completion_tokens":150},"max_tokens":64000}}}"#;
+        let nested = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"usage_update","usage":{"prompt_tokens":900,"completion_tokens":150},"max_tokens":64000,"autoCompactWindow":48000}}}"#;
         assert_eq!(
             parse(nested),
             Some(Incoming::Usage {
                 session: "s3".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(900), output_tokens: Some(150), context_window: Some(64_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(900),
+                    output_tokens: Some(150),
+                    context_window: Some(64_000),
+                    compact_window: Some(48_000),
+                },
             })
         );
         let empty = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}}"#;
         assert_eq!(parse(empty), Some(Incoming::Ignored));
+    }
+
+    #[test]
+    fn claude_compact_settings_apply_window_and_pct_overrides() {
+        let dir = std::env::temp_dir().join(format!("sc-claude-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"autoCompactWindow": 600000}"#).unwrap();
+
+        let cfg = read_claude_compact_settings_from(&dir, None);
+        assert_eq!(cfg, ClaudeCompactSettings { auto_compact_window: Some(600_000), autocompact_pct: None });
+        assert_eq!(effective_compact_window(1_000_000, &cfg), Some(600_000));
+        assert_eq!(effective_compact_window(200_000, &cfg), None, "never exceeds smaller model window");
+
+        // settings.local.json overrides settings.json, and env overrides both.
+        std::fs::write(dir.join("settings.local.json"), r#"{"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80"}}"#).unwrap();
+        let local = read_claude_compact_settings_from(&dir, None);
+        assert_eq!(effective_compact_window(1_000_000, &local), Some(480_000));
+        let with_env = read_claude_compact_settings_from(&dir, Some("50"));
+        assert_eq!(effective_compact_window(1_000_000, &with_env), Some(300_000));
+
+        // Corrupt JSON or out-of-range values are ignored cleanly.
+        assert_eq!(parse_claude_compact_settings("not json"), ClaudeCompactSettings::default());
+        assert_eq!(
+            parse_claude_compact_settings(r#"{"autoCompactWindow": 0, "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "150"}}"#),
+            ClaudeCompactSettings::default()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// In a session for the adapter the chat recognises, Claude Code's read tools are on and ask

@@ -12,6 +12,10 @@ use crate::error::ErrorKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeepStop {
+    /// A kept boss stands on a curved face and a round reaches its footprint: its walls are
+    /// continued down only along a planar face's normal (#26006; [`ErrorKind::Unsupported`];
+    /// noted `NotExact`).
+    BossOnCurvedFace,
     /// The kept round's rails and creases enclose no part of the body, or all of it
     /// ([`ErrorKind::NotFound`]; noted `BadMerge`).
     RoundNotClosed,
@@ -38,6 +42,7 @@ impl KeepStop {
     )]
     pub const fn class(self) -> ErrorKind {
         match self {
+            Self::BossOnCurvedFace => ErrorKind::Unsupported,
             Self::RoundNotClosed => ErrorKind::NotFound,
             Self::RoundNotSewn => ErrorKind::Failed,
             Self::WallMeetsNoRound => ErrorKind::NotFound,
@@ -48,6 +53,9 @@ impl KeepStop {
 
     pub(super) const fn what(self) -> &'static str {
         match self {
+            Self::BossOnCurvedFace => {
+                "a round reaches a kept boss standing on a curved face, whose walls are not continued down a curved face"
+            }
             Self::RoundNotClosed => "a round kept round a feature does not close on the body",
             Self::RoundNotSewn => "a round kept round a feature does not sew into the body",
             Self::WallMeetsNoRound => "a kept boss's wall continued down meets no round",

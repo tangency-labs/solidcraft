@@ -135,26 +135,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // Resolve saved intent before opening a GPU or explicitly settling geometry.
     // Width/height/exposure only change this validated inline settings clone.
-    let (mut params, needs_gpu) = runtime.request(&session, settings)?;
+    let (params, needs_gpu) = runtime.request(&session, settings)?;
     // The machine admission policy may accompany any saved setup; it does not
     // replace the setup's image-quality options or alter the saved document.
     let cpu_host = CpuHost::for_platform().map_err(|e| e.to_string())?;
     cpu_host.set_native_memory_policy(memory_policy);
     session.set_render_job_host(Some(cpu_host)).map_err(|e| e.to_string())?;
-    if needs_gpu {
+    let gpu_host = if needs_gpu {
         let gpu_host = solidcraft_gpu::path::host().map_err(|e| e.to_string())?;
         gpu_host.set_native_memory_policy(memory_policy);
-        session.register_render_job_host(gpu_host).map_err(|e| e.to_string())?;
+        session.register_render_job_host(gpu_host.clone()).map_err(|e| e.to_string())?;
+        Some(gpu_host)
+    } else {
+        None
+    };
+    let rendered = render(&mut session, params, setup.is_none(), &out, overwrite, timeout);
+    // The process exits next: a worker still dropping a GPU job, cancelled at the timeout or
+    // done, races the driver's exit handlers (a crash on Linux with NVIDIA, #26384).
+    if let Some(host) = gpu_host
+        && !host.close(std::time::Duration::from_secs(5))
+    {
+        solidcraft_engine::note!("warning: the GPU render was still stopping as the command ended");
     }
+    rendered
+}
+
+/// Capture the scene, render it (with a fitted camera when `fit_camera`), and export the image to
+/// `out`, waiting at most `timeout` seconds for the job.
+fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str, overwrite: bool, timeout: u64) -> Result<(), String> {
     session.execute("render.scene", &json!({})).map_err(|e| e.to_string())?;
-    if setup.is_none() {
+    if fit_camera {
         let camera = if let Some(camera) = session.camera {
             camera
         } else {
             let mut camera = RenderSetup::default().camera;
-            camera.fit(&solidcraft_engine::render::view_bounds(
-                &solidcraft_engine::product_scene::extract(&session).map_err(|e| e.to_string())?.bounds,
-            ));
+            camera
+                .fit(&solidcraft_engine::render::view_bounds(&solidcraft_engine::product_scene::extract(session).map_err(|e| e.to_string())?.bounds));
             camera
         };
         params["settings"]["camera"] = json!(camera);

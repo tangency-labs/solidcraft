@@ -1,5 +1,5 @@
 use super::{Mesh, bores::Circle};
-use solidcore_kernel::math::det;
+use cad_geom::det;
 use std::collections::{BTreeMap, BTreeSet};
 
 const EPS: f64 = 0.003;

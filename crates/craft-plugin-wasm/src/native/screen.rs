@@ -130,7 +130,7 @@ impl ScreenSession {
             None => None,
         };
         let state = ScreenState {
-            limits: store_limits(&limits, 1_000_000),
+            limits: store_limits(&limits, 1_000_000).inner,
             file,
             log_bytes: 0,
             deadline: Instant::now() + Duration::from_millis(limits.deadline_ms),

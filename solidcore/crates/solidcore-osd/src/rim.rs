@@ -1,6 +1,6 @@
 use super::{Mesh, bores::Circle};
+use cad_geom::det;
 use serde_json::{Value, json};
-use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Edge = (usize, usize);

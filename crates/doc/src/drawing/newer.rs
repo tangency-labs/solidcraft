@@ -194,6 +194,12 @@ impl NewerDrawing {
         plan.read(value, "placed_symbols", "placed symbol", super::symbol::MAX_PLACEMENTS, |placed: PlacedSymbol| {
             [owner(&placed.anchor), Some(placed.symbol)]
         })?;
+        plan.read(value, "feature_frames", "feature control frame", super::gdt::MAX_FEATURE_FRAMES, |f: super::gdt::FeatureFrame| {
+            [Some(f.view), f.controls.dimension()]
+        })?;
+        plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
+            [Some(d.view), d.controls.dimension()]
+        })?;
         plan.read(value, image::FILES, "image", image::MAX_IMAGES, |_: ImageFile| [None, None])?;
         plan.read(value, image::PLACED, "placed image", image::MAX_SHEET_IMAGES, |image: SheetImage| [Some(image.sheet), Some(image.image)])?;
         plan.read(value, image::LOGOS, "title block logo", super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS, |logo: image::LogoCell| {
@@ -361,6 +367,8 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "patterns" => d.patterns.len(),
         "symbols" => d.symbols.len(),
         "placed_symbols" => d.placed_symbols.len(),
+        "feature_frames" => d.feature_frames.len(),
+        "datum_features" => d.datum_features.len(),
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),

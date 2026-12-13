@@ -1,6 +1,6 @@
 use super::{Mesh, placement::Placement};
+use cad_geom::det;
 use serde_json::{Map, Value, json};
-use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, HashSet};
 
 type Color = [u8; 3];
@@ -147,12 +147,12 @@ pub struct MeshGroup {
     pub name: String,
     #[serde(skip)]
     pub component: usize,
-    positions: Vec<f32>,
-    triangles: Vec<usize>,
+    pub positions: Vec<f32>,
+    pub triangles: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    corner_normals: Vec<f32>,
+    pub corner_normals: Vec<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    color: Option<[f64; 3]>,
+    pub color: Option<[f64; 3]>,
 }
 impl MeshGroup {
     pub fn replace_geometry(&mut self, mesh: Mesh) {
@@ -160,6 +160,59 @@ impl MeshGroup {
         self.triangles = mesh.indices;
         self.corner_normals.clear();
     }
+}
+/// Large single-colour drawings can hand off the original indices and points.
+/// Only split and reindex when more than one colour is actually used.
+pub(super) fn into_mesh_groups(
+    mut mesh: Mesh,
+    attrs: Attributes,
+    name: &str,
+) -> Result<Vec<MeshGroup>, String> {
+    mesh.release_vertex_index();
+    let mut colours = HashSet::new();
+    for &colour in &mesh.colors {
+        colours.insert(colour);
+        if colours.len() > 1024 {
+            return Err("OSD exceeds the mesh colour group limit".into());
+        }
+    }
+    if colours.len() > 1 {
+        return Ok(mesh_groups(&mesh, &attrs, name, &[]));
+    }
+    // A collapsed triangle or an unfinished strip can leave unreferenced
+    // points. Keep them out of the body's extent, just as reindexing does.
+    let mut remap = vec![0; mesh.points.len()];
+    for &id in &mesh.indices {
+        *remap.get_mut(id).ok_or("Invalid OSD mesh vertex index")? = 1;
+    }
+    let mut used = 0;
+    let mut slots = remap.iter_mut();
+    mesh.points.retain(|_| {
+        let Some(id) = slots.next().filter(|id| **id != 0) else {
+            return false;
+        };
+        *id = used;
+        used += 1;
+        true
+    });
+    for id in &mut mesh.indices {
+        *id = *remap.get(*id).ok_or("Invalid OSD mesh vertex index")?;
+    }
+    drop(remap);
+    let color = mesh.colors.first().copied().flatten();
+    let corner_normals = if attrs.normals.iter().all(Option::is_some) {
+        attrs.normals.into_iter().flatten().flatten().collect()
+    } else {
+        Vec::new()
+    };
+    Ok(vec![MeshGroup {
+        name: name.into(),
+        component: 0,
+        positions: mesh.points.into_iter().flatten().collect(),
+        triangles: mesh.indices,
+        corner_normals,
+        color: color.map(|c| c.map(|x| f64::from(x) / 255.)),
+    }])
 }
 pub fn mesh_groups(
     mesh: &Mesh,

@@ -145,7 +145,7 @@
 use crate::blend::fillet_custom_solver::{
     offset_compute_inward_vector, offset_evaluate_1st, offset_evaluate_2nd, offset_evaluate_point,
     offset_local_point_solve, offset_natural_uv_domain, surface_global_point_solve,
-    ConstantRadiusAssistedFs, OffsetSurface, SurfaceId,
+    unique_surface_foot, ConstantRadiusAssistedFs, OffsetSurface, SurfaceId,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
@@ -1805,15 +1805,17 @@ impl ConstantDistanceFs {
         if !found_uv {
             let surface2 = self.solver.rail(other_rail)?;
             let domain2 = offset_natural_uv_domain(surface2);
-            let sols = surface_global_point_solve(
+            let off_surface2 = Surface::from(surface2.surface.clone());
+            let sols =
+                surface_global_point_solve(k, &off_surface2, None, &domain2, pnt, EFF_ZERO_SQ)?;
+            let Some(sol) = unique_surface_foot(
                 k,
-                &Surface::from(surface2.surface.clone()),
-                None,
+                &off_surface2,
+                surface2.surface.is_periodic(),
                 &domain2,
-                pnt,
-                EFF_ZERO_SQ,
-            )?;
-            let [sol] = *sols.as_slice() else {
+                &sols,
+            )?
+            else {
                 return Err(SolidError::blend_trace(
                     OP,
                     TraceFailure::NoSingleSurfaceFoot { count: sols.len() },

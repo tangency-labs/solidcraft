@@ -16,7 +16,6 @@
 use crate::blend::carried_face::{plane_normal, SQUARE};
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
@@ -54,11 +53,17 @@ pub struct StraightWedge {
 /// The wedge of `e` ([`StraightWedge`]), or `None` where the construction does not apply: an
 /// edge that is not a straight line between two vertices, a face of it that is not planar or
 /// does not hold the edge's line, faces that meet (almost) tangentially, or another concave
-/// edge at either end of it.
+/// edge at either end of it. `tol` is how far from a line the edge's curve may stray: the
+/// part's, which the caller measures once for all its edges.
 ///
 /// # Errors
 /// The kernel's errors from the topology lookups and evaluations.
-pub fn straight_wedge(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<StraightWedge>> {
+pub fn straight_wedge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<StraightWedge>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
         return Ok(None);
     };
@@ -82,13 +87,6 @@ pub fn straight_wedge(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Stra
         return Ok(None);
     }
     let concave = is_concave_edge(k, b, e)?;
-    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(size > 0.0 && size.is_finite()) {
-        return Ok(None);
-    }
-    let tol = (size * 1e-9).max(1e-9);
     let straight = match edge::curve(b, e)? {
         Some(c) => c.is_linear(k, tol, false)?.linear,
         None => false,

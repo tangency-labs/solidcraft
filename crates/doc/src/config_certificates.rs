@@ -69,11 +69,11 @@ pub(crate) fn cap_key(outer: &[String], holes: &[Vec<String>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn exact_region_signature(curves: &ExactSketchCurves, region: &solidcore_record::Region2) -> Option<solidcraft_kernel::CapSignature> {
+fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Region2) -> Option<solidcraft_kernel::CapSignature> {
     if region.outer.segs.len() + region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>() > 4096 || region.holes.len() > 128 {
         return None;
     }
-    let signature = |outline: &solidcore_record::Loop2| {
+    let signature = |outline: &cad_values::Loop2| {
         let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
         ids.sort();
         ids.dedup();
@@ -117,7 +117,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
     let mut counts = std::collections::BTreeMap::new();
     let mut bindings = Vec::with_capacity(bodies.len());
     for body in bodies {
-        let mut cached: Option<(&solidcore_record::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
+        let mut cached: Option<(&cad_values::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
         let mut values = Vec::new();
         for source in body.face_sources().into_iter().flatten() {
             let signature = if let Some(FaceSource::ExtrudeCap { region, high, .. }) = source {
@@ -514,6 +514,11 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
+    pub(crate) fn has_analytic_candidates(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
     /// The sketch curves a generated segment is drawn on: [`find_along`](Self::find_along)'s one
     /// curve, else every drawn curve that contains it or runs along and overlaps it (projections
     /// only where no drawn curve does), in the sketch's order. A segment two coincident curves
@@ -781,26 +786,26 @@ impl Document {
 /// in the definition's coordinates. `moved`: the definition frame also takes the body's in-place
 /// Moves ([`ModelBody::support_frame`]), as an anchor saved by 0.52 or 0.53 was measured in
 /// ([`crate::FaceAnchor::moved_frame`]).
-pub fn lineage_frame(body: &ModelBody, plane: &solidcore_record::Plane, moved: bool) -> Option<solidcore_record::Plane> {
+pub fn lineage_frame(body: &ModelBody, plane: &cad_values::Plane, moved: bool) -> Option<cad_values::Plane> {
     let n = plane.normal();
-    let frame = if moved { body.support_frame() } else { body.source_transform };
+    let frame = if moved { body.support_frame() } else { *body.source_transform };
     let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;
     let x = axis - n * axis.dot(n);
     let origin = origin - n * (origin - plane.origin).dot(n);
-    solidcore_record::Plane::new(origin, x, n.cross(x))
+    cad_values::Plane::new(origin, x, n.cross(x))
 }
 
 /// Whether Split Face split `body`'s faces on `plane` (a split line lies on it).
-fn split_on_purpose(body: &ModelBody, plane: &solidcore_record::Plane) -> bool {
+fn split_on_purpose(body: &ModelBody, plane: &cad_values::Plane) -> bool {
     let tolerance = 1e-6 * (1. + body.body.size());
     let on_plane = |line: &Vec<Vec3>| !line.is_empty() && line.iter().all(|p| (*p - plane.origin).dot(plane.normal()).abs() <= tolerance);
     body.body.split_lines().is_some_and(|lines| lines.iter().any(on_plane))
 }
 
 /// Whether two exact planes are one oriented plane (pieces of one face).
-pub(crate) fn same_oriented_plane(a: &solidcore_record::Plane, b: &solidcore_record::Plane, scale: f64) -> bool {
+pub(crate) fn same_oriented_plane(a: &cad_values::Plane, b: &cad_values::Plane, scale: f64) -> bool {
     a.normal().dot(b.normal()) >= 1. - 1e-8 && (b.origin - a.origin).dot(a.normal()).abs() <= 1e-7 * (1. + scale)
 }
 
@@ -809,13 +814,7 @@ impl Document {
     /// certificate's plane, or for a [`FaceCertificate::Lineage`] face the frame what built the
     /// body gives it (a sheet's panel's: the flat pattern's, see [`ModelBody::sketch_frame`]),
     /// else its current exact plane in the [`lineage_frame`].
-    pub fn anchor_face_plane(
-        &self,
-        body: &ModelBody,
-        index: usize,
-        certificate: Option<&FaceCertificate>,
-        moved: bool,
-    ) -> Option<solidcore_record::Plane> {
+    pub fn anchor_face_plane(&self, body: &ModelBody, index: usize, certificate: Option<&FaceCertificate>, moved: bool) -> Option<cad_values::Plane> {
         match certificate {
             Some(FaceCertificate::Lineage) => {
                 body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane, moved)))
@@ -1080,6 +1079,7 @@ mod tests {
     use crate::points::FacePick;
     use crate::{Document, FeatureKind, Model, ModelBody, Operation};
     use Vec3;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
@@ -1087,7 +1087,7 @@ mod tests {
         SolvedSketch {
             feature: 1,
             name: "sources".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles: Vec::new(),
@@ -1141,7 +1141,7 @@ mod tests {
         use Vec2;
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
-        let piece = span.part(0.5 + 2_f64.powi(-30), 0.875);
+        let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
         let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));

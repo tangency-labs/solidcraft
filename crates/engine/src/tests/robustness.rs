@@ -1,8 +1,9 @@
 //! Cases found by the robustness runs (`solidcraft-cli fuzz`, docs/robustness.md), cut down to
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -187,6 +188,43 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
 }
 
+/// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
+/// 0.5 chamfer between two faces at a right angle is 0.5 √2 wide, its inset narrows by
+/// 2 t tan 22.5° and closes at t = 0.854. At a wall of 2 it has no inset, so the cavity is
+/// the unchamfered part's and the outside keeps the chamfer, a prism of 0.5² / 2 by its length.
+///
+/// First part: 37.5 x 37.5 x 7.5 with a 10 x 17.5 slot, the top edge of the slot's wall
+/// x = 22.5 chamfered, open at the bottom. Body (37.5² - 10 17.5) 7.5 - 0.125 17.5; cavity
+/// the profile inset by 2, 33.5² - 14 17.5, times 5.5.
+///
+/// Second part: 20 x 40 x 15 with a 7.5 x 20 slot, the top edge of the slot's wall x = 5
+/// chamfered, open at the side x = 20. Body (20 40 - 7.5 20) 15 - 0.125 20; cavity
+/// (18 36 - 11.5 20) 11.
+#[test]
+fn shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity() {
+    let first = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": [[0, 0], [37.5, 0], [37.5, 37.5], [22.5, 37.5], [22.5, 20], [12.5, 20], [12.5, 37.5], [0, 37.5], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 7.5}},
+        {"command": "solid.chamfer", "params": {"distance": 0.5, "edges": [[22.5, 28.75, 7.5]]}},
+        {"command": "solid.shell", "params": {"faces": [[17.0, 17.5, 0]], "thickness": 2}}
+    ]));
+    let want = (37.5 * 37.5 - 10.0 * 17.5) * 7.5 - 0.125 * 17.5 - (33.5 * 33.5 - 14.0 * 17.5) * 5.5;
+    assert!((total_volume(&first) - want).abs() < 1e-6, "{} {want}", total_volume(&first));
+
+    let second = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0], [20, 40], [12.5, 40], [12.5, 20], [5, 20], [5, 40], [0, 40], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 15}},
+        {"command": "solid.chamfer", "params": {"distance": 0.5, "edges": [[5, 30, 15]]}},
+        {"command": "solid.shell", "params": {"faces": [[20, 20, 7.5]], "thickness": 2}}
+    ]));
+    let want = (20.0 * 40.0 - 7.5 * 20.0) * 15.0 - 0.125 * 20.0 - (18.0 * 36.0 - 11.5 * 20.0) * 11.0;
+    assert!((total_volume(&second) - want).abs() < 1e-6, "{} {want}", total_volume(&second));
+}
+
 fn total_volume(s: &Session) -> f64 {
     s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(0.0)).sum()
 }
@@ -348,6 +386,33 @@ fn fixed_seeds_run_clean() {
 
 const FIXED_SEEDS: &[u64] = &[3, 5, 11, 16, 21, 29, 33, 35];
 
+/// #29713: a hollow cylinder (R20 × 60, closed 2.4 mm wall) with a square notch in its top rim
+/// exactly as deep as the wall, so the notch's flat side touches the hollow along a line. A small
+/// round or chamfer on an outer rim takes a few mm³ off; it came back with the hollow added, at
+/// 128888 mm³, more than the solid cylinder holds, and no error.
+#[test]
+fn a_rim_blend_beside_a_notch_touching_the_hollow_keeps_the_hollow() {
+    let base = json!([
+        {"command": "solid.cylinder", "params": {"radius": 20, "height": 60, "base": [0, 0, 0], "body_name": "Part"}},
+        {"command": "solid.shell", "params": {"faces": [], "thickness": 2.4, "body": "Part"}},
+        {"command": "solid.box", "params": {"length": 4.8, "width": 4.8, "height": 20, "corner": [-2.4, 17.6, 40], "operation": "cut", "targets": ["Part"]}}
+    ]);
+    let v0 = total_volume(&script(base.clone()));
+    // the notch reaches the hollow along a line only: the wall alone, less the notch's bite
+    assert!((21_000.0..22_000.0).contains(&v0), "{v0}");
+    // A 0.28 round on a rim of radius 20 removes (1 - π/4)·0.28²·2π·20 ≈ 2.1 mm³ at most; a
+    // 0.28 chamfer there 0.28²/2·2π·20 ≈ 4.9 mm³.
+    for (command, params, most) in [
+        ("solid.fillet", json!({"edges": [[0, -20, 60]], "radius": 0.28}), 2.2),
+        ("solid.chamfer", json!({"edges": [[0, -20, 0]], "distance": 0.28}), 5.0),
+    ] {
+        let mut steps = base.as_array().cloned().unwrap_or_default();
+        steps.push(json!({"command": command, "params": params}));
+        let v = total_volume(&script(Value::Array(steps)));
+        assert!(v < v0 && v > v0 - most, "{command}: {v} from {v0}");
+    }
+}
+
 /// A lip, a groove and an outside lip on the rim of a rounded, shelled enclosure (#29: the
 /// lip's walls continue the shell's walls, which a boolean join couldn't do).
 #[test]
@@ -484,8 +549,8 @@ fn lens_volume(tube: f64, ball: f64) -> f64 {
         };
         let ring: f64 = (0..m)
             .map(|j| {
-                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).cos();
-                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).acos()
+                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).det_cos();
+                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).det_acos()
             })
             .sum::<f64>()
             * std::f64::consts::TAU

@@ -37,6 +37,11 @@
 //!   alone.
 //! - **Chamfers (not upstream).** [`delete_fillet_face`] also removes a chamfer:
 //!   four-sided ([`chamfer_sides`]), or a ring whose closed rails are not tangent.
+//! - **An end touching a tangent face (not upstream).** Where the end face touches a tangent
+//!   face along their side edge (a box's side in its cylinder's tangent plane), the new
+//!   corner is where that edge's curve crosses the other tangent surface
+//!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
+//!   and finds no corner.
 //! - **Ring fillets (not upstream).** [`delete_fillet_face`] hands a ring fillet to
 //!   [`ring::RingFilletRemoval`] (WR-605, the SolidCraft fork's tangency-labs/smlib
 //!   52bfef0; formerly `Kernel::fixes.fillet_removal_takes_ring_fillets`); upstream
@@ -311,6 +316,10 @@ fn curved_side_edge(decided: bool, drop_err: Option<SolidError>) -> SolidError {
 /// is `None`, [`FilletCornerInfo::new_side_edge_param`] is the new corner's parameter on
 /// the side edge's curve, which already reaches it.
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "upstream's independent SmFilletCornerInfo members and the not-upstream side tangency"
+)]
 pub struct FilletCornerInfo {
     /// `m_pVertex`.
     pub vertex: Option<VertexId>,
@@ -342,9 +351,17 @@ pub struct FilletCornerInfo {
     pub side_edge: Option<EdgeId>,
     /// `m_bHighEndOfSideEdge`.
     pub high_end_of_side_edge: bool,
+    /// Not upstream: the side edge is a tangent edge, the end face touching the tangent face
+    /// along it (a box's side in its cylinder's tangent plane). The new corner at this end is
+    /// then found on the side edge's curve (`FilletRemoval::corner_on_touching_side`).
+    pub side_edge_tangent: bool,
     /// `m_dNewSideEdgeParam`: the parameter of the srf/srf/srf intersection point on the
     /// side edge's curve.
     pub new_side_edge_param: f64,
+    /// Not upstream: the new corner is the side edge's far vertex (an end face whose edge
+    /// along the tangent face spans the fillet exactly, such as a flat cap across a round's
+    /// end), so no side edge is left: `DoRemoval` squeezes it into the corner's vertex.
+    pub side_edge_collapses: bool,
 }
 
 impl FilletCornerInfo {
@@ -731,6 +748,7 @@ impl FilletRemoval {
                 let vertex_edges = vertex::edges(b, vtx, None)?;
                 let mut side_edge = None;
                 let mut high_end = false;
+                let mut side_tangent = false;
                 if vertex_edges.len() == 3 {
                     let end_edge = self.end_edge(which_end)?;
                     let tan_edge = self.tan_edge(which_side)?;
@@ -742,6 +760,7 @@ impl FilletRemoval {
                         break;
                     }
                     let side = have(side_edge, RemovalInput::SideEdge)?;
+                    side_tangent = tangent(b, side)?;
 
                     // We will also want to know which end of the side edge we're at.
                     let side_vtx = edge::start_vertex(b, side)?;
@@ -767,6 +786,7 @@ impl FilletRemoval {
                 corner.uv_tan_surf_old = uv_tan;
                 corner.side_edge = side_edge;
                 corner.high_end_of_side_edge = high_end;
+                corner.side_edge_tangent = side_tangent;
             } // end inner loop
         } // end double loop on four corners, filling in surface uv and side-edge info
 
@@ -795,7 +815,14 @@ impl FilletRemoval {
     /// `CalcNewCornerVertices(lWhichEnd)`: the srf/srf/srf intersection of the end face
     /// with the two tangent faces at `which_end` (the surfaces evaluated out of bounds,
     /// their domains expanded): the new corner, its tolerance and its UV positions.
+    ///
+    /// Not upstream: where the end face touches one tangent face along their side edge, the
+    /// corner is [`FilletRemoval::corner_on_touching_side`]'s instead.
     fn calc_new_corner_vertices(&mut self, k: &Kernel, b: &Brep, which_end: usize) -> Result<()> {
+        if let Some(touching) = self.touching_side(which_end)? {
+            return self.corner_on_touching_side(k, b, which_end, touching);
+        }
+
         // Find what will be the new ends of the new Edge:
         // on each end, srf/srf/srf intersect the two tangent Faces and the end Face.
         let tan0 = out_of_bounds_copy(b, self.tan_face(0)?)?;
@@ -825,9 +852,125 @@ impl FilletRemoval {
             Err(e) => return Err(stopped_after(RemovalStop::CornerNotSolved, e)),
         };
 
+        self.set_new_corner(
+            k,
+            which_end,
+            [(&end_surf, sol.uv1), (&tan0, sol.uv2), (&tan1, sol.uv3)],
+        )
+    }
+
+    /// Not upstream: the side, if any, where the end face at `which_end` touches the
+    /// tangent face along their side edge: one side only (an end touching both tangent faces
+    /// leaves no corner between them).
+    fn touching_side(&self, which_end: usize) -> Result<Option<usize>> {
+        let touching = [
+            self.corner(which_end, 0)?.side_edge_tangent,
+            self.corner(which_end, 1)?.side_edge_tangent,
+        ];
+        Ok(match touching {
+            [true, false] => Some(0),
+            [false, true] => Some(1),
+            _ => None,
+        })
+    }
+
+    /// Not upstream: the new corner at `which_end` where the end face touches the tangent
+    /// face of side `touching` along their side edge. The three surfaces meet where two of
+    /// them are tangent, so the srf/srf/srf solve's Jacobian is singular at the corner and
+    /// Newton's method finds no root there (the tangential case of surface intersection:
+    /// Patrikalakis and Maekawa, *Shape Interrogation for Computer Aided Design and
+    /// Manufacturing*, 2002, chapter 5). The corner is then where the side
+    /// edge's curve, the curve the two touch along, crosses the other tangent surface, a
+    /// crossing at an angle that a curve/surface solve finds. The point's UV positions on
+    /// the end and touching surfaces are its drops onto them, from the old corner's.
+    fn corner_on_touching_side(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        which_end: usize,
+        touching: usize,
+    ) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+
+        let crossed = usize::from(touching == 0);
+        let corner = self.corner(which_end, touching)?;
+        let side = own(corner.side_edge, "a touching side is one with a side edge")?;
+        let (uv_end_old, uv_touching_old) = (corner.uv_end_surf_old, corner.uv_tan_surf_old);
+        let span = edge::interval(b, side)?;
+        let t_guess = if corner.high_end_of_side_edge {
+            span.max()
+        } else {
+            span.min()
+        };
+        let uv_crossed_old = self.corner(which_end, crossed)?.uv_tan_surf_old;
+        let curve = edge_curve(b, side)?;
+
+        // (each surface evaluated out of bounds over its domain expanded, as for the
+        // srf/srf/srf intersection)
+        let grown = |f: FaceId| -> Result<(Surface, Extent2d)> {
+            let s = out_of_bounds_copy(b, f)?;
+            let mut domain = s.natural_uv_domain_with_nurb(k)?;
+            domain.expand_relative(2.0);
+            Ok((s, domain))
+        };
+        let (end_surf, end_dom) = grown(self.end_face(which_end)?)?;
+        let (touching_surf, touching_dom) = grown(self.tan_face(touching)?)?;
+        let (crossed_surf, crossed_dom) = grown(self.tan_face(crossed)?)?;
+
+        let hit = crossed_surf
+            .local_curve_intersect(
+                k,
+                &crossed_dom,
+                curve,
+                &curve.natural_interval(),
+                self.tol_3d,
+                uv_crossed_old,
+                t_guess,
+            )
+            .map_err(|e| stopped_after(RemovalStop::CornerNotSolved, e))?
+            .ok_or_else(|| stopped(RemovalStop::CornerNotSolved))?;
+        let point = curve.evaluate_point(k, hit.t)?;
+        let drop = |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Point2> {
+            let opts = DropPointOptions {
+                guess_uv: Some(guess),
+                ..DropPointOptions::default()
+            };
+            let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
+            if dropped.success {
+                Ok(dropped.result_uv)
+            } else {
+                Err(stopped(RemovalStop::CornerNotSolved))
+            }
+        };
+        let uv_end = drop(&end_surf, &end_dom, uv_end_old)?;
+        let uv_touching = drop(&touching_surf, &touching_dom, uv_touching_old)?;
+
+        let (uv_tan0, uv_tan1, tan0, tan1) = if touching == 0 {
+            (uv_touching, hit.uv, &touching_surf, &crossed_surf)
+        } else {
+            (hit.uv, uv_touching, &crossed_surf, &touching_surf)
+        };
+        self.set_new_corner(
+            k,
+            which_end,
+            [(&end_surf, uv_end), (tan0, uv_tan0), (tan1, uv_tan1)],
+        )
+    }
+
+    /// The new corner at `which_end` from its UV positions on the end surface and the two
+    /// tangent surfaces (in that order): the UV positions kept, and the vertex at the mean
+    /// of the three surface points, its tolerance their spread, which must be within the
+    /// removal's tolerance.
+    fn set_new_corner(
+        &mut self,
+        k: &Kernel,
+        which_end: usize,
+        at: [(&Surface, Point2); 3],
+    ) -> Result<()> {
+        let [(end_surf, uv_end), (tan0, uv_tan0), (tan1, uv_tan1)] = at;
         // Store the new vtx position and the three surface uv's.
         // Surface uv's first.
-        let (uv_end, uv_tan0, uv_tan1) = (sol.uv1, sol.uv2, sol.uv3);
         if let Some(slot) = self.uv_end_surf_new.get_mut(which_end) {
             *slot = uv_end;
         }
@@ -840,9 +983,9 @@ impl FilletRemoval {
         let point = |s: &Surface, uv: Point2| -> Result<Point3> {
             Ok(ignored(s.evaluate_point(k, uv))?.unwrap_or(Point3::UNDEF))
         };
-        let vtx_pt_end = point(&end_surf, uv_end)?;
-        let vtx_pt_tan0 = point(&tan0, uv_tan0)?;
-        let vtx_pt_tan1 = point(&tan1, uv_tan1)?;
+        let vtx_pt_end = point(end_surf, uv_end)?;
+        let vtx_pt_tan0 = point(tan0, uv_tan0)?;
+        let vtx_pt_tan1 = point(tan1, uv_tan1)?;
 
         let dist00 = vtx_pt_end.distance(vtx_pt_tan0);
         let dist01 = vtx_pt_end.distance(vtx_pt_tan1);
@@ -892,6 +1035,21 @@ impl FilletRemoval {
         let high_end = corner.high_end_of_side_edge;
 
         if let Some(side) = side_edge {
+            // Not upstream: the new corner at the side edge's other end leaves nothing of it
+            // (a drop onto the end of the curve's own range may not converge there). Not for an
+            // exact-only removal (Move/Offset Faces, a Fillet's run-out fill): those keep the
+            // drop below, so their results stay as they were (#27130).
+            let far = edge::other_vertex(b, side, corner.vertex)?;
+            let at_far = match far {
+                Some(far) => vertex::point(b, far)?.closer_than(tol, new_vtx_pt),
+                None => false,
+            };
+            if !self.exact_only && at_far {
+                let corner = self.corner_mut(which_end, which_side)?;
+                corner.side_edge_collapses = true;
+                corner.new_side_edge_extension_3d = None;
+                return Ok(());
+            }
             let ivl = edge::interval(b, side)?;
             let crv_guess_param = if high_end { ivl.max() } else { ivl.min() };
             let curve = edge_curve(b, side)?;
@@ -982,11 +1140,31 @@ impl FilletRemoval {
                 side_edge,
                 "a drop that converged within tolerance was onto the side edge's curve",
             )?;
+            let mut side_edge_extent = edge::interval(b, side)?;
+            let high_end = self.corner(which_end, which_side)?.high_end_of_side_edge;
+            let (t0, t1) = if high_end {
+                (side_edge_extent.min(), crv_param)
+            } else {
+                (crv_param, side_edge_extent.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            let shortened = if high_end {
+                crv_param < side_edge_extent.max() - EFF_ZERO
+            } else {
+                crv_param > side_edge_extent.min() + EFF_ZERO
+            };
             {
                 let corner = self.corner_mut(which_end, which_side)?;
                 corner.new_side_edge_param = crv_param;
                 // Just to make sure:
                 corner.new_side_edge_extension_3d = None;
+                // Rebuild both UV trims whenever the side edge shortens (in either exact or
+                // non-exact mode) so its pcurves share the shortened interval.
+                if shortened {
+                    corner.rebuild_side_uvs = true;
+                }
             }
 
             // Not upstream (WR-606, exact only): nothing changes before DoRemoval(), which
@@ -996,8 +1174,7 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.rebuild_side_uvs = true;
                 return Ok(());
             }
-            let mut side_edge_extent = edge::interval(b, side)?;
-            side_edge_extent.add_value(crv_param);
+            side_edge_extent.set_min_max(t0, t1)?;
             let side_tol = edge::tolerance(b, side)?;
             let uv_end_new = *self
                 .uv_end_surf_new
@@ -1386,6 +1563,16 @@ impl FilletRemoval {
             corner.side_edge,
             "the side edges are extended only at corners that have one",
         )?;
+        if corner.side_edge_collapses {
+            // The corner's vertex is at the new corner already, where the far one is.
+            let survivor = own(
+                corner.vertex,
+                "every corner's vertex is set when the edges are sorted",
+            )?;
+            return with_kernel_callbacks(k, b, |k, b, env| {
+                crate::topology::brep::p3::squeeze_edge(k, b, env, side_edge, survivor)
+            });
+        }
         let high_end = corner.high_end_of_side_edge;
         let mut new_side_edge_domain = edge::interval(b, side_edge)?;
 
@@ -1412,8 +1599,18 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.side_curve_replaced = true;
             }
 
-            // Curve was long enough: just update the Edge's domain.
-            new_side_edge_domain.add_value(new_side_edge_param);
+            // Curve was long enough: move this end of the Edge's domain to the new corner
+            // (growing when the side edge extends, shrinking when an oblique end face
+            // shortens it back to the sharp corner). Reject collapsed or reversed intervals.
+            let (t0, t1) = if high_end {
+                (new_side_edge_domain.min(), new_side_edge_param)
+            } else {
+                (new_side_edge_param, new_side_edge_domain.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            new_side_edge_domain.set_min_max(t0, t1)?;
             edge::set_interval(b, side_edge, &new_side_edge_domain)?;
 
             // And the two uv curves: in End face, and Tangent face. (Upstream reads the
@@ -1660,6 +1857,9 @@ impl FilletRemoval {
                 let Some(side) = corner.side_edge else {
                     continue;
                 };
+                if corner.side_edge_collapses {
+                    continue; // squeezed away
+                }
                 if !(corner.side_curve_replaced || corner.rebuild_side_uvs) {
                     continue;
                 }
@@ -1682,9 +1882,136 @@ impl FilletRemoval {
             }
         }
 
+        // Not upstream: an end whose one side edge was squeezed away and whose other corner
+        // kept the end edge (more than three edges there) can leave the end face between that
+        // end edge, now along the tangent face, and an edge of the end face it lies on (a cap
+        // across the round's end, as wide as the round): a face of no area, which goes, its
+        // two edges glued into one.
+        for which_end in 0..2 {
+            let c0 = self.corner(which_end, 0)?;
+            let c1 = self.corner(which_end, 1)?;
+            let one_squeezed = (c0.side_edge_collapses && c1.no_side_edge())
+                || (c1.side_edge_collapses && c0.no_side_edge());
+            if !one_squeezed {
+                continue;
+            }
+            let end_face = self.end_face(which_end)?;
+            let end_edge = self.end_edge(which_end)?;
+            if let Some(other) = coincident_partner(k, b, end_face, end_edge, self.tol_3d)? {
+                remove_sliver(k, b, end_face, other, end_edge)?;
+            }
+        }
+
         // And that should do it.
         Ok(())
     }
+}
+
+/// Not upstream: the other edge of face `f` when its one loop is edge `e` and that edge, the
+/// two between the same two vertices and `e`'s middle on the other within `tol`: a face of
+/// no area, two edges that lie on each other.
+fn coincident_partner(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<EdgeId>> {
+    let loops = crate::topology::face::p2::loops(b, f, false, None)?;
+    let [l] = loops[..] else {
+        return Ok(None);
+    };
+    let Some(lu) = b.loop_(l)?.loopuse else {
+        return Ok(None);
+    };
+    let uses = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
+    let [u0, u1] = uses[..] else {
+        return Ok(None);
+    };
+    let (Some(e0), Some(e1)) = (eu1::edge(b, u0)?, eu1::edge(b, u1)?) else {
+        return Ok(None);
+    };
+    let other = if e0 == e {
+        e1
+    } else if e1 == e {
+        e0
+    } else {
+        return Ok(None);
+    };
+    let (s, t) = edge::start_end_vertices(b, e)?;
+    let ends = edge::start_end_vertices(b, other)?;
+    if other == e || s.is_none() || s == t || !(ends == (s, t) || ends == (t, s)) {
+        return Ok(None);
+    }
+    let ivl = edge::interval(b, e)?;
+    let pv = edge_curve(b, e)?.evaluate(k, ivl.evaluate(0.5), 0, true, false)?;
+    let Some(&mid) = pv.as_slice().first() else {
+        return Ok(None);
+    };
+    let along = edge::interval(b, other)?;
+    let dropped = edge_curve(b, other)?.drop_point(
+        k,
+        &along,
+        mid,
+        None,
+        tol * 10.0,
+        None,
+        SolverOperation::Minimize,
+    );
+    let d = match dropped {
+        Ok(d) => d,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    Ok((d.success && d.distance <= tol).then_some(other))
+}
+
+/// Not upstream: face `f`, of no area between edges `survivor` and `gone` (which
+/// [`coincident_partner`] found), goes, and `gone` is glued onto `survivor`, whose UV trims
+/// are made anew, so the two faces that met `f` meet at `survivor`.
+fn remove_sliver(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    survivor: EdgeId,
+    gone: EdgeId,
+) -> Result<()> {
+    let orient = if edge::start_end_vertices(b, survivor)?.0 == edge::start_end_vertices(b, gone)?.0
+    {
+        OrientType::Same
+    } else {
+        OrientType::Opposite
+    };
+    with_kernel_callbacks(k, b, |k, b, env| {
+        brep_p3::delete_face(
+            k,
+            b,
+            env,
+            &mut Marks::default(),
+            f,
+            DeleteFaceOptions {
+                delete_edges_vertices: false,
+                do_region_nesting: false,
+                region_to_keep: None,
+            },
+        )
+        .map(|_| ())
+    })?;
+    with_kernel_callbacks(k, b, |k, b, env| {
+        glue_edges(k, b, env, survivor, orient, 0.0, gone)
+    })?;
+    let uses = b.edge(survivor)?.edgeuses.clone();
+    for &eu in &uses {
+        // (status ignored)
+        ignore_status(eu1::delete_uv_trim_curve(b, eu))?;
+    }
+    for &eu in &uses {
+        get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+            return Err(stopped(RemovalStop::UvTrimNotMade));
+        }
+    }
+    Ok(())
 }
 
 /// `smos_3Max`.

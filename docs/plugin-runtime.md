@@ -87,7 +87,8 @@ Entry inputs are object schemas; selection and target fields are arrays. Named s
 `{"kind":"menu","name":"…"}` or `{"kind":"ribbon","name":"…"}`; the app decides which
 slots exist. SolidCraft matches File and Help menu names ignoring case; other menu names draw no
 host menu items. The Model tab's Plugins group (and its Plugins menu) lists every installed entry regardless of its slots.
-Ribbon names match the existing Design tabs ignoring case; other names use the Plugins tab.
+Ribbon names match the existing Design tabs ignoring case; Model and unknown names draw no extra
+button, and there is no separate Plugins tab.
 Only enabled plugins contribute host slots. Each plugin's ribbon group carries its name, and every
 slot item has a plugin badge. Slot clicks resolve the namespaced entry against the Plugins menu's
 shared list and open the same input-schema dialog through `plugin_menu::open_entry`. The dialog
@@ -323,8 +324,16 @@ even if the guest catches the error.
 After an entry returns valid JSON, the runtime writes consumed fuel, remaining fuel and the
 configured fuel limit to the `craft_plugin_wasm` debug log target. These counters describe guest
 execution before the application commits changes or publishes staged files. In the CLI, pass `--debug` to see these counters on stderr.
-Normal command output and plugin result JSON are unchanged. The counter message contains no
-model data or package paths.
+The counter message contains no model data or package paths.
+
+A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
+`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256,
+"memory_peak_bytes": 1114112, "memory_limit_bytes": 67108864, "running_ms": 12, "deadline_ms": 5000}`.
+`memory_peak_bytes` is the largest size the guest's memory reached. `running_ms` is the time the
+guest's own code ran, which is what the deadline limits; time inside host calls does not count.
+Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
+input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
+figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.
 
 Plugins install from a `.zip` with `plugin.install` (see [Plugins](plugins.md#installing)).
 Compiled components are kept between sessions in Wasmtime's own compilation cache, in

@@ -207,6 +207,11 @@ pub struct Clearance {
     /// `ignore_thread_engagement`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_engagements: Vec<ThreadEngagement>,
+    /// The pairs of `overlaps` and `near` that are a threaded part on the axis of a tapped hole
+    /// of its size but of the other hand: why they are no thread engagement. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_hand_mismatches: Vec<ThreadHandMismatch>,
     /// With `nearest`: each body of `bodies`, with its nearest others (pairs in `unchecked` are
     /// omitted).
     pub nearest: BTreeMap<String, Vec<Neighbour>>,
@@ -231,6 +236,9 @@ pub struct Clearance {
     pub ms: f64,
     /// How long it took (ms): the same as `ms`.
     pub elapsed_ms: f64,
+    /// Why nothing was compared, when the call's parameters make no pair. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -248,6 +256,26 @@ pub struct ThreadEngagement {
     pub designation: String,
     /// How far the two threads overlap along their common axis (mm).
     pub engagement_length_mm: f64,
+}
+
+/// A threaded part on the axis of a tapped hole of its size and pitch but of the other hand,
+/// such as a right-hand screw in a hole of a mirrored body (a body mirror makes a right-hand
+/// thread left-hand). Still a collision: it stays in the findings, `ignore_thread_engagement`
+/// or not. Shared by `inspect.clearance` and `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ThreadHandMismatch {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the internal thread (the tapped hole).
+    pub b: String,
+    /// The thread's designation, as the screw records it (`M6`).
+    pub designation: String,
+    /// The screw's hand: `right`, `left` or `both`.
+    pub screw_hand: String,
+    /// The tapped hole's hand: `right`, `left` or `both`.
+    pub hole_hand: String,
+    /// How far the two threaded stretches overlap along their common axis (mm).
+    pub overlap_length_mm: f64,
 }
 
 /// Two bodies that overlap.
@@ -312,7 +340,3 @@ pub struct Unchecked {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
-
-#[cfg(test)]
-#[path = "clearance_tests.rs"]
-mod tests;

@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "browser.group_contents_hide": "إخفاء محتويات المجموعة",
+    "browser.group_contents_show": "إظهار محتويات المجموعة",
+    "browser.group_contents_tip": "النقر مع Alt على أيقونة العين للمجموعة (النقر مع Option في macOS) يؤدي الشيء نفسه."
+  },
+  "de": {
+    "browser.group_contents_hide": "Gruppeninhalt ausblenden",
+    "browser.group_contents_show": "Gruppeninhalt einblenden",
+    "browser.group_contents_tip": "Alt-Klick auf das Auge der Gruppe (Wahltaste-Klick unter macOS) bewirkt dasselbe."
+  },
+  "en": {
+    "browser.group_contents_hide": "Hide Group Contents",
+    "browser.group_contents_show": "Show Group Contents",
+    "browser.group_contents_tip": "Alt-click the group's eye (Option-click on macOS) to do the same."
+  },
+  "fr": {
+    "browser.group_contents_hide": "Masquer le contenu du groupe",
+    "browser.group_contents_show": "Afficher le contenu du groupe",
+    "browser.group_contents_tip": "Alt+clic sur l'œil du groupe (Option+clic sur macOS) fait la même chose."
+  },
+  "he": {
+    "browser.group_contents_hide": "הסתרת תוכן הקבוצה",
+    "browser.group_contents_show": "הצגת תוכן הקבוצה",
+    "browser.group_contents_tip": "לחיצה עם Alt על העין של הקבוצה (לחיצה עם Option ב-macOS) עושה את אותו הדבר."
+  },
+  "ja": {
+    "browser.group_contents_hide": "グループの内容を非表示",
+    "browser.group_contents_show": "グループの内容を表示",
+    "browser.group_contents_tip": "グループの目のアイコンを Alt キーを押しながらクリック（macOS では Option キー）しても同じ操作になります。"
+  },
+  "ko": {
+    "browser.group_contents_hide": "그룹 내용 숨기기",
+    "browser.group_contents_show": "그룹 내용 표시",
+    "browser.group_contents_tip": "그룹의 눈 아이콘을 Alt 키를 누른 채 클릭해도(macOS에서는 Option 키) 같은 동작을 합니다."
+  },
+  "vi": {
+    "browser.group_contents_hide": "Ẩn nội dung nhóm",
+    "browser.group_contents_show": "Hiển thị nội dung nhóm",
+    "browser.group_contents_tip": "Nhấn giữ Alt và bấm vào biểu tượng con mắt của nhóm (Option trên macOS) cũng có tác dụng tương tự."
+  },
+  "zh": {
+    "browser.group_contents_hide": "隐藏组内容",
+    "browser.group_contents_show": "显示组内容",
+    "browser.group_contents_tip": "按住 Alt 键单击组的眼睛图标（macOS 上为 Option 键）效果相同。"
+  }
+}

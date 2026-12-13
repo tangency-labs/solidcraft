@@ -55,8 +55,8 @@ use super::p1::REMOVAL_PARAM_TOL;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
 use crate::nurbs::basis_basic::{
-    compatible_knot_array, compatible_knot_vectors_to_tol, find_all_span_maxima, SpanMaxima,
-    COMPATIBLE_KNOT_TOL,
+    compatible_knot_array, compatible_knot_vectors_exact, compatible_knot_vectors_to_tol,
+    find_all_span_maxima, SpanMaxima, COMPATIBLE_KNOT_TOL,
 };
 use crate::nurbs::bezier::{
     check_short_degree, degree_reduce_coefs, reduce_degree as bez_reduce_degree,
@@ -1359,7 +1359,7 @@ impl KnotMap {
     /// The map `before[i] -> after[i]` of a rewrite in place, when every distinct value of
     /// `before` goes to one value; `None` otherwise (the vectors' lengths differ, or one
     /// value went to two).
-    fn positional(before: &[f64], after: &[f64]) -> Option<Self> {
+    pub(crate) fn positional(before: &[f64], after: &[f64]) -> Option<Self> {
         if before.len() != after.len() {
             return None;
         }
@@ -1453,6 +1453,22 @@ pub(crate) fn make_compatible_knot_tol_traced(
 pub(crate) fn make_compatible_knot_tol_mapped(
     curves: &mut [Curve],
     knot_tol: f64,
+    maps: Option<&mut [Option<KnotMap>]>,
+) -> Result<Vec<EntryKnots>> {
+    make_compatible_mapped(curves, Some(knot_tol), maps)
+}
+
+/// Makes the curves compatible without snapping distinct knots to each other.
+pub(crate) fn make_compatible_knots_mapped(
+    curves: &mut [Curve],
+    maps: Option<&mut [Option<KnotMap>]>,
+) -> Result<Vec<EntryKnots>> {
+    make_compatible_mapped(curves, None, maps)
+}
+
+fn make_compatible_mapped(
+    curves: &mut [Curve],
+    mut knot_tol: Option<f64>,
     mut maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Vec<EntryKnots>> {
     const OP: &str = "nurbs::crv_tool::p2::make_compatible_knot_tol";
@@ -1463,7 +1479,6 @@ pub(crate) fn make_compatible_knot_tol_mapped(
             live: true,
         })
         .collect();
-    let mut knot_tol = knot_tol;
     if curves.is_empty() {
         return Err(oob(OP));
     }
@@ -1477,7 +1492,11 @@ pub(crate) fn make_compatible_knot_tol_mapped(
     // Remember if any curve's parameter bounds are not equal.
     let differ = curves.iter().skip(1).any(|c| {
         let (u1, u2) = c.param_bounds();
-        (u1 - us).abs() > 1.0e-12 || (u2 - ue).abs() > 1.0e-12
+        if knot_tol.is_none() {
+            (u1, u2) != (us, ue)
+        } else {
+            (u1 - us).abs() > 1.0e-12 || (u2 - ue).abs() > 1.0e-12
+        }
     });
 
     // When any curve's parameter bounds are not equal, scale all curves to the unit
@@ -1490,15 +1509,15 @@ pub(crate) fn make_compatible_knot_tol_mapped(
                 KnotMap::follow(m, KnotMap::positional(&b, c.knots()));
             }
         }
-        if knot_tol == 0.0 {
-            knot_tol = 0.001;
+        if knot_tol == Some(0.0) {
+            knot_tol = Some(0.001);
         }
         EntryKnots::observe(&mut trace, curves);
     }
 
-    if knot_tol == 0.0 {
+    if knot_tol == Some(0.0) {
         // Set the knot tolerance to 0.001 of the curve domain.
-        knot_tol = (ue - us) / 1000.0;
+        knot_tol = Some((ue - us) / 1000.0);
     }
 
     let degrees: Vec<usize> = curves.iter().map(Curve::degree).collect();
@@ -1523,15 +1542,22 @@ pub(crate) fn make_compatible_knot_tol_mapped(
         }
     }
 
-    if knot_tol <= COMPATIBLE_KNOT_TOL {
-        merge_and_refine(curves, compatible_knot_array, Some(&mut trace), maps)?;
-    } else {
-        merge_and_refine(
+    match knot_tol {
+        None => merge_and_refine(
             curves,
-            |k| compatible_knot_vectors_to_tol(k, knot_tol),
+            compatible_knot_vectors_exact,
             Some(&mut trace),
             maps,
-        )?;
+        )?,
+        Some(tol) if tol <= COMPATIBLE_KNOT_TOL => {
+            merge_and_refine(curves, compatible_knot_array, Some(&mut trace), maps)?;
+        }
+        Some(tol) => merge_and_refine(
+            curves,
+            |k| compatible_knot_vectors_to_tol(k, tol),
+            Some(&mut trace),
+            maps,
+        )?,
     }
     Ok(trace)
 }

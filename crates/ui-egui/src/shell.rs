@@ -40,8 +40,9 @@ pub(crate) fn panel_bounds(app: &SolveApp, mut available: Rect) -> Rect {
         available.min.y = within(card.bottom(), available.top(), available.bottom());
     }
     if crate::render_workspace::active(app) {
-        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - Tokens::get().space_8, f32::max);
-        available.min.y = (bottom + Tokens::get().space_8).min(available.bottom());
+        let gap = crate::ui_kit::StageBar::gap(app.ui.layout);
+        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - gap, f32::max);
+        available.min.y = (bottom + gap).min(available.bottom());
     }
     available
 }
@@ -66,7 +67,8 @@ pub(crate) fn host_usable_in(
 }
 
 /// The same region without the floating dialogs: the view's own controls keep their place
-/// under a dialog, which covers them as it covers the rest of the view (#24928).
+/// under a dialog, which covers them as it covers the rest of the view (#24928). The dialogs
+/// that take the view's full height ([`navigator_clears`]) still move them aside.
 pub(crate) fn host_usable_under_windows(
     app: &SolveApp,
     viewport: Option<Rect>,
@@ -84,8 +86,12 @@ fn host_usable_with(
     let frame = app.universal_panel_frame().ok_or_else(|| error(Rule::Lifecycle, "universal host geometry is unavailable"))?;
     let windows = app.viewport.host_windows.as_ref().ok_or_else(|| error(Rule::CollectionLimit, "persistent window footprint limit"))?;
     let mut obstacles = frame.layout.usable.obstacles.clone();
-    for bounds in
-        occluding_rects(app, true, false, false).into_iter().chain(windows.iter().copied().filter(|_| with_windows)).chain(app.viewport.host_confirm)
+    let clears = if with_windows { Vec::new() } else { navigator_clears(app) };
+    for bounds in occluding_rects(app, true, false, false)
+        .into_iter()
+        .chain(windows.iter().copied().filter(|_| with_windows))
+        .chain(clears)
+        .chain(app.viewport.host_confirm)
     {
         if !bounds.is_positive() || !bounds.is_finite() || !bounds.intersect(egui_rect(frame.layout.render_domain)).is_positive() {
             continue;
@@ -101,6 +107,16 @@ fn host_usable_with(
     }
     let domain = viewport.map_or(frame.layout.render_domain, |rect| logical_rect(rect.intersect(egui_rect(frame.layout.render_domain))));
     resolve_usable_region(domain, &obstacles)
+}
+
+/// The open dialog the view's axis view and controls move left of rather than sit under, with
+/// the Endplate Connector's Edit Plate window: one that takes the view's full height
+/// ([`crate::dialogs::takes_full_height`]). Nothing for any other dialog.
+pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
+    if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
+        return Vec::new();
+    }
+    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {
@@ -125,6 +141,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
+        rects.extend(crate::end_plate_canvas::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
@@ -136,6 +153,17 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
 
 pub(crate) fn covered(app: &SolveApp, p: egui::Pos2) -> bool {
     occluding_rects(app, false, true, true).iter().any(|r| r.contains(p))
+}
+
+/// Whether `p` is over a workspace panel (the Browser, the Bill of Materials, History) with no
+/// card, ribbon, top bar overlay, dialog, floating window or status bar in front of it there.
+pub(crate) fn over_panel(app: &SolveApp, p: egui::Pos2) -> bool {
+    let regions = app.universal_panel_frame().map(|f| f.layout.input.iter().copied().map(crate::panel_runtime::egui_rect).collect::<Vec<_>>());
+    let panel = regions.unwrap_or_default().iter().chain(app.shell.workspace_panels.values()).any(|r| r.contains(p));
+    let fronts = [app.shell.ribbon_overlay, app.viewport.dialog_rect, app.shell.status_bar.filter(|_| crate::status_bar::shown(app))];
+    let windows = app.viewport.host_windows.iter().flatten();
+    let in_front = app.shell.cards.iter().chain(fronts.iter().flatten()).chain(app.shell.top_bar_overlays.iter().flatten()).chain(windows);
+    panel && !in_front.into_iter().any(|r| r.contains(p))
 }
 
 /// The full workspace remains the anchor for independent controls.

@@ -7,6 +7,6 @@ crates/doc/src/eval_more.rs
 # The kernel operations they build with: extrude, tapered extrude, the lip's raised band and the
 # groove's rim band, booleans (ops) and the shell the lip cases
 # start from, and SMLib underneath.
-crates/features-plastic/src/lip.rs
+crates/feature-plastic/src/lip.rs
 # The cases and the rig itself.
 tests/kernel-cases/plastic/**

@@ -1,5 +1,5 @@
 use super::Mesh;
-use solidcore_kernel::math::det;
+use cad_geom::det;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
