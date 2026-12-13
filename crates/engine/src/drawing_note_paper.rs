@@ -2,7 +2,8 @@
 //! or ending at its place by its alignment ([`HAlign`], #20122), each line standing that way too (a note
 //! with no alignment, saved before them, is centred as a block with its lines starting at its left edge),
 //! at its own cap height or a dimension's, set in the drawing's lettering by the dimension's text
-//! rule ([`Text::set`]), with its own line breaks only. A note that points at the model has a leader
+//! rule ([`Text::set`]), with its own line breaks, and broken between words to its wrap width when it
+//! sets one (#25829). A note that points at the model has a leader
 //! from where each thing it points at is now to its text, ending in a dimension's arrowhead, with a
 //! landing on the side of the text it comes from: drawn once on each side, where the other leaders
 //! from that side meet it. A lost reference has no leader; the text stays where it is. A note on a
@@ -32,7 +33,7 @@ use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, LineRole, OnPaper, T
 /// arrowheads and its text's box sit.
 pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, lettering: &PaperFonts) -> OnPaper {
     let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
-    let text = Text::set(Some(text), cap_mm, lettering, &style(note));
+    let text = Text::set_within(Some(text), cap_mm, note.wrap_mm, lettering, &style(note));
     // A note is its text: one whose text can't be set draws nothing, leaders included, and says why,
     // so the scene leaves it out rather than drawing an empty note.
     if text.why.is_some() {
@@ -134,7 +135,7 @@ pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -
 /// The box `note`'s text, reading `text`, takes at its place by its alignment (from its sheet's corner, or from
 /// its view's centre), set in `lettering` as [`note_group`] sets it; None while it isn't set.
 pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2> {
-    let set = Text::set(Some(text), note.cap_mm.unwrap_or(TEXT_MM), lettering, &style(note));
+    let set = Text::set_within(Some(text), note.cap_mm.unwrap_or(TEXT_MM), note.wrap_mm, lettering, &style(note));
     if set.runs.is_empty() {
         return None;
     }

@@ -1089,6 +1089,7 @@ fn a_reach_box_holds_every_placed_point() {
             // A flat body's: the least the box is grown by.
             chord: 0.0,
             outlines: Outlines::default(),
+            axis: std::sync::Arc::default(),
             body,
         };
         for k in 0..60 {
