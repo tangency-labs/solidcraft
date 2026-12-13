@@ -639,13 +639,22 @@ fn rib_tool(
         }
         const PARTS: usize = 16;
         let mut out = Vec::new();
-        for i in 1..PARTS {
-            let p = tip + n * (h * i as f64 / PARTS as f64);
-            // A point already in the body, or no body within the edge's own length twice, adds none.
-            let Some((d, _)) = entry(p, dir, 2.0 * h, 0.0) else { continue };
-            if d > tol {
-                out.push(p + dir * d);
+        for i in 0..PARTS {
+            let p = if i == 0 { beside } else { tip + n * (h * i as f64 / PARTS as f64) };
+            // As in `across`: a wall curving across the thickness stands further off at the rib's
+            // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
+            // No body within the edge's own length twice adds no point.
+            let centre = entry(p, dir, 2.0 * h, 0.0);
+            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(p, dir, 2.0 * h, k * t)).chain(centre).collect();
+            let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { continue };
+            let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
+            let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
+            // A point already in the body across the whole thickness adds none.
+            if far <= tol {
+                continue;
             }
+            let d = if far < leaves { far + overlap.min(0.5 * (leaves - far)) } else { nearest.0 + overlap.min(0.5 * (nearest.1 - nearest.0)) };
+            out.push(p + dir * d);
         }
         out
     };
