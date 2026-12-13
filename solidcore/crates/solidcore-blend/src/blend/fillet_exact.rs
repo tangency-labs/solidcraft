@@ -344,6 +344,22 @@ fn contact_uv(contacts: &[Option<[Point2; 2]>], station: usize, face: usize) -> 
         .and_then(|c| c.get(face).copied())
 }
 
+/// The face's collapsed offset at `uv` ([`focal_offset`]) with its bending toward the ball
+/// there, `None` where either reads nothing.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn focal_at(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    off: f64,
+    tol: f64,
+) -> Result<Option<(BlendQuadric, Bending)>> {
+    Ok(focal_offset(k, surface, uv, off, tol)?.zip(bending_toward_ball(k, surface, uv, off)?))
+}
+
 /// [`edge_match`]'s answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EdgeMatch {
@@ -713,15 +729,21 @@ pub fn ball_zone_state(
                     // (solidcraft #23594) read where the ball touches the face in the edge's
                     // middle and at its ends, as `edge_match` read it, where it was solved
                     let mid_station = (EDGE_STATIONS / 2) as usize;
-                    let at = contact_uv(contacts, mid_station, i).unwrap_or(uv);
                     let ends = [
                         contact_uv(contacts, 0, i),
                         contact_uv(contacts, EDGE_STATIONS as usize, i),
                     ];
-                    let (Some(collapsed), Some(Bending { k_max, .. })) = (
-                        focal_offset(k, base, at, off, tol)?,
-                        bending_toward_ball(k, base, at, off)?,
-                    ) else {
+                    // a contact that reads nothing is read at the edge's point, as
+                    // `edge_match` reads it
+                    let at_contact = match contact_uv(contacts, mid_station, i) {
+                        Some(at) => focal_at(k, base, at, off, tol)?,
+                        None => None,
+                    };
+                    let read = match at_contact {
+                        Some(read) => Some(read),
+                        None => focal_at(k, base, uv, off, tol)?,
+                    };
+                    let Some((collapsed, Bending { k_max, .. })) = read else {
                         return Ok(CollapsedBallZone::Unclassified);
                     };
                     // the face's radius there, the one named
