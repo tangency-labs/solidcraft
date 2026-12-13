@@ -2864,6 +2864,11 @@ pub(crate) fn note_pick(id: &str, at: Vec2) {
     });
 }
 
+/// Where the Dimension tool's pick `id` was clicked ([`note_pick`]).
+pub(crate) fn picked_at(id: &str) -> Option<Vec2> {
+    PICKED_AT.with(|picked| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at))
+}
+
 /// One of the two entities of a dimension.
 struct Pick {
     /// The entity as the tool picked it: an id, or a body's edge or vertex by its reference.
@@ -2882,7 +2887,7 @@ struct Picks(Option<(solidcraft_engine::sketch::Sketch, [Pick; 2])>);
 impl Picks {
     fn of(app: &SolveApp, sketch: u64, entities: &[String]) -> Picks {
         let [a, b] = entities else { return Picks(None) };
-        let [at_a, at_b] = PICKED_AT.with(|picked| [a, b].map(|id| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at)));
+        let [at_a, at_b] = [a, b].map(|id| picked_at(id));
         if at_a.is_none() && at_b.is_none() {
             return Picks(None);
         }

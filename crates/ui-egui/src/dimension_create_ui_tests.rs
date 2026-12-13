@@ -1686,7 +1686,8 @@ fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
 /// The side of a circle that was clicked counts for a body's round edge, and for a circle of
 /// another sketch, as it does for a circle of this sketch. The circle has radius 5 about (20, 15):
 /// 20 from the free point, 25 from the centre of the circle of radius 5 in this sketch, and 30
-/// from the line.
+/// from the line. A click at (25, 15), where the extruded circle starts and ends, is on its edge
+/// too.
 #[test]
 fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
     use solidcraft_engine::sketch::{ConstraintKind as K, measure_dimension};

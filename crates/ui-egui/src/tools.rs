@@ -1627,6 +1627,25 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
 }
 
+/// The Dimension tool measures a body's full circle wherever on it the click is: the point where
+/// the circle starts and ends is no corner of the body, so there the edge is picked, not a vertex.
+pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<Hit>) -> Vec<Hit> {
+    if tool.is_none_or(|t| t.cmd != "sketch.dimension") || !hits.iter().any(|h| matches!(h, Hit::Vertex { .. })) {
+        return hits;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let starts: Vec<(String, cad_values::Vec3)> = hits
+        .iter()
+        .filter_map(|h| {
+            let Hit::Edge { body, index, .. } = h else { return None };
+            let circle = solidcraft_engine::kernel::edge_circle(&st.body(body)?.body, *index)?;
+            (circle.start.dist(circle.end) < 1e-9 * (1.0 + circle.radius)).then(|| (body.clone(), circle.start))
+        })
+        .collect();
+    hits.retain(|h| !matches!(h, Hit::Vertex { body, point } if starts.iter().any(|(b, at)| b == body && at.dist(*point) < 1e-6)));
+    hits
+}
+
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     let Some(t) = app.tool.as_mut() else { return false };
@@ -2110,7 +2129,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                         let span = app.cam.half_height() * 2.0;
                         paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
                     }
-                } else if let Some(sp) = external_pick_screen_pos(app, &v, proj) {
+                // A body's round edge is marked on the side that was clicked: it is measured to.
+                } else if let Some(sp) = crate::dim_view::picked_at(id)
+                    .filter(|_| t.kind == Kind::Dimension)
+                    .and_then(to)
+                    .or_else(|| external_pick_screen_pos(app, &v, proj))
+                {
                     highlight_point(painter, sp);
                 }
             }
