@@ -64,6 +64,77 @@ fn type_into(h: &mut Harness, key: &str, text: &str) {
     h.step(&json!({"text": text})).unwrap();
 }
 
+fn tool_form_tree(h: &Harness) -> Value {
+    let view = h
+        .app
+        .describe_modules(&h.ctx, crate::module_host::Describe { module: Some(crate::ui_intent::ModuleId::new("tool").unwrap()), all: false })
+        .unwrap();
+    let panel = &view["modules"][0];
+    assert_eq!(panel["role"], "tool_panel", "{view}");
+    assert_eq!(panel["visible"], true);
+    panel.clone()
+}
+
+#[test]
+fn tool_form_describes_open_tool_families() {
+    for cmd in ["solid.box", "solid.fillet", "solid.hole", "weld.create", "sketch.mirror"] {
+        let mut h = design("mm");
+        if cmd.starts_with("sketch.") {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        }
+        h.app.start(cmd);
+        h.frames(3);
+        let view = tool_form_tree(&h);
+        let root = &view["root"];
+        assert_eq!(root["id"], "tool", "{cmd}");
+        assert!(
+            root["kind"]["group"]["children"].as_array().unwrap().iter().any(|n| !n["id"].as_str().unwrap().contains("footer:")),
+            "{cmd}: {view}"
+        );
+        let node: crate::ui_intent::Node = serde_json::from_value(root.clone()).unwrap();
+        assert!(crate::ui_intent::validate(&node).is_ok(), "{cmd}: {node:?}");
+    }
+}
+
+fn tool_form_set(h: &mut Harness, instance: &Value, phase: &str, set: Value) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":"tool/width","instance":instance,"act":{"set":set},"phase":phase});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    h.app.finish_module_replies();
+    rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+}
+
+#[test]
+fn tool_form_whole_value_edit_matches_typing_and_cancel_restores() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let before = fields(&h);
+    for value in [json!({"expression":"NaN"}), json!({"expression":"1e300"}), json!({"expression":"1".repeat(65537)}), json!({"bool":true})] {
+        assert_eq!(tool_form_set(&mut h, &instance, "commit", value), "invalid");
+    }
+    assert_eq!(fields(&h), before);
+    let set = json!({"expression":"32 mm"});
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(fields(&h)[1].1, "32 mm");
+    assert_eq!(tool_form_set(&mut h, &instance, "cancel", set.clone()), "handled");
+    assert_eq!(fields(&h), before);
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set.clone()), "handled");
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h), before);
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.app.start("solid.box");
+    h.frames(3);
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set), "stale");
+    assert_eq!(fields(&h), before);
+    type_into(&mut h, "width", "32 mm");
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), command);
+}
+
 fn ok(h: &mut Harness) {
     // The preview computes off the window thread and the window's height changes while it says
     // so: wait for it, as a person does, so the click lands where OK now is.

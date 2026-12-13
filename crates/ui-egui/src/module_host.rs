@@ -267,9 +267,11 @@ impl SolveApp {
                 && (query.all || query.module.is_some() || search_shown(id) || navigation_shown(id) || viewport_shown(id))
         });
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
+        let tools = crate::tool_form::adapter::descriptions(ctx, self.dialog.as_ref().map(|d| d.opened));
         let modules = visible
             .chain(search)
             .chain(visible_filter)
+            .chain(tools.iter().filter(|m| window_visible && !self.home.open && selected(&m.module)))
             .map(|m| (m, true))
             .chain(other.modules.iter().map(|m| (m, search_shown(&m.module) || navigation_shown(&m.module) || viewport_shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
@@ -306,7 +308,7 @@ impl SolveApp {
     }
 
     pub(crate) fn post_module_intents(&mut self, ctx: &egui::Context, p: &Value, reply: Sender<Value>) -> Result<(), String> {
-        self.module_presentation.agent.enqueue(p, &self.ui_runtime.post(), reply)?;
+        self.module_presentation.agent.enqueue(ctx, p, &self.ui_runtime.post(), reply)?;
         self.module_presentation.waiting.get_or_insert_with(|| (ctx.clone(), false));
         ctx.request_repaint();
         Ok(())

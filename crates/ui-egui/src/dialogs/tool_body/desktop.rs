@@ -3,7 +3,7 @@
 use super::{FieldsSink, PickLayout, Picks, ToolBody};
 use crate::dialogs::{Dialog, PickSlots, input_rows_range, surrender_keyboard_focus};
 use crate::prefs::OriginPlaneNames;
-use crate::tool_form::{Field, render};
+use crate::tool_form::{Field, adapter::placeholder, render};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ impl<'a> DesktopToolBody<'a> {
 impl ToolBody for DesktopToolBody<'_> {
     fn picks(&mut self, picks: Picks<'_>) {
         let range = picks.roles();
+        for (index, input) in range.clone().zip(picks.inputs()) {
+            placeholder(self.ui.ctx(), &format!("pick:{index}"), input.label);
+        }
         let show = |ui: &mut egui::Ui| input_rows_range(picks.dialog, ui, picks.session, self.names, range);
         match picks.layout {
             PickLayout::Inline => show(self.ui),
@@ -140,18 +143,24 @@ impl ToolBody for DesktopToolBody<'_> {
         view: crate::tool_form::shaft_figure::View,
         look: &crate::tool_form::shaft_figure::Look<'_>,
     ) {
+        placeholder(self.ui.ctx(), target, target);
         crate::tool_form::shaft_figure::show(self.ui, target, preview, view, look);
     }
 
     fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        for (i, label) in labels.iter().enumerate() {
+            placeholder(self.ui.ctx(), &format!("end:{i}"), label);
+        }
         crate::end_plate_canvas::ends_buttons(self.ui, labels, enabled)
     }
 
     fn end_plate_plates(&mut self, label: &str, names: &[String], open: &mut bool) {
+        placeholder(self.ui.ctx(), "plates", label);
         crate::end_plate_canvas::plates_row(self.ui, label, names, open);
     }
 
     fn end_plate_preview(&mut self, app: &mut crate::SolveApp, k: &mut crate::dialogs_end_plate::EndPlate) {
+        placeholder(self.ui.ctx(), "end_plate_preview", "end_plate_preview");
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
