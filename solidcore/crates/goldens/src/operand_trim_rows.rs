@@ -336,6 +336,9 @@ enum Site {
     FaceDomain { f: usize, c: usize },
     /// A bound of the natural UV domain of face `f`'s surface in the record.
     RecordDomain { f: usize },
+    /// Bound `c` (`t0, t1`) of the parameter interval of the edge numbered `e` in the
+    /// geometry record (`graph`'s walk order).
+    EdgeInterval { e: usize, c: usize },
 }
 
 /// The site of record index `i`: the edge count at `head`, each edge use taking `slot`
@@ -416,10 +419,10 @@ fn geometry_site(ints: &[i64], i: usize) -> Site {
         return Site::FaceDomain { f: r / 5, c: r % 5 };
     }
     let r = r - 5 * nf;
-    assert!(
-        r < 3 * ne && r % 3 == 2,
-        "geometry[{i}] is not a vertex's or an edge's tolerance"
-    );
+    assert!(r < 3 * ne, "geometry[{i}] is past the edges");
+    if r % 3 < 2 {
+        return Site::EdgeInterval { e: r / 3, c: r % 3 };
+    }
     Site::EdgeTolerance { e: r / 3 }
 }
 
@@ -633,6 +636,9 @@ pub(crate) fn certify_body(
     // the faces whose domain moved, each classed with its moved samples
     let mut domain_faces: Vec<FaceId> = Vec::new();
     let mut sample_class: Vec<(FaceId, Class)> = Vec::new();
+    // the edges whose interval moved, each classed with its moved samples
+    let mut interval_edges: Vec<EdgeId> = Vec::new();
+    let mut edge_sample_class: Vec<(EdgeId, Class)> = Vec::new();
     // this body's moved values, keyed `record` / `geometry`
     let moved: Vec<Moved> = moved
         .iter()
@@ -680,7 +686,9 @@ pub(crate) fn certify_body(
                 eprintln!("  edge {e} sample {s}: main {main:?}, now {now:?}");
                 touched.push(edges[e]);
                 let faces = edge_faces(b, edges[e]);
-                classes.push(point_class(&k, b, &faces, main, now));
+                let class = point_class(&k, b, &faces, main, now);
+                edge_sample_class.push((edges[e], class));
+                classes.push(class);
             }
             Site::FaceSample { f, s, c } => {
                 // a sample of the face's own surface at a fixed point of its natural domain:
@@ -709,6 +717,16 @@ pub(crate) fn certify_body(
                 assert_eq!(at[c], n, "{name}: face {f} domain {c}");
                 eprintln!("  face {} domain {c}: main {m:e}, now {n:e}", fid.index());
                 domain_faces.push(fid);
+            }
+            Site::EdgeInterval { e, c } => {
+                let (m, n) = (main_of("geometry", i, geometry[i]), geometry[i]);
+                let eid = walked_edges[e];
+                let ivl = b.edge(eid).unwrap().interval;
+                let at = [ivl.min(), ivl.max()];
+                assert_eq!(at[c], n, "{name}: edge {e} interval {c}");
+                eprintln!("  edge {} interval {c}: main {m:e}, now {n:e}", eid.index());
+                touched.push(eid);
+                interval_edges.push(eid);
             }
             Site::RecordDomain { f } => {
                 eprintln!("  face {f} record domain: index {i}");
@@ -818,6 +836,30 @@ pub(crate) fn certify_body(
             Class::Closer
         };
         eprintln!("  face {} domain: {class:?}", f.index());
+        classes.push(class);
+    }
+    // a moved interval bound moves the edge's samples taken on it, like a face's domain: it
+    // is classed as the most distant of the edge's moved samples. Where none moved (a bound
+    // moved by a few ulps that the samples' evaluation does not see), every point the record
+    // takes on the edge is main's bit for bit (the digests): `equal`, once every trim on the
+    // edge is certified on it (below, as a touched edge) and the body's Level 2, which checks
+    // the curve's ends against their vertices, is main's (above)
+    interval_edges.sort();
+    interval_edges.dedup();
+    for e in interval_edges {
+        let of_edge: Vec<Class> = edge_sample_class
+            .iter()
+            .filter(|(g, _)| *g == e)
+            .map(|(_, c)| *c)
+            .collect();
+        let class = if of_edge.contains(&Class::Farther) {
+            Class::Farther
+        } else if of_edge.is_empty() || of_edge.contains(&Class::Equal) {
+            Class::Equal
+        } else {
+            Class::Closer
+        };
+        eprintln!("  edge {} interval: {class:?}", e.index());
         classes.push(class);
     }
     // trims on the touched edges: every other value is the main's (the digests), its trims
@@ -1125,7 +1167,7 @@ mod local_operation {
 /// `graph`; each row is replayed with [`plain_digest`] (nothing blinded: every moved value is
 /// listed), and each body's moved values are classed by [`certify_body`]: edge and vertex
 /// tolerances against the trims' certified bounds, edge and surface samples by enclosed
-/// distances, a moved surface domain as the samples it moves.
+/// distances, a moved surface domain or edge interval as the samples it moves.
 ///
 /// The two rows re-recorded on this kernel list every value that differs from main's row:
 /// `extended_surface_7_LShape_I` 16 (values a few ulps from main's in both bodies) and
