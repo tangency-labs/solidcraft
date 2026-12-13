@@ -52,3 +52,24 @@ fn a_datum_triangle_close_to_its_box_is_kept() {
     assert_eq!(corners(&low), vec![Vec2::new(2.5, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-2.5, 0.0)]);
     assert_eq!(leader(&low), None);
 }
+
+/// #31808: a triangle beside a corner of its box points at the corner, not through the box at the
+/// middle of its side; with room for a leader the leader leaves the side as before.
+#[test]
+fn a_datum_triangle_beside_a_corner_points_at_the_corner() {
+    let (min, max) = (Vec2::new(0.0, 0.0), Vec2::new(7.0, 7.0));
+    let side = Vec2::new(0.0, 3.5);
+    assert_eq!(datum_box_point(min, max, Vec2::new(-0.1, 7.1), side, 2.5), Vec2::new(0.0, 7.0));
+    assert_eq!(datum_box_point(min, max, Vec2::new(-3.0, 6.0), side, 2.5), Vec2::new(0.0, 6.0));
+    assert_eq!(datum_box_point(min, max, Vec2::new(3.0, -2.0), Vec2::new(3.0, 0.0), 2.5), Vec2::new(3.0, 0.0));
+    assert_eq!(datum_box_point(min, max, Vec2::new(-10.0, 9.0), side, 2.5), side, "far enough for a leader");
+    assert_eq!(datum_box_point(max, min, Vec2::new(-0.1, 7.1), side, 2.5), side, "a box turned inside out");
+    // Each corner of the triangle is outside the box or on its outline.
+    let at = Vec2::new(-0.1, 7.1);
+    let items = datum_triangle(at, datum_box_point(min, max, at, side, 2.5), 2.5, 0.25).unwrap();
+    let Some(Item::Fill { region }) = items.first() else { panic!("a filled triangle first") };
+    for seg in &region.outer.segs {
+        let p = seg.start();
+        assert!(p.x <= 1e-9 || p.y >= 7.0 - 1e-9, "{p:?} is inside the box");
+    }
+}

@@ -22,6 +22,18 @@ pub fn foot_on_line(a: Vec2, b: Vec2, middle: Vec2, toward: Vec2, keep: f64) -> 
     Some(a + run * t)
 }
 
+/// Where a datum's leader leaves the box `min`..`max` for its triangle at `to`: `side`, the place a
+/// leader leaves it, or, when that is too near for a leader (twice the triangle's `size_mm`), the
+/// box's point nearest `to`, its corners included. The triangle then points square at the box and
+/// stays outside it, where one aimed at the middle of a side from beside a corner would cross the
+/// box's outline.
+pub fn datum_box_point(min: Vec2, max: Vec2, to: Vec2, side: Vec2, size_mm: f64) -> Vec2 {
+    if side.dist(to) > 2.0 * size_mm || min.x > max.x || min.y > max.y {
+        return side;
+    }
+    Vec2::new(to.x.clamp(min.x, max.x), to.y.clamp(min.y, max.y))
+}
+
 /// A datum feature's filled triangle on the line it marks at `at`, its base across the leader coming
 /// from `from` and its apex `size_mm` towards it, and the leader's line from the apex to `from`, that
 /// `width_mm` wide. A box close to its line keeps the triangle, which is what shows the feature it
