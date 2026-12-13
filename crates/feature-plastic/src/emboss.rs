@@ -537,8 +537,8 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
 
 fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64, qualify: bool) -> Result<EmbossOutcome> {
     body.require_brep("cylinder emboss")?;
-    if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 64 {
-        return Err(fail("needs finite nonzero depth and 1..64 profiles"));
+    if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
+        return Err(fail("needs finite nonzero depth and 1..4096 profiles"));
     }
     if !plane.origin.is_finite()
         || !plane.x.is_finite()
@@ -3558,7 +3558,8 @@ mod tests {
         assert_eq!(emboss_cylinder(&sleeve, &plane(), &[circle], 1.).unwrap().shell_count(), 1);
         let mut crossing = profile();
         crossing.outer = Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.), Vec2::new(2., 5.)]);
-        for (profiles, d) in [(vec![profile()], -2.), (vec![cap], 1.), (vec![crossing], 1.), (vec![profile()], f64::NAN), (vec![profile(); 65], 1.)] {
+        for (profiles, d) in [(vec![profile()], -2.), (vec![cap], 1.), (vec![crossing], 1.), (vec![profile()], f64::NAN), (vec![profile(); 4097], 1.)]
+        {
             assert!(emboss_cylinder(&sleeve, &plane(), &profiles, d).is_err());
         }
         // A pick anywhere on the exterior wall identifies it (#3782); one on the bore does not.
