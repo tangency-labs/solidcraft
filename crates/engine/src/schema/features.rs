@@ -17,11 +17,11 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
-    FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam,
-    TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
+    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
+    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
+    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
+    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -182,6 +182,11 @@ pub struct ExtrudeParams {
     /// (positive: that side's far end is larger). Default: `taper`.
     #[serde(default)]
     pub taper2: Option<AngleExpr>,
+    /// How the taper closes a sharp corner of the profile; a rule the kernel cannot build there
+    /// is refused.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DraftCornerParam")]
+    pub corner: Option<DraftCornerParam>,
     /// Which way to extrude. Default: positive.
     #[serde(default)]
     pub direction: Option<DirectionParam>,
@@ -311,14 +316,16 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: more than 0 and at most 360 degrees. With `angle2`, the angle on the
-    /// first side, the two adding up to the turn; with `direction: symmetric`, the whole turn,
-    /// split either side. Default: 360 deg. Not used when `to` is given, though it must still
-    /// evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
+    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
+    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
+    /// Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
-    /// Two Sides: the angle on the other side, turned back from the profile. Not used when `to`
-    /// is given; used instead of `direction: symmetric` when both are given.
+    /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
+    /// adds up to the turn, whose size is more than 0 and at most 360 degrees; a negative turn
+    /// goes the other way. Not used when `to` is given; used instead of `direction: symmetric`
+    /// when both are given.
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
@@ -342,8 +349,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
-    /// and `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
+    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
+    /// `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -1332,6 +1340,8 @@ pub struct FilletParams {
     pub setbacks: Option<Vec<SetbackParam>>,
     #[serde(default)]
     pub turn: Option<FilletTurnParam>,
+    #[serde(default)]
+    pub overflow: Option<FilletOverflowParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1517,7 +1527,10 @@ pub struct PatternCircularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1573,6 +1586,9 @@ pub enum PatternResult {
     Components {
         /// The new occurrences' ids.
         occurrences: Vec<u64>,
+        /// Why the copies were placed once, as free placements, with no pattern feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,
@@ -1783,7 +1799,10 @@ pub struct PatternRectangularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -2043,7 +2062,10 @@ pub struct PatternPathParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
@@ -2387,7 +2409,7 @@ fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
 
 fn thread_series_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
+        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
         "type": ["string", "null"]
     })
 }
@@ -2411,6 +2433,15 @@ fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 
 fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "cone_tip")
+}
+
+/// Thread's `to_bottom`: true or false, and `null` is left out, with the handler's message.
+fn thread_to_bottom<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`to_bottom` must be a boolean"))),
+    }
 }
 
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
@@ -2599,6 +2630,11 @@ pub struct ThreadParams {
     /// as it is. Default: false.
     #[serde(default)]
     pub modeled: Option<bool>,
+    /// A modelled thread's clearance, radial, in mm: its whole profile moved that far away from
+    /// the material, so a printed bolt and nut fit. 0 or more, less than the thread's depth; not on
+    /// a taper pipe thread. Default: 0, the thread's own size.
+    #[serde(default)]
+    pub clearance: Option<LengthExpr>,
     /// False keeps the older construction: half-turn faces, and the groove cut before the chamfer.
     /// Default: true.
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
@@ -2609,6 +2645,12 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub cone_tip: Option<bool>,
+    /// A modelled internal thread only (`modeled: true`): at a blind hole's bottom the groove
+    /// runs down to the bottom, its last turn trimmed at the bottom's plane, instead of stopping
+    /// clear of it. A square end only: not with `ease_out`. Default: false.
+    #[serde(default, deserialize_with = "thread_to_bottom")]
+    #[schemars(with = "Option<bool>")]
+    pub to_bottom: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.

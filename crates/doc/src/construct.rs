@@ -438,10 +438,17 @@ fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&
         }
     }
     // A mesh body has no faces to pick: say so, rather than let the pick read as a miss (#11469).
-    if let Some(m) = st.bodies.iter().find(|b| lies_on_mesh(b, at)) {
-        return Err(bad(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name)));
+    if let Some(why) = mesh_pick_refusal(st, at) {
+        return Err(bad(why));
     }
     Err(bad(format!("no face at {at}")))
+}
+
+/// Why a face pick at `at` finds nothing, where it lies on a mesh body: the body named, and the
+/// way out. None where no mesh body is there.
+pub fn mesh_pick_refusal(st: &ModelState, at: Vec3) -> Option<String> {
+    let m = st.bodies.iter().find(|b| lies_on_mesh(b, at))?;
+    Some(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name))
 }
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
@@ -1221,17 +1228,18 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     }
 }
 
-/// Where an extrude's To / From Object reference ([`crate::ObjectRef`]) is now.
+/// Where a To / From Object reference ([`crate::ObjectRef`]) is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectAt {
-    /// A construction point or the origin.
+    /// A construction point, a sketch point or the origin.
     Point(Vec3),
     /// An origin or construction plane.
     Plane(Plane),
 }
 
-/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane later in the timeline is
-/// refused: it would be read as it is defined, and moving it would not rebuild the extrude.
+/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane or a sketch later in the
+/// timeline is refused: it would be read as it is defined, and moving it would not rebuild the
+/// extrude.
 pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     use crate::walk::Walk;
     let mut later = None;
@@ -1253,6 +1261,19 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
+        // A point of a sketch (#29553), where the sketch stands now: an evaluated sketch already
+        // stands where its part puts it, as the profiles do, so the end follows the point and
+        // its part.
+        g @ GeoRef::SketchPoint { sketch, .. } => {
+            // Gone, or not drawn yet where the timeline stands: refused, as a later plane is.
+            if ctx.st.sketch(*sketch).is_none() {
+                return Err(match ctx.doc.feature(*sketch) {
+                    Some(f) => bad(format!("`{}` must come before the feature that uses it in the timeline", f.name)),
+                    None => bad("the sketch of the picked point is no longer in the design: pick the point again"),
+                });
+            }
+            Ok(ObjectAt::Point(point(ctx, g)?))
+        }
         // A construction point of another component, where that component puts it, as for a plane.
         g @ GeoRef::ConstructPoint { feature } => {
             let p = point(ctx, g)?;
@@ -1268,12 +1289,18 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
-        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
+        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),
     }
 }
 
-/// [`object_at`] of `r` in the model `st`, for a feature in `component`.
+/// [`object_at`] of `r` in the model `st` as evaluated (each sketch in its own component's
+/// frame), for a feature in `component`. A sketch point is moved into `component`'s frame first,
+/// as the evaluator reads it (#29553).
 pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<ObjectAt> {
+    if matches!(r.0, GeoRef::SketchPoint { .. }) {
+        let st = &*crate::state_in_frame(doc, st, component)?;
+        return object_at(&Ctx { doc, vals, st, depth: 0, component }, r);
+    }
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 
@@ -1696,12 +1723,17 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
 
 /// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
 /// that no name or point finds any more is the one face its stem names now
-/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so.
+/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so. A name
+/// that flat faces of several bodies carry at the point, all on one plane, is that plane
+/// ([`crate::name_lookup::coplanar_level_face`]): both halves of a split keep the cut face's
+/// name (#31138).
 fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name: Some(n) } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
+                .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
             Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
         }

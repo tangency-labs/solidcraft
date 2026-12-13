@@ -400,6 +400,43 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((Kind::SketchModify(k), i))
 }
 
+/// Move/Copy Sketch Entities opened in a 3D sketch takes the drawn 3D points selected before it
+/// in Entities, as a click in it picks them (`<wire>@<index>`), so its triad sits on them
+/// (#29821). A drawn point clicked with no tool is the 3D sketch's own selection, not the app's,
+/// and one selected as `<sketch>:<wire>:<index>` (Select 3D Curve Points) is left out of the
+/// other windows. Like that click, only while Create Copy is off.
+pub(crate) fn take_drawn_points(app: &SolveApp, d: &mut Dialog, preselection: &[Sel]) {
+    if !matches!(d.kind, Kind::SketchModify(Mod::Move { three_d: true, copy: false, .. })) {
+        return;
+    }
+    let Some(sid) = app.session.active_sketch else { return };
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sid) else { return };
+    let drawn = |wire: &str, index: usize| {
+        ss.sketch
+            .wires
+            .iter()
+            .any(|w| w.id == wire && w.ink_diameter.is_none() && index < w.fit.len())
+            .then(|| Sel::SketchPoint { id: format!("{wire}@{index}") })
+    };
+    let mut picks: Vec<Sel> = preselection
+        .iter()
+        .filter_map(|sel| {
+            let Sel::SketchPoint { id } = sel else { return None };
+            let (sketch, point) = id.split_once(':')?;
+            let (wire, index) = point.rsplit_once(':')?;
+            (sketch.parse::<u64>().ok()? == sid).then(|| drawn(wire, index.parse().ok()?)).flatten()
+        })
+        .collect();
+    picks.extend(crate::sketch3d::selected(app).and_then(|(wire, index, _)| drawn(&wire, index)));
+    let Some(input) = d.inputs.first_mut() else { return };
+    for pick in picks {
+        if !input.items.contains(&pick) {
+            input.items.push(pick);
+        }
+    }
+}
+
 /// Reopen the equation curve window on curve `id` of the sketch being edited, with its formulas.
 /// OK runs `sketch.equation_curve.edit` on it.
 pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {

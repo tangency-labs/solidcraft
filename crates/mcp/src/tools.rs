@@ -387,6 +387,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -401,6 +402,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                 }),
                 &[],
             ),
@@ -784,7 +786,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
-                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"}
+                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
+                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
                 &[],
             ),
@@ -974,12 +977,14 @@ fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
 const AGENT_PREFERENCES: &[&str] =
     &["default_units", "theme", "language", "up_axis", "ui_scale", "zoom_to_cursor", "smooth_wheel_zoom", "show_frame_rate"];
 
-/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`) and an
-/// out-of-band cancellation flag (`notifications/cancelled`).
+/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`), an
+/// out-of-band cancellation flag (`notifications/cancelled`) and the step log (`--step-log`).
 #[derive(Clone, Default)]
 pub struct CallContext {
     pub progress: Option<solidcraft_mcp_server::ProgressReporter>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    pub step_log: Option<crate::StepLog>,
 }
 
 impl CallContext {
@@ -990,6 +995,13 @@ impl CallContext {
     pub fn report_progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
         if let Some(reporter) = &self.progress {
             reporter.report(progress, total, message);
+        }
+    }
+
+    /// With `--step-log`, one row for a step that got a delta or was refused.
+    fn log_step(&self, row: crate::step_log::Row) {
+        if let Some(log) = &self.step_log {
+            log.write(&row.json());
         }
     }
 }
@@ -1085,6 +1097,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.supports_plugin_tools()
     }
 
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.inner.supports_body_labels()
+    }
+
     fn has_ui(&self) -> bool {
         self.inner.has_ui()
     }
@@ -1099,6 +1115,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn in_process(&self) -> bool {
         self.inner.in_process()
+    }
+
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
     }
 
     fn notice(&self) -> Option<String> {
@@ -1179,9 +1199,9 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
-        "execute" => return execute(b, a, opts),
+        "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
-        "call_command" => return call_command(b, a, opts),
+        "call_command" => return call_command(b, a, opts, ctx),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1192,7 +1212,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
 }
 
 /// `execute`: one command, then its `expect` checked against the design.
-fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let expect = match Expect::parse(a) {
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
@@ -1202,24 +1222,44 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value 
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
     let before = delta.then(|| crate::step_delta::Snapshot::take(b));
+    let command = str_arg(a, "command").unwrap_or_default();
+    let params = a.get("params").cloned().unwrap_or(Value::Null);
+    let row = |outcome, expectation| crate::step_log::Row {
+        tool: "execute",
+        index: None,
+        command,
+        params: &params,
+        outcome,
+        expect: a.get("expect"),
+        expectation,
+    };
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
-            if let Some(before) = &before {
-                let d = crate::step_delta::delta(b, str_arg(a, "command").unwrap_or_default(), before, &v);
-                if !v.is_object() {
-                    v = json!({"result": v});
-                }
-                v["delta"] = d;
+            let Some(before) = &before else { return with_expectation(b, v, expect, opts) };
+            let d = crate::step_delta::delta(b, command, before, &v);
+            let expectation = expect.as_ref().map(|e| evaluate_expect(b, e));
+            ctx.log_step(row(Ok(&d), expectation.as_ref()));
+            if !v.is_object() {
+                v = json!({"result": v});
             }
-            with_expectation(b, v, expect, opts)
+            v["delta"] = d;
+            match expectation {
+                Some(x) => attach_expectation(v, x, false, opts),
+                None => text_result(&v, false, opts),
+            }
         }
-        Err(e) => text_result(&Value::String(e), true, opts),
+        Err(e) => {
+            if before.is_some() {
+                ctx.log_step(row(Err(&e), None));
+            }
+            text_result(&Value::String(e), true, opts)
+        }
     }
 }
 
 /// `call_command {id, params}`: the params checked against the command's schema, then the
 /// command run as `execute` runs it, with a compact reply.
-fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(id) = str_arg(a, "id") else {
         return text_result(&Value::String("`id` is required: a command id from find_commands".into()), true, opts);
     };
@@ -1234,7 +1274,7 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     if let Some(v) = a.get("delta") {
         call.insert("delta".into(), v.clone());
     }
-    execute(b, &call, opts)
+    execute(b, &call, opts, ctx)
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -1825,7 +1865,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -2134,7 +2174,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {
@@ -3068,7 +3108,8 @@ fn batch_run(
                     return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
                 let watch = step_deltas.then(|| step_before(b, &mut last));
-                let (r, took) = timing::time(profile, || exec(b, "parameters.change", solidcraft_engine::batch_params::combined_params(&changes)));
+                let combined = solidcraft_engine::batch_params::combined_params(&changes);
+                let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
                 match r {
                     Ok(v) => {
                         if timed {
@@ -3080,6 +3121,8 @@ fn batch_run(
                             .map(|v| if verbose { v } else { compact(v) })
                             .collect();
                         if let Some((d, ms)) = d {
+                            let index = indices.last().copied();
+                            ctx.log_step(batch_row(index, "parameters.change", &combined, Ok(&d)));
                             attach_delta(run.last_mut(), d);
                             note_delta_ms(timed, &mut rows, ms);
                         }
@@ -3100,8 +3143,9 @@ fn batch_run(
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
             let switches = changes_design(step);
             let watch = (step_deltas && !switches && command.is_some_and(crate::step_delta::applies_to)).then(|| step_before(b, &mut last));
+            let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
             let (r, took) = timing::time(profile, || match command {
-                Some(id) => exec(b, id, step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))),
+                Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
             if timed {
@@ -3120,6 +3164,7 @@ fn batch_run(
                         v = compact(v);
                     }
                     if let Some((d, ms)) = d {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Ok(&d)));
                         attach_delta(Some(&mut v), d);
                         note_delta_ms(timed, &mut rows, ms);
                     }
@@ -3129,6 +3174,9 @@ fn batch_run(
                     ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: {label}", steps.len())));
                 }
                 Err(e) => {
+                    if watch.is_some() {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Err(&e)));
+                    }
                     // A step still running in the app was not cancelled: the rollback first waits for
                     // it (the backend does), so a restored checkpoint takes it back too.
                     let running = e.starts_with(STILL_RUNNING);
@@ -3207,6 +3255,11 @@ fn step_after(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot
     let d = last.as_ref().map_or(Value::Null, |before| crate::step_delta::between(command, before, &after, reply));
     *last = Some(after);
     (d, ms_before + clock.ms())
+}
+
+/// A `batch` step's row for the step log.
+fn batch_row<'a>(index: Option<usize>, command: &'a str, params: &'a Value, outcome: Result<&'a Value, &'a str>) -> crate::step_log::Row<'a> {
+    crate::step_log::Row { tool: "batch", index, command, params, outcome, expect: None, expectation: None }
 }
 
 /// Put `delta` on a step's result.
@@ -3882,17 +3935,26 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
-    // `grid` and `axes` shape a model render; the window shows what it shows.
+    // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        Some(v) if v.as_str() == Some("bodies") => true,
+        Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
+        None => false,
+    };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
+        Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
     };
+    if labels && !b.supports_body_labels()? {
+        return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
+    }
     let apply = |b: &mut dyn Backend, params: Value| b.call("engine.execute", json!({"command": "view.apply", "params": params}));
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {
         (Some(_), Some(_)) => return Err("screenshot: give `view` or `camera`, not both".into()),
@@ -3923,6 +3985,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
         for (k, v) in &guides {
             params[*k] = json!(v);
+        }
+        if labels {
+            params["labels"] = json!("bodies");
         }
         b.call("ui.render", params)
     };
@@ -3963,6 +4028,16 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     for k in ["renderer", "warning"] {
         if let Some(v) = info.get(k).filter(|v| !v.is_null()) {
             reply[k] = v.clone();
+        }
+    }
+    if labels {
+        let fields = ["labelled", "unlabelled", "hidden"];
+        if info.get("labels").and_then(Value::as_str) != Some("bodies") || fields.iter().any(|k| !info[*k].is_array()) {
+            return Err("screenshot: the model renderer did not return body labels; if connected to the app, update it and try again".into());
+        }
+        reply["labels"] = json!("bodies");
+        for k in fields {
+            reply[k] = info[k].clone();
         }
     }
     Ok((png, reply))

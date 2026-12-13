@@ -207,6 +207,41 @@ fn deleting_a_blind_holes_wall_from_the_selection_takes_its_floor() {
     assert_eq!(r["warnings"], json!(["Delete Face: also removed 1 face (the face closed in by the pick)"]), "{r}");
 }
 
+/// A 10 mm box whose top a STEP file holds as two triangles on one plane, as exporters that
+/// triangulate faces write it: a pick on one triangle takes the other too (the rest of its
+/// surface), and the whole top cannot close between parallel sides. The refusal names the triangle
+/// the pick took, so the plane beside the picked one is seen to go with it.
+#[test]
+fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
+    let path = std::env::temp_dir().join(format!("solidcraft-delete-face-triangles-{}.step", std::process::id()));
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.split_face", json!({"faces": [[7, 3, 10]], "plane": {"origin": [5, 5, 0], "normal": [1, -1, 0]}}));
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["B"]}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    // A cube's 6 faces, 12 edges and 8 corners, and the diagonal: one face and one edge more.
+    let counts = s.model.state().body("B").map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.shell_count()));
+    assert_eq!(counts, Some((7, 13, 8, 1)));
+    // The triangle off the pick, (0, 0), (10, 10), (0, 10): its centroid is (10/3, 20/3, 10).
+    let listed = run(&mut s, "model.faces", json!({"body": "B"}));
+    let near = |f: &Value| (0..3).map(|k| f["centroid"][k].as_f64().unwrap_or(f64::NAN) - [10.0 / 3.0, 20.0 / 3.0, 10.0][k]).all(|d| d.abs() < 1e-6);
+    let others: Vec<u64> = listed["faces"].as_array().unwrap().iter().filter(|f| near(f)).filter_map(|f| f["index"].as_u64()).collect();
+    let [other] = others[..] else { panic!("one face at the other triangle's centroid: {listed}") };
+    let n = s.doc.features.len();
+    for grow in [true, false] {
+        let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B", "grow": grow})).unwrap_err().to_string();
+        assert!(e.contains("cannot close: no neighbouring plane extends across it"), "grow {grow}: {e}");
+        assert!(e.ends_with(&format!("(the pick also takes face {other}, which joins it on the same surface)")), "grow {grow}: {e}");
+    }
+    // Both triangles picked: the pick took nothing on its own, so the refusal stays as it was.
+    let both = json!({"faces": [[7, 3, 10], [10.0 / 3.0, 20.0 / 3.0, 10]], "body": "B"});
+    let e = s.execute("face.delete", &both).unwrap_err().to_string();
+    assert!(e.contains("cannot close: no neighbouring plane extends across it") && !e.contains("the pick also takes"), "{e}");
+    assert_eq!(s.doc.features.len(), n);
+}
+
 /// A pick that heals on its own deletes nothing more and says nothing of it.
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {

@@ -1617,10 +1617,18 @@ impl Session {
     }
 
     pub(crate) fn prune_occurrence_state(&mut self) {
-        self.pending_moves.retain(|id, _| self.doc.occurrences.iter().any(|o| o.id == *id));
-        self.pending_move_records.retain(|r| self.doc.occurrences.iter().any(|o| o.id == r.occurrence));
-        self.pending_joint_bases.retain(|id, _| self.doc.assembly.joints.iter().any(|j| j.id == *id));
-        self.exploded.retain(|id, _| self.doc.occurrences.iter().any(|o| o.id == *id));
+        // Every refresh: the placements are looked up in one set, not by a look through the
+        // design for each move (an exploded view moves every placement).
+        if !(self.pending_moves.is_empty() && self.pending_move_records.is_empty() && self.exploded.is_empty()) {
+            let placed: std::collections::HashSet<u64> = self.doc.occurrences.iter().map(|o| o.id).collect();
+            self.pending_moves.retain(|id, _| placed.contains(id));
+            self.pending_move_records.retain(|r| placed.contains(&r.occurrence));
+            self.exploded.retain(|id, _| placed.contains(id));
+        }
+        if !self.pending_joint_bases.is_empty() {
+            let joints: std::collections::HashSet<u64> = self.doc.assembly.joints.iter().map(|j| j.id).collect();
+            self.pending_joint_bases.retain(|id, _| joints.contains(id));
+        }
         if self.active_component != 0 && !self.doc.components.iter().any(|c| c.id == self.active_component) {
             self.active_component = 0;
             self.active_occurrence_path = None;
