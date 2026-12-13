@@ -481,7 +481,7 @@ impl Sel {
         };
         match self {
             Sel::SketchPoint { id } => {
-                let own = Sel::point_sketch(&id).filter(|(sketch, point)| has(*sketch, *point)).map(|(_, point)| point.to_string());
+                let own = Sel::point_sketch(&id).filter(|(sketch, point)| has(*sketch, point)).map(|(_, point)| point.to_string());
                 Sel::SketchPoint { id: own.unwrap_or(id) }
             }
             other => other,
