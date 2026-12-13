@@ -434,8 +434,9 @@ fn round_the_slanted_chain(b: &Body, r: f64) -> Result<Blended> {
 /// that the round's rail lies past the strip's smooth edge with the 90 round all along, over the
 /// 90 round; but the round's end at (100, 100, 100) is cut off by the back face y = 100, which
 /// does not meet the 90 round (the strip lies between them), so the round has no face to end on
-/// there. It is refused as too large, naming that limit less the kernel's fit margin (a thousand
-/// of the edge's tolerance, 1e-5: 0.01), with the body untouched, and a round of that size
+/// there. It is refused as too large, naming a size under that limit by less than the kernel's
+/// fit margin (a thousand of the edge's tolerance, 1e-5: 0.01), the one a search for the largest
+/// takes next under the limit, with the body untouched, and a round of that size
 /// builds. The limit is found by bisection on the ball's radius, a contact counting as off the
 /// strip once it lies past the strip's edge by more than the body's tolerance (at most 1e-4), so
 /// it is 10 sqrt 2 or up to sqrt 2 times that tolerance more. Before, 14.2 to 30 failed in the
@@ -467,11 +468,11 @@ fn a_chain_round_that_rolls_onto_a_round_its_end_face_misses_names_the_size_that
             }) => size,
             other => panic!("r {r}: not the sized refusal: {other:?}"),
         };
-        let least = limit - 0.01;
-        assert!(
-            least - 1e-9 <= size && size <= least + std::f64::consts::SQRT_2 * 1e-4,
-            "r {r}: {size}"
-        );
+        // the size next under the limit that a search for the largest takes (its steps are
+        // 0.01 for these rounds): 14.14, within the margin of the limit (#27832: the refusal
+        // named the limit less the margin, 14.13, and the search then built 14.14)
+        assert!(limit - 0.01 < size && size < limit, "r {r}: {size}");
+        assert!((size - 14.14).abs() < 1e-9, "r {r}: {size}");
         assert_eq!(
             b.volume(1e-12).unwrap().to_bits(),
             before.to_bits(),
@@ -655,5 +656,135 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
             b.check(CheckLevel::All).unwrap().is_valid(),
             "r {r}: the rounded body is valid"
         );
+    }
+}
+
+/// SolidCraft #31107: an oversize concave round (`r = 50`) on a stepped cylinder pair whose
+/// vertical wall is 40 mm tall rolls its wall rail onto the sharp top circular rim (an edge
+/// support: a torus offset inward by its minor radius, collapsing onto the rim circle).
+/// Sizing the refused round through `fit_size::ball_touching` previously ran 2D global drops
+/// on the singular collapsed offset surface (~100+ s in `ci`, ~8-10 s in `--release` and
+/// thousands of polls). With the edge support's spine and normal fan evaluated in closed form:
+/// - the two-cylinder case is refused as `TooLarge` (`RailLeavesFace`) naming the exact
+///   farthest rim point `(12, 14) + 20 * (1, -14) / sqrt(197)` with few polls;
+/// - the box + two-cylinder case is refused as `TooLarge` (`CornerNotBuilt`) with few polls;
+/// - both leave the body unchanged.
+#[test]
+fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+
+    let smooth = 0.5 * std::f64::consts::PI / 180.0;
+
+    // 1. Two joined cylinders (short wide r=20 h=20, tall narrow r=10 h=60), fillet r=50.
+    {
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let body = boolean(c1, c2, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        // Measure the pre-session seam cleanup (`chain_off_short_seam_pieces`, run by
+        // `solidcore_ops::blend` before constructing `FilletSession`) separately so the
+        // poll budget bounds the oversize-round refusal (`FilletSession` + `fit_size`)
+        // rather than unrelated seam-join work on `c1`'s cylinder wall.
+        let seam_polls = {
+            let (mut k, mut copy) = kernel_copy(&body);
+            let picked_ids: Vec<_> = chain.members.iter().map(|&i| copy.edge_list()[i]).collect();
+            let seam_tok = cancel::CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(seam_tok.clone());
+            let sizes = vec![50.0; picked_ids.len()];
+            let _ = solidcore::blend::seam_pieces::chain_off_short_seam_pieces(
+                &mut k,
+                &mut copy,
+                &picked_ids,
+                &sizes,
+                &[],
+            )
+            .unwrap();
+            seam_tok.polls().unwrap()
+        };
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        let face_pt = match refused {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::RailLeavesFace),
+                face: Some(pt),
+                ..
+            }) => pt,
+            other => panic!("cyl+cyl: expected TooLarge(RailLeavesFace), got {other:?}"),
+        };
+        // Farthest point on c1's top rim (centre (12, 14), r = 20) from c2's axis (11, 28).
+        let d = det::sqrt(1.0 + 14.0 * 14.0);
+        let want = [12.0 + 20.0 / d, 14.0 - 280.0 / d, 20.0];
+        let err = det::sqrt(
+            (face_pt[0] - want[0]) * (face_pt[0] - want[0])
+                + (face_pt[1] - want[1]) * (face_pt[1] - want[1])
+                + (face_pt[2] - want[2]) * (face_pt[2] - want[2]),
+        );
+        assert!(
+            err < 1e-4,
+            "cyl+cyl rim point {face_pt:?} vs {want:?} (err {err})"
+        );
+        let polls = counted.polls().unwrap();
+        let refusal_polls = polls.saturating_sub(seam_polls);
+        assert!(
+            refusal_polls < 5_000,
+            "cyl+cyl refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
+        );
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+
+    // 2. Box + both cylinders joined (SolidCraft #31107 case 1), fillet r=50.
+    {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let u1 = boolean(bx, c2, BooleanOp::Union).unwrap().unwrap();
+        let body = boolean(u1, c1, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(RoomReason::CornerNotBuilt),
+                    ..
+                })
+            ),
+            "box+cyl1+cyl2: expected TooLarge(CornerNotBuilt), got {refused:?}"
+        );
+        let polls = counted.polls().unwrap();
+        assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
     }
 }

@@ -52,7 +52,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending } => {
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
             let options: Vec<_> =
                 options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
             let response = kit::row(ui, label, |ui| {
@@ -62,6 +62,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
                     *value = chosen;
                     filter.clear();
+                } else if ui.is_enabled() {
+                    *highlighted = kit::searchable_dropdown_highlight(ui, id);
                 }
                 ui.data_mut(|data| data.insert_temp(state, filter));
                 ui.response()
@@ -135,7 +137,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
         Accessory::Palette { items, current, more, hint, open, chosen } => super::palette::show(ui, id, &items, current, more, hint, open, chosen),
         Accessory::Notice { message, icon, severity, inspected, actions, chosen } => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let tone = match severity {
                 ResultSeverity::Normal => t.form_ink,
@@ -262,11 +264,6 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
-        }
-        Accessory::RemovableHeading { title, action_name, tooltip, removed } => {
-            let response = kit::removable_heading(ui, title, action_name, tooltip);
-            *removed = response.clicked();
-            *control_rect = Some(response.rect);
         }
         Accessory::InactiveGroup(text) => {
             let t = solidcraft_theme::Tokens::get();

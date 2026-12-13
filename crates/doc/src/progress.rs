@@ -28,6 +28,8 @@ pub struct Progress {
     item: std::sync::Mutex<Option<(String, usize, usize)>>,
     /// Importer name and whether it is preparing its component rather than converting.
     importer: std::sync::Mutex<Option<(String, bool)>>,
+    /// When the importer began, preparing included: how long a plugin import has run.
+    importer_since: std::sync::Mutex<Option<web_time::Instant>>,
     /// A window wants the model as far as it is built, to show while the rest is ([`Progress::want_partial`]).
     partial_wanted: AtomicBool,
     /// The latest such model and when it was offered.
@@ -59,6 +61,7 @@ impl Default for Progress {
             work_total: AtomicUsize::new(0),
             item: std::sync::Mutex::new(None),
             importer: std::sync::Mutex::new(None),
+            importer_since: std::sync::Mutex::new(None),
             partial_wanted: AtomicBool::new(false),
             partial: std::sync::Mutex::new((None, None)),
             stop: solidcraft_kernel::Stop::new(),
@@ -106,6 +109,12 @@ impl Progress {
         self.importer.lock().ok().and_then(|stage| stage.clone())
     }
 
+    /// How long the running importer has run, preparing its component included; `None` when no
+    /// importer runs.
+    pub fn importer_elapsed(&self) -> Option<std::time::Duration> {
+        self.importer().and(self.importer_since.lock().ok().and_then(|since| *since)).map(|since| since.elapsed())
+    }
+
     /// The item being worked on, as [`item`] reported it: (name, index from 0, count).
     pub fn item(&self) -> Option<(String, usize, usize)> {
         self.item.lock().ok().and_then(|i| i.clone())
@@ -130,6 +139,10 @@ pub fn importer_stage(stage: Option<(&str, bool)>) {
     if let Some(progress) = current()
         && let Ok(mut slot) = progress.importer.lock()
     {
+        if let Ok(mut since) = progress.importer_since.lock() {
+            // From the first stage on: preparing the component, then converting, is one import.
+            *since = if stage.is_none() { None } else { since.or_else(|| Some(web_time::Instant::now())) };
+        }
         *slot = stage.map(|(name, preparing)| (name.to_owned(), preparing));
     }
 }

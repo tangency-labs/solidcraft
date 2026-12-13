@@ -17,6 +17,7 @@
 //! their sample points, so the comparison stays near linear in the number of faces. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
 
+use cad_geom::det::DetMath;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -126,7 +127,7 @@ impl<'a> Target<'a> {
         }
         // About one sample a cell over the samples' box.
         let extent = (0..3).map(|k| hi[k] - lo[k]).filter(|d| d.is_finite()).fold(0.0_f64, f64::max);
-        let cell = (extent / (points.len().max(1) as f64).cbrt()).max(1e-3);
+        let cell = (extent / (points.len().max(1) as f64).det_cbrt()).max(1e-3);
         let mut grid: std::collections::HashMap<[i64; 3], Vec<(usize, [f64; 3])>> = std::collections::HashMap::new();
         for (m, p) in points {
             grid.entry(key(p, cell)).or_default().push((m, p));
@@ -338,7 +339,7 @@ fn face_edges(body: &solidcraft_kernel::Body) -> Vec<Vec<usize>> {
 }
 
 fn dist(p: [f64; 3], q: [f64; 3]) -> f64 {
-    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt()
 }
 
 /// The largest of `body`'s vertex tolerances, and never under [`BASE_TOL`].
@@ -388,7 +389,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
         from.iter().find_map(|(p, tp)| {
             let start = sorted.partition_point(|q| q.0[0] < p[0] - reach - tp - BASE_TOL);
             let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq)| {
-                let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+                let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt();
                 d <= BASE_TOL.max(*tp).max(*tq) + BASE_TOL
             });
             (!found).then_some(*p)
@@ -474,6 +475,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     if changes.is_empty() {
         return Vec::new();
     }
+    let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
     let mut warnings = Vec::new();
     let not_kept = |name: &str, why: &str, how: &str| {
@@ -561,6 +563,10 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     }
     s.set_doc(doc);
     s.refresh();
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
     s.undo.push(before);
     s.trim_undo_history();
     for k in kept {
@@ -710,7 +716,7 @@ impl Recheck {
             // An import evaluated again would take its stored body names by this reader's
             // numbering without the realign (#13382): a design whose kept model leaves one out is
             // evaluated whole, which realigns it first.
-            let kept = against.as_ref().and_then(SavedModel::up_to_first_changed).filter(|kept| !evaluates_an_import_again(&design, kept));
+            let kept = against.as_ref().and_then(|saved| saved.up_to_first_changed(&design)).filter(|kept| !evaluates_an_import_again(&design, kept));
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
@@ -902,6 +908,7 @@ impl Session {
         // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
+        let clean = !self.document_differs();
         if let Some((mut doc, mut model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
@@ -917,6 +924,10 @@ impl Session {
             model.evaluate_shared(&self.doc);
             self.model = model;
             self.refresh();
+            if self.read_only && clean {
+                self.saved = self.doc.clone();
+                self.forget_dirty_answer();
+            }
             if changed {
                 self.undo.push(before);
                 self.trim_undo_history();
@@ -929,6 +940,10 @@ impl Session {
         rebuilt.evaluate_shared(&self.doc);
         self.model = rebuilt;
         self.refresh();
+        if self.read_only && clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         differs
             .into_iter()
             .map(|(body, feature, why)| {
@@ -1004,6 +1019,57 @@ mod tests {
             s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
         };
         assert_eq!(volumes(&shown), volumes(&first));
+    }
+
+    /// A design saved before sketches were numbered (its sketch's tag names no sketch solve)
+    /// opens showing its saved model at once, and the rebuild beside the window solves the sketch
+    /// again, so a solve an older solver left does not outlive the fix. The extrusion comes out
+    /// the same, so nothing is said and the model becomes this build's.
+    #[test]
+    fn the_rebuild_beside_the_window_solves_again_a_sketch_saved_before_sketches_were_numbered() {
+        use cad_values::Vec2;
+        use solidcraft_doc::{Document, FeatureKind, Operation, PlaneRef, ProfileSel, SketchId};
+        let mut doc = Document::new("old sketch");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: SketchId(sketch),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let opened = Session::opened(doc, None);
+        let first_x = |s: &Session| s.model.state().sketch(sketch).expect("solved").sketch.points[0].pos.x;
+        let here = first_x(&opened);
+        let mut saved = opened.model.saved(&opened.doc).expect("saved model");
+        // As an older build saved it: no sketch number, and its solver left the first point elsewhere.
+        for s in saved.records["sketches"].as_array_mut().unwrap().iter_mut().filter(|s| s["feature"] == json!(sketch)) {
+            let mut sk: solidcraft_sketch::Sketch = serde_json::from_value(s["sketch"].clone()).unwrap();
+            sk.points[0].pos.x += 1.0;
+            s["sketch"] = serde_json::to_value(&sk).unwrap();
+        }
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f["results"] = json!({});
+        }
+        let validation = opened.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*opened.doc).clone(), &saved, validation) else {
+            panic!("an older tag is no reason to refuse the saved model");
+        };
+        assert!((first_x(&shown) - (here + 1.0)).abs() < 1e-9, "shown as saved at once");
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "the extrusion is the same: {said:?}");
+        assert!((first_x(&shown) - here).abs() < 1e-9, "solved again by this build");
     }
 
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same

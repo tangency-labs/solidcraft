@@ -11,15 +11,16 @@
 //! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
 //! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
-//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
+//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
+//! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
 //! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive, RailFit,
-    RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
+    RailFit, RevolveSides, Taper, TrimKeep,
 };
 
 use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepControl, Which, which};
@@ -469,6 +470,27 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     }
 }
 
+/// A thread's end chamfered ([`EndChamfer`]): the cut by its cone, the construction a chamfer of
+/// a rim a modelled thread's groove crosses takes, so a thread's chamfered end and a chamfer of
+/// its rim after it are one result.
+///
+/// The end is laid out from the thread itself, so what lies within its cone is the thread's own
+/// and is not read for material the chamfer would run into.
+///
+/// # Errors
+/// The kernel's refusal of numbers that make no section (a radius, distance or depth not positive
+/// and finite, a centre or axis not finite, a section that reaches a shaft's axis), of a cut that
+/// leaves none of the part, and the kernel's own errors from the revolve, the boolean and the
+/// result's checks.
+pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_end(h, end)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_end(body, end)),
+    }
+}
+
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 ///
 /// # Errors
@@ -501,6 +523,30 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     match which(OpKind::Thicken) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Thicken.name(), || Solidcore.thicken(body, thickness, symmetric)),
     }
+}
+
+/// The faces `faces` (indices in the body's face order) deleted and the gap healed by extending
+/// their neighbours: solidcore's adapter's Delete Face, which the router does not hold. A result
+/// of the offset family, marked so here ([`crate::result_versions::mark_family`]): the adapter's
+/// function runs no routed operation that would mark it, so a saved Delete Face carried no offset
+/// number and an offset change never rebuilt it.
+///
+/// # Errors
+/// The kernel's refusal (a gap the neighbours cannot close, a check of the heal that fails or
+/// cannot run).
+pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces(body, faces)
+}
+
+/// [`delete_faces`], growing the pick where it refuses (solidcore's adapter's
+/// `delete_faces_grown`): of the offset family too.
+///
+/// # Errors
+/// The plain pick's refusal, where no grown pick heals either.
+pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_kernel_solidcore::Grown> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
 }
 
 /// The faces nearest `at` moved `distance` along their normals.
@@ -733,6 +779,22 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
     }
     match which(OpKind::Split) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.trim_keep(body, tool, keep)),
+    }
+}
+
+/// Two surface bodies trimmed by each other, `a` keeping what `keep_a` says and `b` what `keep_b`
+/// says, one that stops short of the other extended to meet it first when `extend` is set
+/// (`solidcraft_kernel_solidcore::mutual_trim`). Routed here so that it is marked a split
+/// ([`crate::result_versions`]): a saved result names the split family's number. The results'
+/// histories are over `[a]` and `[b]`.
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
     }
 }
 
@@ -1010,6 +1072,12 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+        // The cylinder and the sphere are named from what the loopback gives of their faces and
+        // topology: no record of either is made.
+        for (what, held) in [("cylinder", &got[2]), ("sphere", &got[3])] {
+            assert!(held.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the {what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the

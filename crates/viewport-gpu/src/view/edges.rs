@@ -401,11 +401,6 @@ impl Edges {
         self.args = None;
     }
 
-    /// Whether a GPU cull last filled its arguments and placements, rather than the CPU.
-    pub(super) fn culls_on_gpu(&self) -> bool {
-        self.on_gpu
-    }
-
     /// The placements each entry drew (a GPU cull's, read back): the segments drawn.
     pub(super) fn counted(&mut self, counts: &[u32]) {
         self.segments = self.entries.iter().zip(counts).map(|(e, c)| u64::from(e.count) * u64::from(*c)).sum();

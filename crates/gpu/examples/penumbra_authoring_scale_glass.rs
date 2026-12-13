@@ -43,7 +43,7 @@ fn source(data: &[u8], optics: &Value) -> R<ProductScene> {
         return Err("unsupported source optics; fields may not be omitted".into());
     }
     let mut m = Mesh::default();
-    for row in data[8..].chunks_exact(36) {
+    for row in data[8..].as_chunks::<36>().0 {
         let v = |i: usize| f64::from(f32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()));
         tri(&mut m, std::array::from_fn(|i| Vec3::new(v(i * 3), v(i * 3 + 1), v(i * 3 + 2))))?;
     }

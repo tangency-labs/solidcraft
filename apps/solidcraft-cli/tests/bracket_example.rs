@@ -1,6 +1,7 @@
 //! The bracket example must cut two through holes, rather than successfully cutting empty
 //! space beside the body. Check the shipped script and rebuild its saved design from scratch.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::MeshGeom;
 use std::f64::consts::PI;
 
@@ -24,7 +25,7 @@ fn assert_two_through_holes(session: &Session, stage: &str) {
     // Both holes have diameter 8 mm and pass through the 6 mm base. Kernel measurements are
     // tessellated, so the relative tolerance applies to the removed material, not the body.
     let removed = kernel::measure(uncut).unwrap().volume - kernel::measure(bracket).unwrap().volume;
-    let expected = 2.0 * PI * 4.0_f64.powi(2) * 6.0;
+    let expected = 2.0 * PI * 4.0_f64.det_powi(2) * 6.0;
     assert!((removed - expected).abs() < expected * 1e-3, "{stage}: the two holes remove {removed} mm³, expected {expected} mm³");
 
     let before_mesh = uncut.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -50,7 +51,7 @@ fn assert_two_through_holes(session: &Session, stage: &str) {
 #[test]
 fn bracket_example_cuts_two_through_holes_and_reopens() {
     let script: Value = serde_json::from_str(include_str!("../../../examples/bracket.json")).unwrap();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.run_script(&script).unwrap();
     assert_two_through_holes(&session, "script");
 
@@ -58,6 +59,6 @@ fn bracket_example_cuts_two_through_holes_and_reopens() {
     let saved = io::write_design_container(&session.doc).unwrap();
     let document = io::read_design(&saved).unwrap();
     assert_eq!(document.features, session.doc.features, "saving preserves the example's feature parameters");
-    let reopened = Session::new(document);
+    let reopened = solidcraft_engine_app::session_new(document);
     assert_two_through_holes(&reopened, "reopened");
 }

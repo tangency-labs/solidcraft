@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -64,7 +65,7 @@ fn point(s: &Session, name: &str) -> Vec3 {
 /// what made its edge. Every face has its own name, and the names follow the tray's size.
 #[test]
 fn a_trays_faces_have_readable_sheet_names_that_follow_its_size() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (width, b, fb, sd) = tray(&mut s, 320.0);
     let all = faces(&mut s);
     let mut names: Vec<&str> = all.iter().filter_map(|f| f.0.as_deref()).collect();
@@ -123,7 +124,7 @@ fn a_trays_faces_have_readable_sheet_names_that_follow_its_size() {
 /// `modern-sheet-metal`: an L of three legs 50 deep on the default rule).
 #[test]
 fn a_contour_flanges_first_leg_names_its_rims_as_the_others_do() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"name": "Contour", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
     run(&mut s, "sketch.line", json!({"points": ["l1.end", [40, -30]], "ids": ["l2"]}));
@@ -197,7 +198,7 @@ fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
             let distance = {
                 let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let t = (-(a.0 * dx + a.1 * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                (a.0 + t * dx).hypot(a.1 + t * dy)
+                (a.0 + t * dx).det_hypot(a.1 + t * dy)
             };
             assert!(distance > rounding, "{p:?} is on the boundary of face {face}");
             if (a.1 > 0.0) != (b.1 > 0.0) && a.0 + (b.0 - a.0) * (0.0 - a.1) / (b.1 - a.1) > 0.0 {
@@ -210,7 +211,7 @@ fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
 
 #[test]
 fn a_flanges_sheet_names_hold_when_another_flange_goes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, b, fb, sd) = tray(&mut s, 320.0);
     let right = format!("F{sd}:top:F{b}:side:l2");
     let before = point(&s, &right);
@@ -228,7 +229,7 @@ fn a_flanges_sheet_names_hold_when_another_flange_goes() {
 /// the fold's, after the face its line was drawn on.
 #[test]
 fn a_bend_askew_across_a_sheet_keeps_its_names() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R10", "thickness": "1 mm", "bend_radius": "10 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 20]}));
@@ -254,7 +255,7 @@ fn a_bend_askew_across_a_sheet_keeps_its_names() {
 fn a_fold_keeps_its_side_and_that_sides_names_when_its_line_moves() {
     let (t, r, k) = (2.5, 2.5, 0.44);
     let ba = std::f64::consts::FRAC_PI_2 * (r + k * t);
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "x_fold", "expression": "60 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
@@ -305,7 +306,7 @@ fn names_by_place(s: &mut Session) -> std::collections::BTreeMap<[i64; 3], Strin
 #[test]
 fn reordering_a_flanges_picks_renames_no_face() {
     let made = |edges: Value| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sheet.manage_rules", json!({"name": "R1", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]}));
@@ -325,7 +326,7 @@ fn reordering_a_flanges_picks_renames_no_face() {
 /// leaves every other face with the name it had: no name is a place among panels or faces.
 #[test]
 fn a_panel_that_goes_leaves_every_other_faces_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R1", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]}));
@@ -364,7 +365,7 @@ fn hole_halves(s: &mut Session) -> (String, String) {
 #[test]
 fn a_holes_halves_keep_their_numbers_when_the_sheet_is_mirrored() {
     for flip in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -392,7 +393,7 @@ fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
         (json!({"plane": "XY", "offset": 2.5}), 0, [20.0, 50.0, 80.0], 30.0, 8.0, None, 2),
         (json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}), 1, [20.0, 35.0, 50.0], 1.25, 1.0, Some(20.0), 1),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -447,7 +448,7 @@ fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
 /// The hole's walls are the cut's, after its sketch circle.
 #[test]
 fn unfold_cut_and_refold_keep_every_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -533,7 +534,7 @@ fn relieved_base(s: &mut Session, flanges: &[(Value, Value)]) -> (u64, Vec<u64>)
 fn each_corners_relief_walls_are_named_after_the_edge_between_its_rims() {
     let d = 3.0 - std::f64::consts::FRAC_PI_2 + 4.0;
     for (shape, size) in [("round", "6 mm"), ("rectangular", "8 mm")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let edges = json!([[60, 0, 2], [120, 45, 2], [60, 90, 2]]);
         let (b, made) = relieved_base(&mut s, &[(edges, json!({"corner_relief_shape": shape, "corner_relief": size}))]);
         let f = made[0];
@@ -592,7 +593,7 @@ fn each_corners_relief_walls_are_named_after_the_edge_between_its_rims() {
 fn a_corner_closed_against_an_earlier_bend_is_named_after_that_bends_end() {
     let round = json!({"corner_relief_shape": "round", "corner_relief": "6 mm"});
     let square = json!({"corner_relief_shape": "rectangular", "corner_relief": "8 mm"});
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (b, made) = relieved_base(&mut s, &[(json!([[60, 0, 2], [0, 45, 2]]), round), (json!([[60, 90, 2], [120, 45, 2]]), square)]);
     let (near, far) = (made[0], made[1]);
     assert!(near < far && far < 10, "{near} {far}");

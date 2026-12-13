@@ -67,6 +67,7 @@ fn pose_error(a: &Value, b: &Value) -> Result<f64, Box<dyn Error>> {
     Ok(mx)
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_engine::{Session, doc::render_resources::HdrId, product_scene};
     let args: Vec<_> = std::env::args_os().collect();
     let regression = args.get(5).is_some_and(|s| s == "--regression");
