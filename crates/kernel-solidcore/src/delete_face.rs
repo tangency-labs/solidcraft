@@ -570,8 +570,10 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
             Ok(None) | Err(_) => {}
         }
     }
-    if let Ok(Some(healed)) = guard("delete face", || heal_by_flat_cap(body, faces)) {
-        return Ok(healed);
+    match guard("delete face", || heal_by_flat_cap(body, faces)) {
+        Ok(Some(healed)) => return Ok(healed),
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => {}
     }
     Err(match &refused {
         KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(refused),
@@ -607,9 +609,9 @@ pub struct Grown {
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, so no
-/// selection that heals on its own changes; if no rule heals, the plain refusal stands. A rule
-/// whose result keeps less than half the body's volume does not count as healing (see
-/// [`kept_share`]); if only such results exist, the refusal says to delete the body.
+/// selection that heals on its own changes; if no rule heals, the plain refusal stands. A larger
+/// selection heals only by the heals main had: where only the cone run on or the flat cap closes
+/// it, it does not count, so a pick never grows into a result those alone make.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
@@ -629,36 +631,18 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     // refusal has already healed with them.
     let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
         [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
-    let mut sliver = None;
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
                 continue;
             }
             let with: Vec<usize> = del.iter().chain(&added).copied().collect();
-            if let Ok(healed) = delete_faces(body, &with) {
-                match kept_share(body, &healed) {
-                    Some(share) if share < 0.5 => sliver = sliver.or(Some(share)),
-                    _ => return Ok(Grown { body: healed, added, growth: Some(growth) }),
-                }
+            if let Ok(healed) = heal_selection_with(body, &with, false) {
+                return Ok(Grown { body: healed, added, growth: Some(growth) });
             }
         }
     }
-    match sliver {
-        Some(share) => Err(fail(format!(
-            "healing this would remove most of the body (about {:.0}% of its volume goes); delete the body instead",
-            (1.0 - share) * 100.0
-        ))),
-        None => Err(refused),
-    }
-}
-
-/// The share of `before`'s volume `after` keeps. A grown pick that keeps less than half has taken
-/// more than it left, which is a pick for the whole body, not for a face, so it is refused.
-/// `None` where a volume cannot be had, which does not refuse.
-fn kept_share(before: &Body, after: &Body) -> Option<f64> {
-    let (v0, v1) = (before.volume_at(1e-3)?, after.volume_at(1e-3)?);
-    (v0 > 0.0).then(|| v1 / v0)
+    Err(refused)
 }
 
 /// The faces [`Growth::Emptied`] adds, round by round (at most 3): each round the neighbours
@@ -828,6 +812,12 @@ fn stranded_faces(rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
 }
 
 fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
+    heal_selection_with(body, faces, true)
+}
+
+/// [`heal_selection`], the cone run on of a flat pick (`cone`) asked first or left out: the plain
+/// heals alone are what main had.
+fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body> {
     body.require_brep("Delete Face")?;
     let rec = crate::native::brep_record(body)?;
     let n = rec.faces.len();
@@ -860,12 +850,14 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
             // Extending the neighbours does not look at the rest of the part: a cone run on
             // through other material (a pin's tip under an overhang) would overlap it.
             // An error or a panic in the cone run leaves main's extension to heal, as before.
-            match guard("delete face", || cone_run(body, faces)) {
-                Ok(ConeRun::Healed(healed)) => return Ok(*healed),
-                Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
-                Ok(ConeRun::Not) => {}
-                Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-                Err(e) => log::debug!("delete_faces: the cone run failed: {e}"),
+            if cone {
+                match guard("delete face", || cone_run(body, faces)) {
+                    Ok(ConeRun::Healed(healed)) => return Ok(*healed),
+                    Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
+                    Ok(ConeRun::Not) => {}
+                    Err(e) if stopped() => return Err(e),
+                    Err(e) => log::debug!("delete_faces: the cone run failed: {e}"),
+                }
             }
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
@@ -1286,7 +1278,9 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
 /// Cap flat the one closed loop a deleted lump leaves on a plane no deleted face lies on (a pin's
 /// pointed tip or dome), once the plain and cone heals have refused. The slab over the loop
 /// ([`solidcore_ops::flat_cap::slab`]) is a box, so it can reach other material: the cut is kept
-/// only if it took away exactly the deleted faces and made only the cap.
+/// only if it took away exactly the deleted faces and made only the cap. `None` where the
+/// selection is not that shape, or the cut fails, or its check fails or cannot run; a stopped
+/// boolean or check is passed on as the stop.
 fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     use solidcore_ops::flat_cap::slab;
     let rec = crate::native::brep_record(body)?;
@@ -1356,7 +1350,11 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let Some(s) = slab(&curves, &points, &beside_points, &extent, tol) else { return Ok(None) };
     let sides: Vec<crate::HalfSpace> = s.sides.iter().map(|(n, d)| crate::HalfSpace { n: Vec3::from(*n), d: *d }).collect();
     let Ok((tool, side_of)) = crate::polyhedron::convex_polyhedron_sides(&sides) else { return Ok(None) };
-    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Cut) else { return Ok(None) };
+    let result = match crate::boolean(body, &tool, crate::BoolOp::Cut) {
+        Ok(Some(result)) => result,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
     // The cut took away the deleted faces and touched nothing else: every kept face comes
     // through whole, and the one new face is the slab's side on the loop's plane, the cap.
     let Some(history) = result.history() else { return Ok(None) };
@@ -1390,8 +1388,10 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     if caps != 1 || through.len() + del.len() != rec.faces.len() || through.iter().any(|f| del.contains(f)) {
         return Ok(None);
     }
-    if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(None);
+    match checked_locally(body, &result) {
+        Ok(None) => {}
+        Err(e) if stopped() => return Err(e),
+        Ok(Some(_)) | Err(_) => return Ok(None),
     }
     on_neighbours(body, result, |_| None)
 }
