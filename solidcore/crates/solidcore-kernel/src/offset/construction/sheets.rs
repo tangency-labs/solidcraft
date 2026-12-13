@@ -288,22 +288,19 @@ fn patches(s: &Nurb) -> Result<Patches> {
                     ws.push(w);
                 }
             }
-            let w0 = ws.first().copied().unwrap_or(1.0);
-            let weighted = ws.iter().any(|&w| w != w0);
-            if !positive(w0) || ws.iter().any(|&w| !positive(w)) {
+            if ws.iter().any(|&w| !positive(w)) {
                 return Err(invalid("a weight that is not positive"));
             }
-            let (xs, ys, zs, ws) = if weighted {
+            // (#28777 review) any weight but 1 is kept, scaled by an exact power of two
+            // ([`normalise_weights`]): a constant one divided out would round every coordinate
+            // outside the bound. Weights that scale to 1 exactly (a constant power of two) leave
+            // the patch polynomial, its coordinates scaled exactly.
+            let (xs, ys, zs, ws) = if ws.iter().any(|&w| w != 1.0) {
                 normalise_weights(xs, ys, zs, ws)?
             } else {
-                let s = 1.0 / w0;
-                (
-                    xs.iter().map(|x| x * s).collect(),
-                    ys.iter().map(|x| x * s).collect(),
-                    zs.iter().map(|x| x * s).collect(),
-                    ws,
-                )
+                (xs, ys, zs, ws)
             };
+            let weighted = ws.iter().any(|&w| w != 1.0);
             let range = [
                 *ub.get(iu).ok_or_else(|| invalid("u breakpoint"))?,
                 *ub.get(iu + 1).ok_or_else(|| invalid("u breakpoint"))?,
@@ -771,6 +768,41 @@ fn shift_and_zero_pole(patch: &Patch, side: PoleSide, pole: Vec3) -> Result<(Ber
     Ok(([sx, sy, sz], residual))
 }
 
+/// The patches of the net `ps` (`[iu][iv]`) on its domain boundary `side`.
+fn border_of(ps: &[Vec<Patch>], side: PoleSide) -> Vec<&Patch> {
+    match side {
+        PoleSide::U0 => ps.first().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::U1 => ps.last().map(|r| r.iter().collect()).unwrap_or_default(),
+        PoleSide::V0 => ps.iter().filter_map(|r| r.first()).collect(),
+        PoleSide::V1 => ps.iter().filter_map(|r| r.last()).collect(),
+    }
+}
+
+/// The one point the domain boundary `side` of the net `ps` collapses to: every patch on it
+/// collapses on that side alone ([`detect_pole`]), all at one point to rounding (`gamma(32)`
+/// of the coordinates). `None` where any patch does not, or the boundary has none.
+fn collapsed_pole(ps: &[Vec<Patch>], side: PoleSide) -> Option<Vec3> {
+    let mut pole_ref: Option<Vec3> = None;
+    for patch in border_of(ps, side) {
+        let (p_side, pole) = detect_pole(patch)?;
+        if p_side != side {
+            return None;
+        }
+        match pole_ref {
+            None => pole_ref = Some(pole),
+            Some(pref) => {
+                for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
+                    let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
+                    if (a - b).abs() > tol {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    pole_ref
+}
+
 /// If every patch on the domain boundary `side` collapses to one smooth order-1 pole (all
 /// boundary points coincide at `pole` and all leaving tangent vectors across the whole
 /// boundary lie in one tangent plane), returns `Some((pole, unit_normal))` oriented with
@@ -780,46 +812,35 @@ fn shift_and_zero_pole(patch: &Patch, side: PoleSide, pole: Vec3) -> Result<(Ber
 /// ([`normal_turn_within`]), so that the offset of the boundary by `d` is the one point
 /// `pole + d n` to within `tol`. Tangents that deviate from a plane by no more than their
 /// rounding can still turn the normal far where they are nearly parallel.
+///
+/// Its work is linear in the boundary's patches (each turn halved as far as `2^8` pieces), and
+/// it polls the cancel token at each (#28777 review, docs/offset-and-shell.md §8.7).
+///
+/// # Errors
+///
+/// A cancel; those of the patches' arithmetic.
 fn smooth_pole_boundary(
+    k: &Kernel,
     ps: &[Vec<Patch>],
     side: PoleSide,
     d: f64,
     tol: f64,
 ) -> Result<Option<(Vec3, Vec3)>> {
     let binomials = Binomials::new();
-    let border: Vec<&Patch> = match side {
-        PoleSide::U0 => ps.first().map(|r| r.iter().collect()).unwrap_or_default(),
-        PoleSide::U1 => ps.last().map(|r| r.iter().collect()).unwrap_or_default(),
-        PoleSide::V0 => ps.iter().filter_map(|r| r.first()).collect(),
-        PoleSide::V1 => ps.iter().filter_map(|r| r.last()).collect(),
-    };
-    if border.is_empty() {
+    let Some(pole) = collapsed_pole(ps, side) else {
         return Ok(None);
-    }
-    let mut pole_ref: Option<Vec3> = None;
+    };
     let mut tangents: Vec<Vec3> = Vec::new();
     let mut turns: Vec<([Bernstein2; 3], f64)> = Vec::new();
     let mut best_raw = Vec3::ZERO;
     let mut best_raw_len = 0.0_f64;
-    for patch in border {
-        let Some((p_side, pole)) = detect_pole(patch) else {
+    for patch in border_of(ps, side) {
+        k.check_cancelled(OP)?;
+        // (each patch's own point, which `collapsed_pole` found within rounding of `pole`)
+        let Some((_, own)) = detect_pole(patch) else {
             return Ok(None);
         };
-        if p_side != side {
-            return Ok(None);
-        }
-        match pole_ref {
-            None => pole_ref = Some(pole),
-            Some(pref) => {
-                for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
-                    let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
-                    if (a - b).abs() > tol {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+        let (p_shifted, _) = shift_and_zero_pole(patch, side, own)?;
         let p_v1 = side.to_v1_vec(&p_shifted);
         let Some(q) = div_v1_3(&p_v1) else {
             return Ok(None);
@@ -882,22 +903,27 @@ fn smooth_pole_boundary(
             best_raw = raw;
         }
     }
-    let Some(pole) = pole_ref else {
-        return Ok(None);
-    };
     if !positive(best_raw_len) {
         return Ok(None);
     }
+    // The plane's normal, in work linear in the tangents (#28777 review): the cross product of
+    // the longest tangent `t` with the one leaving its line most. It is at least a third of
+    // any pair's: with `a = α t̂ + a⊥`, `b = β t̂ + b⊥` (`|α|, |β|, |a⊥| <= |t|`), `|a x b| <=
+    // |t| |b⊥| + |t| |a⊥| + |a⊥| |b⊥| <= 3 max_c |t x c|`. The plane it gives is then proved or
+    // refused by the tests below, on every tangent and every turn, whichever pair gave it.
+    let longest =
+        tangents.iter().copied().fold(
+            Vec3::ZERO,
+            |m, v| if v.length() > m.length() { v } else { m },
+        );
     let mut best_cross = Vec3::ZERO;
     let mut best_cross_len = 0.0_f64;
-    for (a, &va) in tangents.iter().enumerate() {
-        for &vb in tangents.iter().skip(a + 1) {
-            let c = va.cross(vb);
-            let l = c.length();
-            if l > best_cross_len {
-                best_cross_len = l;
-                best_cross = c;
-            }
+    for &v in &tangents {
+        let c = longest.cross(v);
+        let l = c.length();
+        if l > best_cross_len {
+            best_cross_len = l;
+            best_cross = c;
         }
     }
     if !positive(best_cross_len) || !best_cross_len.is_finite() {
@@ -996,26 +1022,15 @@ fn normal_turn_within(turns: &[([Bernstein2; 3], f64)], n_hat: Vec3, d: f64, tol
     true
 }
 
-/// (#28776) Whether the side `side` of the parameter box `uv_box` (`[u0, u1, v0, v1]`) of `s`
-/// collapses to one smooth order-1 pole: [`smooth_pole_boundary`] on the strip of `s` along
-/// that side, as deep as half the box's first span there, so that no patch of the strip has
-/// a second collapsed side (a single span holding both poles of a closed profile). The
-/// evidence is the net's own: the strip's boundary control points coincide to rounding and
-/// its leaving tangents lie in one plane, the limit normal they give within the angle
-/// `tol / |d|` of one direction (so that the offset by `d` collapses there to one point within
-/// `tol`). `Some((pole, unit_normal))`, the normal oriented with `S_u x S_v`; `None` where the
-/// side does not collapse so, or the box has no strip.
+/// (#28776) The strip of `s` along the side `side` of the parameter box `uv_box` (`[u0, u1,
+/// v0, v1]`), as deep as half the box's first span there, so that no patch of it has a second
+/// collapsed side (a single span holding both poles of a closed profile), as the pole tests
+/// read a net (`[iu][iv]`, one span deep). `None` where the box has no strip.
 ///
 /// # Errors
 ///
 /// Those of the Bezier decomposition.
-pub(crate) fn smooth_pole_on_side(
-    s: &Nurb,
-    uv_box: [f64; 4],
-    side: PoleSide,
-    d: f64,
-    tol: f64,
-) -> Result<Option<(Vec3, Vec3)>> {
+fn strip_of(s: &Nurb, uv_box: [f64; 4], side: PoleSide) -> Result<Option<Vec<Vec<Patch>>>> {
     let [u0, u1, v0, v1] = uv_box;
     // half the way from a side of the box to the next knot inside it (or its other side)
     let from_lo = |knots: &[f64], lo: f64, hi: f64| {
@@ -1034,12 +1049,32 @@ pub(crate) fn smooth_pole_on_side(
         return Ok(None);
     }
     let flat = patches_in(s, Some(strip))?;
-    // the strip as `smooth_pole_boundary` reads a net: `[iu][iv]`, one span deep
+    // the strip as the pole tests read a net: `[iu][iv]`, one span deep
     let ps: Vec<Vec<Patch>> = match side {
         PoleSide::U0 | PoleSide::U1 => vec![flat],
         PoleSide::V0 | PoleSide::V1 => flat.into_iter().map(|p| vec![p]).collect(),
     };
-    smooth_pole_boundary(&ps, side, d, tol)
+    Ok(Some(ps))
+}
+
+/// (#28777 review) The point the side `side` of the parameter box `uv_box` of `s` collapses
+/// to, where it does: the strip's boundary control points coincide to rounding
+/// ([`collapsed_pole`] on [`strip_of`]), so the boundary is one point and every derivative
+/// along it vanishes there. That is all the limits of the normal at a collapsed boundary need
+/// (`N = S_u x S_v` vanishes there and its first-order part `N1` gives the normal, turning or
+/// not); whether the offset collapses there too is [`smooth_pole_boundary`]'s question, the
+/// construction's. Work linear in the strip's patches. `None` where the side does not
+/// collapse, or the box has no strip.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition.
+pub(crate) fn collapsed_on_side(
+    s: &Nurb,
+    uv_box: [f64; 4],
+    side: PoleSide,
+) -> Result<Option<Vec3>> {
+    Ok(strip_of(s, uv_box, side)?.and_then(|ps| collapsed_pole(&ps, side)))
 }
 
 /// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
@@ -2605,27 +2640,36 @@ type Judged = (f64, [Option<f64>; 2]);
 ///
 /// Those of [`patch_proof`].
 fn prove_patches(
+    k: &Kernel,
     jobs: &[ProofJob<'_>],
     d: f64,
     tol: f64,
     b: &Binomials,
 ) -> Result<Vec<PatchProof>> {
-    judge_patches(jobs, |j| {
+    judge_patches(k, jobs, |j| {
         patch_proof(j.spatch, j.sub, j.gpatch, d, tol, b, j.mid)
     })
 }
 
 /// `judge` of every job, in the jobs' order, one after another: library code starts no threads
-/// (`solidcore/AGENTS.md`). An error is the first in the jobs' order.
+/// (`solidcore/AGENTS.md`). An error is the first in the jobs' order. The cancel token is
+/// polled before each job (#28777 review, docs/offset-and-shell.md §8.7), so a cancel stops the
+/// judging at the next patch, not after the last.
 ///
 /// # Errors
 ///
-/// Those of `judge`.
+/// A cancel; those of `judge`.
 fn judge_patches<T>(
+    k: &Kernel,
     jobs: &[ProofJob<'_>],
     judge: impl Fn(&ProofJob<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    jobs.iter().map(judge).collect()
+    jobs.iter()
+        .map(|j| {
+            k.check_cancelled(OP)?;
+            judge(j)
+        })
+        .collect()
 }
 
 /// The bound [`offset_net_bound`] proves for the net `g` (its patches `gp` over the breakpoints
@@ -3105,7 +3149,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     // the common tangent plane avoids narrow-span derivative noise and spline ringing.
     let mut pole_clamps: Vec<(PoleSide, Vec3)> = Vec::new();
     for side in [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1] {
-        if let Some((pole, n_apex)) = smooth_pole_boundary(&ps, side, d, tol)? {
+        if let Some((pole, n_apex)) = smooth_pole_boundary(k, &ps, side, d, tol)? {
             pole_clamps.push((side, pole + n_apex * d));
         }
     }
@@ -3115,6 +3159,18 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         k.check_cancelled(OP)?;
         let ku = offset_knots(&sub, &sub_mults, &smooth_u, p, &extra_u)?;
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
+        // (#28777 review) the patches the net holds, the product of its spans, within
+        // [`MAX_REGULARITY_PATCHES`] before any of them is built, as the turned net's
+        let (gub, _) = breakpoints(&ku, DEGREE)?;
+        let (gvb, _) = breakpoints(&kv, DEGREE)?;
+        if gub
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(gvb.len().saturating_sub(1))
+            > MAX_REGULARITY_PATCHES
+        {
+            break;
+        }
         let gu = greville(&ku);
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
@@ -3142,8 +3198,6 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             grid.push(row);
         }
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
-        let (gub, _) = breakpoints(&ku, DEGREE)?;
-        let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
         // the patches to judge, row by row, each row's cancel check where a loop judging them
         // makes it; a malformed net that stops the walk is met after the judgements of the
@@ -3181,12 +3235,12 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         }
         let (proofs, judged): (Vec<PatchProof>, Vec<Judged>) = match judge {
             Judge::Proved => {
-                let proofs = prove_patches(&jobs, d, tol, &b)?;
+                let proofs = prove_patches(k, &jobs, d, tol, &b)?;
                 let judged = proofs.iter().map(|p| (p.bound, p.splits)).collect();
                 (proofs, judged)
             }
             Judge::Sampled => {
-                let judged = judge_patches(&jobs, |j| {
+                let judged = judge_patches(k, &jobs, |j| {
                     sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
                 })?;
                 (Vec::new(), judged)
@@ -6882,7 +6936,8 @@ mod tests {
     /// `a = 2^-50`, collapses at `v = 0`; its leaving tangents `C(u)` lie within `a` of a plane,
     /// far inside their rounding, yet its limit normal `C' x C / |..| = (-a u^2, 2 u, -1) / |..|`
     /// turns by `atan 2` along the boundary: no smooth pole for an offset by 1. The fan `C = (1,
-    /// u, 0)`, whose normal is `-Z` all along, is one.
+    /// u, 0)`, whose normal is `-Z` all along, is one. Both collapse to one point
+    /// ([`collapsed_on_side`]), where the evaluator takes the normal's limits.
     #[test]
     fn a_pole_whose_normal_turns_is_not_smooth() {
         let fan = |c: [(f64, f64, f64); 3]| {
@@ -6902,8 +6957,18 @@ mod tests {
         let a = det::powi(2.0, -50);
         let turning = fan([(1.0, 0.0, 0.0), (1.0, 0.5 * a, 0.0), (1.0, a, a)]);
         let flat = fan([(1.0, 0.0, 0.0), (1.0, 0.5, 0.0), (1.0, 1.0, 0.0)]);
-        let side = |s: &Nurb| smooth_pole_on_side(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0, 1.0, 1e-9);
+        let side = |s: &Nurb| {
+            let strip = strip_of(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0)
+                .unwrap()
+                .expect("a strip");
+            smooth_pole_boundary(&Kernel::default(), &strip, PoleSide::V0, 1.0, 1e-9)
+        };
         assert!(side(&turning).unwrap().is_none());
+        // both collapse to one point: the turning one is a pole of the base, not of the offset
+        for s in [&turning, &flat] {
+            let collapsed = collapsed_on_side(s, [0.0, 1.0, 0.0, 1.0], PoleSide::V0).unwrap();
+            assert_eq!(collapsed, Some(Vec3::new(0.0, 0.0, 0.0)));
+        }
         let (pole, n) = side(&flat).unwrap().expect("a flat fan's pole is smooth");
         assert_eq!(pole, Vec3::new(0.0, 0.0, 0.0));
         assert!((n.z.abs() - 1.0).abs() < 1e-15, "{n:?}");

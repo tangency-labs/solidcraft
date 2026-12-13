@@ -372,7 +372,7 @@ pub(super) fn revolution_offset_within(
         .zip(profile_ends)
     {
         if *on {
-            if let Some((pole, n)) = smooth_pole_boundary(&ps, side, d, tol)? {
+            if let Some((pole, n)) = smooth_pole_boundary(k, &ps, side, d, tol)? {
                 *slot = Some(pole + n * d);
             } else {
                 let (u, v) = if rev.swapped {
@@ -535,7 +535,7 @@ pub(super) fn revolution_offset_within(
         }
         if sampling {
             sampled_rounds += 1;
-            let judged = match judge_patches(&jobs, |j| {
+            let judged = match judge_patches(k, &jobs, |j| {
                 sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
                     .map(|(bound, _)| (bound, j.mid))
             }) {
@@ -578,7 +578,7 @@ pub(super) fn revolution_offset_within(
             continue;
         }
         proved_rounds += 1;
-        let proofs: Vec<PatchProof> = prove_patches(&jobs, d, tol, &b)?;
+        let proofs: Vec<PatchProof> = prove_patches(k, &jobs, d, tol, &b)?;
         walk?;
         // a cancel that came while the proofs ran (they take no kernel) is met before the net
         // is accepted
