@@ -4471,16 +4471,28 @@ pub(crate) fn inset_face_collapses(
     face: FaceId,
     wall: f64,
 ) -> Result<bool> {
+    Ok(inset_surface(kernel, original, face, wall)?.is_none())
+}
+
+/// (not upstream, solidcore#3454) The surface of the inset by `wall` (> 0) of face `face`
+/// of the solid `original`, as the extended inset's executive makes it
+/// ([`inset_face_collapses`]); `None` where the inset leaves no surface.
+///
+/// # Errors
+///
+/// Those of the face use's selection and of `FaceuseOffset`.
+pub(super) fn inset_surface(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    wall: f64,
+) -> Result<Option<crate::surface::surface::Surface>> {
     let faceuse = select_offset_faceuse(original, face, true, true, OP_EXTENDED)?;
     let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
         wall,
         original.tolerance(),
     );
-    Ok(
-        super::face::build(kernel, &creator, original, faceuse, true)?
-            .0
-            .is_none(),
-    )
+    Ok(super::face::build(kernel, &creator, original, faceuse, true)?.0)
 }
 
 fn configured_executive(original: &Brep, options: OffsetOptions) -> OffsetExecutive {
@@ -4526,6 +4538,13 @@ fn run_shell_offset(
             notifications.original_key_of,
             notifications.attributes,
         )?;
+        // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
+        // the source is cut at that plane and each side's cavity made on its own
+        if let Some(cavity) =
+            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
