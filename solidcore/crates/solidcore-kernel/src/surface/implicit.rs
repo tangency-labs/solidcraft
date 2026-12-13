@@ -279,10 +279,10 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         // zero within the underflow allowance however far the patch lies off the conic
         // (weights 1e-170 turn a point with F = 1 into coefficients of 1e-340, #30695 review).
         // A net whose least weight squared, times the double's epsilon, is not a normal double
-        // is not certified. Every surface built today keeps its weights in [`WEIGHT_MIN`,
-        // `WEIGHT_MAX`] (1e-3 to 100), far from this; the test costs one pass over the net and
-        // keeps the certificate sound for any net that reaches it. The Bézier patches' weights are convex combinations of the net's,
-        // so none is smaller, and a product of two of them stays 2^52 above the least normal.
+        // is not certified. The canonical constructor keeps weights in [`WEIGHT_MIN`,
+        // `WEIGHT_MAX`], but a net built with `from_nurb` is not checked there. The Bézier
+        // patches' weights are convex combinations of the net's, so none is smaller, and a
+        // product of two of them stays 2^52 above the least normal.
         let least = nurb
             .rows()
             .flatten()
@@ -449,26 +449,13 @@ impl ConicSection {
     }
 
     /// [`Self::distance`] with the query and the origin scaled by `scale` (a power of two), or
-    /// the plain estimate for `None`. Scaled, each barycentric coordinate `t` becomes
-    /// `sf sv t` and its gradient `sf g`, with `sf` (a power of two) taking the largest term
-    /// of `sv t` to about 1, so no term over- or underflows: `F / |grad F|` then scales by
-    /// `sv` alone, which is divided out.
+    /// the plain estimate for `None`. Scaled, each barycentric coordinate becomes `sv t` and
+    /// `F / |grad F|` scales by `sv`, which is divided out. The coordinates and gradients are
+    /// [`Wide`] numbers from the forms on, so no product, sum or cancellation loses a term to
+    /// the range of a double (#30695 review).
     fn distance_scaled(&self, x: Vec3, scale: Option<f64>) -> f64 {
         let sv = scale.unwrap_or(1.0);
-        // `terms` bounds `sv |t|`; where it is not finite the forms alone set the scale. The
-        // cap keeps `sf` times every form finite.
-        let fit = |terms: f64| {
-            if scale.is_none() {
-                return 1.0;
-            }
-            let by_forms = power_of_two_near(1.0 / self.largest_form());
-            let by_terms = if terms.is_finite() && terms > 0.0 {
-                power_of_two_near(1.0 / terms)
-            } else {
-                by_forms
-            };
-            by_terms.min(by_forms * det::powi(2.0, 1000))
-        };
+        let wide = |v: Vec3| [Wide::of(v.x), Wide::of(v.y), Wide::of(v.z)];
         let d = match *self {
             Self::Sweep {
                 origin,
@@ -477,20 +464,16 @@ impl ConicSection {
                 weight,
             } => {
                 let v = x * sv - origin * sv;
-                let sf = fit(forms
-                    .iter()
-                    .zip(offsets)
-                    .map(|(f, o)| {
-                        (f.x * v.x).abs() + (f.y * v.y).abs() + (f.z * v.z).abs() + o.abs() * sv
-                    })
-                    .fold(0.0_f64, f64::max));
-                let t = |f: Vec3, o: f64| (f * sf).dot(v) + o * sf * sv;
+                // each affine value kept with its own exponent: `B y` of 2^-1200 is no zero
+                let t = |f: Vec3, o: f64| {
+                    let ([fx, fy, fz], [vx, vy, vz]) = (wide(f), wide(v));
+                    fx.mul(vx)
+                        .add(fy.mul(vy))
+                        .add(fz.mul(vz))
+                        .add(Wide::of(o).mul(Wide::of(sv)))
+                };
                 let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
-                first_order(
-                    [t(f0, o0), t(f1, o1), t(f2, o2)],
-                    forms.map(|f| f * sf),
-                    weight,
-                )
+                first_order([t(f0, o0), t(f1, o1), t(f2, o2)], forms.map(wide), weight)
             }
             Self::Turn {
                 origin,
@@ -510,14 +493,16 @@ impl ConicSection {
                     return f64::INFINITY;
                 }
                 let rho = across.length_and_unit().map_or(0.0, |(length, _)| length);
-                let sf = fit(forms
-                    .iter()
-                    .map(|[a, b, c]| (a * rho).abs() + (b * z).abs() + c.abs() * sv)
-                    .fold(0.0_f64, f64::max));
                 let at = |r: f64| {
+                    let term = |a: f64, b: f64, c: f64| {
+                        Wide::of(a)
+                            .mul(Wide::of(r))
+                            .add(Wide::of(b).mul(Wide::of(z)))
+                            .add(Wide::of(c).mul(Wide::of(sv)))
+                    };
                     first_order(
-                        forms.map(|[a, b, c]| sf * a * r + sf * b * z + sf * c * sv),
-                        forms.map(|[a, b, _]| Vec3::new(sf * a, sf * b, 0.0)),
+                        forms.map(|[a, b, c]| term(a, b, c)),
+                        forms.map(|[a, b, _]| [Wide::of(a), Wide::of(b), Wide::of(0.0)]),
                         weight,
                     )
                 };
@@ -537,27 +522,48 @@ impl ConicSection {
 /// gradient term that `t` multiplies by zero sets no scale for the others (forms of 2^1020
 /// beside 2^-10). Only the final quotient is rounded to a double (#30695 review). Each term
 /// keeps the rounding of one double operation, as before.
-fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
-    let finite = |v: &Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-    if !(t.iter().all(|x| x.is_finite()) && g.iter().all(finite) && weight.is_finite()) {
+fn first_order(t: [Wide; 3], g: [[Wide; 3]; 3], weight: f64) -> f64 {
+    let finite = |w: &Wide| w.m.is_finite();
+    if !(t.iter().all(finite) && g.iter().flatten().all(finite) && weight.is_finite()) {
         return f64::INFINITY;
     }
-    let ([t0, t1, t2], [g0, g1, g2]) = (t.map(Wide::of), g.map(WideVec::of));
+    let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
     let w = Wide::of(weight);
     let k = Wide::of(4.0).mul(w).mul(w);
     let f = t1.mul(t1).sub(k.mul(t0).mul(t2)).abs();
-    // grad F = 2 t_1 g_1 - k (t_2 g_0 + t_0 g_2)
-    let gradient = WideVec::sum([
-        g1.scale(Wide::of(2.0).mul(t1)),
-        g0.scale(k.mul(t2).neg()),
-        g2.scale(k.mul(t0).neg()),
+    // grad F = 2 t_1 g_1 - k (t_2 g_0 + t_0 g_2), one component at a time, each with its own
+    // exponent through the cancellation: X terms of 2^1000 that cancel leave a Y term of
+    // 2^-101 whole (#30695 review)
+    let (two_t1, k_t2, k_t0) = (Wide::of(2.0).mul(t1), k.mul(t2), k.mul(t0));
+    let component = |a: Wide, b: Wide, c: Wide| b.mul(two_t1).sub(a.mul(k_t2)).sub(c.mul(k_t0));
+    let ([x0, y0, z0], [x1, y1, z1], [x2, y2, z2]) = (g0, g1, g2);
+    let grad = wide_length([
+        component(x0, x1, x2),
+        component(y0, y1, y2),
+        component(z0, z1, z2),
     ]);
-    let grad = gradient.length();
     if grad.m == 0.0 {
         // no gradient: `F` itself
         return f.value();
     }
     f.div(grad).value()
+}
+
+/// The length of a vector of [`Wide`] components: each brought to the largest exponent among
+/// the nonzero ones only now, after any cancellation, so a component more than 2^1022 times
+/// smaller than the largest is all that rounds away.
+fn wide_length(v: [Wide; 3]) -> Wide {
+    let Some(top) = v.iter().filter(|w| w.m != 0.0).map(|w| w.e).max() else {
+        return Wide::of(0.0);
+    };
+    let squares: f64 = v
+        .iter()
+        .map(|w| {
+            let x = ldexp(w.m, w.e.saturating_sub(top));
+            x * x
+        })
+        .sum();
+    Wide::normal(squares.sqrt(), top)
 }
 
 /// A number `m 2^e` with `|m|` in [1, 2), or zero (`m` 0, `e` 0): [`first_order`]'s terms with
@@ -628,82 +634,13 @@ impl Wide {
         )
     }
 
+    fn add(self, o: Self) -> Self {
+        self.sub(o.neg())
+    }
+
     /// The double nearest, infinite or zero where the value leaves the range.
     fn value(self) -> f64 {
         ldexp(self.m, self.e)
-    }
-}
-
-/// A vector `v 2^e` whose largest component is in [1, 2) in size, or the zero vector: the
-/// gradients of [`first_order`], with their exponent kept apart as [`Wide`]'s.
-#[derive(Debug, Clone, Copy)]
-struct WideVec {
-    v: Vec3,
-    e: i32,
-}
-
-impl WideVec {
-    /// `v` scaled by the power of two of its largest component, exactly except for a
-    /// component more than 2^1022 times smaller, which keeps the rounding of a subnormal.
-    fn of(v: Vec3) -> Self {
-        let largest = v.x.abs().max(v.y.abs()).max(v.z.abs());
-        if largest == 0.0 {
-            return Self {
-                v: Vec3::ZERO,
-                e: 0,
-            };
-        }
-        let (_, e) = split(largest);
-        let down = |x: f64| ldexp(x, e.saturating_neg());
-        Self {
-            v: Vec3::new(down(v.x), down(v.y), down(v.z)),
-            e,
-        }
-    }
-
-    fn is_zero(self) -> bool {
-        self.v.x == 0.0 && self.v.y == 0.0 && self.v.z == 0.0
-    }
-
-    /// `s self`.
-    fn scale(self, s: Wide) -> Self {
-        let w = Self::of(self.v * s.m);
-        if w.is_zero() {
-            return w;
-        }
-        Self {
-            v: w.v,
-            e: w.e.saturating_add(self.e).saturating_add(s.e),
-        }
-    }
-
-    /// The sum of `terms`, each brought to the largest exponent among the nonzero ones, so a
-    /// term that is zero (its `t` is 0) does not set the scale of the others.
-    fn sum(terms: [Self; 3]) -> Self {
-        let Some(top) = terms.iter().filter(|w| !w.is_zero()).map(|w| w.e).max() else {
-            return Self {
-                v: Vec3::ZERO,
-                e: 0,
-            };
-        };
-        let total = terms.iter().fold(Vec3::ZERO, |acc, w| {
-            let d = w.e.saturating_sub(top);
-            acc + Vec3::new(ldexp(w.v.x, d), ldexp(w.v.y, d), ldexp(w.v.z, d))
-        });
-        let w = Self::of(total);
-        if w.is_zero() {
-            return w;
-        }
-        Self {
-            v: w.v,
-            e: w.e.saturating_add(top),
-        }
-    }
-
-    /// Its length: the components are at most a few in size, so their squares neither
-    /// overflow nor, beside the largest, lose more than rounding.
-    fn length(self) -> Wide {
-        Wide::normal(self.v.length(), self.e)
     }
 }
 
@@ -874,6 +811,43 @@ impl PatchEquation for ConicSection {
         } else {
             by_coordinates
         };
+        // Every nonzero term `form x coordinate`, at its largest on the patch and scaled, must
+        // keep its square times `4 w^2` and the double's epsilon a normal double: a term whose
+        // square underflows adds nothing the coefficients resolve, and where it is all the
+        // equation has left, a patch far off passed (a turn's radial forms of 2^-600 beside 1,
+        // at rho in [1, 2], #30695 review). Worked out with the exponents kept apart, so the
+        // test itself does not underflow. Such a patch is not certified.
+        let unresolved = {
+            let weight = match *self {
+                Self::Sweep { weight, .. } | Self::Turn { weight, .. } => weight,
+            };
+            let k = Wide::of(4.0)
+                .mul(Wide::of(weight))
+                .mul(Wide::of(weight))
+                .mul(Wide::of(f64::EPSILON));
+            let term = |form: f64, reach: f64| {
+                Wide::of(m)
+                    .mul(Wide::of(form))
+                    .mul(Wide::of(reach))
+                    .mul(Wide::of(s))
+            };
+            let lost = |t: Wide| t.m != 0.0 && !k.mul(t).mul(t).value().is_normal();
+            match *self {
+                Self::Sweep { forms, offsets, .. } => forms.iter().zip(offsets).any(|(f, o)| {
+                    [f.x, f.y, f.z]
+                        .iter()
+                        .zip(&xs)
+                        .zip(read)
+                        .any(|((c, x), r)| r && lost(term(*c, x.max_abs())))
+                        || lost(term(o, wmax))
+                }),
+                Self::Turn { .. } => turn_forms.iter().any(|[a, b, c]| {
+                    lost(term(a.v, 2.0 * used))
+                        || lost(term(b.v, 2.0 * used))
+                        || lost(term(c.v, wmax))
+                }),
+            }
+        };
         let xb: [Bounded; 3] = [0, 1, 2].map(|c| {
             if read.get(c) == Some(&false) {
                 // not read: zero, so a scaled huge extent cannot overflow into a 0 x inf term
@@ -964,7 +938,11 @@ impl PatchEquation for ConicSection {
                 }
             }
         };
-        let radii: Vec<f64> = f.r.iter().map(|r| r + slack).collect();
+        // an unresolved term bounds nothing: every coefficient's rounding is infinite
+        let radii: Vec<f64> =
+            f.r.iter()
+                .map(|r| if unresolved { f64::INFINITY } else { r + slack })
+                .collect();
         let tol = radii.iter().copied().fold(0.0_f64, f64::max);
         Residual {
             degree,
@@ -6004,6 +5982,112 @@ mod tests {
             !lies_on_conic(&swept(6), &section).unwrap(),
             "a degree-5 net is not certified"
         );
+    }
+
+    /// #30695 review: the least-weight guard through `from_nurb`, which checks no weight. The
+    /// strip from (1, 0, z) at weight d = 1e-170 to (0, 0, z) at weight 1, homogeneous rows
+    /// (d, 0, 0, d), (d, 0, d, d) and (0, 0, 0, 1), (0, 0, 1, 1), against the sweep of
+    /// (1 - x - y, x, y) and weight 1/2, whose equation is 1 at (1, 0): every coefficient of
+    /// the residual is about d^2, which rounds to zero, and without the guard the strip passed.
+    #[test]
+    fn a_net_whose_weights_underflow_when_multiplied_is_refused() {
+        let d = 1e-170;
+        let mut nurb = bilinear([
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        for (i, j, c) in [
+            (0, 0, [d, 0.0, 0.0, d]),
+            (0, 1, [d, 0.0, d, d]),
+            (1, 0, [0.0, 0.0, 0.0, 1.0]),
+            (1, 1, [0.0, 0.0, 1.0, 1.0]),
+        ] {
+            let p = nurb.cpt_mut(i, j).unwrap();
+            [p.x, p.y, p.z, p.w] = c;
+        }
+        let strip = BSplineSurface::from_nurb(nurb, false);
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: 0.5,
+        };
+        assert!(!lies_on_conic(&strip, &section).unwrap());
+    }
+
+    /// #30695 review: a turn whose radial forms are 2^-600 beside forms of 1, with the weight
+    /// 1/2: t = (e rho + 1, 1, 1), so F = -e rho, zero only on the axis, and its gradient is
+    /// -e along rho: a patch at rho in [1, 2] lies a whole unit and more off the section. The
+    /// radial terms squared underflowed and the patch passed; such a patch is now refused.
+    #[test]
+    fn a_turn_whose_radial_forms_cannot_be_resolved_is_refused() {
+        let e = det::powi(2.0, -600);
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[e, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            weight: 0.5,
+        };
+        let off = bilinear([
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ]);
+        assert!(!lies_on_conic(&off, &turn).unwrap());
+    }
+
+    /// #30695 review: the sweep x, B y, 1 - x - B y with B = 2^-600 and weight 2^-1000, at
+    /// (0, 2^-600, 0): t = (0, 2^-1200, 1), F = 2^-2400 and grad F = (-2^-1998, 2^-1799, 0),
+    /// so the estimate is 2^-601. The middle affine value rounded to zero in a double, and the
+    /// estimate was 0.
+    #[test]
+    fn a_sweep_s_distance_keeps_an_affine_value_below_the_doubles() {
+        let b = det::powi(2.0, -600);
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, b, 0.0),
+                Vec3::new(-1.0, -b, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: det::powi(2.0, -1000),
+        };
+        let d = sweep.distance(Vec3::new(0.0, b, 0.0));
+        let want = det::powi(2.0, -601);
+        assert!((d / want - 1.0).abs() < 1e-9, "{d:e} against {want:e}");
+    }
+
+    /// #30695 review: the sweep A x, B y, 1 - A x - B y with A = 2^1000, B = 2^-100 and weight
+    /// 1/2, at (2^-1001, 0, 0): t = (1/2, 0, 1/2), |F| = 1/4, and the X terms of the gradient
+    /// cancel, leaving B / 2 along Y: the estimate is 2^99. One exponent for the whole vector
+    /// rounded B away before the cancellation, and the estimate was 1/4.
+    #[test]
+    fn a_sweep_s_distance_keeps_a_small_gradient_component_through_cancellation() {
+        let (a, b) = (det::powi(2.0, 1000), det::powi(2.0, -100));
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(0.0, b, 0.0),
+                Vec3::new(-a, -b, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: 0.5,
+        };
+        let d = sweep.distance(Vec3::new(det::powi(2.0, -1001), 0.0, 0.0));
+        let want = det::powi(2.0, 99);
+        assert!((d / want - 1.0).abs() < 1e-9, "{d:e} against {want:e}");
     }
 
     /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
