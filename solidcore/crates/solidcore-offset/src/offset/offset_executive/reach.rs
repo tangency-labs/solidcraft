@@ -1235,13 +1235,13 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
 fn curve_pieces(
     nurb: &NlCurve,
     interval: crate::geom::extent1d::Extent1d,
-    about: Option<Vec3>,
+    frame: Option<(&Kernel, Vec3)>,
 ) -> Result<Option<Vec<Piece>>> {
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
     let knots = nurb.knots();
-    if about.is_some()
+    if frame.is_some()
         && knots
             .first()
             .zip(knots.last())
@@ -1252,9 +1252,10 @@ fn curve_pieces(
     // Translate the homogeneous source before the first knot insertion. Each
     // coordinate takes one rounding of the local value, even far from the origin.
     let mut local;
-    let nurb = if let Some(about) = about {
+    let nurb = if let Some((k, about)) = frame {
         local = nurb.clone();
         for c in local.cpts_mut() {
+            k.check_cancelled(LOCAL_OP)?;
             let w = if c.w == NOW { 1.0 } else { c.w };
             *c = CPoint::new(
                 (-about.x).mul_add(w, c.x),
@@ -1272,16 +1273,20 @@ fn curve_pieces(
     };
     let control = |c: &CPoint| [c.x, c.y, c.z, if c.w == NOW { 1.0 } else { c.w }];
     let mut size = 0.0_f64;
-    for x in nurb.cpts().iter().flat_map(control) {
-        if about.is_some() && !x.is_finite() {
-            return Ok(None);
+    for c in nurb.cpts() {
+        let cp = control(c);
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+            if cp.iter().any(|x| !x.is_finite()) {
+                return Ok(None);
+            }
         }
-        size = size.max(x.abs());
+        size = cp.into_iter().fold(size, |m, x| m.max(x.abs()));
     }
 
     let segments = create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))?;
     let degree = nurb.degree();
-    let err = if about.is_some() {
+    let err = if frame.is_some() {
         // Extraction carries points between spans, through at most 1 + ... + (p - 1)
         // insertion levels (the same chain as in implicit::off_surface_bound).
         // Two de Casteljau trims add at most 2p levels. Each convex blend takes
@@ -1296,6 +1301,9 @@ fn curve_pieces(
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
     for seg in segments {
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+        }
         let (Some(&k0), Some(&k1)) = (seg.knots().first(), seg.knots().last()) else {
             continue;
         };
@@ -1306,7 +1314,7 @@ fn curve_pieces(
         let cp: Vec<[f64; 4]> = seg.cpts().iter().map(control).collect();
         let start = (a - k0) / (k1 - k0);
         let (_, right) = split_at(&cp, start);
-        let cp = if about.is_some() {
+        let cp = if frame.is_some() {
             split_at(&right, (c - a) / (k1 - a)).0
         } else if start < 1.0 {
             let end = (c - k0) / (k1 - k0);
@@ -3149,7 +3157,7 @@ fn kept_rail_corner(
             if !implicit::curve_lies_on(&rail, support)? {
                 continue;
             }
-            let Some(pieces) = curve_pieces(nurb, interval, Some(p))? else {
+            let Some(pieces) = curve_pieces(nurb, interval, Some((k, p)))? else {
                 continue;
             };
             for piece in pieces {
@@ -4785,6 +4793,7 @@ mod tests {
         let bump = 2.0_f64.powi(-33);
         let expected = 0.375 + 0.5 * bump;
         let interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+        let kernel = Kernel::default();
         for height in [0.0, 1e6] {
             let curve = NlCurve::new(
                 [0.0, 0.25, 0.5 + bump, 1.0]
@@ -4794,9 +4803,8 @@ mod tests {
                 vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
             )
             .unwrap();
-            let pieces = curve_pieces(&curve, interval, Some(Vec3::new(1.0, 0.0, height)))
-                .unwrap()
-                .unwrap();
+            let frame = Some((&kernel, Vec3::new(1.0, 0.0, height)));
+            let pieces = curve_pieces(&curve, interval, frame).unwrap().unwrap();
             assert_eq!(pieces.len(), 2);
             for (piece, knot) in [(&pieces[0], 2), (&pieces[1], 0)] {
                 assert_eq!(piece.cp.len(), 3);
