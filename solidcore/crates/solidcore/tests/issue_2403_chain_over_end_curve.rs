@@ -400,6 +400,49 @@ fn round_radius(
     Ok(())
 }
 
+/// [`round_radius`] for an equal chamfer of distance `distance` (a linear section).
+fn chamfer_distance(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    distance: f64,
+) -> Result<(), (i32, String)> {
+    let xs = vec![FilletSurfaceGeneratorType::Linear; edges.len()];
+    let sizes = vec![distance; edges.len()];
+    {
+        let mut s = FilletSession::new(k, b).unwrap();
+        s.prepare_per_edge_constant_radius(k, edges, &sizes, &xs, 1, 1.0)
+            .unwrap();
+        if s.do_fillet(k).is_err() {
+            let info = s.error_info();
+            return Err((info.code, info.comment.clone()));
+        }
+    }
+    stitch_and_orient(k, b, &StitchAndOrientOptions::default()).unwrap();
+    Ok(())
+}
+
+/// The volume an equal chamfer of distance `d` takes off (convex) or adds (concave) along a
+/// closed chain of straight runs and corner arcs of radius `r` about vertical axes, square to
+/// the base, past the arcs' radius (`d > r`, #12127), with `thetas` the corners' turn angles
+/// and `straight` the runs' length between the arcs' tangent lines. Derived in solidcore-ops'
+/// `tests/blend.rs` `a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner` for
+/// a right turn; for a turn `theta` the sharp corner `P` stands `s = (d - r) tan(theta / 2)`
+/// past each run's end section, so each run end loses the wedge `s d^2 / 6` and the corner's
+/// cone, apex `P`, takes `(2 d / 3)` times its plan area `r s + r^2 theta / 2` (the triangles
+/// `axis, V_i, P` and the sector of the arc).
+fn chamfer_past_corners_taken(d: f64, r: f64, straight: f64, thetas: &[f64]) -> f64 {
+    use solidcore::math::det;
+    let corners: f64 = thetas
+        .iter()
+        .map(|&th| {
+            let s = (d - r) * det::tan(0.5 * th);
+            -2.0 * s * d * d / 6.0 + (2.0 * d / 3.0) * (r * s + 0.5 * r * r * th)
+        })
+        .sum();
+    straight * d * d / 2.0 + corners
+}
+
 /// All concave edges of `b` lying completely on the horizontal plane `z = z_plane`.
 fn concave_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId> {
     use solidcore::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
@@ -1115,6 +1158,144 @@ fn convex_trapezoid_acute_and_obtuse_tight_corners() {
     assert!(
         (removed_got - removed_want).abs() <= 1e-9 * removed_want,
         "convex trapezoid: got {removed_got:.12} want {removed_want:.12}"
+    );
+}
+
+/// #12127 on the convex trapezoidal prism above (turns of 90, 90, 120 and 60 degrees, `r = 2`):
+/// its top loop chamfered `d = 4.5`, past the corner rounds' radius, builds one valid solid
+/// (its 10 faces and the chamfer's 4 flank planes and 4 corner cones) taking off the closed
+/// form of [`chamfer_past_corners_taken`], which at the 120 and 60 degree corners is not the
+/// right angle's.
+#[test]
+fn convex_trapezoid_chamfered_past_its_corner_rounds() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{det, Vec3};
+
+    let mut k = kernel();
+    let mut prism = create_box(&mut k, Point3::new(-20.0, -20.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+    let mut clipper = create_box(&mut k, Point3::new(0.0, -50.0, -5.0), 50.0, 100.0, 30.0).unwrap();
+    let cos30 = det::cos(PI / 6.0);
+    let sin30 = det::sin(PI / 6.0);
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(cos30, sin30, 0.0),
+            Vec3::new(-sin30, cos30, 0.0),
+        )
+        .unwrap();
+    solidcore::topology::brep::p5::transform(&mut k, &mut clipper, &frame, None, false).unwrap();
+    prism = boolean_difference(&mut k, prism, clipper).unwrap();
+
+    let dx = 20.0 / 3.0_f64.sqrt();
+    let v_edges = [
+        pick(&k, &prism, [-20.0, 20.0, 10.0]),
+        pick(&k, &prism, [-20.0, -20.0, 10.0]),
+        pick(&k, &prism, [20.0 - dx, 20.0, 10.0]),
+        pick(&k, &prism, [20.0 + dx, -20.0, 10.0]),
+    ];
+    let r = 2.0_f64;
+    round_radius(&mut k, &mut prism, &v_edges, r).unwrap();
+    let vol_before = volume(&k, &mut prism);
+    assert_eq!(get_faces(&prism).unwrap().len(), 10);
+
+    let d = 4.5_f64;
+    let top_edges = convex_edges_on_z_plane(&k, &mut prism, 20.0);
+    assert_eq!(top_edges.len(), 8);
+    chamfer_distance(&mut k, &mut prism, &top_edges, d)
+        .unwrap_or_else(|e| panic!("convex trapezoid chamfer d={d} failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut prism, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(
+        lines.is_empty(),
+        "convex trapezoid chamfer check_brep {lines:?}"
+    );
+    assert!(is_manifold_solid(&prism).unwrap());
+    assert_eq!(get_faces(&prism).unwrap().len(), 18);
+
+    let thetas = [0.5 * PI, 0.5 * PI, 2.0 * PI / 3.0, PI / 3.0];
+    let perimeter = 40.0 + (40.0 - dx) + (40.0 + dx) + 40.0 / cos30;
+    let tangents: f64 = thetas.iter().map(|&th| 2.0 * r * det::tan(0.5 * th)).sum();
+    let removed_want = chamfer_past_corners_taken(d, r, perimeter - tangents, &thetas);
+    let removed_got = vol_before - volume(&k, &mut prism);
+    eprintln!(
+        "convex trapezoid chamfer d={d}: removed got={removed_got:.12} want={removed_want:.12}"
+    );
+    assert!(
+        (removed_got - removed_want).abs() <= 1e-9 * removed_want,
+        "convex trapezoid chamfer: got {removed_got:.12} want {removed_want:.12}"
+    );
+}
+
+/// #12127 on the concave side: the #15487 closed pocket (`r = 5` corners), its floor loop
+/// chamfered `d = 8`, past the corner rounds' radius. The chamfer adds material in the pocket,
+/// the closed form of [`chamfer_past_corners_taken`] (the same plan regions and depths as on
+/// a convex chain, filled instead of taken), and adds 8 faces (4 flank planes, 4 corner cones).
+///
+/// Blend definitions (#2489): the session logs all 8 faces as chamfer faces (each corner cone
+/// takes the place of its arc edge's chamfer). The 4 flank planes carry their chamfer
+/// definitions; the 4 corner cones are exact b-spline nets with no definition record yet (the
+/// chamfer's tight corner has none), so exactly those 4 are bare. When the chamfer corner gets
+/// its definition this count goes to 0.
+#[test]
+fn closed_pocket_floor_chamfered_past_its_corner_rounds() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceKind, BlendFaceLog};
+
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+    let pocket = create_box(&mut k, Point3::new(20.0, 10.0, 10.0), 60.0, 40.0, 10.0).unwrap();
+    let mut b = boolean_difference(&mut k, plate, pocket).unwrap();
+    let r = 5.0_f64;
+    let v_edges = [
+        pick(&k, &b, [20.0, 10.0, 15.0]),
+        pick(&k, &b, [80.0, 10.0, 15.0]),
+        pick(&k, &b, [80.0, 50.0, 15.0]),
+        pick(&k, &b, [20.0, 50.0, 15.0]),
+    ];
+    round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+    let vol_before = volume(&k, &mut b);
+    let faces_before = get_faces(&b).unwrap().len();
+
+    let d = 8.0_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
+    let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+    assert_eq!(floor_edges.len(), 8);
+    chamfer_distance(&mut k, &mut b, &floor_edges, d)
+        .unwrap_or_else(|e| panic!("pocket chamfer d={d} failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "pocket chamfer check_brep {lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    assert_eq!(get_faces(&b).unwrap().len(), faces_before + 8);
+
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert_eq!(made.len(), 8, "pocket chamfer: made faces {made:?}");
+    assert!(
+        made.iter().all(|m| m.kind == BlendFaceKind::Chamfer),
+        "pocket chamfer: made faces {made:?}"
+    );
+    let bare: Vec<_> = bare_blend_faces(&b, made)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.kind, f.surface))
+        .collect();
+    assert_eq!(
+        bare,
+        vec![(BlendFaceKind::Chamfer, "b-spline"); 4],
+        "pocket chamfer: bare blend faces"
+    );
+
+    let straight = 2.0 * (60.0 - 2.0 * r) + 2.0 * (40.0 - 2.0 * r);
+    let added_want = chamfer_past_corners_taken(d, r, straight, &[0.5 * PI; 4]);
+    let added_got = volume(&k, &mut b) - vol_before;
+    eprintln!("pocket chamfer d={d}: added got={added_got:.12} want={added_want:.12}");
+    assert!(
+        (added_got - added_want).abs() <= 1e-9 * added_want,
+        "pocket chamfer: got {added_got:.12} want {added_want:.12}"
     );
 }
 

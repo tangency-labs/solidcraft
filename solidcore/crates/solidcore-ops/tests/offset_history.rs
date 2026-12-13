@@ -14,8 +14,8 @@ use solidcore_ops::boolean::boolean;
 use solidcore_ops::history::{recorded, Change, FaceOrigin, History, Made};
 use solidcore_ops::sweep::{planar_faces, Curve};
 use solidcore_ops::{
-    make_box, make_cylinder, offset_faces, offset_sheet, session, shell, thicken, Body, BooleanOp,
-    Order,
+    make_box, make_cylinder, make_sphere, offset_faces, offset_sheet, session, shell, thicken,
+    Body, BooleanOp, Order,
 };
 
 fn all_fixes() {
@@ -253,5 +253,39 @@ fn a_second_shell_clears_earlier_offset_role_marks() {
                 "first_t={first_t}: face {f:?} carried {count} OFFSET_ROLE marks"
             );
         }
+    }
+}
+
+/// tangency-labs/solidcraft#31454: a 60 × 40 × 30 block with a radius 5 ball cut from a side
+/// face (the ball's centre on the face) is hollowed with walls `t` thick, closed. The dimple's
+/// half sphere is bounded by two meridians from pole to pole, and was refused at every wall
+/// (`LoopGapUncertified`) unless its seam already ran across it (the -X side). The cavity is the
+/// block shrunk by `t`, less the cap of the ball grown to 5 + t that reaches past the cavity's
+/// wall, a cap of height 5: π·25·(3(5 + t) − 5)/3.
+#[test]
+fn a_block_with_a_half_ball_dimple_in_a_side_shells_closed() {
+    all_fixes();
+    let ball = (2.0 / 3.0) * PI * 125.0;
+    let sides = [
+        ([5.0, -20.0, 15.0], 1.0),
+        ([5.0, -20.0, 15.0], 0.2),
+        ([5.0, 20.0, 15.0], 1.0),
+        ([30.0, 5.0, 15.0], 1.0),
+        ([-30.0, 5.0, 15.0], 1.0),
+    ];
+    for (centre, t) in sides {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+        let dimple = make_sphere(centre, 5.0).unwrap();
+        let b = boolean(b, dimple, BooleanOp::Subtract).unwrap().unwrap();
+        let order = b.own_order();
+        shell(&b, &order, &[], -t).unwrap_or_else(|e| panic!("{centre:?}, wall {t}: {e:?}"));
+        let cavity = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (30.0 - 2.0 * t)
+            - PI * 25.0 * (3.0 * (5.0 + t) - 5.0) / 3.0;
+        let want = 60.0 * 40.0 * 30.0 - ball - cavity;
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            near(got, want, 1e-6),
+            "{centre:?}, wall {t}: volume {got} vs {want}"
+        );
     }
 }
