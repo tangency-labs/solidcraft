@@ -2519,6 +2519,26 @@ fn mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     (t, sin2.det_atan2(c(0, 0) + c(1, 1) + c(2, 2) - 1.0))
 }
 
+/// What stops a revolute joint that closes a loop from closing, when it is not the open gap
+/// itself (#31965): its two origins apart along the pin axis, which no joint in the loop can take
+/// up, and a half turn between its frames, which is Flip the other way round from the other
+/// joints'. `want` is the frame the other joints give, `got` the one the joint's own part has.
+fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat, turn: f64) -> Option<String> {
+    if kind != JointKind::Revolute {
+        return None;
+    }
+    // The pin axis is the frame's z axis, the third row of the matrix.
+    let axial: f64 = (0..3).map(|n| (got[3][n] - want[3][n]) * want[2][n]).sum();
+    let mut hints = Vec::new();
+    if axial.abs() > CONFLICT_MM {
+        hints.push(format!("the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)", axial.abs()));
+    }
+    if (turn - std::f64::consts::PI).abs() < 1e-3 {
+        hints.push("a half turn apart means Flip is the other way round from the other joints'".to_string());
+    }
+    (!hints.is_empty()).then(|| hints.join("; "))
+}
+
 /// Passes over the motion links at most: a chain of up to this many links carries its value
 /// through, whatever order its links are stored in.
 const MAX_LINK_PASSES: usize = 64;
@@ -4288,13 +4308,19 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
         let (Some(want), Some(frames)) = (tree.step(*id, true, ta, &vals), tree.frames.get(id)) else { continue };
         // Measured at the joint, where the loop solver closes it.
-        let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(tb, &frames.b));
+        let (want_frame, got_frame) = (mat_mul(&want, &frames.b), mat_mul(tb, &frames.b));
+        let (dt, da) = mismatch(&want_frame, &got_frame);
         if dt > CONFLICT_MM || da > CONFLICT_RAD {
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
             let held_by = found.both_held(j);
-            let why =
-                held_by.clone().unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
+            let why = held_by.clone().unwrap_or_else(|| {
+                let off = format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees());
+                match unclosable_hint(j.kind, &want_frame, &got_frame, da) {
+                    Some(hint) => format!("{off}; {hint}"),
+                    None => off,
+                }
+            });
             if analysis != Analysis::Placement {
                 let kind = if held_by.is_some() { ConflictKind::BothPartsHeld } else { ConflictKind::OverConstrainedLoop };
                 sol.conflict_details.push(conflict_detail(doc, &found, &tree, j, kind, &why));
@@ -5421,6 +5447,25 @@ mod tests {
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
+
+    /// A closing revolute joint that is off along its pin axis, or by a half turn, says so instead
+    /// of only the gap the loop solver left (#31965).
+    #[test]
+    fn a_closing_revolute_hint_names_the_axial_gap_and_the_flip() {
+        let want = IDENTITY;
+        let mut apart = IDENTITY;
+        apart[3][2] = 1.0;
+        let hint = unclosable_hint(JointKind::Revolute, &want, &apart, 0.0).unwrap_or_default();
+        assert!(hint.contains("1.0000 mm apart along the pin axis"), "{hint}");
+        assert!(!hint.contains("Flip"), "{hint}");
+        let flipped = rot_x(std::f64::consts::PI);
+        let hint = unclosable_hint(JointKind::Revolute, &want, &flipped, std::f64::consts::PI).unwrap_or_default();
+        assert!(hint.contains("Flip"), "{hint}");
+        assert!(!hint.contains("pin axis"), "{hint}");
+        // Level and not flipped: only the open gap, nothing more to say; other kinds have no pin.
+        assert!(unclosable_hint(JointKind::Revolute, &want, &want, 0.0).is_none());
+        assert!(unclosable_hint(JointKind::Slider, &want, &apart, 0.0).is_none());
+    }
 
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
