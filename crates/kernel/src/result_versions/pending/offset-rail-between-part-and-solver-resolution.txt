@@ -1,0 +1,1 @@
+offset: a constant-radius round that Move or Offset Faces builds again on the moved faces, whose rail ends lie closer than the solvers' resolution but farther apart than the part's, is built and kept when the finished body checks, instead of refused as larger than the faces allow (#29989)

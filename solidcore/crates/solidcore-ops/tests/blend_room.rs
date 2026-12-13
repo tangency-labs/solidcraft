@@ -761,6 +761,62 @@ fn a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it() {
     }
 }
 
+/// The floor edges of [`pocket_with_round_corners`]: its four sides and four corner arcs.
+fn floor_edges(b: &Body, corner: f64) -> Vec<usize> {
+    let d = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    [
+        [40.0, 15.0],
+        [40.0, 45.0],
+        [15.0, 30.0],
+        [65.0, 30.0],
+        [15.0 + d, 15.0 + d],
+        [15.0 + d, 45.0 - d],
+        [65.0 - d, 15.0 + d],
+        [65.0 - d, 45.0 - d],
+    ]
+    .iter()
+    .map(|&[x, y]| edge_at(b, [x, y, 12.0]))
+    .collect()
+}
+
+/// #29989: the floor round that builds only once its refusal is held back, cancelled at
+/// nineteen points spread over its work: each stops there, as `Cancelled`, with the body as it
+/// was. The token is polled once more, by the session as the call returns; a cancel taken for
+/// the held refusal went on to search for a size that builds.
+#[test]
+fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
+    all_fixes();
+    let corner = 4.00002;
+    let round = |token: &cancel::CancelToken| {
+        let b = pocket_with_round_corners(corner);
+        let before = volume(&b);
+        let floor = floor_edges(&b, corner);
+        let made = cancel::within(token, || {
+            blend(&b, Blend::Round, &floor, &[4.0], &[], Corners::Filled)
+        });
+        (made, volume(&b).to_bits() == before.to_bits())
+    };
+    let counted = cancel::CancelToken::after_polls(u64::MAX);
+    let (built, unchanged) = round(&counted);
+    built.unwrap();
+    assert!(!unchanged, "the round is in the body");
+    let polls = counted.polls().unwrap();
+    for part in 1..20 {
+        let at = polls * part / 20;
+        let token = cancel::CancelToken::after_polls(at);
+        let (made, unchanged) = round(&token);
+        assert!(
+            matches!(made, Err(Error::Cancelled)),
+            "cancelled at poll {at} of {polls}: {made:?}"
+        );
+        assert!(
+            unchanged,
+            "cancelled at poll {at} of {polls}: the body changed"
+        );
+        assert_eq!(token.polls(), Some(at + 1), "work after the cancel");
+    }
+}
+
 /// #29989: closer still, the floor round's rail round a corner of radius c has its ends
 /// sqrt(2) (c - r) apart, within the part's resolution of two tolerances (2e-5) once c - r is
 /// under 1.4e-5: its two end vertices would be one. The round is refused as too large, as
@@ -771,20 +827,7 @@ fn a_pocket_floor_round_whose_corner_rail_the_part_cannot_resolve_is_refused() {
     for corner in [4.000005, 4.000001] {
         let b = pocket_with_round_corners(corner);
         let before = volume(&b);
-        let d = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-        let floor: Vec<usize> = [
-            [40.0, 15.0],
-            [40.0, 45.0],
-            [15.0, 30.0],
-            [65.0, 30.0],
-            [15.0 + d, 15.0 + d],
-            [15.0 + d, 45.0 - d],
-            [65.0 - d, 15.0 + d],
-            [65.0 - d, 45.0 - d],
-        ]
-        .iter()
-        .map(|&[x, y]| edge_at(&b, [x, y, 12.0]))
-        .collect();
+        let floor = floor_edges(&b, corner);
         let made = blend(&b, Blend::Round, &floor, &[4.0], &[], Corners::Filled);
         assert!(
             matches!(

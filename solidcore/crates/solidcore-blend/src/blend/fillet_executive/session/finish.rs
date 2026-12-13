@@ -1107,21 +1107,29 @@ impl FilletSession<'_> {
         // (not upstream, #29989) a rail refusal the creation held back while the blend was
         // built fitted at the part's tolerance: returned as it was made, with the lists as
         // they were, unless the result built and passes the level-2 check as the caller
-        // gets it (stitched and oriented, every blend evaluated as its definition)
+        // gets it (stitched and oriented, every blend evaluated as its definition); a stop
+        // the caller asked for is no answer on the size, and is returned as it is
+        let stopped = |r: &Result<()>| r.as_ref().is_err_and(SolidError::is_cancelled);
         let status = match self.executive.rail_retry.take() {
-            Some(held) => {
-                let valid = status.is_ok() && split.is_ok() && self.stitched_copy_is_valid(k);
-                if valid {
-                    status
+            Some(held) if !stopped(&status) && !stopped(&split) => {
+                let valid = if status.is_ok() && split.is_ok() {
+                    self.stitched_copy_is_valid(k)
                 } else {
-                    let (crossing, meeting, run_ons) = lists;
-                    self.objects.bands_crossing_past_ends = crossing;
-                    self.objects.bands_meeting_at_free_ends = meeting;
-                    self.objects.run_ons_along_rails = run_ons;
-                    self.executive.refuse_held_rail(held)
+                    Ok(false)
+                };
+                match valid {
+                    Ok(true) => status,
+                    Ok(false) => {
+                        let (crossing, meeting, run_ons) = lists;
+                        self.objects.bands_crossing_past_ends = crossing;
+                        self.objects.bands_meeting_at_free_ends = meeting;
+                        self.objects.run_ons_along_rails = run_ons;
+                        self.executive.refuse_held_rail(held)
+                    }
+                    Err(stop) => Err(stop),
                 }
             }
-            None => status,
+            _ => status,
         };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
@@ -1132,12 +1140,16 @@ impl FilletSession<'_> {
 
     /// (#29989) whether a copy of the target, stitched and oriented as the callers of the
     /// fillet do next, passes the level-2 check with every blend evaluated as its definition
-    /// (the kernel's default, outside the fillet's [`NetScope`]); a copy that cannot be made
-    /// or stitched does not.
-    fn stitched_copy_is_valid(&mut self, k: &mut Kernel) -> bool {
-        self.objects
+    /// (the kernel's default, outside the fillet's [`NetScope`]), which the copy keeps; a copy
+    /// that cannot be made or stitched does not.
+    ///
+    /// # Errors
+    /// A stop the caller asked for ([`SolidError::is_cancelled`]).
+    fn stitched_copy_is_valid(&mut self, k: &mut Kernel) -> Result<bool> {
+        let checked = self
+            .objects
             .target
-            .clone_standing_for_self()
+            .clone_standing_for_self_keeping_definitions()
             .and_then(|mut copy| {
                 crate::topology::brep::p5::stitch_and_orient(
                     k,
@@ -1151,8 +1163,12 @@ impl FilletSession<'_> {
                         crate::topology::brep::validation::CheckLevel::Level2,
                     )
                 })
-            })
-            .is_ok_and(|check| check.lines().is_empty())
+            });
+        match checked {
+            Ok(check) => Ok(check.lines().is_empty()),
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// (#29989) the session's lists of bands that cross past their ends, meet at free ends
