@@ -431,9 +431,12 @@ pub(super) fn cavity(
     // a face left on the opening's plane facing the body's side: the far side's cavity
     // ends there under material the body's side kept
     for f in bp1::faces(&united, None)? {
+        k.check_cancelled(OP)?;
         if on_plane(&united, f, p, united.tolerance())? == Some(false) {
             return Ok(None);
         }
     }
+    // adopting writes into the caller's stores: a cancellation stops before it
+    k.check_cancelled(OP)?;
     isolated::adopt(united, caller).map(Some)
 }
