@@ -336,8 +336,7 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
     if let Some(hit) = naming::locate_face(old, name, near) {
         return old.bodies.get(hit.body).is_some_and(|b| own(&b.name)).then(|| renamed(old, new, name, near)).flatten();
     }
-    if let Some(found) = old_bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok()) {
-        let _ = found;
+    if old_bodies.iter().any(|b| naming::find_edge(b, name, near).is_ok()) {
         return renamed(old, new, name, near);
     }
     let edge = EdgeName::parse(name).ok().filter(|e| e.faces.len() > 1 && e.to_string() == name)?;
@@ -398,7 +397,12 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
         let key = if kind == "body" { "name" } else { "body" };
         let body = item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-        if !matches!(kind.as_str(), "body" | "face" | "edge") || !old_bodies.iter().any(|b| b.name == body) {
+        if !matches!(kind.as_str(), "body" | "face" | "edge") {
+            continue;
+        }
+        let Some(old_body) = old_bodies.iter().find(|b| b.name == body) else { continue };
+        // A selection made on another body of this name (since removed) is stale, and stays so.
+        if item.get("made_by").is_some_and(|f| f.as_u64() != Some(old_body.feature)) {
             continue;
         }
         let Some(now_body) = now.iter().find(|b| b.name == body) else { continue };
@@ -1147,6 +1151,16 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     s.clear_selection();
 }
 
+/// What a command does with a component's history, for what `Before::check` says when a feature
+/// would fail.
+#[derive(Clone, Copy)]
+enum HistoryChange {
+    /// Extract and Replace with Link take it out of the design.
+    Removed,
+    /// Break Link puts a linked design's in.
+    BroughtIn,
+}
+
 /// The design as it was before a swap, to check the swap against.
 struct Before {
     world: std::sync::Arc<ModelState>,
@@ -1168,19 +1182,22 @@ impl Before {
 
     /// Refuse a swap that made a feature fail or changed a body; warn about joints it broke and
     /// placements the joints changed.
-    fn check(&self, s: &Session, cmd: &str, name: &str) -> Result<Vec<String>> {
+    fn check(&self, s: &Session, cmd: &str, name: &str, history: HistoryChange) -> Result<Vec<String>> {
         let broken: Vec<&str> =
             s.model.results.iter().filter(|r| r.error.is_some() && self.errors.get(&r.id) == Some(&false)).map(|r| r.name.as_str()).take(5).collect();
         if !broken.is_empty() {
             let one = broken.len() == 1;
-            let (list, verb, subject, pronoun) =
-                (broken.join(", "), if one { "depends" } else { "depend" }, if one { "it" } else { "they" }, if one { "it" } else { "them" });
-            return Err(bad(
-                cmd,
-                format!(
-                    "{list} {verb} on a face or edge of {name} that its history names differently, so {subject} would fail once the history comes in: delete {pronoun} and redo {pronoun} after Break Link, or keep the link"
-                ),
-            ));
+            let list = broken.join(", ");
+            let why = match history {
+                HistoryChange::Removed => format!("{list} {} on the history of {name}", if one { "depends" } else { "depend" }),
+                HistoryChange::BroughtIn => {
+                    let (subject, pronoun) = if one { ("it", "it") } else { ("they", "them") };
+                    format!(
+                        "{list} may depend on a face or edge of {name} that its history names differently, and {subject} would fail once the history comes in: delete {pronoun} and redo {pronoun} after Break Link, or keep the link"
+                    )
+                }
+            };
+            return Err(bad(cmd, why));
         }
         // With nothing grounded, the solver holds the first joint's part still, so a joint that
         // goes with the history can make it place a chain it left alone before. Bodies are
@@ -1421,7 +1438,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     inherit_properties(s, comp, &properties)?;
     s.refresh();
     let mut warnings = sf.warnings;
-    warnings.extend(before.check(s, CMD, &sc.name)?);
+    warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
     let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
 
     part.path = s.path.clone();
@@ -1568,7 +1585,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
-        warnings.extend(before.check(s, cmd, &sc.name)?);
+        warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name);
     }
     if let Some(o) = inserted {
@@ -1893,7 +1910,7 @@ fn bring_history(
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();
-    out.warnings.extend(before.check(&next, cmd, &name).map_err(text)?);
+    out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
     out.components = copy["components"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
     out.parameters = copied.parameters.values().cloned().collect();
@@ -4157,15 +4174,58 @@ mod tests {
         let out = run(&mut s, "component.break_link", json!({"component": comp}));
         let warning = out["warnings"][0].as_str().unwrap_or_default();
         assert_eq!(out["history"], false, "{out}");
-        assert!(warning.contains("OnTop, Extrude1 depend on a face or edge of A that its history names differently"), "{warning}");
-        assert!(warning.contains("so they would fail once the history comes in: delete them and redo them after Break Link"), "{warning}");
+        assert!(warning.contains("OnTop, Extrude1 may depend on a face or edge of A that its history names differently"), "{warning}");
+        assert!(warning.contains("and they would fail once the history comes in: delete them and redo them after Break Link"), "{warning}");
         // One feature: the verb and the pronouns are singular.
         let mut one = Session::default();
         let comp = run(&mut one, "component.insert_design", json!({"path": src, "name": "A"}))["component"].as_u64().unwrap();
         run(&mut one, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "OnTop"}));
         let out = run(&mut one, "component.break_link", json!({"component": comp}));
         let warning = out["warnings"][0].as_str().unwrap_or_default();
-        assert!(warning.contains(": OnTop depends on a face or edge of A") && warning.contains("so it would fail"), "{warning}");
+        assert!(warning.contains(": OnTop may depend on a face or edge of A") && warning.contains("and it would fail"), "{warning}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replace with Link brings no history in, so its refusal of a feature that would fail names
+    /// no Break Link.
+    #[test]
+    fn replace_with_links_refusal_says_nothing_of_break_link() {
+        let dir = folder("replace-refusal");
+        let src = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut part, "file.save", json!({"path": src}));
+        let mut s = Session::default();
+        let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "OnTop"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let err = s.execute("component.replace_with_link", &json!({"component": plate, "path": src})).unwrap_err().to_string();
+        assert!(err.contains("OnTop depends on the history of Plate"), "{err}");
+        assert!(!err.contains("Break Link"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A named selection made on a body that is gone stays stale through Break Link, though a
+    /// linked body has taken its name.
+    #[test]
+    fn break_link_leaves_a_selection_of_a_removed_body_stale() {
+        let dir = folder("break-link-stale");
+        let src = dir.join("src.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut part, "file.save", json!({"path": src}));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+        run(&mut s, "named_selection.save", json!({"name": "Old", "items": [{"type": "body", "name": "Block"}]}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": src, "name": "A"}))["component"].as_u64().unwrap();
+        let skipped = |s: &mut Session| run(s, "named_selection.apply", json!({"selection": "Old"}))["skipped"].as_u64();
+        assert_eq!(skipped(&mut s), Some(1));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(skipped(&mut s), Some(1), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
