@@ -1301,7 +1301,10 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
 ///   role or index-only qualifier, and either the edge's other face itself was listed in the
 ///   qualifier (with at least one surviving neighbour) or the edge's other face was created after
 ///   this face and after every missing qualifier face (so the missing neighbour came from an
-///   earlier unrelated split of this face before the other face existed).
+///   earlier unrelated split of this face before the other face existed), or
+/// - the face became a unique verified whole cylinder or cone with the same stem and pattern
+///   instance. Missing blend neighbours then need not survive, but the saved point must still
+///   lie on the exact edge; this case alone never supports a moved pick (#9267).
 ///
 /// At least one side must answer by a qualifier that is not that face's own (a piece of the named
 /// face split since is not a renamed face: the edge split with it and the name asks again). Of
