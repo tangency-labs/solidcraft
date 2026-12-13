@@ -422,12 +422,11 @@ enum Exact {
 
 /// `surface`'s class: its analytic label (a plane, cylinder, cone or sphere) with its NURBS
 /// form proved on that label's implicit equation ([`implicit::lies_on`], the owner's rule
-/// for an exact class at bound 0); a B-spline surface, extrusion or surface of revolution
-/// with no label and no definition, or an offset surface of one, is a bare net where
-/// [`net::Net::of`] takes it (a revolution's turn continued only within `tolerance` of its
-/// end), a plane stored as a NURBS among them. A torus label proved on its form is
-/// [`Exact::Torus`]. `None` for any other kind, a net [`net::Net::of`] turns away, or a form
-/// not proved on its label.
+/// for an exact class at bound 0). [`net::Net::of`] supplies the other exact nets, including
+/// a round whose form is proved to be its definition and a plane stored as a NURBS.
+/// A revolution's turn continues only within `tolerance` of its end. A torus label proved
+/// on its form is [`Exact::Torus`]. Returns `None` when neither the label nor the net
+/// supplies an exact form.
 fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<Exact>> {
     let Some(support) = AnalyticSupport::of(surface) else {
         return Ok(net::Net::of(k, surface, tolerance)?.map(|n| Exact::Net(std::rc::Rc::new(n))));
