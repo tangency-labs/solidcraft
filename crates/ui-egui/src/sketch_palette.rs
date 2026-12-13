@@ -639,7 +639,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut chosen_dim_orientation = None;
     // Automatic placement of new dimension values (#29994): the first row under More, with or
     // without the Dimension tool, so it never moves and can be set before the tool starts.
-    let dim_auto = crate::dim_view::auto_place(app);
+    let dim_auto = crate::dim_view::auto_place();
     let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.

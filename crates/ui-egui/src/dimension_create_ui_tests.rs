@@ -858,7 +858,7 @@ fn a_click_batched_in_the_frame_of_a_value_drag_release_does_not_move_the_value(
 fn automatic_placement_keeps_the_measurement_the_draft_showed() {
     let kind_at = |auto: bool, at: [f64; 2]| {
         let mut h = line([20., 20.]);
-        h.call("ui.prefs", json!({"dimension_auto_place": auto}));
+        crate::dim_view::set_auto_place(auto);
         h.frames(5);
         let name = h.app.session.doc.next_d_name();
         place(&mut h, &[[10., 10.]], at);
@@ -892,7 +892,7 @@ fn automatic_placement_keeps_the_ellipse_half_axis_the_draft_showed() {
         h.app.cam.distance = 80.0;
         h.app.cam.target = cad_values::Vec3::new(0.0, 0.0, 0.0);
         h.settle();
-        h.call("ui.prefs", json!({"dimension_auto_place": auto}));
+        crate::dim_view::set_auto_place(auto);
         h.frames(5);
         let name = h.app.session.doc.next_d_name();
         place(&mut h, &[[7.0711, 3.5355]], at);
@@ -1062,12 +1062,12 @@ fn place_on_l1_below(h: &mut Harness) -> (String, egui::Pos2) {
 #[test]
 fn automatic_placement_moves_a_free_value_to_the_usual_spot_on_the_pointers_side() {
     let mut h = line([20., 0.]);
-    assert!(!crate::prefs::Prefs::default().dimension_auto_place, "off by default");
+    assert!(!crate::dim_view::auto_place(), "off until the checkbox is clicked");
     let (line_y, pointer) = (screen(&mut h, [10., 0.]), screen(&mut h, [10., -12.]));
     let (_, off) = place_on_l1_below(&mut h);
     assert!((off - pointer).length() < 2.0, "off: the value stays where it was clicked: {off:?} {pointer:?}");
     h.app.run("edit.undo", json!({})).unwrap();
-    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    crate::dim_view::set_auto_place(true);
     h.frames(5);
     let (_, on) = place_on_l1_below(&mut h);
     assert!(on.y > line_y.y + 10.0, "on: below the line, the pointer's side: {on:?} line {line_y:?}");
@@ -1083,7 +1083,7 @@ fn automatic_placement_moves_a_free_value_to_the_usual_spot_on_the_pointers_side
 #[test]
 fn automatic_placement_takes_the_free_side_when_the_pointers_side_is_taken() {
     let mut h = line([20., 0.]);
-    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    crate::dim_view::set_auto_place(true);
     h.frames(5);
     // Where the value goes with nothing in the way, in world units.
     let (_, free) = place_on_l1_below(&mut h);
@@ -1112,7 +1112,7 @@ fn automatic_placement_takes_the_free_side_when_the_pointers_side_is_taken() {
 #[test]
 fn an_automatically_placed_value_moves_by_hand_and_stays() {
     let mut h = line([20., 0.]);
-    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    crate::dim_view::set_auto_place(true);
     h.frames(5);
     let (name, _) = place_on_l1_below(&mut h);
     h.frames(40);
@@ -1124,19 +1124,24 @@ fn an_automatically_placed_value_moves_by_hand_and_stays() {
     crate::dim_view::cancel();
 }
 
-/// #29994: the Dimension tool panel's checkbox starts as Preferences › Sketch › Automatic
-/// dimension placement says, and once clicked holds for the session whatever the preference.
+/// #29997 review (bherbruck): Automatic placement is a mode of the Dimension tool, not a
+/// preference. It is off until its checkbox is clicked, and the tool keeps the last state for
+/// the next time it runs, after another tool, as Project to Surface keeps its direction.
 #[test]
-fn the_panels_checkbox_starts_from_the_preference_and_then_holds() {
+fn the_tools_checkbox_is_kept_for_the_next_time_the_tool_runs() {
     let mut h = line([20., 0.]);
-    assert!(!crate::dim_view::auto_place(&h.app), "off by default");
-    h.call("ui.prefs", json!({"dimension_auto_place": true}));
-    assert!(crate::dim_view::auto_place(&h.app), "the preference turns it on");
-    crate::dim_view::set_auto_place(false);
-    assert!(!crate::dim_view::auto_place(&h.app), "the checkbox holds over the preference");
+    assert!(!crate::dim_view::auto_place(), "off until the checkbox is clicked");
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
     crate::dim_view::set_auto_place(true);
-    h.call("ui.prefs", json!({"dimension_auto_place": false}));
-    assert!(crate::dim_view::auto_place(&h.app), "and still holds when the preference changes");
+    h.step(&json!({"start":"sketch.line"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    assert!(crate::dim_view::auto_place(), "the tool runs again with the box still on");
+    crate::dim_view::set_auto_place(false);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    assert!(!crate::dim_view::auto_place(), "and off again once it was switched off");
     crate::dim_view::cancel();
 }
 
@@ -5286,7 +5291,7 @@ fn automatic_placement_is_always_the_first_row_under_more() {
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.settle();
-    assert!(!crate::dim_view::auto_place(&h.app), "off by default");
+    assert!(!crate::dim_view::auto_place(), "off by default");
     assert!(crate::scenario::handle_at("sketch_palette:toggle:dimension_auto_place").is_none(), "folded under More");
     let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
     h.call("ui.click", json!({"x": more.x, "y": more.y}));
@@ -5300,7 +5305,7 @@ fn automatic_placement_is_always_the_first_row_under_more() {
     };
     let row = first_under_more();
     h.call("ui.click", json!({"x": row.center().x, "y": row.center().y}));
-    assert!(crate::dim_view::auto_place(&h.app), "a click before the tool turns placement on");
+    assert!(crate::dim_view::auto_place(), "a click before the tool turns placement on");
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(2);
     first_under_more();
@@ -5321,7 +5326,7 @@ fn opening_more_keeps_a_value_being_typed() {
     h.app.cam.distance = 260.0;
     h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
     h.settle();
-    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+    crate::dim_view::set_auto_place(false);
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(3);
     h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
@@ -5345,7 +5350,7 @@ fn opening_more_keeps_a_value_being_typed() {
     let typed =
         sketch.constraints.iter().filter_map(|c| c.param.as_deref()).filter(|p| h.app.session.doc.param(p).is_some_and(|x| x.expr == "12")).count();
     assert_eq!(typed, 1, "Enter adds the dimension with the typed 12");
-    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+    crate::dim_view::set_auto_place(false);
 }
 
 /// #29994: with Automatic placement the value of a dimension being typed sits at the chosen
@@ -5363,7 +5368,7 @@ fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
     h.app.cam.distance = 260.0;
     h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
     h.settle();
-    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    crate::dim_view::set_auto_place(true);
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(3);
     let dims = |h: &Harness| {
@@ -5379,5 +5384,5 @@ fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(3);
     assert_eq!(dims(&h), before + 1, "Enter adds the diameter");
-    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+    crate::dim_view::set_auto_place(false);
 }

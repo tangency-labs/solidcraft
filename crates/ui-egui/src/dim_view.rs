@@ -1057,9 +1057,10 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
-    /// The Dimension tool panel's Automatic placement checkbox (#29994), once clicked in this
-    /// session; None follows Preferences › Sketch › Automatic dimension placement.
-    static AUTO_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The Dimension tool panel's Automatic placement checkbox (#29994): a mode of the tool, off
+    /// until clicked, and kept for the next time the tool runs, as Project to Surface keeps its
+    /// direction.
+    static AUTO_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The spot Automatic placement chose for the dimension being placed, as drawn this frame:
     /// its parameter (or constraint id, when driven), the spot in stored (frame-relative) form,
     /// what the dimension measures, and the orientation it showed.
@@ -1772,15 +1773,15 @@ pub(crate) fn tool_reaches_existing(app: &SolveApp, tool: &crate::tools::Tool) -
 }
 
 /// Whether Automatic placement is on for the dimensions placed from now on (#29994): the
-/// Sketch palette's checkbox under More once clicked, else Preferences › Sketch › Automatic dimension
-/// placement (off by default).
-pub(crate) fn auto_place(app: &SolveApp) -> bool {
-    AUTO_PLACE.with(std::cell::Cell::get).unwrap_or(app.preferences.dimension_auto_place)
+/// Dimension tool's checkbox in the Sketch palette, off until clicked.
+pub(crate) fn auto_place() -> bool {
+    AUTO_PLACE.with(std::cell::Cell::get)
 }
 
-/// The Sketch palette's Automatic placement checkbox was clicked: `on` holds for this session.
+/// The Sketch palette's Automatic placement checkbox was clicked: `on` holds for this session,
+/// also the next time the Dimension tool runs.
 pub(crate) fn set_auto_place(on: bool) {
-    AUTO_PLACE.with(|a| a.set(Some(on)));
+    AUTO_PLACE.with(|a| a.set(on));
     // Switched off, the spot chosen before is no longer shown, so Enter must not add it
     // (#29997 review).
     if !on {
@@ -2395,7 +2396,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && pointer_here && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && pointer_here && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             let others: Vec<([Pos2; 2], bool)> = drawn
                 .iter()
                 .flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs)).chain(d.marks.iter().map(|s| (*s, false))))
@@ -2431,7 +2432,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot)))
             });
-        } else if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        } else if is_draft && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             // The pointer is over a panel or in another view: the spot chosen in the view the
             // pointer left is still what Enter adds, so it is what this draft shows (#29997
             // review).
@@ -3266,7 +3267,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // panel) changes it, and the preview then shows the manual spot (#29997 review).
                     // Only while Automatic placement is on for the Dimension tool, as when it
                     // was drawn: a preference turned off since shows the manual spot.
-                    if auto_place(app)
+                    if auto_place()
                         && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
                         && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_| true))
                     {
@@ -3552,7 +3553,7 @@ mod tests {
         set_auto_place(false);
         let mut p = json!({"entities": ["l1"]});
         apply_auto_spot("d1", &mut p, |_| None);
-        AUTO_PLACE.with(|a| a.set(None));
+        AUTO_PLACE.with(|a| a.set(false));
         assert!(p.get("text_offset").is_none() && p.get("text_at").is_none(), "{p}");
     }
 
