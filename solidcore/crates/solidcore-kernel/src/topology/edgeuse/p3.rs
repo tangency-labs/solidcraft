@@ -5043,8 +5043,14 @@ pub(crate) fn evaluate_binormal_in(
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutCurve))?;
     let eu_orientation = orientation(b, eu)?;
 
-    // evaluate the unoriented curve position and tangent values
-    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, true, true)?);
+    // Evaluate on the span inside the edge's own parameter interval so a sub-interval
+    // edge meeting a C0 knot of a composite curve reads its own side of the kink:
+    // `Curve::evaluate`'s `from_left` flag selects `knots::Side::Left` (`[u, u+)`, the
+    // span starting at `u`) when `true` and `knots::Side::Right` (`(u-, u]`, the span
+    // ending at `u`) when `false`, so the upper endpoint `edge_ivl.max()` needs `false`.
+    let from_left = !(edge_ivl.length() > 0.0
+        && (parameter - edge_ivl.max()).abs() <= EFF_ZERO * (1.0 + edge_ivl.max().abs()));
+    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, from_left, true)?);
 
     // while tangent length is zero - step along curve looking for a nonDegenerate
     // tangent direction
@@ -7770,6 +7776,73 @@ mod tests {
         assert!(
             normal_tol > orig_tol,
             "expected ordinary finish(ii=2) to raise tolerance from {orig_tol}, got {normal_tol}"
+        );
+    }
+
+    #[test]
+    fn evaluate_binormal_reads_inside_edge_interval_at_c0_knot() {
+        use crate::nurbs::knots::Side;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+
+        // Find a planar face on z = 0 and one of its loop edgeuses.
+        let (eu, e) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let e = b.edgeuse(eu).ok()?.edge?;
+                let f = super::super::p1::face(&b, eu).ok()??;
+                let s = b.face(f).ok()?.surface.as_ref()?;
+                let p = s.evaluate_point(&k, Point2::new(0.0, 0.0)).ok()?;
+                let n = s
+                    .evaluate_normal(&k, Point2::new(0.0, 0.0), Side::Left, Side::Left)
+                    .ok()?;
+                (p.z.abs() < 1e-9 && n.z.abs() > 0.99).then_some((eu, e))
+            })
+            .unwrap();
+
+        // Build one composite curve with a 90-degree C0 kink at `t = 1.0`:
+        // `[0, 1]` runs along `+X` (`(0,0,0) -> (1,0,0)`),
+        // `[1, 2]` runs along `+Y` (`(1,0,0) -> (1,1,0)`).
+        let seg1 =
+            BSplineCurve::create_line_segment(3, Point3::ZERO, Point3::new(1.0, 0.0, 0.0)).unwrap();
+        let seg2 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let mut pieces = vec![seg1, seg2];
+        let joined = BSplineCurve::create_by_joining(&mut pieces, None).unwrap();
+        let nat = joined.natural_interval();
+        let kink = 0.5 * (nat.min() + nat.max());
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(joined));
+        b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+
+        // Sub-edge ending at `kink` (`[min, kink]`): must read the `+X` span
+        // (`from_left = false` -> `knots::Side::Right`, span `(u-, kink]`), so its
+        // binormal on the z = 0 plane lies along `+-Y`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(nat.min(), kink);
+        let upper =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            upper.binormal.y.abs() > 0.99 && upper.binormal.x.abs() < 1e-6,
+            "upper endpoint at C0 knot must use left span (+X -> binormal +-Y), got {:?}",
+            upper.binormal
+        );
+
+        // Sub-edge starting at `kink` (`[kink, max]`): must read the `+Y` span
+        // (`from_left = true` -> `knots::Side::Left`, span `[kink, u+)`), so its
+        // binormal on the z = 0 plane lies along `+-X`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(kink, nat.max());
+        let lower =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            lower.binormal.x.abs() > 0.99 && lower.binormal.y.abs() < 1e-6,
+            "lower endpoint at C0 knot must use right span (+Y -> binormal +-X), got {:?}",
+            lower.binormal
         );
     }
 }

@@ -4681,8 +4681,8 @@ fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
 }
 
 /// #29003: multi-body `component.relink` (`names: "sync"`) batches renames in a single pass,
-/// preserves materials, appearances, and downstream feature references, and reports live/Remove
-/// collisions without stalling on partial failures.
+/// preserves materials, appearances, and downstream feature references, and gives a body whose
+/// new name is taken (by a live body or a Remove feature) a numbered name, reported.
 #[test]
 fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     let dir = folder("relink-sync-batch");
@@ -4691,7 +4691,7 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     named_parts(&v1, &["Alpha", "Beta", "Gamma", "Delta"]);
     // All four source names differ from v1 (so realign keeps old slots and sync_names renames
     // by position): SyncA / SyncB succeed, ClashBody collides with a local body, KeptRemoved
-    // is refused by a local Remove feature.
+    // is kept by a local Remove feature: those two take numbered names.
     named_parts(&v2, &["SyncA", "SyncB", "ClashBody", "KeptRemoved"]);
 
     let mut s = Session::default();
@@ -4707,7 +4707,7 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     let comb_id = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool"], "operation": "cut"}))["feature"].as_u64().unwrap();
 
     let out = run(&mut s, "component.relink", json!({"component": component, "path": v2, "names": "sync"}));
-    assert_eq!(linked_names(&s, component), ["SyncA", "SyncB", "Gamma", "Delta"]);
+    assert_eq!(linked_names(&s, component), ["SyncA", "SyncB", "ClashBody (2)", "KeptRemoved (2)"]);
     assert_eq!(s.doc.body_material("SyncA"), "Steel");
     assert_eq!(s.doc.body_material("SyncB"), "Aluminum");
     assert!(s.doc.appearances.bodies.contains_key("SyncB"));
@@ -4721,21 +4721,23 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     assert!(s.model.result(comb_id).is_some_and(|r| r.error.is_none()), "downstream combine should remain valid");
     let warnings = out["warnings"].as_array().unwrap();
     assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .is_some_and(|w| w.contains("body Gamma keeps its name instead of ClashBody") && w.contains("another body is called `ClashBody`"))),
+        warnings.iter().any(|w| w.as_str().is_some_and(
+            |w| w.contains("body Gamma is called ClashBody (2) instead of ClashBody") && w.contains("another body is called `ClashBody`")
+        )),
         "expected live collision warning: {warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .is_some_and(|w| w.contains("body Delta keeps its name instead of KeptRemoved") && w.contains("still used by Remove feature"))),
+        warnings.iter().any(|w| {
+            w.as_str().is_some_and(|w| {
+                w.contains("body Delta is called KeptRemoved (2) instead of KeptRemoved") && w.contains("still used by Remove feature")
+            })
+        }),
         "expected Remove feature collision warning: {warnings:?}"
     );
 
     // Also verify chained batch renames (SyncA -> AlphaRenamed freeing "SyncA", then SyncB -> SyncA),
     // verifying a Combine targeting the second body ("SyncB") lands on "SyncA" rather than
-    // double-renaming to "AlphaRenamed", plus sequential collision rejection (Gamma -> Delta).
+    // double-renaming to "AlphaRenamed"; a body already numbered for a taken name keeps that name.
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [32, 2, 6], "body_name": "CutToolB"}));
     let comb_b_id = run(&mut s, "solid.combine", json!({"target": "SyncB", "tools": ["CutToolB"], "operation": "cut"}))["feature"].as_u64().unwrap();
     let link_feat = s.doc.links.get(&component).unwrap().feature;
@@ -4745,10 +4747,10 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
         component,
         link_feat,
         "v2",
-        &["AlphaRenamed".into(), "SyncA".into(), "Delta".into(), "KeptRemoved".into()],
+        &["AlphaRenamed".into(), "SyncA".into(), "ClashBody".into(), "KeptRemoved".into()],
         &mut chain_warnings,
     );
-    assert_eq!(linked_names(&s, component), ["AlphaRenamed", "SyncA", "Gamma", "Delta"]);
+    assert_eq!(linked_names(&s, component), ["AlphaRenamed", "SyncA", "ClashBody (2)", "KeptRemoved (2)"]);
     assert_eq!(s.doc.body_material("AlphaRenamed"), "Steel");
     assert_eq!(s.doc.body_material("SyncA"), "Aluminum");
     assert!(s.doc.appearances.bodies.contains_key("SyncA"));
@@ -4760,9 +4762,62 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     );
     assert!(s.model.result(comb_b_id).is_some_and(|r| r.error.is_none()), "chained Combine on second body should stay valid");
     assert!(
-        chain_warnings.iter().any(|w| w.contains("body Gamma keeps its name instead of Delta")),
-        "expected chained collision warning: {chain_warnings:?}"
+        chain_warnings.iter().any(|w| w.contains("body ClashBody (2) keeps its name instead of ClashBody")),
+        "expected kept numbered name warning: {chain_warnings:?}"
     );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `names: "sync"`: a body whose new name another part's body already has takes the numbered name
+/// Insert Design gives in the same case, instead of keeping the name of the part it replaced.
+#[test]
+fn relink_sync_names_gives_a_taken_name_a_number_as_insert_design_does() {
+    let dir = folder("relink-sync-taken");
+    let (a1, a2, b1) = (dir.join("a1.sc"), dir.join("a2.sc"), dir.join("b1.sc"));
+    named_parts(&a1, &["Part_A"]);
+    named_parts(&a2, &["Part_B"]);
+    named_parts(&b1, &["Part_B"]);
+
+    // The name Insert Design gives a2's body next to b1's.
+    let mut inserted = Session::default();
+    run(&mut inserted, "component.insert_design", json!({"path": b1}));
+    let c = run(&mut inserted, "component.insert_design", json!({"path": a2}))["component"].as_u64().unwrap();
+    assert_eq!(linked_names(&inserted, c), ["Part_B (2)"]);
+
+    let mut s = Session::default();
+    let a = run(&mut s, "component.insert_design", json!({"path": a1}))["component"].as_u64().unwrap();
+    let b = run(&mut s, "component.insert_design", json!({"path": b1}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Part_A"], "material": "Steel"}));
+    let out = run(&mut s, "component.relink", json!({"component": a, "path": a2, "names": "sync"}));
+    assert_eq!(linked_names(&s, a), linked_names(&inserted, c), "the relinked body must not keep the replaced part's name");
+    assert_eq!(linked_names(&s, b), ["Part_B"]);
+    assert_eq!(s.doc.body_material("Part_B (2)"), "Steel");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("body Part_A is called Part_B (2) instead of Part_B"))),
+        "the reply says which name the body took: {warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `names: "sync"`: when the source's names shift along the bodies (`A B C` -> `B C D`), each body
+/// takes the name the next one gives up, whatever the order, rather than keeping its old name.
+#[test]
+fn relink_sync_names_follows_names_shifted_along_the_bodies() {
+    let dir = folder("relink-sync-shift");
+    let v1 = dir.join("v1.sc");
+    named_parts(&v1, &["A", "B", "C"]);
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "Steel"}));
+    let feature = s.doc.links.get(&component).unwrap().feature;
+    let mut warnings = Vec::new();
+    super::sync_names(&mut s, component, feature, "v1", &["B".into(), "C".into(), "D".into()], &mut warnings);
+    assert_eq!(linked_names(&s, component), ["B", "C", "D"]);
+    assert_eq!(s.doc.body_material("B"), "Steel");
+    assert!(warnings.is_empty(), "no body keeps a name: {warnings:?}");
 
     let _ = std::fs::remove_dir_all(dir);
 }
