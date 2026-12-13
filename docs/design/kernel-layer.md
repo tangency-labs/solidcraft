@@ -421,7 +421,8 @@ Each conversion is counted per call site, so the rig shows what each stage still
   one we ship. A build without it still compiles, with a stub kernel in its place (below).
 - **A kernel whose adapter lives outside this tree registers from its own binary.** The adapter
   crate builds against `kernel-api` alone, as `crates/kernel-probe` does. Its binary calls
-  `solidcraft_cli::register_kernel` and then `solidcraft_cli::run`. The kernel then joins the
+  `solidcraft_cli::register_kernel` and then `solidcraft_cli::run` (or `solidcraft::run` for the
+  desktop app, which re-exports the hook as `solidcraft::register_kernel`). The kernel then joins the
   composition root's list (`compiled_kernels`), and `SOLIDCRAFT_KERNEL`, `--kernel` and
   `--kernel-route` choose it by name. Nothing in this tree calls the hook, so the builds we ship
   are unchanged. A kernel registered after the router starts is refused by name, and so is one

@@ -541,8 +541,7 @@ impl BoundarySupport {
         let face = adjacent.map(std::sync::Arc::as_ref).or(self.face.as_ref());
         let (support, normal) = if let Some(face) = face {
             let uv = face.parameters(point, self.parameter_seed(fraction, adjacent.is_some()), 1e-7)?;
-            let jet =
-                face.surface.jet(uv[0], uv[1]).map(SurfaceJet::from_kernel).ok_or_else(|| invalid("Match support has no analytic surface jet"))?;
+            let jet = face.surface.jet(uv[0], uv[1]).ok_or_else(|| invalid("Match support has no analytic surface jet"))?;
             let normal = jet.normal().ok_or_else(|| invalid("Match support is singular at its boundary"))? * if face.outward { 1.0 } else { -1.0 };
             (jet, normal)
         } else if let Some(plane) = self.plane {

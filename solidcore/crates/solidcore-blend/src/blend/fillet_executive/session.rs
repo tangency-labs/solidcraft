@@ -6912,6 +6912,48 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         };
         Ok(self.solver(id)?.base().approx_tol_3d)
     }
+    fn faces_bevel_gap_tolerance_cap(
+        &self,
+        k: &Kernel,
+        corners: &[FilletObject],
+    ) -> Result<Option<f64>> {
+        let mut min_len: Option<f64> = None;
+        for corner in corners {
+            let FilletObject::Corner(id) = corner else {
+                continue;
+            };
+            let Some(corner) = self.corners.get(id.0 as usize) else {
+                continue;
+            };
+            if !corner.bevel_gap_patch {
+                continue;
+            }
+            for &edge in &corner.edges {
+                let Ok(fe) = self.pseudo.fillet_edge(edge) else {
+                    continue;
+                };
+                if fe.fillet_edge_type() != crate::blend::fillet_geom::p1::FilletEdgeType::OnEdge {
+                    continue;
+                }
+                let edge_rec = self.pseudo.brep().edge(edge)?;
+                let Some(curve) = edge_rec.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = if edge_rec.interval.length() > 0.0 {
+                    edge_rec.interval
+                } else {
+                    curve.natural_interval()
+                };
+                let dist = curve
+                    .evaluate_point(k, ivl.min())?
+                    .distance(curve.evaluate_point(k, ivl.max())?);
+                if dist.is_finite() && dist > 0.0 {
+                    min_len = Some(min_len.map_or(dist, |cur| cur.min(dist)));
+                }
+            }
+        }
+        Ok(min_len.map(|len| 0.4 * len))
+    }
     fn faces_solver_geom(
         &self,
         solver: FilletObject,
