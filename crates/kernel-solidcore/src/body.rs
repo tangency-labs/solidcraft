@@ -14,6 +14,7 @@ pub use solidcore_ops::section_nearest::SectionNearest;
 
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
+pub(crate) use planar_regularize::merge_edges;
 #[path = "planar_sources.rs"]
 mod planar_sources;
 #[path = "shell_groups.rs"]
