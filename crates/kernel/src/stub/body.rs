@@ -1164,6 +1164,35 @@ impl Body {
         None
     }
 
+    /// The same body showing `share`'s display placed by `t`: the stub build places no display,
+    /// so the body as it is ([`Body::display_share`] stays `None`).
+    #[must_use]
+    pub fn with_display_share(self, _share: &DisplayShare, _t: [[f64; 4]; 4]) -> Body {
+        self
+    }
+
+    /// Whether the body's tight bounding box is cached: the stub measures none, so never.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_cached_exact_bounds(&self) -> bool {
+        false
+    }
+
+    /// Whether the body's mass properties are cached: the stub measures none, so never.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_cached_mass(&self) -> bool {
+        false
+    }
+
+    /// Seed the cached mass properties and tight bounds from their bit patterns: the stub keeps
+    /// no measure to seed, so it takes none (`false`, as for bits it refuses), and the cache misses.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn seed_cached_measure_bits(&self, _mass_bits: Option<[u64; 5]>, _bounds_bits: Option<[u64; 6]>) -> bool {
+        false
+    }
+
     /// Edge `edge` projected onto `plane`, reading a big net only within `nets`.
     ///
     /// # Errors
@@ -1282,9 +1311,36 @@ impl WeakBodyIdentity {
     }
 }
 
-/// A placed body's shared display: none exists in the stub build, which places no display.
-#[derive(Clone, Debug)]
-pub struct DisplayShare(super::Never);
+/// A placed body's shared display: the body whose display its copies would show. The stub build
+/// places no display, so no body shows one ([`Body::with_display_share`] keeps the body as it is).
+#[derive(Clone)]
+pub struct DisplayShare(Arc<Body>);
+
+impl std::fmt::Debug for DisplayShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DisplayShare").field(&self.id()).finish()
+    }
+}
+
+impl DisplayShare {
+    /// The display `original` shows, for its placed copies to share.
+    #[must_use]
+    pub fn new(original: Body) -> Self {
+        DisplayShare(Arc::new(original))
+    }
+
+    /// The body whose display the copies show.
+    #[must_use]
+    pub fn original(&self) -> &Body {
+        &self.0
+    }
+
+    /// Identity: copies that show the same display have the same id.
+    #[must_use]
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
 
 /// `plan` moved by the rotation and translation `m`. The stub build makes no plan
 /// ([`Body::mesh_plan_shared`] refuses), so none reaches this; it gives `plan` back unmoved.
@@ -1923,5 +1979,28 @@ mod tests {
         assert_eq!(unnumbered.topology().edge_count(), 0);
         assert!(unnumbered.edge_curve(0).is_none());
         assert!(unnumbered.face_exact(0).is_none() && unnumbered.edge_exact(0).is_none() && unnumbered.face_sense(0).is_none());
+    }
+
+    /// The stub places no display and keeps no measure: a share names its body, a body given one
+    /// shows none, and the measure cache neither holds nor takes anything.
+    #[test]
+    fn the_stub_places_no_display_and_caches_no_measure() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        let share = DisplayShare::new(body.clone());
+        assert_eq!(share.id(), share.clone().id());
+        assert_ne!(share.id(), DisplayShare::new(body.clone()).id());
+        assert_eq!(share.original().size().to_bits(), body.size().to_bits());
+        let placed =
+            body.clone().with_display_share(&share, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        assert!(placed.display_share().is_none());
+        assert!(!body.has_cached_mass() && !body.has_cached_exact_bounds());
+        assert!(!body.seed_cached_measure_bits(None, None));
+        assert!(body.try_record().is_err());
+        assert!(export_mesh_refuses(&body));
+        assert!(placed_mesh(&solidcraft_kernel_api::Mesh::default(), &[[0.0; 4]; 4]).is_none());
+    }
+
+    fn export_mesh_refuses(body: &Body) -> bool {
+        body.export_mesh(&MeshSpec::chord(0.01)).is_err() && body.export_mesh_with(&MeshSpec::chord(0.01), PlanarFaces::Compact).is_err()
     }
 }
