@@ -387,7 +387,13 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     use solidcraft_doc::drawing::template::{PART_NOTE, PART_TYPE};
 
     crate::paper_words::install_test_catalogs();
-    let (mut s, sheet) = drawing();
+    // The sheet documents the design, so its Title and number cells show the design's name: a typed
+    // one, which prints as typed in every language (a default name would print in the drawing's).
+    let mut s = Session::default();
+    run(&mut s, "file.new", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
     let english = crate::paper_words::in_english(&solidcraft_geom::title_block::default_block());
     let old = serde_json::to_string(&english).unwrap();
     assert!(old.contains(r#""text":"Title""#) && !old.contains("drawing.paper"), "a 0.49.0 block: {old}");
@@ -399,6 +405,7 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     run(&mut s, "drawing.set", json!({"language": "fr"}));
     let after = runs(&s, sheet);
     find(&after, "Title");
+    find(&after, "Bracket");
     find(&after, "Part drawing");
     assert!(!after.iter().any(|r| r.text == "Titre" || r.text == "Plan de pièce" || r.text.starts_with("Sauf")));
     // The Language cell shows the drawing's language by design (EN, then FR): every other run is as it was.

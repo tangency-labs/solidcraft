@@ -246,7 +246,9 @@ mod tests {
             let template = built_in(name).unwrap_or_else(|| panic!("no built-in {name}")).unwrap();
             named.extend(template.sheets.iter().flat_map(|sheet| sheet.title_block_overrides.values().cloned()));
         }
-        assert_eq!(named.len(), 18 + 12 + 12 + 3 + 10 * 2);
+        // Every cell of both built-in blocks has a label, however many cells they come to hold.
+        let cells = default_block().cells.len() + compact_block().cells.len();
+        assert_eq!(named.len(), cells + 12 + 3 + 10 * 2);
         for text in &named {
             let id = text.message().unwrap_or_else(|| panic!("{text:?} is typed: a built-in word is a message"));
             assert!(english(id).is_some(), "{id} has no English");
