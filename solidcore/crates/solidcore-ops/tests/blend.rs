@@ -19890,6 +19890,13 @@ fn slab_with_round_corners() -> Body {
 /// Every result is a valid solid of 18 faces (the slab's 10 and 8 chamfer faces). The chain
 /// off, one straight edge at 3 builds as before (it takes at least its run's prism). A
 /// distance as deep as the slab is still refused, too large.
+///
+/// The issue's round on the same chain just below r (`solid.fillet` 2.49, status 1001 there)
+/// builds too. Its section takes the corner's square less the ball's quarter disc,
+/// `A = rho^2 (1 - pi / 4)`, whose centroid lies `rho (10 - 3 pi) / (12 - 3 pi)` from each face
+/// (the square's first moment `rho^3 / 2` less the quarter disc's `(pi rho^2 / 4)(rho - 4 rho /
+/// (3 pi))`, over A). Each corner turns that section a quarter about the corner's axis (Pappus):
+/// `L A + 4 (pi / 2) A (r - rho (10 - 3 pi) / (12 - 3 pi))`.
 #[test]
 fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
     all_fixes();
@@ -19912,7 +19919,7 @@ fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
     };
     // 2.75 is a quarter of a millimetre past r, where the cone and the swept 45-degree corner
     // differ least: 1e-9 tells them apart (they differ by about 1e-6 relative there)
-    for d in [2.49, 2.5, 2.75, 3.0, 4.0, 10.0] {
+    for d in [2.49, 2.499, 2.5, 2.75, 3.0, 4.0, 10.0] {
         let b = slab_with_round_corners();
         assert!(rel(volume(&b), rounded) < 1e-9);
         let chain = chain_of(&b);
@@ -19924,6 +19931,21 @@ fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
         let want = rounded - taken(d);
         let got = volume(&b);
         assert!(rel(got, want) < 1e-9, "d {d}: {got} vs {want}");
+    }
+    // the issue's round just below r on the same chain: 18 faces, the closed form above
+    for rho in [2.49, 2.499] {
+        let b = slab_with_round_corners();
+        let chain = chain_of(&b);
+        blend(&b, Blend::Round, &chain, &[rho], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("rho {rho}: {e}"));
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rho {rho}");
+        assert_eq!(b.counts().unwrap()[0], 18, "rho {rho}");
+        let section = rho * rho * (1.0 - PI / 4.0);
+        let centroid = rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        let want = rounded - (runs * section + 4.0 * (PI / 2.0) * section * (r - centroid));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "rho {rho}: {got} vs {want}");
     }
     // the chain off: the one straight edge, as before (no arc in the selection, so no corner
     // bridge). It takes its run's prism between the rounds' tangent lines, (w - 2 r) 3^2 / 2,
