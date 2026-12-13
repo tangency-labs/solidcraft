@@ -1248,9 +1248,10 @@ fn cycle_to_segs(
 }
 
 /// Orients an open chain of the outline so that the hole lies on its left, as a boundary loop
-/// run counter-clockwise has its material, and gives a point of the hole beside it: a point of
-/// the chain's walls moved a step into the hole, read in the flat, from the point that moves the
-/// farthest there (a wall square to the sheet moves the whole step).
+/// run counter-clockwise has its material, and gives a point of the hole beside it: an interior
+/// point of the chain's walls moved a step into the hole, read in the flat, picking the probe
+/// farthest clear of the chain and its boundary ends (a wall square to the sheet moves the whole
+/// step).
 fn orient_open_chain(
     r: &Reader,
     pieces: &[Piece],
@@ -1258,22 +1259,40 @@ fn orient_open_chain(
     segs: &mut Vec<Seg2>,
     broken: &dyn Fn() -> String,
 ) -> Result<Vec2, String> {
+    let Some(end0) = segs.first().map(Seg2::start) else { return Err(broken()) };
+    let Some(end1) = segs.last().map(Seg2::end) else { return Err(broken()) };
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
     let mut best: Option<(f64, Vec2)> = None;
     for &(k, _) in cycle {
         let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
         let Some(f) = *wall else { continue };
-        for idx in [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4] {
-            let Some(&pt) = pts.get(idx) else { continue };
-            let Some((on, n)) = r.onto(f, pt, r.tol * 10.0) else { continue };
+        let interior: Vec<Vec3> = if pts.len() >= 3 {
+            [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4]
+                .into_iter()
+                .filter(|&i| i > 0 && i + 1 < pts.len())
+                .filter_map(|i| pts.get(i).copied())
+                .collect()
+        } else if let [a, b] = pts.as_slice() {
+            vec![(*a + *b) * 0.5]
+        } else {
+            Vec::new()
+        };
+        let reach = if pts.len() >= 3 { r.tol * 10.0 } else { r.sag.max(r.tol * 10.0) * 2.0 };
+        for pt in interior {
+            let Some((on, n)) = r.onto(f, pt, reach) else { continue };
             let (Some(from), Some(to)) = (r.slab.depth(on), r.slab.depth(on + n * h)) else { continue };
             let moved = from.at.dist(to.at);
-            if best.is_none_or(|(m, _)| moved > m) {
-                best = Some((moved, to.at));
+            if !(moved > h * 1e-3) {
+                continue;
+            }
+            let clear = segs.iter().map(|s| s.point_at(s.closest_param(to.at).clamp(0.0, 1.0)).dist(to.at)).fold(f64::INFINITY, f64::min);
+            let score = clear.min(end0.dist(to.at)).min(end1.dist(to.at));
+            if best.is_none_or(|(m, _)| score > m) {
+                best = Some((score, to.at));
             }
         }
     }
-    let Some((moved, probe)) = best.filter(|(m, _)| *m > h * 1e-3) else { return Err(broken()) };
+    let Some((clear, probe)) = best.filter(|(m, _)| *m > h * 1e-3) else { return Err(broken()) };
     // The side the probe lies on, from the chain's nearest segment: the turn from a short chord
     // of it round its closest point to the probe.
     let nearest = segs
@@ -1282,7 +1301,7 @@ fn orient_open_chain(
         .min_by(|(s, t), (z, u)| s.point_at(*t).dist(probe).total_cmp(&z.point_at(*u).dist(probe)));
     let Some((s, t)) = nearest else { return Err(broken()) };
     let turn = Loop2::polygon(&[s.point_at((t - 1e-3).max(0.0)), s.point_at((t + 1e-3).min(1.0)), probe]).signed_area();
-    if turn.abs() <= moved * 1e-12 {
+    if turn.abs() <= clear * 1e-12 {
         return Err(broken());
     }
     if turn < 0.0 {
