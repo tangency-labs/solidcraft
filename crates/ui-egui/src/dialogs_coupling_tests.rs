@@ -58,7 +58,7 @@ fn missing_joint_messages_are_drawn_in_full() {
 /// A grounded base with discs G1 (radius 10 at x = 0) and G2 (radius 20 at x = 30) turning on
 /// revolute joints about +Z, and a nut on a cylindrical joint.
 fn discs() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     for (name, base, r) in [("Base", [0, -60, -20], 2), ("G1", [0, 0, 0], 10), ("G2", [30, 0, 0], 20), ("Nut", [0, 60, 0], 3)] {
         run("component.activate", json!({"component": "root"}));
@@ -146,7 +146,7 @@ fn picked_gear_faces_choose_their_joints_and_radii() {
 /// picks on each choose each one's joint, and the engine finds each pick on its own instance.
 #[test]
 fn instances_of_one_gear_are_coupled_as_two() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     for (name, r) in [("Base", 2), ("Twin", 15)] {
         run("component.activate", json!({"component": "root"}));
