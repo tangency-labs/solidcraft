@@ -11115,6 +11115,183 @@ fn pattern_markers_of_a_split_face_follow_each_picks_own_body() {
     }
 }
 
+/// Runs `copy` on `s`, accepted with no error or warning, and checks with `check` what it made,
+/// then through undo (the bodies are as they were) and redo, and in the design reopened.
+fn copy_holds(s: &mut Session, copy: &str, params: &Value, check: impl Fn(&Session, &str)) {
+    let names = body_names(s);
+    let r = run(s, copy, params.clone());
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+    check(s, "made");
+    run(s, "edit.undo", json!({}));
+    assert_eq!(body_names(s), names, "{copy} {params}: undone");
+    run(s, "edit.redo", json!({}));
+    check(s, "redone");
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+}
+
+/// The issue's corner, as the Delete Face and Stitch of [`block_with_a_flat_corner`] change the
+/// block: the 40 x 3 piece of the +X face, the 3 x 40 piece of the top and the two side triangles
+/// of 3 x 3 / 2 go (249 mm^2), and the 40 x 3 sqrt(2) patch comes in. The prism cut off is
+/// 3 x 3 / 2 x 40 = 180 mm^3.
+const CORNER_FACES_GONE: f64 = 120.0 + 120.0 + 4.5 + 4.5;
+const CORNER_VOLUME: f64 = 180.0;
+fn corner_patch() -> f64 {
+    120.0 * 2f64.sqrt()
+}
+
+/// #31010, as the issue asks: a mirror across YZ, or a circular pattern of 2 about Z, of all six
+/// features of the issue's flat corner (the Surface Loft, the Split Face by it, its Remove, the
+/// Delete Face of the pieces, the Boundary Surface and the Stitch of it into the block) flattens
+/// the opposite corner too. The block stays one closed solid of 16000 - 2 x 180 = 15640, with 8
+/// faces and an area of 4800 - 2 x 249 + 2 x 120 sqrt(2); the copied patch is sewn in, and no copy
+/// of a sheet is left. Before, the copy of the patch was left over as an open sheet beside the
+/// block, and before that the mirror was refused.
+#[test]
+fn mirror_and_circular_pattern_of_the_issues_six_features_flatten_the_opposite_corner() {
+    let six = json!(["SurfaceLoft1", "SplitFace1", "Remove1", "DeleteFace1", "Boundary1", "Stitch1"]);
+    for (copy, params) in [
+        ("solid.mirror", json!({"features": six, "plane": "YZ"})),
+        ("solid.pattern.circular", json!({"features": six, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
+    ] {
+        let mut s = block_with_a_flat_corner();
+        copy_holds(&mut s, copy, &params, |s, when| {
+            assert_eq!(body_names(s), ["Block"], "{copy}: {when}");
+            let (v, closed) = closed_body(s, "Block");
+            assert!(closed && rel(v, 16000.0 - 2.0 * CORNER_VOLUME) < 1e-9, "{copy}: {when}: {v} (closed: {closed})");
+            let areas = face_areas(s, "Block");
+            let area: f64 = areas.iter().sum();
+            assert_eq!(areas.len(), 8, "{copy}: {when}: {areas:?}");
+            assert!((area - (4800.0 - 2.0 * CORNER_FACES_GONE + 2.0 * corner_patch())).abs() < 1e-5, "{copy}: {when}: {area}");
+        });
+    }
+}
+
+/// #31010: the same mirror with fewer of the six features. Without the Remove, the copy of the
+/// Fence stays (an open sheet of 42 x 5 sqrt(2) across the -X corner), as the Fence would without
+/// its Remove. Without the Surface Loft and the Remove, the Split Face's copy splits by the Fence
+/// as it found it, moved, and the block is the same. Without the Boundary Surface, the Stitch's
+/// copy sews in a moved copy of the patch as it found it, as before: the block is the same too.
+#[test]
+fn mirror_of_some_of_the_issues_six_features_flattens_the_opposite_corner() {
+    let cases: [(Value, &[&str]); 3] = [
+        (json!(["SurfaceLoft1", "SplitFace1", "DeleteFace1", "Boundary1", "Stitch1"]), &["Block", "Body1"]),
+        (json!(["SplitFace1", "DeleteFace1", "Boundary1", "Stitch1"]), &["Block"]),
+        (json!(["SurfaceLoft1", "SplitFace1", "Remove1", "DeleteFace1", "Stitch1"]), &["Block"]),
+    ];
+    for (features, bodies) in cases {
+        let mut s = block_with_a_flat_corner();
+        let params = json!({"features": features, "plane": "YZ"});
+        copy_holds(&mut s, "solid.mirror", &params, |s, when| {
+            assert_eq!(body_names(s), bodies, "{features}: {when}");
+            let (v, closed) = closed_body(s, "Block");
+            assert!(closed && rel(v, 16000.0 - 2.0 * CORNER_VOLUME) < 1e-9, "{features}: {when}: {v} (closed: {closed})");
+            if bodies.len() > 1 {
+                let fence = (42.0 * 5.0 * 2f64.sqrt(), [-21.0, -21.0, 6.0, -16.0, 21.0, 11.0]);
+                assert!(sheets_match(&sheets(s), fence.0, &[fence.1]), "{features}: {when}: {:?}", sheets(s));
+            }
+        });
+    }
+}
+
+/// #31010: a pattern of the box and all six features, three 60 apart along y or four about an axis
+/// 100 to the -X side, flattens the corner of each copy of the box: each block is one closed solid
+/// of 16000 - 180 = 15820, and no sheet is left. Skipping one of four copies leaves the others
+/// with the names a pattern of the box alone gives them. (Four copies about the block's own axis
+/// cannot be made: the corners would meet at the block's corners, and the copy of the Delete Face
+/// finds no face where the third corner's pieces would be.)
+#[test]
+fn pattern_of_the_box_and_the_issues_six_features_flattens_each_copys_corner() {
+    let all = json!(["Box1", "SurfaceLoft1", "SplitFace1", "Remove1", "DeleteFace1", "Boundary1", "Stitch1"]);
+    let rows =
+        |features: &Value, count: u32, skip: Value| json!({"features": features, "dir1": [0, 1, 0], "count1": count, "spacing1": 60, "skip": skip});
+    let about = |features: &Value| json!({"features": features, "axis": {"origin": [-100, 0, 0], "dir": [0, 0, 1]}, "count": 4});
+    let boxes = json!(["Box1"]);
+    let cases = [
+        ("solid.pattern.rectangular", rows(&all, 3, json!([])), rows(&boxes, 3, json!([])), 3),
+        ("solid.pattern.circular", about(&all), about(&boxes), 4),
+        ("solid.pattern.rectangular", rows(&all, 4, json!([2])), rows(&boxes, 4, json!([2])), 3),
+    ];
+    for (copy, params, boxes_only, count) in cases {
+        // The names the same pattern of the box alone gives its copies.
+        let mut plain = block_with_a_flat_corner();
+        run(&mut plain, copy, boxes_only);
+        let want = body_names(&plain);
+        assert_eq!(want.len(), count, "{params}");
+        let mut s = block_with_a_flat_corner();
+        copy_holds(&mut s, copy, &params, |s, when| {
+            assert_eq!(body_names(s), want, "{params}: {when}");
+            for name in body_names(s) {
+                let (v, closed) = closed_body(s, &name);
+                assert!(closed && rel(v, 16000.0 - CORNER_VOLUME) < 1e-9, "{params}: {when}: {name} {v} (closed: {closed})");
+            }
+        });
+    }
+}
+
+/// Three open strips sewn into one by `Stitch1`: the sheet `Sheet` of [`block_and_a_sheet`] (feature
+/// `F`), then `Flat` (feature `G`), flat at z = 8 from x = 30 to 35, and `Far` (feature `H`), flat
+/// from x = 35 to 40. The sewn sheet runs from x = 25 to 40, 10 sqrt(61) + 50 + 50 in area.
+fn three_strips_sewn(boundary: bool) -> Session {
+    let mut s = block_and_a_sheet(boundary);
+    run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[40, -5, 8], [40, 5, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = |a: &str, b: &str| json!([{"sketch": "L4", "curves": [a]}, {"sketch": "L4", "curves": [b]}]);
+    run(&mut s, "surface.loft", json!({"sections": strip("w1", "w2"), "name": "G", "body_name": "Flat"}));
+    run(&mut s, "surface.loft", json!({"sections": strip("w2", "w3"), "name": "H", "body_name": "Far"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat", "Far"], "allow_open": true, "name": "Stitch1"}));
+    assert!(sheets_match(&sheets(&s), strip_and_two_flats(), &[[25.0, -5.0, 2.0, 40.0, 5.0, 8.0]]), "{:?}", sheets(&s));
+    s
+}
+
+fn strip_and_two_flats() -> f64 {
+    strip() + 100.0
+}
+
+/// #31010: a Stitch's copy sews in this pattern's own copy of a sewn body where the pattern copies
+/// its maker, and that copy goes into the sewn sheet, as `Flat` went into `Sheet`; a sewn body
+/// whose maker the pattern does not copy (`Far`) is sewn in as a moved copy of it as the Stitch
+/// found it. A mirror of `F`, `G` and the Stitch leaves one sewn sheet on either side and nothing
+/// else: no copy of `Flat` is left over.
+#[test]
+fn a_stitch_copy_sews_in_the_patterns_own_copy_of_a_sewn_body() {
+    for boundary in [false, true] {
+        let mut s = three_strips_sewn(boundary);
+        let params = json!({"features": ["F", "G", "Stitch1"], "plane": "YZ"});
+        copy_holds(&mut s, "solid.mirror", &params, |s, when| {
+            let want = [[25.0, -5.0, 2.0, 40.0, 5.0, 8.0], [-40.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+            assert!(sheets_match(&sheets(s), strip_and_two_flats(), &want), "boundary: {boundary}: {when}: {:?}", sheets(s));
+            assert_eq!(body_names(s).len(), 3, "boundary: {boundary}: {when}: {:?}", body_names(s));
+        });
+    }
+}
+
+/// #31010: a Remove copied after a Stitch's copy that sewed in the pattern's copy of a body of the
+/// Remove's name removes nothing, and says nothing: the body the Remove removed is not one the
+/// pattern copied (a later `Flat`, of another feature), and the copy of the Flat the Stitch sewed
+/// in is part of the sewn sheet now. Before, with a moved copy of Flat sewn in and the pattern's
+/// own copy left over, the copy of the Remove took the sewn sheet for a copy of Flat.
+#[test]
+fn a_remove_of_a_body_a_stitch_copy_sewed_in_removes_nothing() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "name": "G", "body_name": "Flat"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1"}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "name": "G2", "body_name": "Flat"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Flat"], "name": "Remove1"}));
+    let params = json!({"features": ["F", "G", "Stitch1", "Remove1"], "plane": "YZ"});
+    copy_holds(&mut s, "solid.mirror", &params, |s, when| {
+        let want = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+        assert!(sheets_match(&sheets(s), strip() + 50.0, &want), "{when}: {:?}", sheets(s));
+    });
+}
+
 /// #31010: what a mirror and a pattern still refuse, each saying which feature cannot be copied
 /// yet: a Split Body, and a surface made by another command than Surface Loft or Boundary Surface
 /// (a Surface Extrude).
@@ -18968,4 +19145,72 @@ fn copies_of_a_split_face_follow_its_tool_face_when_the_tool_moves() {
             }
         }
     }
+}
+
+/// The strips `Sheet` (feature `F`) and `Flat` (feature `G`, x = 30 to 35), sewn by `Stitch1`, with
+/// `Flat` made in a part that stands `at` from the root along x, drawn so that it is shown in place.
+fn a_strip_of_a_moved_part_sewn(at: f64) -> Session {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30.0 - at, -5, 8], [30.0 - at, 5, 8]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[35.0 - at, -5, 8], [35.0 - at, 5, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "name": "G", "body_name": "Flat"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [at, 0, 0]}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1"}));
+    s
+}
+
+/// #31010: the pattern's own copy of a sewn body made in a moved part is sewn in where it is shown,
+/// so the mirrored strips meet as the strips do.
+#[test]
+fn a_stitch_copy_sews_in_the_own_copy_of_a_body_of_a_moved_part_where_it_is_shown() {
+    for at in [0.0, 7.0] {
+        let mut s = a_strip_of_a_moved_part_sewn(at);
+        assert!(sheets_match(&sheets(&s), strip() + 50.0, &[[25.0, -5.0, 2.0, 35.0, 5.0, 8.0]]), "{at}: {:?}", sheets(&s));
+        copy_holds(&mut s, "solid.mirror", &json!({"features": ["F", "G", "Stitch1"], "plane": "YZ"}), |s, when| {
+            let want = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+            assert!(sheets_match(&sheets(s), strip() + 50.0, &want), "{at}: {when}: {:?}", sheets(s));
+        });
+    }
+}
+
+/// #31010: the same within nested patterns. A row of 2 along y of `F`, `G` and the Stitch, and a
+/// mirror of all of them with the row, leave four sewn sheets: each copy sews in the copy of
+/// `Flat` made with it, and none is left over.
+#[test]
+fn a_stitch_copy_in_a_nested_pattern_sews_in_the_copy_made_with_it() {
+    let mut s = three_strips_sewn(false);
+    let row = json!({"features": ["F", "G", "Stitch1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    copy_holds(&mut s, "solid.mirror", &json!({"features": ["F", "G", "Stitch1", "Row"], "plane": "YZ"}), |s, when| {
+        let at = |x: [f64; 2], y: f64| [x[0], y - 5.0, 2.0, x[1], y + 5.0, 8.0];
+        let want = [at([25.0, 40.0], 0.0), at([25.0, 40.0], 40.0), at([-40.0, -25.0], 0.0), at([-40.0, -25.0], 40.0)];
+        assert!(sheets_match(&sheets(s), strip_and_two_flats(), &want), "{when}: {:?}", sheets(s));
+    });
+}
+
+/// `mirror-stitch-own-copy-0.77.0-dev-9b22010b41.sc` was saved by a development build of main at
+/// `9b22010b41`, not a release, whose kernel families had the numbers of the build this test was
+/// written against, so that only the pattern's fingerprint made it rebuild. Its design is
+/// [`three_strips_sewn`] with a mirror of `F`, `G` and `Stitch1` across YZ, when the copy of the
+/// Stitch sewed in a moved copy of `Flat` and left the mirror's own, `Body2`, beside it. Opened
+/// now, the mirror rebuilds once: the rebuild says so, keeps the bodies as saved, and Undo shows
+/// the two sewn sheets alone.
+#[test]
+fn a_mirror_of_a_stitch_saved_with_a_copy_left_over_rebuilds_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-stitch-own-copy-0.77.0-dev-9b22010b41.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&opened), ["Block", "Sheet", "Body1", "Body2"], "shown as saved at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body2"), "said: {said}");
+    assert_eq!(body_names(&opened), ["Block", "Sheet", "Body1", "Body2"], "kept as saved: {said}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(body_names(&opened), ["Block", "Sheet", "Body1"], "{said}");
+    let want = [[25.0, -5.0, 2.0, 40.0, 5.0, 8.0], [-40.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+    assert!(sheets_match(&sheets(&opened), strip_and_two_flats(), &want), "{:?}", sheets(&opened));
 }
