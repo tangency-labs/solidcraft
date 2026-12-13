@@ -4305,6 +4305,12 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(names(&s), ["Body1"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // A long name of four-byte characters renames the body and the sketch's face as well.
+        let long = "\u{1F600}".repeat(126);
+        let params = json!({"sketch": "Base", "distance": 5, "body_name": long});
+        run(&mut s, "timeline.redefine", json!({"feature": "Pad", "command": "solid.extrude", "params": params}));
+        assert_eq!(names(&s), [long]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
     /// #12341: `bodies` renames a selection with one name, numbering the bodies after the first

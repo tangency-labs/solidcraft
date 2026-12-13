@@ -4168,7 +4168,11 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     if let [body] = made.as_slice()
         && body != name
     {
-        let _refused_is_left_to_the_redefinition = super::browser::rename_one(s, cmd, body, name, false);
+        // A refused rename may have changed some names already: the document goes back as it was.
+        let before = s.doc.clone();
+        if super::browser::rename_one(s, cmd, body, name, false).is_err() {
+            s.doc = before;
+        }
     }
 }
 
