@@ -22965,6 +22965,51 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
     }
 }
 
+/// Delete Face's tangent chain (#27130): a block with a chamfer, a round over it and a 1.5
+/// round along the chain, after Delete Face took off the chamfer's round and the upright
+/// round. Each left the chain's corner torus capped across one end, so the torus's new
+/// corners lie at the far ends of its caps' edges. Delete Face's removal (not exact-only)
+/// takes such a side edge as collapsing and squeezes the cap out with the torus. An
+/// exact-only removal (Move/Offset Faces, a Fillet's run-out fill) does not: it drops the
+/// corner onto the side edge as on main, so the results of those commands do not move.
+#[test]
+fn only_a_removal_that_is_not_exact_only_squeezes_out_a_capped_round_end() {
+    use solidcore::blend::fillet_removal::FilletRemoval;
+    all_fixes();
+    let text = include_str!("data/issue_27130_capped_round_end_torus.record.json");
+    let record: Record = serde_json::from_str(text).unwrap();
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    let remove = |exact_only: bool| {
+        let (mut k, mut brep) = kernel_copy(&body);
+        // the record's face 1, the chain's corner round (kept as its definition), read back
+        // in the same entity order
+        let round = order.faces[1];
+        assert!(brep.face_list().contains(&round));
+        let tol = solidcore::topology::face::p2::tolerance(&brep, round).unwrap();
+        brep.set_editing_enabled(true);
+        let mut removal = FilletRemoval::new(round, tol);
+        removal.set_exact_only(exact_only);
+        let done = removal.remove_face(&mut k, &mut brep);
+        (done, brep.face_list().len())
+    };
+    let (exact, exact_faces) = remove(true);
+    let (full, full_faces) = remove(false);
+    // exact-only: main's refusal where the corner needs a fitted intersection, the body as
+    // it was
+    let refused = exact.expect_err("an exact-only removal refuses this corner, as on main");
+    assert!(
+        matches!(
+            refused.blend_failure(),
+            Some(&solidcore::error::blend::BlendFailure::RemovalRefused(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(exact_faces, 12);
+    // Delete Face's: the torus goes, its caps with it
+    full.unwrap();
+    assert_eq!(full_faces, 9);
+}
+
 /// #31043: rounding a shallow concave (valley) crease must succeed for every radius
 /// above the `RoundTooSmall` limit (`s = r * (sec(a/2) - 1) > 1e-5`), not fail inside
 /// `stitch_fillet_faces` when the triangular end-cap altitude falls inside either
