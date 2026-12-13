@@ -2589,6 +2589,8 @@ fn source_bodies(
 /// Read a link's source again by what read it: the importer plugin it names (which writes the design
 /// the bodies come from), else the built-in reader. The link keeps the version of the plugin that
 /// read it last. `bytes` are the source file's own, whose digest decides when it was read last.
+/// The last value: the importer's design has a failing feature (`allow_failing_features`), so
+/// neither this read nor the file's digest may stand for a later update.
 fn linked_bodies(
     s: &mut Session,
     comp: u64,
@@ -2597,9 +2599,10 @@ fn linked_bodies(
     link: &DesignLink,
     structure: bool,
     joints: bool,
-) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     let Some(importer) = &link.importer else {
-        return source_bodies(file, bytes, link, step_import_mode(&s.doc, comp, link), s.validation(), structure, joints);
+        let (read, source, images) = source_bodies(file, bytes, link, step_import_mode(&s.doc, comp, link), s.validation(), structure, joints)?;
+        return Ok((read, source, images, false));
     };
     if let Some(why) = importer_file_refusal(s, file) {
         return Err(EngineError::Other(why));
@@ -2618,14 +2621,18 @@ fn linked_bodies(
     };
     let made = crate::plugin::import_design_bytes(s, &slot, &file.to_string_lossy(), &options).map_err(|e| other_version(s, e))?;
     // An importer's file keeps no components (Insert Design refuses `structure` for one).
-    let (mut read, source, images) = design_bodies(&Source::File(file.to_path_buf()), &made.design, None, s.validation(), false, false)?;
+    let (mut read, source, images, failing) =
+        design_bodies_failing(&Source::File(file.to_path_buf()), &made.design, None, s.validation(), false, false, false)?;
     // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-    remember_read(file, None, None, StepImportMode::default(), digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5, &read.6);
+    // Not for a design with a failing feature: a later update must refuse it unless it allows it.
+    if !failing {
+        remember_read(file, None, None, StepImportMode::default(), digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5, &read.6);
+    }
     read.1.warnings.extend(made.notes);
     if let Some(kept) = s.doc_mut().links.get_mut(&comp).and_then(|l| l.importer.as_mut()) {
         kept.version = Some(made.version);
     }
-    Ok((read, source, images))
+    Ok((read, source, images, failing))
 }
 
 /// The installed, enabled importer a link names, to read its file again: one of the plugin the
@@ -2868,7 +2875,7 @@ fn evaluate_parsed_design(
     joints: bool,
     reuse: bool,
     failed_key: Option<FailedDesignKey>,
-) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     let shown = source.shown();
     if let Some(selected) = configuration
         && let Some(row) = selected.row
@@ -3032,7 +3039,7 @@ fn evaluate_parsed_design(
         );
     }
     let images = design_images(&part, &shown);
-    Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images))
+    Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images, has_failing_features))
 }
 
 fn record_failing_feature_warnings(part: &Session, shown: &str, warnings: &mut Vec<String>) -> bool {
@@ -3062,6 +3069,20 @@ fn design_bodies_reusing(
     joints: bool,
     reuse: bool,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+    design_bodies_failing(source, bytes, configuration, validation, structure, joints, reuse).map(|(read, tree, images, _)| (read, tree, images))
+}
+
+/// [`design_bodies_reusing`], and whether a feature of the design fails: only
+/// `allow_failing_features` lets such a design through, and what it read is not remembered.
+fn design_bodies_failing(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    structure: bool,
+    joints: bool,
+    reuse: bool,
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     let allow_failing = allow_failing_features();
     let failed_key = (!allow_failing).then(|| failed_design_key(source, bytes, configuration, validation)).flatten();
     if let Some(key) = failed_key.as_ref()
@@ -5708,8 +5729,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     read_components.push(comp);
                     continue;
                 }
-                let (linked, source, images) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
-                    Ok((read_linked, source, images)) => (read_linked, source, images),
+                let (linked, source, images, failing) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
+                    Ok(read_linked) => read_linked,
                     Err(e) if go_on => {
                         let error = e.to_string();
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
@@ -5718,8 +5739,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     Err(e) => return Err(bad(cmd, format!("{cname}: {e}"))),
                 };
+                // A design with a failing feature leaves no digest: the next update reads the file
+                // again (and refuses it unless it allows failing features), whatever its bytes.
                 if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                    kept.file_sha256 = Some(read);
+                    kept.file_sha256 = (!failing).then_some(read);
                 }
                 let mut ctx = ApplyContext {
                     s,

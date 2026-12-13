@@ -5044,6 +5044,67 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
+    /// `Block` and `Extra` (its height `extra`) survive.
+    fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
+        let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
+        for (command, params) in [
+            ("solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"})),
+            ("solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": extra, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})),
+        ] {
+            made.execute(command, &params).unwrap();
+        }
+        if broken {
+            made.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        }
+        assert_eq!(made.model.results.iter().any(|r| r.error.is_some()), broken);
+        solidcraft_io::write_design(&made.doc).unwrap()
+    }
+
+    /// `allow_failing_features` on an importer's link: the opted-in update takes the surviving
+    /// bodies, and neither its read nor the file's digest lets a later default update take them
+    /// unasked, nor keep them once the file is fixed (#31862).
+    #[test]
+    fn update_links_refuses_an_importers_failing_design_again_after_allowing_it() {
+        let (mut s, root) = installed("allow-failing", &[("smp", &["smp"], false)]);
+        let inserted = filleted_design(10.0, false);
+        let file = put(&root, "bracket.smp", &inserted);
+        let comp = s.execute("component.insert_design", &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let healthy = total_volume(&mut s);
+        assert!(healthy > 8800.0 && healthy < 9000.0, "{healthy}");
+        let changed = |s: &mut Session| s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"].clone();
+        let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Round`")));
+        std::fs::write(&file, filleted_design(15.0, true)).unwrap();
+        let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(refused.contains("fix it before linking it"), "{refused}");
+        let allowed = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(allowed["updated"].as_array().map(Vec::len), Some(1), "{allowed}");
+        assert!(warned(&allowed), "{allowed}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The link keeps no digest of a file it read with a failing feature: whether the file
+        // changed since is not known.
+        assert_eq!(s.doc.links[&comp].file_sha256, None);
+        assert_eq!(changed(&mut s), Value::Null);
+        let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(again.contains("fix it before linking it"), "a default update after an opted-in one: {again}");
+        let batch = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(batch.contains("fix it before linking it"), "{batch}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "the refused update keeps the bodies");
+        let reread = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(reread["failed"], json!([]), "{reread}");
+        assert!(warned(&reread), "{reread}");
+        // Fixed (back to the very bytes it was inserted from), the design updates by default and
+        // the link takes the file's digest again.
+        std::fs::write(&file, &inserted).unwrap();
+        let fixed = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(fixed["updated"].as_array().map(Vec::len), Some(1), "{fixed}");
+        assert!((total_volume(&mut s) - healthy).abs() < 1e-6, "{}", total_volume(&mut s));
+        assert_eq!(s.doc.links[&comp].file_sha256, Some(solidcraft_doc::DesignLink::file_digest(&inserted)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The plugin a link needs is uninstalled, turned off or another version that refuses the file:
     /// the link says which plugin and version it needs and the component keeps its last bodies.
     #[test]
