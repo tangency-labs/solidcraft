@@ -940,6 +940,13 @@ impl Body {
         }
     }
 
+    /// Edge `edge` when its curve is one straight line: the stub build reads no line from a
+    /// curve, so none (counted).
+    #[must_use]
+    pub fn edge_line(&self, _edge: usize) -> Option<solidcraft_kernel_api::body_values::EdgeLine> {
+        unanswered("Body::edge_line", None)
+    }
+
     /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
     /// [`EdgeCurveKind::Other`] past the edges, or (counted) where its kernel gives no curve.
     #[must_use]
