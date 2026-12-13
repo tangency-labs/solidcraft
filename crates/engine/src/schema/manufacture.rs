@@ -29,6 +29,44 @@ pub struct OpSetEnabledResult {
     pub enabled: bool,
 }
 
+/// Copy an operation, with a new id and name, right after the original.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OpCopyParams {
+    /// The operation, by id or name.
+    pub op: IdOrName,
+    /// The setup it is in (default: the only setup).
+    #[serde(default)]
+    pub setup: Option<IdOrName>,
+    /// The copy's name (default: `<name> copy`).
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// What `cam.op.copy` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpCopyResult {
+    /// The copy's id.
+    pub operation: u64,
+    /// Its name.
+    pub name: String,
+    /// The setup it was added to.
+    pub setup: u64,
+    /// Distance travelled at feed (mm).
+    pub cut_length: f64,
+    /// Distance travelled at rapid (mm).
+    pub rapid_length: f64,
+    /// Time at feed, including dwells (minutes).
+    pub cut_minutes: f64,
+    /// Lowest Z reached (mm).
+    pub lowest_z: Option<f64>,
+    /// Number of moves.
+    pub moves: usize,
+    /// The warnings the copy's cut leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// A planar face to cut, by a point on it.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

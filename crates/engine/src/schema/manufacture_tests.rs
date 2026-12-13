@@ -26,6 +26,18 @@ fn pocket(s: &mut Session) {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CamEngagementParams>(), &["limit", "moves", "op", "samples", "setup", "step"]);
+    assert_keys(input_schema_for::<super::OpCopyParams>(), &["name", "op", "setup"]);
+}
+
+#[test]
+fn an_operation_copy_replies_with_its_schema() {
+    let schema = output_schema_for::<super::OpCopyResult>();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    pocket(&mut s);
+    let r = run(&mut s, "cam.op.copy", json!({"op": "Pocket1"}));
+    assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {schema:?}");
+    assert_eq!(r["name"], "Pocket1 copy");
+    assert!(r["operation"].as_u64().is_some() && r["cut_length"].as_f64().is_some(), "{r}");
 }
 
 /// The reply matches its schema, in Warn, with no warnings for a good call and with them for a

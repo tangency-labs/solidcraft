@@ -48,7 +48,10 @@ impl Heights {
             return invalid("the heights must be finite numbers");
         }
         if self.clearance < self.retract || self.retract < self.top || self.top < self.bottom {
-            return invalid("the heights must be ordered: clearance ≥ retract ≥ top ≥ bottom");
+            return invalid(format!(
+                "the heights must be ordered: clearance ({:.3} mm) ≥ retract ({:.3} mm) ≥ top ({:.3} mm) ≥ bottom ({:.3} mm)",
+                self.clearance, self.retract, self.top, self.bottom
+            ));
         }
         Ok(())
     }
@@ -611,6 +614,19 @@ fn inradius(shape: &Shape) -> Result<f64> {
     Ok(hi)
 }
 
+/// The point a ring stands for when its whole extent is under half a step: the centre of its
+/// bounds. The last offset of a shrinking region is a loop smaller than the sampling step — cut
+/// it as the apex, not as a tiny circle round it.
+fn ring_point(lp: &[Piece], step: f64) -> Option<Vec2> {
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for piece in lp {
+        let (a, b) = piece.bounds();
+        lo = Vec2::new(lo.x.min(a.x), lo.y.min(a.y));
+        hi = Vec2::new(hi.x.max(b.x), hi.y.max(b.y));
+    }
+    ((hi - lo).len() < step * 0.5).then(|| (lo + hi) * 0.5)
+}
+
 /// The warning a V-carve carries when a stroke is narrower than the bit's tip.
 const NARROW_STROKE: &str = "the narrowest stroke is smaller than the tip, so the bit cannot V-cut it";
 
@@ -620,6 +636,8 @@ const NARROW_STROKE: &str = "the narrowest stroke is smaller than the tip, so th
 /// and a ring offset `s` from the boundary is cut at depth `(s − tip radius) · cot(half angle)`
 /// (right-cone geometry: the cone widens by `depth · tan(half angle)` past the tip). The ridge
 /// between opposite walls is the medial axis, which the deepest (inradius) ring approximates.
+/// Rings continue past the depth limit's reach at that depth, so a middle wider than the bit
+/// reaches is cleared flat at the depth limit; a ring that shrinks to a dot is cut as one point.
 pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut) -> Result<VCarveReport> {
     tool.validate()?;
     cut.validate()?;
@@ -643,7 +661,6 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     let tip_r = tool.tip_diameter.unwrap_or(0.0) * 0.5;
     let half = (angle * 0.5).to_radians();
     let tan_half = half.det_tan();
-    let s_max = tip_r + params.depth_limit * tan_half;
 
     let shape = Shape::from_regions(regions, params.tolerance)?;
     let mut warnings = Vec::new();
@@ -658,9 +675,6 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     let mut k = 0usize;
     loop {
         let s = tip_r + k as f64 * step;
-        if s > s_max + 1e-9 {
-            break;
-        }
         let ring = shape.offset(s)?;
         if ring.is_empty() {
             break;
@@ -683,19 +697,15 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     // One final ring per connected component reaches that component's inradius, so a smaller
     // disconnected part still gets its ridge cut (the global inradius is only the largest
     // component's). A component narrower than the tip is flagged here too.
-    let mut s_global = 0.0f64;
     for region in regions {
         let one = Shape::from_regions(std::slice::from_ref(region), params.tolerance)?;
         let s_i = inradius(&one)?;
-        s_global = s_global.max(s_i);
         if s_i <= tip_r {
             narrow = true;
             continue;
         }
-        // The component's deepest stepped ring: its own inradius, or the depth limit when the
-        // component is wider than the bit reaches.
-        let cap = s_i.min(s_max);
-        let last_stepped = tip_r + ((cap - tip_r) / step).floor() * step;
+        // The component's deepest stepped ring; the inradius itself when the step falls short.
+        let last_stepped = tip_r + ((s_i - tip_r) / step).floor() * step;
         if s_i > last_stepped + 1e-9 {
             let ring = one.offset(s_i)?;
             if !ring.is_empty() {
@@ -707,23 +717,33 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     if narrow {
         warnings.push(NARROW_STROKE.into());
     }
-    // A middle wider than the bit reaches at the depth limit is left uncut; phase 2's clearance
-    // tool removes it. Report the uncut radius.
-    if !shape.offset(s_max)?.is_empty() && s_global > s_max + 1e-3 {
-        warnings.push(format!("the middle is wider than the bit reaches at the depth limit ({:.2} mm uncut)", s_global - s_max));
-    }
 
     let top = cut.heights.top;
     let mut b = Builder::new(cut);
     let mut down: Option<Vec2> = None;
     for (s, loops) in &rings {
         let z = top - ((s - tip_r) / tan_half).clamp(0.0, params.depth_limit);
+        // The cone's radius at the surface: the ring's offset, or the depth limit's reach once
+        // the rings pass it and clear the middle flat.
+        let wall = tip_r + (top - z) * tan_half;
         for lp in loops {
+            // A ring shrunk to a dot is the apex: plunge there, rather than cut a loop round it.
+            if let Some(at) = ring_point(lp, step) {
+                match down {
+                    Some(from) if link_is_clear(&shape, from, at, wall, tip_r) => b.cut_to(at, z)?,
+                    _ => {
+                        b.travel_to(at)?;
+                        b.plunge_to(z)?;
+                    }
+                }
+                down = Some(at);
+                continue;
+            }
             let lp = start_near(lp, down.unwrap_or_default());
             let Some(first) = lp.first() else { continue };
             let start = first.start();
             match down {
-                Some(from) if link_is_clear(&shape, from, start, *s, tip_r) => b.cut_to(start, z)?,
+                Some(from) if link_is_clear(&shape, from, start, wall, tip_r) => b.cut_to(start, z)?,
                 _ => {
                     b.travel_to(start)?;
                     b.plunge_to(top)?;

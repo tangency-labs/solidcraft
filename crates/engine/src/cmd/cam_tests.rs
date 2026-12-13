@@ -79,6 +79,26 @@ fn cuts(gcode: &str) -> Vec<cad_values::Vec3> {
 }
 
 #[test]
+fn an_operation_copy_goes_after_it_with_a_new_id_and_name() {
+    let mut s = pocket_job(0.0, json!({}));
+    let first = run(&mut s, "cam.op.pocket", pocket_op());
+    let copy = run(&mut s, "cam.op.copy", json!({"op": first["operation"]}));
+    assert_ne!(copy["operation"], first["operation"]);
+    assert_eq!(copy["name"], "Pocket1 copy");
+    let listed = run(&mut s, "cam.list", json!({}));
+    let ops = listed["setups"][0]["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[1]["name"], "Pocket1 copy");
+    assert_eq!(ops[1]["toolpath"]["cut_length"], copy["cut_length"]);
+    // A further copy gets its own name (`copy`, then `copy 1`, `copy 2`…), and one can be
+    // given; an existing name is refused.
+    assert_eq!(run(&mut s, "cam.op.copy", json!({"op": "Pocket1"}))["name"], "Pocket1 copy 1");
+    assert_eq!(run(&mut s, "cam.op.copy", json!({"op": "Pocket1"}))["name"], "Pocket1 copy 2");
+    assert_eq!(run(&mut s, "cam.op.copy", json!({"op": "Pocket1", "name": "Rough"}))["name"], "Rough");
+    assert!(s.execute("cam.op.copy", &json!({"op": "Pocket1", "name": "Rough"})).is_err());
+}
+
+#[test]
 fn pocket_from_a_sketch_to_gcode() {
     let mut s = pocket_job(0.0, json!({}));
     let op = run(&mut s, "cam.op.pocket", pocket_op());
@@ -90,6 +110,8 @@ fn pocket_from_a_sketch_to_gcode() {
     // Heights left out are not stored: they follow the sketch plane (top 0, retract 2, clearance 10).
     assert!(first.get("top").is_none() && first.get("retract").is_none() && first["bottom"] == "-5");
     assert_eq!(first["toolpath"]["cut_length"], op["cut_length"]);
+    // The resolved heights travel with the operation, for the window's height planes.
+    assert_eq!(first["heights"], json!({"clearance": 10.0, "retract": 2.0, "top": 0.0, "bottom": -5.0}));
 
     let posted = run(&mut s, "cam.post", json!({}));
     let gcode = posted["gcode"].as_str().unwrap();
@@ -945,7 +967,7 @@ fn hostile_cam_params_never_panic() {
 }
 
 #[test]
-fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
+fn vcarve_from_a_sketch_posts_varying_z_and_clears_the_middle() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
@@ -964,20 +986,29 @@ fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
     let op = &listed["setups"][0]["operations"][0];
     assert_eq!(op["kind"], "v-carve");
     assert_eq!(op["inputs"]["depth_limit"], "3");
-    assert!(op["warnings"][0].as_str().unwrap().contains("wider than the bit reaches"));
+    // Nothing warning: the rings reach the middle, which is cleared flat at the limit.
+    assert_eq!(op.get("warnings"), None);
     // cam.toolpath reports the same warnings, as lines, for a v-carve too.
     let shown = run(&mut s, "cam.toolpath", json!({"points": false}));
-    assert_eq!(shown["operations"][0]["warnings"], op["warnings"]);
+    assert_eq!(shown["operations"][0].get("warnings"), None);
 
-    // The G-code follows the rings with a varying Z, and the warning is surfaced too.
+    // The G-code follows the rings with a varying Z, down to the middle at the depth limit.
     let posted = run(&mut s, "cam.post", json!({}));
+    assert_eq!(posted.get("warnings"), None);
     let gcode = posted["gcode"].as_str().unwrap();
-    assert!(posted["warnings"][0].as_str().unwrap().contains("wider than the bit reaches"));
     let pts = cuts(gcode);
     let zs: std::collections::BTreeSet<i64> = pts.iter().map(|p| (p.z * 1000.0).round() as i64).collect();
     assert!(zs.len() > 3, "expected varying Z, got {zs:?}");
     let lowest = pts.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
     close(lowest, -3.0, 1e-6);
+    let at_the_limit: Vec<_> = pts.iter().filter(|p| (p.z + 3.0).abs() < 1e-6).collect();
+    // 6 mm 90° bit, 3 mm of it, leaves 6 mm of flat middle: the rings cover the middle at the
+    // limit instead of stopping at the wall the bit reaches, so points at −3 straddle its centre
+    // (the sample keeps segment ends, not the middles of its long sides).
+    assert!(
+        at_the_limit.iter().any(|p| (p.y - 15.0).abs() < 0.5 && p.x < 20.0) && at_the_limit.iter().any(|p| (p.y - 15.0).abs() < 0.5 && p.x > 20.0),
+        "the middle is not cleared at the depth limit"
+    );
 
     // A missing, non-positive, over-long, or disagreeing depth limit is refused.
     assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1})).is_err());

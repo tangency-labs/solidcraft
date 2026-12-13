@@ -821,12 +821,43 @@ fn vcarve_depth_follows_the_distance_to_the_boundary() {
 }
 
 #[test]
-fn vcarve_clamps_to_the_depth_limit_and_warns_about_the_wide_middle() {
-    // A 20 mm square, but the 6 mm 90° bit only reaches 3 mm at the depth limit: the middle
-    // (inradius 10) is 7 mm wider than the bit can cut.
+fn vcarve_clears_the_middle_flat_at_the_depth_limit() {
+    // A 20 mm square, and a 6 mm 90° bit reaches 3 mm at the depth limit: the rings keep going
+    // past that offset at −3 mm, so the middle is cleared at the depth limit instead of left at
+    // the top with a warning.
     let report = vcarve(&[rect(0.0, 0.0, 20.0, 20.0)], &v_tool(6.0, 90.0, 0.0), &v_params(3.0, 0.5), &v_cut(3.0)).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     close(report.path.stats().lowest_z.unwrap(), -3.0, 0.02);
-    assert_eq!(report.warnings, vec!["the middle is wider than the bit reaches at the depth limit (7.00 mm uncut)".to_string()]);
+    let centre = cutting_points(&report.path, -2.9).into_iter().filter(|p| Vec2::new(p.x, p.y).dist(v(10.0, 10.0)) < 0.5).count();
+    assert!(centre > 0, "the middle is cut at the depth limit");
+}
+
+#[test]
+fn vcarve_does_not_cut_a_loop_at_the_centre() {
+    let circle =
+        Region2 { outer: Loop2 { segs: vec![cad_values::Seg2::Arc { center: v(0.0, 0.0), radius: 5.0, start: 0.0, sweep: TAU }] }, holes: vec![] };
+    let report = vcarve(&[circle], &v_tool(10.0, 90.0, 0.0), &v_params(5.0, 0.5), &v_cut(5.0)).unwrap();
+    // The last pass is a plunge to the centre, not a tiny arc round it.
+    for m in &report.path.moves {
+        if let Move::Arc { to, center, .. } = m {
+            assert!((Vec2::new(to.x, to.y) - *center).len() > 0.1, "a tiny arc at the centre: {m:?}");
+        }
+    }
+    close(report.path.stats().lowest_z.unwrap(), -5.0, 0.02);
+}
+
+#[test]
+fn vcarve_lifts_into_a_sharp_corner() {
+    // A triangle with a 53° apex: within a millimetre of the apex the cut is at most half a
+    // millimetre deep, far above the 5 mm depth limit reached in the middle.
+    let tri = polygon(&[(0.0, 0.0), (20.0, 0.0), (10.0, 15.0)]);
+    let report = vcarve(&[tri], &v_tool(10.0, 90.0, 0.0), &v_params(5.0, 0.5), &v_cut(5.0)).unwrap();
+    let apex = v(10.0, 15.0);
+    let near: Vec<f64> =
+        report.path.points(0.01).into_iter().filter(|(p, cutting)| *cutting && Vec2::new(p.x, p.y).dist(apex) < 0.75).map(|(p, _)| p.z).collect();
+    assert!(!near.is_empty(), "the boundary passes the apex");
+    let deepest = near.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(deepest > -1.5, "the bit lifts into the apex: {deepest}");
 }
 
 #[test]
@@ -1837,6 +1868,13 @@ fn a_reflex_corner_never_engages_more_than_its_material_predicate_has() {
     let arc = crate::engagement::arc_at_end(material, &r, &moves).unwrap().to_degrees();
     close(arc, 46.0, 5.0);
     assert!(arc < 60.0, "the measurement claims {arc}°, not the predicate's 46°");
+}
+
+#[test]
+fn an_unordered_height_refusal_names_each_height() {
+    let heights = crate::ops::Heights { clearance: 1.0, retract: 2.0, top: 0.0, bottom: -5.0 };
+    let err = heights.validate().unwrap_err().to_string();
+    assert_eq!(err, "invalid value: the heights must be ordered: clearance (1.000 mm) ≥ retract (2.000 mm) ≥ top (0.000 mm) ≥ bottom (-5.000 mm)");
 }
 
 /// A finer sampling may find more of the move, never less: the reported peak must be monotone

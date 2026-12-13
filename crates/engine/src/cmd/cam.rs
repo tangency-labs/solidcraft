@@ -17,8 +17,8 @@ use solidcraft_geom::prelude::*;
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
 use crate::schema::manufacture::{
-    CamEngagementDrivenParams, CamEngagementDrivenResult, CamEngagementParams, CamEngagementResult, MoveEngagementReply, OpSetEnabledParams,
-    OpSetEnabledResult, OperationEngagementReply, VCarveResult,
+    CamEngagementDrivenParams, CamEngagementDrivenResult, CamEngagementParams, CamEngagementResult, MoveEngagementReply, OpCopyParams, OpCopyResult,
+    OpSetEnabledParams, OpSetEnabledResult, OperationEngagementReply, VCarveResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, toollib};
@@ -32,6 +32,7 @@ const TOLERANCE: f64 = 0.01;
 /// Most toolpath points `cam.toolpath` returns for one operation.
 const MAX_POINTS: usize = 500_000;
 const OP_SET_ENABLED_CONTRACT: TypedContract<OpSetEnabledParams> = TypedContract::new();
+const OP_COPY_CONTRACT: TypedContract<OpCopyParams> = TypedContract::new();
 
 /// Parameter documentation of an operation: its own inputs, then what every operation takes, and
 /// what the command returns. A command whose reply differs from the usual one gives it as a
@@ -117,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("cam_vcarve")
         .contract(&VCARVE_CONTRACT)
         .output(output_schema_for::<VCarveResult>)
-        .params(op_doc!("depth_limit: expr (required; the flat floor depth, at most the flute length); step?: expr (default 0.2 mm; the distance between the V rings — stepdown is not used by the V rings)")),
+        .params(op_doc!("depth_limit: expr (required; the flat floor depth, at most the flute length); step?: expr (default 0.2 mm; the distance between the V rings — stepdown is not used by the V rings) — the rings step in until they run out, so the middle of a wide stroke is cleared flat at the depth limit, while a sharp corner stays shallow: a V bit that reached the limit inside an apex would cut outside the stroke")),
     CommandSpec::new("cam.op.edit", "Edit Operation", op_edit).icon("edit").params(
         "op: id or name; setup?: id or name; then any input of the operation's own command to change it (name, tool, spindle_rpm, feed, \
          plunge_feed, coolant, stepdown, sketch with profiles?, faces, boundary, limit, margin, stepover, side, climb, stock_to_leave, ramp_angle, peck, dwell, depth_limit, step, \
@@ -127,6 +128,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.op.move", "Move Operation", op_move).icon("move")
         .params("op: id or name; to: position in the setup's order (0 is cut first) — or by: places later (negative: earlier); setup?: id or name → order: the setup's operation names"),
     CommandSpec::new("cam.op.remove", "Remove Operation", op_remove).params("op: id or name; setup?: id or name").icon("delete"),
+    CommandSpec::new("cam.op.copy", "Copy Operation", crate::checked!("cam.op.copy", op_copy))
+        .icon("copy")
+        .contract(&OP_COPY_CONTRACT)
+        .output(output_schema_for::<OpCopyResult>)
+        .params("op: id or name; name?: the copy's name (default: `<name> copy`); setup?: id or name → operation: the copy's id, name and setup, with its toolpath's cut_length, rapid_length, cut_minutes, lowest_z and moves"),
     CommandSpec::new("cam.op.set_enabled", "Enable or Disable Operation", crate::checked!("cam.op.set_enabled", op_set_enabled))
         .doc_only()
         .icon("edit")
@@ -137,10 +143,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("MANUFACTURE", "ACTIONS")
         .icon("list")
         .noundo()
-        .params("→ tools and setups with their operations; each operation with its toolpath's lengths and time, or the error that stops it; warnings: [line, …], one line per warning (a v-carve's, or each level an engagement-driven clearing left material at), and rest_area: the engagement-driven clearing's uncut area in mm²"),
+        .params("→ tools and setups with their operations; each operation with its toolpath's lengths and time, or the error that stops it; heights: {clearance, retract, top, bottom} in work coordinates; warnings: [line, …], one line per warning (a v-carve's, or each level an engagement-driven clearing left material at), and rest_area: the engagement-driven clearing's uncut area in mm²"),
     CommandSpec::new("cam.toolpath", "Show Toolpaths", toolpath).at("MANUFACTURE", "ACTIONS").icon("cam_toolpath").noundo().params(
         "setup?: id or name; op?: id or name (default every enabled operation); points?: bool (default true) → operations: [{id, name, cut_length, \
-         rapid_length, cut_minutes, lowest_z, disabled?: true when a disabled operation is named, warnings: [line, …] (a v-carve's, or each level an engagement-driven clearing left material at), rest_area: the engagement-driven clearing's uncut area in mm², points: [[x, y, z, cutting]] in world coordinates}]",
+         rapid_length, cut_minutes, lowest_z, heights: {clearance, retract, top, bottom} in work coordinates, disabled?: true when a disabled operation is named, warnings: [line, …] (a v-carve's, or each level an engagement-driven clearing left material at), rest_area: the engagement-driven clearing's uncut area in mm², points: [[x, y, z, cutting]] in world coordinates}]",
     ),
     CommandSpec::new("cam.engagement", "Engagement Check", crate::checked!("cam.engagement", engagement_check))
         .at("MANUFACTURE", "ACTIONS")
@@ -1017,6 +1023,9 @@ fn geometry(s: &Session, at: &Resolved, source: &CamGeometry) -> std::result::Re
 /// A worked-out toolpath and what its cut reports beyond the path.
 struct BuildOut {
     path: Toolpath,
+    /// The work-coordinate heights the path was cut between, as resolved: an operation that left
+    /// one of them out gets it from its geometry or its tool.
+    heights: Heights,
     /// The warnings the cut leaves, as text for every operation kind: a v-carve's narrow stroke or
     /// uncut middle, and every level an engagement-driven plan stopped at with material left.
     warnings: Vec<String>,
@@ -1303,7 +1312,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<BuildOut> {
             Ok((report.path, report.warnings))
         }
     }?;
-    Ok(BuildOut { path, warnings, rest_area })
+    Ok(BuildOut { path, heights: cut.heights, warnings, rest_area })
 }
 
 /// The faces an operation is to cut, from `faces: [{body?, point}]`: each the face holding the point.
@@ -1783,6 +1792,49 @@ fn op_remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "removed": removed.map(|o| o.id) }))
 }
 
+/// Copies an operation, with a new id and name, right after the original.
+fn op_copy(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "cam.op.copy";
+    let k = key(p, "op").ok_or_else(|| bad(cmd, "`op` is required"))?;
+    let si = setup_index(s, p, cmd)?;
+    let setup = s.doc.manufacture.setups.get(si).ok_or_else(|| bad(cmd, "no such setup"))?.clone();
+    let oi = op_position(&setup, &k).ok_or_else(|| bad(cmd, format!("no operation `{k}`")))?;
+    let mut op = setup.operations.get(oi).cloned().ok_or_else(|| bad(cmd, "no such operation"))?;
+    if setup.operations.len() >= MAX_OPERATIONS {
+        return Err(bad(cmd, "the setup has too many operations"));
+    }
+    op.name = match name_param(p, cmd)? {
+        Some(n) => {
+            if setup.operations.iter().any(|o| o.name.eq_ignore_ascii_case(&n)) {
+                return Err(bad(cmd, format!("the setup already has an operation `{n}`")));
+            }
+            n
+        }
+        None => {
+            let base = format!("{} copy", op.name);
+            (0..)
+                .map(|n| if n == 0 { base.clone() } else { format!("{base} {n}") })
+                .find(|n| !setup.operations.iter().any(|o| o.name.eq_ignore_ascii_case(n)))
+                .ok_or_else(|| bad(cmd, "the setup has too many operations"))?
+        }
+    };
+    op.id = next_id(s);
+    // The copy must still be cuttable: the geometry may have changed since the original was made.
+    let built = build_report(s, &setup, &op).map_err(|e| bad(cmd, e.to_string()))?;
+    let (id, name) = (op.id, op.name.clone());
+    if let Some(target) = s.doc_mut().manufacture.setups.get_mut(si) {
+        target.operations.insert(oi + 1, op);
+    }
+    let mut out = stats_json(&built.path);
+    out["operation"] = json!(id);
+    out["name"] = json!(name);
+    out["setup"] = json!(setup.id);
+    if !built.warnings.is_empty() {
+        out["warnings"] = json!(built.warnings);
+    }
+    Ok(out)
+}
+
 fn op_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.op.set_enabled";
     let k = key(p, "op").ok_or_else(|| bad(cmd, "`op` is required"))?;
@@ -1817,6 +1869,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                     match build_report(s, setup, op) {
                         Ok(out) => {
                             v["toolpath"] = stats_json(&out.path);
+                            v["heights"] = json!(out.heights);
                             if let Some(rest) = out.rest_area {
                                 v["rest_area"] = json!(rest);
                             }
@@ -1864,6 +1917,7 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
         let built = build_in(s, &at, op)?;
         let path = &built.path;
         let mut v = stats_json(path);
+        v["heights"] = json!(built.heights);
         v["id"] = json!(op.id);
         v["name"] = json!(op.name);
         v["kind"] = json!(op.kind.label());
