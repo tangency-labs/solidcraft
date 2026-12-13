@@ -1391,6 +1391,9 @@ pub fn find_vertex_sector(
 
     // locals for no UVTrimCurve inputs
     let mut checked_poles = false;
+    // (not upstream): preserve the natural UV domain across candidate vertexuses once
+    // fetched alongside `checked_poles`, so later singular vertexuses without UV trim
+    // curves do not evaluate `eu1_uv` against an empty domain.
     let mut surf_domain = Extent2d::new();
     let mut closure: Option<Closure> = None;
     let mut singularities = SS_NONE;
