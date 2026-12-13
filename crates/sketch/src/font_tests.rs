@@ -13,13 +13,13 @@ use crate::*;
 
 /// One glyph of the test font: its character, advance width and contours (font units, y up; an outer
 /// contour runs clockwise, a counter counter-clockwise, as in TrueType).
-struct Glyph {
-    ch: char,
-    advance: u16,
-    contours: Vec<Vec<(i16, i16)>>,
+pub(crate) struct Glyph {
+    pub(crate) ch: char,
+    pub(crate) advance: u16,
+    pub(crate) contours: Vec<Vec<(i16, i16)>>,
 }
 
-fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
+pub(crate) fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
     vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
 }
 
@@ -29,7 +29,7 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
-fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
+pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
     build_font_with(family, glyphs, [800, -200, 0], &[])
 }
 
