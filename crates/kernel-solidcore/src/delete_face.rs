@@ -4662,11 +4662,15 @@ mod tests {
         let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
         let pin = join(&cylinder(Vec3::new(30.0, 20.0, 1.0), Vec3::Z, 5.0, 40.0).unwrap());
         let boss = join(&box_solid(Vec3::new(20.0, 10.0, 1.0), Vec3::new(40.0, 30.0, 11.0)).unwrap());
-        for (name, body, at) in [("pin wall", &pin, Vec3::new(35.0, 20.0, 20.0)), ("box boss side", &boss, Vec3::new(20.0, 20.0, 6.0))] {
+        let cases = [
+            ("pin wall", &pin, Vec3::new(35.0, 20.0, 20.0), super::Growth::Enclosed),
+            ("box boss side", &boss, Vec3::new(20.0, 20.0, 6.0), super::Growth::Lump),
+        ];
+        for (name, body, at, growth) in cases {
             let face = body.nearest_face(at).unwrap().1;
             assert!(delete_faces(body, &[face]).is_err(), "{name}");
             let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(!grown.added.is_empty(), "{name}");
+            assert_eq!(grown.growth, Some(growth), "{name}");
             assert!((grown.body.volume_at(1e-8).unwrap() - 2400.0).abs() < 1e-6, "{name}");
             assert_eq!(grown.body.face_count(), 6, "{name}");
             sound(&grown.body);

@@ -50,7 +50,6 @@ pub mod blend;
 pub mod boolean;
 pub mod curve;
 pub mod eval;
-pub mod flat_cap;
 pub mod geom;
 pub mod heal;
 pub mod intersect;
