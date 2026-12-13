@@ -61,11 +61,12 @@ pub(super) fn groups(
     drawing: &Drawing,
     frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
     shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
+    dimensions: &super::gdt::DimensionLines,
 ) -> Vec<Mark> {
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
-    let gdt = super::gdt::groups(s, drawing, frames);
+    let gdt = super::gdt::groups(s, drawing, frames, dimensions);
     if marks.is_empty() && lines.is_empty() && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some())) {
         return gdt;
     }
