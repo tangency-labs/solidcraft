@@ -1532,6 +1532,92 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Claude Code's own read and search tools (`Read`, `Find`/`Glob`, `grep`) may also read files and
+/// folders inside any folder the user explicitly listed under Preferences → Assistant → Allowed
+/// Folders (`agent_allowed_paths`), without attaching them to each chat. Reads outside those
+/// folders, path-traversal steps, symlinks escaping the folder, and all writes remain declined.
+#[test]
+fn claude_code_reads_files_in_allowed_folders() {
+    let d = attachable("allowed_folders");
+    let (library, sub, outside) = (d.join("library"), d.join("library").join("bearings"), d.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let part_note = sub.join("bk25.txt");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&part_note, b"bk25").unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::All);
+    app.preferences.agent_allowed_paths.push(library.to_string_lossy().into_owned());
+
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+
+    // Read a file inside an allowed folder (not attached in the chat).
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, question(1, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "file inside allowed folder");
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once without chat noise");
+
+    // Find/Glob on the allowed folder and a nested subfolder.
+    on_permission(&mut app, question(2, format!("Find `{}` `*`", sub.display()), Some("search"), opts(), Some(&sub)));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "nested subfolder inside allowed folder");
+    on_permission(&mut app, question(3, format!("Find `{}` `*`", library.display()), Some("search"), opts(), Some(&library)));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "allowed folder itself");
+
+    // Reads outside allowed folders and path traversal remain declined.
+    agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
+    on_permission(&mut app, question(4, "Read secret.txt".into(), Some("read"), opts(), Some(&secret)));
+    assert!(declined(4), "outside allowed folders");
+    on_permission(&mut app, question(5, "Read secret.txt".into(), Some("read"), opts(), Some(&library.join("../outside/secret.txt"))));
+    assert!(declined(5), "stepping out of allowed folder");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, sub.join("escape.txt")).unwrap();
+        on_permission(&mut app, question(6, "Read escape.txt".into(), Some("read"), opts(), Some(&sub.join("escape.txt"))));
+        assert!(declined(6), "symlink escaping allowed folder");
+    }
+
+    // Writes inside an allowed folder remain strictly declined (read-only confinement).
+    let write_q = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(sub.join("new.txt")),
+        ..question(7, format!("Write {}", sub.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write_q);
+    assert!(declined(7), "writes remain blocked even inside allowed folders");
+
+    // Allowed folders persist across New chat, are ignored while organization policy locks
+    // `ai_permissions`, and removing the folder immediately revokes access.
+    new_chat(&mut app);
+    on_permission(&mut app, question(8, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(8).as_deref(), Some("permission: 8 Some(\"allow\")"), "allowed folder persists after New chat");
+    for mode in ["ask", "all"] {
+        app.policy = crate::policy::Policy::from_json(&format!(r#"{{"AiPermissions": "{mode}"}}"#));
+        crate::policy::enforce(&mut app);
+        let key = if mode == "ask" { 9 } else { 10 };
+        on_permission(&mut app, question(key, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+        assert!(declined(key), "allowed folder ignored when AiPermissions policy locks ai_permissions ({mode})");
+    }
+    app.policy = crate::policy::Policy::default();
+    app.preferences.agent_allowed_paths.clear();
+    on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert!(declined(11), "removing folder from Preferences revokes read access");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Claude Code's adapter started by a command that doesn't name it (a wrapper script, `node
 /// …/dist/index.js`) reads nothing unsent either, under Allow everything: a question the adapter
 /// names as one of its read tools is declined, while the same question from an agent that names
@@ -10218,6 +10304,69 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
     crate::documents::close(&mut h.app, 0, true);
     assert!(h.app.agent_chat.turn.is_none(), "closing the target tab must end the busy shared turn");
     assert!(script.calls().iter().any(|c| c == "cancel"));
+}
+
+/// A request that names its `document` runs on that design once allowed, as it does without a
+/// question, even while the turn works on another tab in the background.
+#[test]
+fn an_allowed_request_follows_its_document_not_the_turns_tab() {
+    fn until_reply(app: &mut SolveApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_control(ctx);
+            app.now += 1.0;
+            crate::agent_cursor::step(app, ctx);
+            crate::file_load::tick(app, ctx);
+            app.poll_control_jobs(ctx);
+            if let Ok(response) = reply.try_recv() {
+                return response;
+            }
+            assert!(std::time::Instant::now() < deadline, "the allowed request did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agent_shared_session = true;
+    h.app.preferences.ai_permissions = agents::Mode::All;
+    h.app.agent_chat.backend = Some(Box::new(Script::default()));
+    h.app.agent_chat.state = Some(State::Ready);
+    let (tx, rx) = channel();
+    h.app.agent_chat.tools_rx = Some(rx);
+    h.app.session.doc_mut().name = "TabZero".into();
+    let mut tab_one = solidcraft_engine_app::session();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut h.app, tab_one).unwrap();
+
+    // The turn works on Tab 0; the user shows Tab 1.
+    let ctx = h.ctx.clone();
+    send(&mut h.app, &ctx, "build on tab zero".into());
+    crate::documents::switch(&mut h.app, 1);
+    assert_eq!(h.app.agent_chat.target_tab(), h.app.docs.slot(0).map(|s| s.tab));
+
+    // Without a question, a request naming Tab 1 runs on Tab 1.
+    let mut step = boxed(0.0);
+    step["document"] = json!("TabOne");
+    let direct = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", step);
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty());
+
+    // Asked and allowed, the same request goes to the same design.
+    h.app.preferences.ai_permissions = agents::Mode::Ask;
+    let mut step = boxed(20.0);
+    step["document"] = json!("TabOne");
+    let reply = ask(&tx, "engine.execute", step);
+    pump_tools(&mut h.app);
+    assert_eq!(h.app.agent_chat.waiting(), 1, "a modelling command asks");
+    let id = h.app.agent_chat.held[0].id;
+    approve(&mut h.app, id, true);
+    let allowed = until_reply(&mut h.app, &ctx, &reply);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_eq!(h.app.session.doc.features.len(), 2, "the allowed request runs on the tab its `document` names");
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty(), "the turn's own tab stays untouched");
 }
 
 /// In per-tab mode (`agent_shared_session == false`), `view.next_tab` and `view.previous_tab`
