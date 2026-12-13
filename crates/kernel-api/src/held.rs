@@ -470,6 +470,29 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where `point` is, without naming a face: in the material, outside it, or within the
+    /// body's tolerance of its boundary. What a test of which side a point lies on asks
+    /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
+    /// asks the record.
+    fn point_class(&self, _point: [f64; 3]) -> Option<Result<crate::body_values::PointClass, BackendError>> {
+        None
+    }
+
+    /// The point of face `face` (its [`HeldTopology`] id) nearest `point`, when `point` lies on
+    /// that face itself within `tolerance` (mm), on its exact surface and trim; `Ok(None)` when it
+    /// does not. What snapping a hole's start onto the face it lies on asks. `None`: the router
+    /// reads the record's.
+    fn point_on_face(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// [`HeldBody::point_on_face`] against the face's outer trim loop alone: over an opening in
+    /// the face (the mouth of a bore) but not past its edge. What a hole started over the mouth
+    /// of a bore asks. `None`: the router reads the record's.
+    fn point_within_face_outline(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
@@ -578,6 +601,23 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// `accuracy` of it (relative), `Ok(None)` when the kernel cannot tell: what telling a face of
     /// no area from a sliver asks. `None`: the router integrates the record's.
     fn face_area(&self, _face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        None
+    }
+
+    /// Where the line through `through` along `direction` meets face `face` (its [`HeldTopology`]
+    /// id), on the exact trimmed face, never its display triangles: the meeting nearest `through`,
+    /// on either side of it. `Ok(None)` when the line misses the face or runs along it. What a
+    /// place on a face following the face along its own axis asks (a hole's point on a face an
+    /// edit moved). `None`: the router meets the record's.
+    fn face_line_hit(&self, _face: u64, _through: [f64; 3], _direction: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Face `face`'s level (its [`HeldTopology`] id) along `direction`, measured from `origin`,
+    /// with the face's own tolerance, when it is a plane square to `direction`; `Ok(None)` when it
+    /// is not. What an extrude ended at a picked face (To Object) asks. `None`: the router reads
+    /// the record's.
+    fn face_square_level(&self, _face: u64, _direction: [f64; 3], _origin: [f64; 3]) -> Option<Result<Option<crate::SquareFaceLevel>, BackendError>> {
         None
     }
 

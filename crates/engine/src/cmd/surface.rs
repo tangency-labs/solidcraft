@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
+use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -708,7 +708,7 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
         match optional_expr(p, key, cmd)?.map(|e| Expr::from(s.doc.with_design_unit(&e, Kind::Length))) {
             None => Ok(None),
             Some(e) => {
-                let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+                let v = built_length(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
                 Ok(Some((e, v)))
             }
         }
@@ -1141,7 +1141,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         let refined: Vec<_> =
             forms.iter().zip(&planar).map(|(form, planar)| form.and_then(|(body, refined)| (refined && !planar).then_some(body))).collect();
         if refined.iter().any(Option::is_some) {
-            let length = s.doc.eval(&s.doc.with_design_unit(&thickness, Kind::Length), Kind::Length)?;
+            let length = built_length(s, &s.doc.with_design_unit(&thickness, Kind::Length))?;
             Some(
                 refined
                     .into_iter()
@@ -5775,6 +5775,66 @@ mod tests {
                 assert_eq!(state.body("Other").unwrap().body.record(), other.record());
             }
         }
+    }
+
+    /// A Thicken that cuts or joins a solid in another component meets it where it is shown, as
+    /// an extrude's tool does. The block is modelled at x -7…3 (10 × 10 × 5, z -5…0) in a part
+    /// moved 7 mm along x, so it is shown under the root's 10 × 10 sheet. Thickened 2 mm down
+    /// into it, the cut leaves 500 - 200 = 300; thickened 2 mm up, the join is one box of 700
+    /// with six faces. Reopening gives the same.
+    #[test]
+    fn thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown() {
+        let placed = || {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "BlockPart", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-7, 0, -5], "body_name": "Block"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "BlockPart:1", "space": "world", "translate": [7, 0, 0]}));
+            s
+        };
+        let mut s = placed();
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": -2, "operation": "cut", "targets": ["Block"]}));
+        assert!((volume(&s, "Block") - 300.0).abs() < 1e-6, "{}", volume(&s, "Block"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&cold, "Block") - 300.0).abs() < 1e-6, "{}", volume(&cold, "Block"));
+        let mut s = placed();
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "join", "targets": ["Block"]}));
+        assert!((volume(&s, "Block") - 700.0).abs() < 1e-6, "{}", volume(&s, "Block"));
+        assert_eq!(s.world_state().unwrap().body("Block").unwrap().body.face_count(), 6);
+    }
+
+    /// A Thicken made with the root active, its sheet and the block it cuts both in one part that
+    /// is moved 7 mm along x: the slab is built where the sheet is shown, then meets the block where
+    /// that is shown, so the cut still leaves 500 - 200 = 300 (a slab left in the part's frame
+    /// would be moved a second time and miss the block).
+    #[test]
+    fn thicken_cuts_a_solid_beside_its_sheet_in_a_moved_part_with_the_root_active() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, -5], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": -2, "operation": "cut", "targets": ["Block"]}));
+        assert!((volume(&s, "Block") - 300.0).abs() < 1e-6, "{}", volume(&s, "Block"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&cold, "Block") - 300.0).abs() < 1e-6, "{}", volume(&cold, "Block"));
+    }
+
+    /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
+    /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
+    /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at
+    /// its modelled place (440 left). The file opens showing what it saved, and the rebuild beside
+    /// the window cuts it where it is shown (300) and says so.
+    #[test]
+    fn a_thicken_cut_saved_by_0_62_into_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-cut-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&s, "Block") - 440.0).abs() < 1e-6, "shown as saved: {}", volume(&s, "Block"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
     /// #12326: a Thicken join that names no target joins the solid it meets. The surface it

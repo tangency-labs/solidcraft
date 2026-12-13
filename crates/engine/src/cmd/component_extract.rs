@@ -548,6 +548,27 @@ fn construction_under(plane: &PlaneRef) -> Option<u64> {
     }
 }
 
+/// Adds to `subtree` the components made outside it that are placed only inside it, with what
+/// was made in them. Moving placements in one at a time moves a component's definition only once
+/// all of them are in, so deleting the last one left outside keeps it where it was made, though
+/// it is no longer placed anywhere else. A linked part that can be shared goes along as a link.
+fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
+    let doc = &s.doc;
+    loop {
+        let mut only_inside: BTreeMap<u64, bool> = BTreeMap::new();
+        for o in doc.occurrences.iter().filter(|o| !subtree.contains(&o.component)) {
+            *only_inside.entry(o.component).or_insert(true) &= subtree.contains(&o.parent);
+        }
+        let adopted: Vec<u64> =
+            only_inside.into_iter().filter(|(c, only)| *only && !doc.component_within(comp, *c) && !shareable(s, *c)).map(|(c, _)| c).collect();
+        if adopted.is_empty() {
+            return;
+        }
+        subtree.extend(doc.components.iter().filter(|c| adopted.iter().any(|a| doc.component_within(c.id, *a))).map(|c| c.id));
+        subtree.extend(adopted);
+    }
+}
+
 /// What goes with component `comp`, or why it can't go on its own.
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
@@ -555,7 +576,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if source.links.contains_key(&comp) {
         return Err(bad(cmd, format!("{name} is linked to a design file already")));
     }
-    if let Some(why) = super::kept_component_refusal(s, comp).or_else(|| super::flexible_inside_refusal(s, comp)) {
+    if let Some(why) = super::kept_component_refusal(s, comp) {
         return Err(bad(cmd, why));
     }
     if source.parts.contains_key(&comp) {
@@ -568,6 +589,10 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         return Err(bad(cmd, "capture or revert the moved components first"));
     }
     let mut subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect();
+    placed_only_inside(s, comp, &mut subtree);
+    if let Some(why) = super::flexible_inside_refusal(s, &subtree) {
+        return Err(bad(cmd, why));
+    }
     let own: BTreeSet<u64> = source.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
     let inner: BTreeSet<u64> = source.occurrences.iter().filter(|o| subtree.contains(&o.parent)).map(|o| o.id).collect();
     let part_name = |c: u64, or: &str| source.components.iter().find(|x| x.id == c).map_or(or.to_string(), |x| x.name.clone());
