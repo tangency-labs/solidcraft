@@ -1508,6 +1508,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
+    // With the history rolled back, a name a feature after the marker gives its body is numbered
+    // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
+    // the name and the later features that name it, and the later body would be renamed.
+    let later = super::clipboard::later_body_names(s);
+    if !later.is_empty() {
+        let state = s.model.state();
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
+            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            taken.push(n.clone());
+        }
+    }
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
@@ -4098,6 +4110,11 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     // A body that is one of several placements of a part is made independent first, so the
     // combine takes this placement only.
     let (target, tools, made_independent) = separate_placements(s, cmd, &target, tools, keep_tools, op == Operation::Join)?;
+    // The copies now precede the suppressed Combine. Its replacement and any transfer
+    // of the result to a new component belong after that slot.
+    if let Some(at) = s.redefining.and_then(|id| s.doc.feature_index(id)) {
+        s.doc_mut().marker = Some(at + 1);
+    }
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
@@ -4896,7 +4913,7 @@ fn finish_pattern(
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
-    let previous = s.pattern_edit.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
+    let previous = s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
@@ -4978,7 +4995,7 @@ fn finish_pattern(
     // pattern made with a component placed moved or turned active: its feature goes into that
     // component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
-    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
     let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
@@ -6816,12 +6833,14 @@ pub(super) fn brief(text: &str) -> String {
 
 /// ISO 273's clearance holes for metric bolts: (size, close, normal, loose fit), M1.6 to M64.
 fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
-    const TABLE: [(f64, f64, f64, f64); 21] = [
+    const TABLE: [(f64, f64, f64, f64); 30] = [
         (1.6, 1.7, 1.8, 2.0),
         (2.0, 2.2, 2.4, 2.6),
         (2.5, 2.7, 2.9, 3.1),
         (3.0, 3.2, 3.4, 3.6),
+        (3.5, 3.7, 3.9, 4.2),
         (4.0, 4.3, 4.5, 4.8),
+        (4.5, 4.8, 5.0, 5.3),
         (5.0, 5.3, 5.5, 5.8),
         (6.0, 6.4, 6.6, 7.0),
         (8.0, 8.4, 9.0, 10.0),
@@ -6829,12 +6848,19 @@ fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
         (12.0, 13.0, 13.5, 14.5),
         (14.0, 15.0, 15.5, 16.5),
         (16.0, 17.0, 17.5, 18.5),
+        (18.0, 19.0, 20.0, 21.0),
         (20.0, 21.0, 22.0, 24.0),
+        (22.0, 23.0, 24.0, 26.0),
         (24.0, 25.0, 26.0, 28.0),
+        (27.0, 28.0, 30.0, 32.0),
         (30.0, 31.0, 33.0, 35.0),
+        (33.0, 34.0, 36.0, 38.0),
         (36.0, 37.0, 39.0, 42.0),
+        (39.0, 40.0, 42.0, 45.0),
         (42.0, 43.0, 45.0, 48.0),
+        (45.0, 46.0, 48.0, 52.0),
         (48.0, 50.0, 52.0, 56.0),
+        (52.0, 54.0, 56.0, 62.0),
         (56.0, 58.0, 62.0, 66.0),
         (60.0, 62.0, 66.0, 70.0),
         (64.0, 66.0, 70.0, 74.0),

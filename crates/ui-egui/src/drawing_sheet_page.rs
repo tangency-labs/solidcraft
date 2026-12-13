@@ -846,6 +846,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
     }
+    let placing_centre_line = owns_tools && crate::drawing_workspace::placing_centre_line(app);
+    if placing_centre_line && let Some(point) = on_paper {
+        // One pick for a double-click, not a pick and a drop.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
     let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
     if placing_tag && let Some(point) = on_paper {
         // One tag for a double-click, not one for each of its clicks.
@@ -868,6 +874,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_balloon
         || placing_image
         || placing_centre_mark
+        || placing_centre_line
         || placing_tag
         || gdt_clicks
         || (owns_tools && crate::drawing_workspace::placing_detail(app));
