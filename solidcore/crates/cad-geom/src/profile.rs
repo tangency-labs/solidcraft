@@ -1015,7 +1015,15 @@ impl Loop2Geom for Loop2 {
         max_clearance(&[self.polyline(tol)])
     }
     fn signed_area(&self) -> f64 {
-        self.segs.iter().map(Seg2::area_term).sum()
+        // Summed about the loop's first point, not the origin: far from the origin each term
+        // about the origin is the distance squared, and its rounding swamps a small loop's area.
+        let Some(o) = self.segs.first().map(Seg2::start) else {
+            return 0.0;
+        };
+        self.segs
+            .iter()
+            .map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term())
+            .sum()
     }
     fn reversed(&self) -> Loop2 {
         Loop2 {
@@ -1051,19 +1059,22 @@ impl Loop2Geom for Loop2 {
     fn centroid(&self) -> Vec2 {
         let poly = self.polyline(1e-3);
         let n = poly.len();
+        // Measured from the first point, as the area is.
+        let o = poly.first().copied().unwrap_or_default();
         let (mut a2, mut c) = (0.0, Vec2::ZERO);
         for i in 0..n {
             let (Some(p), Some(q)) = (poly.get(i), poly.get((i + 1) % n)) else {
                 continue;
             };
-            let k = p.cross(*q);
+            let (p, q) = (*p - o, *q - o);
+            let k = p.cross(q);
             a2 += k;
-            c += (*p + *q) * k;
+            c += (p + q) * k;
         }
         if a2.abs() < 1e-15 {
-            poly.first().copied().unwrap_or_default()
+            o
         } else {
-            c / (3.0 * a2)
+            o + c / (3.0 * a2)
         }
     }
     fn is_closed(&self, tol: f64) -> bool {
@@ -1232,18 +1243,21 @@ impl Region2Geom for Region2 {
         out
     }
     fn centroid(&self) -> Vec2 {
+        // Moments about the outer loop's first point, so that they keep their digits far from
+        // the origin.
+        let o = self.outer.segs.first().map(Seg2::start).unwrap_or_default();
         let ao = self.outer.signed_area().abs();
-        let mut c = self.outer.centroid() * ao;
+        let mut c = (self.outer.centroid() - o) * ao;
         let mut a = ao;
         for h in &self.holes {
             let ah = h.signed_area().abs();
-            c -= h.centroid() * ah;
+            c -= (h.centroid() - o) * ah;
             a -= ah;
         }
         if a.abs() < 1e-15 {
             self.outer.centroid()
         } else {
-            c / a
+            o + c / a
         }
     }
 }
@@ -2210,5 +2224,60 @@ mod tests {
         assert!(r.contains(ip), "{ip:?}");
         assert!(sq.contains(Vec2::new(1.0, 1.0)) && !sq.contains(Vec2::new(5.0, 1.0)));
         assert!(sq.centroid().dist(Vec2::new(2.0, 1.5)) < 1e-9);
+    }
+
+    /// A profile far from the origin has the area and centre it has at the origin: they are
+    /// summed about a point of the loop, not about the origin, whose terms are the distance
+    /// squared (and cubed) and round away a small loop's digits.
+    #[test]
+    fn areas_and_centres_far_from_the_origin() {
+        for far in [0.0, 1e3, 1e5, 1e7] {
+            let o = Vec2::new(far, 0.7 * far);
+            let outer = square(o.x, o.y, 10.0);
+            let hole = square(o.x + 2.0, o.y + 2.0, 2.0).reversed();
+            let plate = Region2 {
+                outer: outer.clone(),
+                holes: vec![hole],
+            };
+            let ring = Loop2::circle(o + Vec2::new(5.0, 5.0), 5.0);
+            let tiny = square(o.x, o.y, 0.01);
+            assert!(
+                (outer.signed_area() - 100.0).abs() < 1e-6,
+                "{far}: square area {}",
+                outer.signed_area()
+            );
+            assert!(
+                (tiny.signed_area() - 1e-4).abs() < 1e-8,
+                "{far}: 0.01 mm square area {}",
+                tiny.signed_area()
+            );
+            assert!(
+                (ring.signed_area() - 25.0 * PI).abs() < 1e-6,
+                "{far}: circle area {}",
+                ring.signed_area()
+            );
+            assert!(
+                (plate.area() - 96.0).abs() < 1e-6,
+                "{far}: plate area {}",
+                plate.area()
+            );
+            let centre = outer.centroid() - o;
+            assert!(
+                centre.dist(Vec2::new(5.0, 5.0)) < 1e-6,
+                "{far}: square centre off by {centre:?}"
+            );
+            let centre = ring.centroid() - o;
+            assert!(
+                centre.dist(Vec2::new(5.0, 5.0)) < 1e-6,
+                "{far}: circle centre off by {centre:?}"
+            );
+            // (100 * 5 - 4 * 3) / 96 on each axis.
+            let centre = plate.centroid() - o;
+            let want = 488.0 / 96.0;
+            assert!(
+                centre.dist(Vec2::new(want, want)) < 1e-6,
+                "{far}: plate centre off by {centre:?}"
+            );
+        }
     }
 }

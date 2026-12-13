@@ -1782,10 +1782,18 @@ fn taper_angle_steps_by_one_degree() {
         crate::dialogs::Kind::Extrude { taper, .. } => taper.clone(),
         other => panic!("extrude: {other:?}"),
     };
+    assert_eq!(taper(&h), "0°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
-    assert_eq!(taper(&h), "1 deg");
+    assert_eq!(taper(&h), "1°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
-    assert_eq!(taper(&h), "0 deg");
+    assert_eq!(taper(&h), "0°");
+
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    assert_eq!(taper(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    assert_eq!(taper(&h), "1°");
 }
 
 /// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
@@ -2647,10 +2655,11 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
     for keyboard_free in [false, true] {
         let mut h = new_extrude_over_a_box();
         let depth = h.app.session.undo.len();
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         drag_taper(&mut h);
         let dragged = taper(&h).unwrap();
-        assert_ne!(dragged, "0 deg", "the drag tilts the walls");
+        assert!(dragged.ends_with('°'));
+        assert_ne!(dragged, "0°", "the drag tilts the walls");
         if keyboard_free {
             h.ctx.memory_mut(|m| m.stop_text_input());
             h.frames(1);
@@ -2658,13 +2667,13 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
             assert!(h.ctx.memory(|m| m.focused()).is_some(), "the value box has the keyboard back");
         }
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"), "keyboard free: {keyboard_free}");
+        assert_eq!(taper(&h).as_deref(), Some("0°"), "keyboard free: {keyboard_free}");
         assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
         key(&mut h, "Y");
         assert_eq!(taper(&h), Some(dragged.clone()), "Redo drags it again");
         assert_eq!(h.app.session.redo.len(), 0);
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         if keyboard_free {
             key(&mut h, "Z");
             assert_eq!(h.app.session.undo.len(), depth - 1, "no drag left: the design's Undo, as before");
@@ -2673,21 +2682,24 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
 }
 
 // A value typed after the drag is not thrown away by Undo: the drags are forgotten instead.
+// After the taper handle's drag the view's box holds Taper Angle (#31135), so the value typed
+// there is the taper.
 #[test]
 fn undo_leaves_a_handle_drag_once_a_value_is_typed_after_it() {
     let mut h = new_extrude_over_a_box();
+    let Some(crate::dialogs::Kind::Extrude { distance: before, .. }) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("extrude") };
     drag_taper(&mut h);
-    let dragged = taper(&h).unwrap();
+    assert_ne!(taper(&h).as_deref(), Some("0 deg"), "the drag tilts the walls");
     h.step(&json!({"key":"A","cmd":true})).unwrap();
-    h.step(&json!({"text":"7 mm"})).unwrap();
+    h.step(&json!({"text":"7 deg"})).unwrap();
     h.frames(2);
     h.ctx.memory_mut(|m| m.stop_text_input());
     h.frames(1);
     let depth = h.app.session.undo.len();
     key(&mut h, "Z");
-    assert_eq!(taper(&h), Some(dragged));
+    assert_eq!(taper(&h).as_deref(), Some("7 deg"), "the typed angle stays");
     let Some(crate::dialogs::Kind::Extrude { distance, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("extrude") };
-    assert_eq!(distance, "7 mm");
+    assert_eq!(*distance, before, "the distance is left as it was");
     assert_eq!(h.app.session.undo.len(), depth - 1, "the key works as before");
 }
 
@@ -2698,9 +2710,9 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     crate::keymap::bind(&mut h.app, "edit.undo", "Ctrl+U", true).unwrap();
     let depth = h.app.session.undo.len();
     drag_taper(&mut h);
-    assert_ne!(taper(&h).as_deref(), Some("0 deg"));
+    assert_ne!(taper(&h).as_deref(), Some("0°"));
     key(&mut h, "U");
-    assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+    assert_eq!(taper(&h).as_deref(), Some("0°"));
     assert_eq!(h.app.session.undo.len(), depth);
 }
 
@@ -2914,6 +2926,91 @@ fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }
 
+/// The end of another sketch's line picked as To Object stays that sketch's point (#29553):
+/// 0.59.0 sent the place it snapped to, so the extrude kept that height when a dimension moved
+/// the point. The extrude here was saved that way, to (30, 0, 25). Reopened, the side sketch's
+/// line is hovered, which wakes its ends, and its top end is clicked into To Object: the command
+/// gets `{sketch, point}`, and the extrude follows the point to 40 mm. It reopens with the point.
+#[test]
+fn a_picked_sketch_point_to_object_follows_the_point() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::construct::GeoRef;
+    use solidcraft_engine::geom::Vec3Geom as _;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+    // On XZ the sketch's y runs down the world's Z: the line stands from z 5 to z 25 at x 30.
+    let side = h.app.run("sketch.create", json!({"plane":"XZ","name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+    // A loose point drawn first where the line's top end is: the pick is the line's end, not it.
+    let loose = h.app.run("sketch.point", json!({"point":[30,-25]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[30,-5],[30,-25]],"ids":["post"],"infer":false,"connect":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"horizontal","value":"30"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"vertical","value":"H"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let top = solidcraft_engine::doc::construct::sketch_point_position(&state, side, "post.end").unwrap();
+    assert!(top.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "{top:?}");
+    let mut h = make_in(h, json!({"to":[30, 0, 25]}));
+    assert_eq!(extent(&h).to_ref, None, "saved as the place");
+    open(&mut h);
+    let to = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").expect("the To Object input");
+    h.app.dialog.as_mut().unwrap().active = to;
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    h.app.cam.target = Vec3::new(15.0, 0.0, 12.0);
+    h.app.cam.distance = 160.0;
+    h.frames(4);
+    // Over the line, then onto its top end, which the line woke.
+    h.step(&json!({"move":{"world":[30, 0, 15]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    // Only hovered, not picked: the saved place stays a place.
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!([30.0, 0.0, 25.0]), "{commands:?}");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[to].items.clear();
+    d.active = to;
+    h.step(&json!({"click":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    // The reopened extrude is redefined with its parameters.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(extent(&h).to_ref.map(|r| r.0), Some(GeoRef::SketchPoint { sketch: side, point: "post.end".into() }));
+    h.app.run("parameters.change", json!({"name":"H","expression":"40 mm"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    assert!((volume - 4000.0).abs() < 1e-6, "10 x 10 x 40 mm: {volume}");
+    let left = solidcraft_engine::doc::construct::sketch_point_position(&state, side, &loose).unwrap();
+    assert!(left.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "the loose point stays: {left:?}");
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    assert_eq!(picked, Some(Sel::ExternalSketchPoint { sketch: side, id: "post.end".into() }));
+    // OK on the reopened extrude sends the point again, not where it is now.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    // Two Sides: the second side's To Object takes the line's other end as its point too.
+    let d = h.app.dialog.as_mut().unwrap();
+    if let crate::dialogs::Kind::Extrude { direction, .. } = &mut d.kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    h.frames(2);
+    h.step(&json!({"move":{"world":[30, 0, 20]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to2"], json!({"sketch": side, "point": "post.start"}), "{commands:?}");
+}
+
 /// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.
 #[test]
 fn extent_type_to_next_is_kept_on_an_edit() {
@@ -2929,4 +3026,55 @@ fn extent_type_to_next_is_kept_on_an_edit() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none());
     assert!(extent(&h).to_next, "OK keeps To Next");
+}
+
+/// The texts in the value box in the view, left to right: its label, then its value.
+fn view_box_texts(h: &Harness) -> Vec<String> {
+    fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
+        match shape {
+            egui::Shape::Text(t) if area.contains(t.pos) && !t.galley.job.text.trim().is_empty() => {
+                out.push((t.pos.x, t.galley.job.text.trim().to_string()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, area, out)),
+            _ => {}
+        }
+    }
+    let area = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box in the view");
+    let mut texts = Vec::new();
+    h.shapes.iter().for_each(|s| walk(&s.shape, area, &mut texts));
+    texts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    texts.into_iter().map(|(_, text)| text).collect()
+}
+
+/// #31135: grabbing the taper handle puts Taper Angle in the view's box, where it can be typed;
+/// grabbing the distance arrow brings Distance back, and the angle typed stays.
+#[test]
+fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
+    let mut h = new_extrude_over_a_box();
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    drag_taper(&mut h);
+    let dragged = taper(&h).unwrap();
+    assert_ne!(dragged, "0 deg", "the drag tilts the walls");
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    // Typed into the box, the angle goes to the window's Taper Angle.
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "3 deg"})).unwrap();
+    h.frames(3);
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the typed angle is the taper");
+    let distance = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Extrude { distance, .. }) => distance.clone(),
+        _ => String::new(),
+    };
+    let before = distance(&h);
+    // The distance arrow grabbed: the box is Distance's again.
+    let at = crate::scenario::handle_at("arrow").unwrap();
+    h.step(&json!({"drag":[[at.x, at.y],[at.x, at.y - 40.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_ne!(distance(&h), before, "the arrow drag changes the distance");
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
