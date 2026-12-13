@@ -2131,6 +2131,37 @@ fn listing_a_subtree_makes_the_name_index_once() {
     assert_eq!(unique.len(), 131, "each placement's body has its own world name");
 }
 
+/// Asking for the placements one at a time (each Browser row asks for its own after a design
+/// change) makes the design's name index once, not once for each placement: on a 1000-body
+/// assembly that was over 120 ms of the frame after each change. The names are the same.
+#[test]
+fn placements_asked_one_by_one_make_the_name_index_once() {
+    let mut s = Session::default();
+    let (assembly_component, _assembly) = created(&mut s, "Assembly");
+    run(&mut s, "component.activate", json!({"component": assembly_component}));
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Part"}));
+    for i in 0..130 {
+        run(&mut s, "occurrence.copy", json!({"component": part, "translate": [i as f64 * 10.0, 0.0, 0.0]}));
+    }
+    // Every placement, the design itself (its empty path) left out.
+    let placements: Vec<_> = s.doc.placements().into_iter().filter(|(_, path, _)| !path.is_empty()).collect();
+    assert_eq!(placements.len(), 132, "the assembly, the part and its 130 copies");
+    crate::occurrences::NAME_INDEXES.with(|n| n.set(0));
+    let asked: Vec<_> = placements.iter().map(|(_, path, _)| s.occurrence_placement(path).unwrap()).collect();
+    let made = crate::occurrences::NAME_INDEXES.with(std::cell::Cell::get);
+    assert!(made <= 1, "one name index for the 132 placements, not {made}");
+    let state = s.model.state();
+    let mut named = 0;
+    for placement in &asked {
+        for body in &placement.bodies {
+            assert_eq!(body.world, s.doc.world_body_name(&state, &body.source, placement.component, &placement.path));
+            named += 1;
+        }
+    }
+    assert_eq!(named, 131, "each placed body is named");
+}
+
 /// Finding the bodies a hidden placement hides looks at each placed body once, not at every
 /// body of the design for every placement: with anything hidden, each design change and each
 /// joint drag frame paid the placements times the bodies.
