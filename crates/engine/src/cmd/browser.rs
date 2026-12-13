@@ -2859,10 +2859,34 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
 }
 
 /// The join that split body `name` off one of its targets, where its name is kept (#30840): the
-/// last one whose pieces include it. `None` for a body that is no such piece.
+/// last one whose pieces include it ([`split_pieces`]). `None` for a body that is no such piece.
 fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> Option<u64> {
     st.body(name).filter(|b| b.split_from.is_some())?;
-    s.doc.features.iter().rev().map(|f| f.id).find(|&id| s.model.result(id).is_some_and(|r| r.state.split_off(id).iter().any(|p| p == name)))
+    s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name))
+}
+
+/// The pieces join `fid` split off its targets, in the order its `split_names` names them
+/// (#30840): as its result records them (`split_off`), or, where a model cache saved before that
+/// record (0.62.0) has none, read from the results as 0.62.0 read them: the bodies split off a
+/// body that its result has and the result before it did not. Only a join that keeps touching
+/// bodies apart has any; a body Pattern keeps its copies' names in its `body_names`.
+fn split_pieces(s: &Session, fid: u64) -> Vec<String> {
+    let Some(after) = s.model.result(fid).map(|r| &r.state) else { return Vec::new() };
+    let recorded = after.split_off(fid);
+    if !recorded.is_empty() {
+        return recorded.to_vec();
+    }
+    let Some(at) = s.doc.features.iter().position(|f| f.id == fid) else { return Vec::new() };
+    let Some(f) = s.doc.features.get(at) else { return Vec::new() };
+    if matches!(f.kind, FeatureKind::Pattern { .. })
+        || f.touching != solidcraft_doc::Touching::Separate
+        || solidcraft_doc::feature_operation(f) != Some(solidcraft_doc::Operation::Join)
+    {
+        return Vec::new();
+    }
+    let before = s.doc.features.iter().take(at).rev().find_map(|g| s.model.result(g.id)).map(|r| &r.state);
+    let had = |n: &str| before.is_some_and(|b| b.body(n).is_some());
+    after.bodies.iter().filter(|b| b.split_from.is_some() && !had(&b.name)).map(|b| b.name.clone()).collect()
 }
 
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
@@ -2889,7 +2913,7 @@ fn apply_feature_body_renames(
     // it makes them, apart from the names of its other bodies.
     let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && !x.kept_removed).map(|x| x.name.clone()).collect();
     // So do the pieces a join split off in its `split_names` (#30840), in the order it lists them.
-    let split: Vec<String> = s.model.result(fid).map(|r| r.state.split_off(fid).to_vec()).unwrap_or_default();
+    let split: Vec<String> = split_pieces(s, fid);
     let split_renames: Vec<(usize, &str)> =
         pairs.iter().filter_map(|(old, target)| split.iter().position(|n| n == old).map(|k| (k, target.as_str()))).collect();
     let kept_siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && x.kept_removed).map(|x| x.name.clone()).collect();
@@ -4827,7 +4851,8 @@ mod tests {
     /// #30840: a piece's new name is the join's own, apart from the names a feature keeps for its
     /// own bodies: a primitive that made a body named `Tool` before it became a join keeps that
     /// name for when it makes one again, and its pieces are still named after their targets. A
-    /// design opened with its saved model renames a piece as one evaluated afresh does, and a
+    /// design opened with its saved model renames a piece as one evaluated afresh does, also with
+    /// a model cache saved by 0.62.0, which records no join's pieces, and a
     /// piece renamed to the name of a target the join used up is renamed again on the join.
     #[test]
     fn a_piece_a_join_split_off_keeps_its_name_on_the_join() {
@@ -4856,6 +4881,26 @@ mod tests {
         assert_eq!(names(&opened), ["A", "Stopper"]);
         assert_eq!(opened.doc.features[1].split_names, ["Stopper"]);
         assert!(opened.doc.features[0].body_names.iter().all(|n| n != "Stopper"), "{:?}", opened.doc.features[0].body_names);
+
+        // A model cache saved by 0.62.0 records no join's pieces (`split_off`): the rename reads
+        // them from the results, and still renames the piece on the join, not the target.
+        let doc = (*s.doc).clone();
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        fn strip(v: &mut Value) -> usize {
+            match v {
+                Value::Object(o) => o.remove("split_off").map_or(0, |_| 1) + o.values_mut().map(strip).sum::<usize>(),
+                Value::Array(a) => a.iter_mut().map(strip).sum(),
+                _ => 0,
+            }
+        }
+        assert!(strip(&mut saved.records) > 0, "the saved model records the join's pieces");
+        let mut old = Session::new(doc);
+        old.model = solidcraft_doc::Model::adopt(&old.doc, &saved).unwrap();
+        run(&mut old, "body.rename", json!({"body": "A (1)", "name": "Stopper"}));
+        assert!(ok(&old), "{:?}", errors(&old));
+        assert_eq!(names(&old), ["A", "Stopper"]);
+        assert_eq!(old.doc.features[1].split_names, ["Stopper"]);
+        assert!(old.doc.features[0].body_names.iter().all(|n| n != "Stopper"), "{:?}", old.doc.features[0].body_names);
 
         // A Combine's piece is the Combine's whatever name it has: renamed twice, it takes the
         // second name on the Combine too, and no body of the features before it is renamed.
