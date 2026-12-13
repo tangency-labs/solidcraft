@@ -25,8 +25,9 @@
 //!
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
 //! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
-//! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`]; the rigid
-//! transform, [`transform`]; the offset of faces picked by index, [`surfaces::offset_faces`].
+//! check after a split, [`splitface::has_cap_at`]; the rigid transform, [`transform`]; the offset
+//! of faces picked by index, [`surfaces::offset_faces`]. Joining pieces apart from each other
+//! ([`ops::join_pieces`], [`join_apart`], [`union_apart`]) asks a registered kernel first.
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -48,6 +49,15 @@ pub use stub::assemble;
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::hlr;
+/// The stub build's check of an import's parts and its heals, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::import::{
+    HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
+    step_import_unchecked,
+};
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
@@ -98,12 +108,13 @@ pub mod measure;
 mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
-    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude,
-    extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback,
-    loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, offset_faces, revolve,
-    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
+    delete_faces_grown, draft, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each,
+    fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails,
+    mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides,
+    shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+    sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face,
+    trim_keep, wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
@@ -118,6 +129,7 @@ pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::Validation;
@@ -127,6 +139,15 @@ pub use solidcraft_kernel_api::watch;
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
+pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
+/// What a file import brought in and its warnings, as values (kernel-api's), in every build.
+pub use solidcraft_kernel_api::{FileMaterial, ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+/// What an import made of the file's parts, over this build's check of them.
+pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
+/// What a STEP import read, over this build's body and check of the parts.
+pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
+/// A body read from a STEP file, over this build's body.
+pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
 
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
 /// dropped.
@@ -164,7 +185,7 @@ pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod ops;
 #[cfg(feature = "solidcore")]
-pub use ops::transform;
+pub use ops::{join_apart, transform, union_apart};
 pub mod picks;
 pub mod planar;
 pub mod points;
@@ -211,13 +232,13 @@ pub mod validity;
 
 pub use axes::{
     AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,
-    meeting_levels_on_axis, points_round_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
+    meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
     weld_section_ends,
 };
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use measure::{
-    BodyMeasure, MassMeasure, TopoCounts, box_levels, levels_along, levels_along_direction, measure, measure_inertia, measure_many, measure_mass,
-    measure_mass_many, reach_past, reaches_past_plane,
+    BodyMeasure, MassMeasure, TopoCounts, box_levels, faces_on_pull_plane, levels_along, levels_along_direction, measure, measure_inertia,
+    measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
     CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
@@ -227,6 +248,8 @@ pub use picks::{
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
+/// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
+pub use solidcraft_kernel_api::pull_side;
 pub use validity::{SmlibCheck, Validity, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;

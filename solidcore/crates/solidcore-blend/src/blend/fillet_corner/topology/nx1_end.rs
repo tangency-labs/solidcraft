@@ -24,6 +24,8 @@
 //! plane at the vertex holds the other side edge's direction there, that plane's face (WR-783);
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
+mod foot;
+
 use std::collections::BTreeMap;
 
 use super::shape_not_built;
@@ -1761,32 +1763,67 @@ impl FilletCorner {
                         && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_)) =>
                 {
-                    // The other rail ends on a trim of the circular round, inside
-                    // its original section. Carry that section along the spine to
-                    // reach the tangent rail beyond the seam.
-                    let other = if tangent_side[0] { sides[1] } else { sides[0] };
+                    let (eu, other) = if tangent_side[0] {
+                        (sides[0], sides[1])
+                    } else {
+                        (sides[1], sides[0])
+                    };
                     let other_on_end = match eu1::edge(target, other)? {
                         Some(other) => edge::edgeuse_of_face(target, other, Some(face))?.is_some(),
                         None => false,
                     };
-                    let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
-                    (other_on_end
-                        && opposite_end_has_own_plane(k, target, filleted, vertex, angle)?)
-                    .then_some(edge)
+                    other_on_end.then_some((edge, eu))
                 }
                 _ => None,
             };
-            let surface = need(
-                target.face(face)?.surface.as_ref(),
-                "end face without surface",
-            )?;
-            let extension_sides = match tangent_seam {
-                Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
-                _ => &BoxSide::ALL,
+            // If the tangent seam is a foot of a previous rolling ball,
+            // both the rail solve and the cap need the very same continuation.
+            let continued = match (tangent_seam, &mut *solver) {
+                (Some((edge, eu)), SolverObject::ConstantRadius(cr))
+                    if eu1::edge(target, eu)? == Some(edge) =>
+                {
+                    foot::continuation(
+                        k,
+                        target,
+                        cr.as_mut(),
+                        face,
+                        eu,
+                        edge,
+                        vertex,
+                        self.this_approx_tol_3d(),
+                    )?
+                }
+                _ => None,
             };
-            let new_surface = surface
-                .extended_sides(k, extension_sides, extension, ext_dist)?
-                .surface;
+            self.continued_foot = None;
+            let new_surface = if let (Some((edge, eu)), Some(foot)) = (tangent_seam, continued) {
+                solver.base_mut().foot_trims.insert(eu, foot.trim);
+                self.continued_foot = Some(Box::new((edge, foot.curve)));
+                foot.surface
+            } else {
+                let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
+                // The other rail can also end inside a circular section
+                // with a separate plane at the opposite end.
+                let along = match tangent_seam {
+                    Some((edge, _))
+                        if opposite_end_has_own_plane(k, target, filleted, vertex, angle)? =>
+                    {
+                        Some(edge)
+                    }
+                    _ => None,
+                };
+                let surface = need(
+                    target.face(face)?.surface.as_ref(),
+                    "end face without surface",
+                )?;
+                let extension_sides = match along {
+                    Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
+                    _ => &BoxSide::ALL,
+                };
+                surface
+                    .extended_sides(k, extension_sides, extension, ext_dist)?
+                    .surface
+            };
             // Copy pNewSurface, when possible as an analytic surface
             let new_extend_surface = new_surface.copy_and_add_analytics(k)?;
             // If AddExtendedOriginalSurface() deleted pNewExtendSurface, then

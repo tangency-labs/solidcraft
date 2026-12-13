@@ -1641,7 +1641,12 @@ fn measure_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => Some(super::face::face_ref(s, f, Some(&body), cmd)?),
         None => None,
     };
-    let m = measure(s, cmd, &body, face, &[])?;
+    // The body as it is shown, each placement of a component its own (`body` and `face` are not
+    // mapped into the component's frame): the surface point is where the body is, so it picks
+    // the same side again.
+    let world = s.world_state()?;
+    let mb = world.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let m = solidcraft_doc::measure_sheet_body(mb, face, &[], &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = SheetBodyMeasure {
         thickness_mm: m.thickness,
         bend_radii_mm: m.radii,

@@ -2486,6 +2486,115 @@ fn a_frustum_screwed_across_a_ring_sector_cuts_its_groove() {
     );
 }
 
+/// #31191: a tilted box pushed aslant wholly through a plate (the benchmark case
+/// `swept/tilted-box-pushed-aslant-through-plate`). The plate is the box from (-15, -15, 0) to
+/// (15, 15, 4). The tool is the 4 x 3 x 2 box about (-2, -1, -8) with its edges along the
+/// orthonormal `e1 = (2, 1, 2)/3`, `e2 = (-2, 2, 1)/3` and `e3 = (1, 2, -2)/3`, slid without
+/// turning by `d = (4, 2, 18)` from wholly below the plate to wholly above it. What it passes
+/// over is the box where it starts and its three leading faces (those facing along the slide:
+/// `e1 . d`, `e2 . d` and `-e3 . d` are positive) each swept by `d`: three slanted prisms,
+/// whose walls are planes and were surfaces of extrusion, which the unions took 2.6 s to
+/// intersect.
+///
+/// Every level of the plate loses the box's shadow along `d`, a hexagon of area
+/// `H = (6 |e1 . d| + 8 |e2 . d| + 12 |e3 . d|) / 18 = 362/27` (each pair of faces, of areas
+/// 6, 8 and 12, shadows its area times `|n . d| / d_z`), so the volume is `3600 - 4 H`. The
+/// hole's six walls are the box's silhouette edges, two each of `4 e1`, `3 e2` and `2 e3`,
+/// swept by the `4/18` of `d` that crosses the plate, so the area is
+/// `2280 - 2 H + (4/9) (|4 e1 x d| + |3 e2 x d| + |2 e3 x d|)`, the lengths `56 sqrt(5)/3`,
+/// `10 sqrt(29)` and `68 sqrt(2)/3`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_tilted_box_pushed_aslant_through_a_plate_cuts_a_hexagonal_hole_of_planes() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let add =
+        |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
+    let e1 = [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0];
+    let e2 = [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0];
+    // e1 x e2 = -e3
+    let f3 = [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0];
+    let centre = [-2.0, -1.0, -8.0];
+    let slide = [4.0, 2.0, 18.0];
+    // the rectangle about `origin`, `u` either way along `x` and `v` either way along `y`
+    let rect = |origin: [f64; 3], x: [f64; 3], u: f64, y: [f64; 3], v: f64| -> Vec<Curve> {
+        let at = |a: f64, b: f64| add(add(origin, x, a), y, b);
+        let p = [at(-u, -v), at(u, -v), at(u, v), at(-u, v)];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let planes_only = |b: &Body, what: &str| {
+        let native = b.kernel();
+        for &f in native.face_list() {
+            let plane = native
+                .face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            assert!(plane, "{what}: a face is no plane");
+        }
+    };
+    let mut swept = extrude(
+        &rect(add(centre, f3, -1.0), e1, 2.0, e2, 1.5),
+        f3,
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let leading = [
+        rect(add(centre, e1, 2.0), e2, 1.5, f3, 1.0),
+        rect(add(centre, e2, 1.5), f3, 1.0, e1, 2.0),
+        rect(add(centre, f3, 1.0), e1, 2.0, e2, 1.5),
+    ];
+    for face in &leading {
+        let start = match &face[0] {
+            Curve::Line { start, .. } => *start,
+            _ => unreachable!(),
+        };
+        let path = [Curve::Line {
+            start,
+            end: add(start, slide, 1.0),
+        }];
+        let (prism, _, _) = sweep_placed(face, &path, SweepFrame::Follow, true).unwrap();
+        assert_eq!(prism.counts().unwrap(), [6, 12, 8]);
+        planes_only(&prism, "a slanted prism");
+        swept = boolean(swept, prism, BooleanOp::Union).unwrap().unwrap();
+    }
+    let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 4.0]).unwrap();
+    let cut = boolean(plate, swept, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    planes_only(&cut, "the plate with its hole");
+    assert_eq!(
+        cut.kernel().face_list().len(),
+        12,
+        "the plate's six faces and the hole's six"
+    );
+
+    let shadow = 362.0 / 27.0;
+    let want_volume = 3600.0 - 4.0 * shadow;
+    let walls = 56.0 * 5.0_f64.sqrt() / 3.0 + 10.0 * 29.0_f64.sqrt() + 68.0 * 2.0_f64.sqrt() / 3.0;
+    let want_area = 2280.0 - 2.0 * shadow + 4.0 / 9.0 * walls;
+    let (v, a) = (volume(&cut), cut.area(1e-8).unwrap());
+    assert!(
+        (v - want_volume).abs() <= 1e-6 * want_volume,
+        "volume {v} vs {want_volume}"
+    );
+    assert!(
+        (a - want_area).abs() <= 1e-6 * want_area,
+        "area {a} vs {want_area}"
+    );
+}
+
 /// #13295: a bar of L section (100 long; its step's top edge along x at y 12.527, z 19.567)
 /// cut by a circle of radius 4.717 sketched on the plane at 45 degrees through that edge and
 /// extruded into the bar. The sketch puts the circle's centre 7.9e-6 off the edge, so the cut
@@ -11944,6 +12053,402 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
         chk_both.text
     );
     assert!(result_both.is_manifold_solid().unwrap());
+}
+
+/// Exact area of the intersection of a disk of radius `r` centred at `(0, 0)` with the
+/// axis-aligned rectangle `[x0, x1] x [y0, y1]`.
+#[allow(clippy::disallowed_methods)] // test oracle, not ops computing geometry
+fn disk_rect_intersection_area(r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    if !(r > 0.0 && x0 < x1 && y0 < y1) {
+        return 0.0;
+    }
+    let y_lo = y0.max(-r);
+    let y_hi = y1.min(r);
+    if y_lo >= y_hi {
+        return 0.0;
+    }
+    let mut ys = Vec::with_capacity(6);
+    ys.push(y_lo);
+    ys.push(y_hi);
+    for c in [x0, x1] {
+        if c.abs() < r {
+            let y = (r * r - c * c).sqrt();
+            for cand in [-y, y] {
+                if cand > y_lo && cand < y_hi {
+                    ys.push(cand);
+                }
+            }
+        }
+    }
+    ys.sort_by(f64::total_cmp);
+    let r2 = r * r;
+    let anti = |y: f64| {
+        let clamped = (y / r).clamp(-1.0, 1.0);
+        0.5 * (y * (r2 - y * y).max(0.0).sqrt() + r2 * det::asin(clamped))
+    };
+    let mut area = 0.0;
+    for w in ys.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 1e-15 {
+            continue;
+        }
+        let m = 0.5 * (a + b);
+        let wm = (r2 - m * m).max(0.0).sqrt();
+        let hi_val = x1.min(wm);
+        let lo_val = x0.max(-wm);
+        if hi_val <= lo_val {
+            continue;
+        }
+        let int_hi = if x1 < wm {
+            x1 * (b - a)
+        } else {
+            anti(b) - anti(a)
+        };
+        let int_lo = if x0 > -wm {
+            x0 * (b - a)
+        } else {
+            -(anti(b) - anti(a))
+        };
+        area += int_hi - int_lo;
+    }
+    area
+}
+
+/// #30927: boolean union, difference, and intersection when a torus's flat top or bottom
+/// circle touches a box edge (quartic boundary tangency on `x = 0`, plus intersection
+/// kept-region void recheck) or a perpendicular cylinder's extreme generator (torus-cylinder
+/// tacnode). Both native and record-round-tripped operands, in both operand orders, must
+/// produce valid solids matching the independently integrated horizontal-slice volumes.
+#[test]
+#[allow(clippy::disallowed_methods)] // test oracle, not ops computing geometry
+fn torus_flat_circle_tangency_with_box_edge_and_cylinder_generator() {
+    use solidcore_ops::make_torus;
+    all_fixes();
+
+    let rt = |b: Body| {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+    let torus_vol = |major: f64, minor: f64| 2.0 * PI * PI * major * minor * minor;
+
+    // --- Case 1: Box [0, 30] x [0, 20] x [15, 25] + Torus (10, 15, 22.5), R=10, r=2.5 ---
+    // Torus top circle at z = 25 touches box edge (x = 0, z = 25) at (0, 15, 25).
+    let v_box = 30.0 * 20.0 * 10.0;
+    let v_t1 = torus_vol(10.0, 2.5);
+    // Horizontal slice at z = 22.5 + 2.5 * sin(theta), dz = 2.5 * cos(theta) dtheta.
+    let v_inter_1 = simpson(
+        |theta| {
+            let c = det::cos(theta);
+            let w = 2.5 * c;
+            let area = disk_rect_intersection_area(10.0 + w, -10.0, 20.0, -15.0, 5.0)
+                - disk_rect_intersection_area(10.0 - w, -10.0, 20.0, -15.0, 5.0);
+            area * 2.5 * c
+        },
+        -0.5 * PI,
+        0.5 * PI,
+        2000,
+    );
+
+    let rect = [
+        Curve::Line {
+            start: [0.0, 0.0, 15.0],
+            end: [30.0, 0.0, 15.0],
+        },
+        Curve::Line {
+            start: [30.0, 0.0, 15.0],
+            end: [30.0, 20.0, 15.0],
+        },
+        Curve::Line {
+            start: [30.0, 20.0, 15.0],
+            end: [0.0, 20.0, 15.0],
+        },
+        Curve::Line {
+            start: [0.0, 20.0, 15.0],
+            end: [0.0, 0.0, 15.0],
+        },
+    ];
+    let mk_box1 = |use_rt: bool| {
+        let b = extrude(
+            &rect,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if use_rt {
+            rt(b)
+        } else {
+            b
+        }
+    };
+    let mk_torus1 = |use_rt: bool| {
+        let t = make_torus([10.0, 15.0, 22.5], 10.0, 2.5).unwrap();
+        if use_rt {
+            rt(t)
+        } else {
+            t
+        }
+    };
+
+    for (tag, use_rt) in [("case1 native", false), ("case1 round-trip", true)] {
+        for (op_name, op, swap, want_vol, expect_manifold) in [
+            (
+                "box U torus",
+                BooleanOp::Union,
+                false,
+                v_box + v_t1 - v_inter_1,
+                true,
+            ),
+            (
+                "box - torus",
+                BooleanOp::Subtract,
+                false,
+                v_box - v_inter_1,
+                false,
+            ),
+            ("box ∩ torus", BooleanOp::Intersect, false, v_inter_1, true),
+            (
+                "torus U box",
+                BooleanOp::Union,
+                true,
+                v_box + v_t1 - v_inter_1,
+                true,
+            ),
+            (
+                "torus - box",
+                BooleanOp::Subtract,
+                true,
+                v_t1 - v_inter_1,
+                true,
+            ),
+            ("torus ∩ box", BooleanOp::Intersect, true, v_inter_1, true),
+        ] {
+            let (a, b) = if swap {
+                (mk_torus1(use_rt), mk_box1(use_rt))
+            } else {
+                (mk_box1(use_rt), mk_torus1(use_rt))
+            };
+            let res = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{tag} {op_name} failed: {e}"))
+                .unwrap_or_else(|| panic!("{tag} {op_name} returned empty"));
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{tag} {op_name} invalid:\n{}", chk.text);
+            if expect_manifold {
+                assert!(
+                    res.is_manifold_solid().unwrap(),
+                    "{tag} {op_name} not manifold"
+                );
+            }
+            let vol = volume(&res);
+            assert!(
+                (vol - want_vol).abs() <= 1e-4 * want_vol.max(1.0),
+                "{tag} {op_name}: vol={vol:.6} != oracle={want_vol:.6}"
+            );
+        }
+    }
+
+    // --- Case 2: Torus (30, 12.5, 15), R=12.5, r=2.5 + Cylinder X from (17.5, 0, 20), r=7.5, h=22.5 ---
+    // Torus bottom circle at z = 12.5 touches cylinder lowest generator at (30, 0, 12.5).
+    let v_t2 = torus_vol(12.5, 2.5);
+    let v_cyl2 = PI * 7.5 * 7.5 * 22.5;
+    let v_inter_2 = simpson(
+        |theta| {
+            let s = det::sin(theta);
+            let c = det::cos(theta);
+            let z = 15.0 + 2.5 * s;
+            let hy = (7.5 * 7.5 - (z - 20.0) * (z - 20.0)).max(0.0).sqrt();
+            let w = 2.5 * c;
+            let area = disk_rect_intersection_area(12.5 + w, -12.5, 10.0, -12.5 - hy, -12.5 + hy)
+                - disk_rect_intersection_area(12.5 - w, -12.5, 10.0, -12.5 - hy, -12.5 + hy);
+            area * 2.5 * c
+        },
+        -0.5 * PI,
+        0.5 * PI,
+        2000,
+    );
+
+    let circle = Curve::Arc {
+        center: [17.5, 0.0, 20.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 7.5,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    };
+    let mk_torus2 = |use_rt: bool| {
+        let t = make_torus([30.0, 12.5, 15.0], 12.5, 2.5).unwrap();
+        if use_rt {
+            rt(t)
+        } else {
+            t
+        }
+    };
+    let mk_cyl2 = |use_rt: bool| {
+        let c = extrude(
+            std::slice::from_ref(&circle),
+            [1.0, 0.0, 0.0],
+            22.5,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if use_rt {
+            rt(c)
+        } else {
+            c
+        }
+    };
+
+    for (tag, use_rt) in [("case2 native", false), ("case2 round-trip", true)] {
+        for (op_name, op, swap, want_vol) in [
+            (
+                "torus U cyl",
+                BooleanOp::Union,
+                false,
+                v_t2 + v_cyl2 - v_inter_2,
+            ),
+            ("torus - cyl", BooleanOp::Subtract, false, v_t2 - v_inter_2),
+            ("torus ∩ cyl", BooleanOp::Intersect, false, v_inter_2),
+            (
+                "cyl U torus",
+                BooleanOp::Union,
+                true,
+                v_t2 + v_cyl2 - v_inter_2,
+            ),
+            ("cyl - torus", BooleanOp::Subtract, true, v_cyl2 - v_inter_2),
+            ("cyl ∩ torus", BooleanOp::Intersect, true, v_inter_2),
+        ] {
+            let (a, b) = if swap {
+                (mk_cyl2(use_rt), mk_torus2(use_rt))
+            } else {
+                (mk_torus2(use_rt), mk_cyl2(use_rt))
+            };
+            let res = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{tag} {op_name} failed: {e}"))
+                .unwrap_or_else(|| panic!("{tag} {op_name} returned empty"));
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{tag} {op_name} invalid:\n{}", chk.text);
+            assert!(
+                res.is_manifold_solid().unwrap(),
+                "{tag} {op_name} not manifold"
+            );
+            let vol = volume(&res);
+            assert!(
+                (vol - want_vol).abs() <= 1e-4 * want_vol.max(1.0),
+                "{tag} {op_name}: vol={vol:.6} != oracle={want_vol:.6}"
+            );
+        }
+    }
+}
+
+/// The hub of tangency-labs/solidcraft#4280 cut by its groove: the hub revolved about z from a
+/// flat ring (z = 0, r 50 to 60) that runs tangent into an arc of radius 50 about (50, 0, 50),
+/// and the groove a tube of radius 2 swept along a lead-in line, that arc and the ring. The
+/// tube's profile circle starts on +y, square to the path's plane, so the seam of every wall of
+/// the tube lies along the hub's surface: in the ring's plane along the ring. Where the ring
+/// ends at r 50, the groove's edge on the ring runs 1.6e-5 beside the seam of the tube's torus
+/// wall, within the tolerance, and the seam test refused the cut (test 36, "Face Near missing
+/// Seam"). The same tube from two half circles, its walls split along +y and -y where the seam
+/// was, has no seam there: both cuts take out the same material, so they have the same volume,
+/// and the cut and the hub's common part with the tube make up the hub.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+fn a_groove_whose_tube_seam_lies_along_a_flat_ring_is_cut() {
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    // about (50, 0, 50), its angles rising: about -y the point at angle t is
+    // (50 + 50 cos t, 0, 50 + 50 sin t), about +y (50 + 50 cos t, 0, 50 - 50 sin t)
+    let arc = |down: bool, start: f64, end: f64| Curve::Arc {
+        center: p(50.0, 50.0),
+        axis: [0.0, if down { -1.0 } else { 1.0 }, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 50.0,
+        start,
+        end,
+    };
+    // (10, 20) on the arc: (-40, -30) from its centre
+    let top = det::atan2(-30.0, -40.0);
+    let hub = || {
+        let section = [
+            line(p(0.0, -10.0), p(60.0, -10.0)),
+            line(p(60.0, -10.0), p(60.0, 0.0)),
+            line(p(60.0, 0.0), p(50.0, 0.0)),
+            arc(false, PI / 2.0, -top),
+            line(p(10.0, 20.0), p(0.0, 20.0)),
+            line(p(0.0, 20.0), p(0.0, -10.0)),
+        ];
+        revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+    };
+    // the lead-in comes down along the arc's tangent at (10, 20), (0.6, 0, -0.8)
+    let path = [
+        line(p(7.0, 24.0), p(10.0, 20.0)),
+        arc(true, top, -PI / 2.0),
+        line(p(50.0, 0.0), p(66.0, 0.0)),
+    ];
+    let circle = |start: f64, end: f64| Curve::Arc {
+        center: p(7.0, 24.0),
+        axis: [0.6, 0.0, -0.8],
+        reference: [0.0, 1.0, 0.0],
+        radius: 2.0,
+        start,
+        end,
+    };
+    let tube = |profile: &[Curve]| {
+        sweep_placed(profile, &path, SweepFrame::Follow, true)
+            .unwrap()
+            .0
+    };
+    let whole = [circle(0.0, TAU)];
+    let halves = [circle(0.0, PI), circle(PI, TAU)];
+    let cut = boolean(hub(), tube(&whole), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let split = boolean(hub(), tube(&halves), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(split.check(CheckLevel::All).unwrap().is_valid());
+    let common = boolean(hub(), tube(&whole), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (v, v_split, v_common, v_hub) = (
+        volume(&cut),
+        volume(&split),
+        volume(&common),
+        volume(&hub()),
+    );
+    assert!(
+        near(v, v_split),
+        "the cut {v}, the cut by the split tube {v_split}"
+    );
+    assert!(
+        near(v + v_common, v_hub),
+        "the cut {v} and the common part {v_common}: the hub {v_hub}"
+    );
+    // The hub by Pappus: 2π times the integral of x over its section. Below z = 0 a 60 × 10
+    // block, 10 · 60² / 2; above it x runs to X(z) = 50 - s, with u = z - 50 from -50 to -30
+    // and s = sqrt(2500 - u²), so X² = 5000 - u² - 100 s, whose integral over u is
+    // 5000 · 20 - (50³ - 30³) / 3 - 100 · [u s / 2 + 1250 asin(u / 50)] from -50 to -30.
+    let s_int = (-30.0 * 40.0 / 2.0 + 1250.0 * det::asin(-0.6)) - 1250.0 * det::asin(-1.0);
+    let x2_int = 5000.0 * 20.0 - (125_000.0 - 27_000.0) / 3.0 - 100.0 * s_int;
+    let want_hub = TAU * (10.0 * 60.0 * 60.0 / 2.0 + x2_int / 2.0);
+    assert!(
+        (v_hub - want_hub).abs() <= 1e-6 * want_hub,
+        "the hub {v_hub}, by Pappus {want_hub}"
+    );
+    // The common part lies inside the tube, of volume 4π times its path's length: the lead-in
+    // of 5, the arc of 50 from `top` to -π/2 and the ring's line of 16.
+    let tube_volume = PI * 4.0 * (5.0 + 50.0 * (-PI / 2.0 - top) + 16.0);
+    assert!(
+        v_common > 0.0 && v_common < tube_volume,
+        "the common part {v_common}, the tube {tube_volume}"
+    );
 }
 
 /// #30924: Cylinder A (r = 5, h = 20, Z, base (0, 0, -10)) cut by Torus B (centre (5, 0, 0),
