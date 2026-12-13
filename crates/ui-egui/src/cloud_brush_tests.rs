@@ -266,3 +266,23 @@ fn a_drag_out_far_beyond_the_view_still_paints_its_whole_path_in_it() {
     assert!((210..231).all(|i| taken.contains(&i)), "every sample along the drag's line in the view: {taken:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_long_waiting_stroke_keeps_its_turns_when_its_straight_places_are_let_go() {
+    use egui::Pos2;
+    // Out along a line, to a turn (B) and back to the start: past the limit, places along the
+    // straight parts go, but the turn stays, so the stroke still reaches B when it is painted.
+    let turn = Pos2::new(1_500.0, 500.0);
+    let mut path: Vec<Pos2> = (0..3_000).map(|i| Pos2::new(i as f32, 0.0)).collect();
+    path.push(turn);
+    path.extend((0..3_000).rev().map(|i| Pos2::new(i as f32, 0.0)));
+    let mut w = None;
+    for (k, at) in path.iter().enumerate() {
+        w = Some(super::Waiting::then(w, None, *at, k > 0, 4.0));
+    }
+    let w = w.unwrap();
+    assert!(w.steps.len() <= super::MAX_WAITING, "{}", w.steps.len());
+    assert!(w.steps.iter().any(|(at, _)| *at == turn), "the turn is kept");
+    assert_eq!(w.steps.first().map(|s| s.0), Some(Pos2::new(0.0, 0.0)));
+    assert_eq!(w.steps.last().map(|s| s.0), Some(Pos2::new(0.0, 0.0)));
+}

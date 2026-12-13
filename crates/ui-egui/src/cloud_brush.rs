@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use cad_geom::vec_geom::{clip_segment, steps_along, within_radius};
+use cad_geom::vec_geom::{clip_segment, segment_point_distance, steps_along, within_radius};
 use egui::{Event, PointerButton, Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::SectionPlane;
@@ -34,9 +34,12 @@ const MAX_MARKERS: usize = 5_000;
 /// The most dabs between two places of a stroke: dabs half a radius (at least a point) apart
 /// across any view up to this many points, so a stroke (clipped to the view) never leaves gaps.
 const MAX_DABS: usize = 16_384;
-/// The most places of a stroke kept while it waits for an index; beyond them every other one
-/// along a drag is let go, the dabs between its neighbours then covering its path.
+/// The most places of a stroke kept while it waits for an index; beyond them a place along a drag
+/// is let go only where the path between its neighbours strays from it by at most a quarter of
+/// the brush's radius (so the dabs still cover it), the straightest first. Turns are kept, up to
+/// [`MAX_WAITING_TURNS`] places in all.
 const MAX_WAITING: usize = 4_096;
+const MAX_WAITING_TURNS: usize = 4 * MAX_WAITING;
 /// The default and largest page of sample numbers `ui.cloudSelection` hands out.
 const PAGE: usize = 10_000;
 const MAX_PAGE: usize = 100_000;
@@ -70,17 +73,24 @@ struct Waiting {
 
 impl Waiting {
     /// `waiting` with the place `at` after it, `joined` to the one before (from `last` when
-    /// nothing waits yet); past [`MAX_WAITING`] places, every other joined one is let go.
-    fn then(waiting: Option<Waiting>, last: Option<Pos2>, at: Pos2, joined: bool) -> Waiting {
+    /// nothing waits yet), past [`MAX_WAITING`] places with the straightest place along a drag let
+    /// go when that keeps the path within the dabs of a brush of `radius`.
+    fn then(waiting: Option<Waiting>, last: Option<Pos2>, at: Pos2, joined: bool, radius: f32) -> Waiting {
         let mut w = waiting.unwrap_or(Waiting { last, steps: Vec::new() });
         w.steps.push((at, joined));
         if w.steps.len() > MAX_WAITING {
-            let end = w.steps.len() - 1;
-            let mut k = 0;
-            w.steps.retain(|(_, joined)| {
-                k += 1;
-                !*joined || k % 2 == 0 || k - 1 == end
-            });
+            // A place inside a drag: joined to the place before it and to the one after it.
+            let straightest = (1..w.steps.len() - 1)
+                .filter_map(|k| {
+                    let ((before, _), (here, joined), (after, next_joined)) = (*w.steps.get(k - 1)?, *w.steps.get(k)?, *w.steps.get(k + 1)?);
+                    (joined && next_joined).then(|| (k, segment_point_distance(xy(before), xy(after), xy(here))))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((k, strays)) = straightest
+                && (strays <= f64::from(radius) * 0.25 || w.steps.len() > MAX_WAITING_TURNS)
+            {
+                w.steps.remove(k);
+            }
         }
         w
     }
@@ -328,12 +338,12 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
                     if inside && proj.rect.contains(pos) && !crate::shell::covered(app, pos) =>
                 {
-                    let w = Waiting::then(waiting.take(), None, pos, false);
+                    let w = Waiting::then(waiting.take(), None, pos, false, radius);
                     waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
                     painting = Some(pos);
                 }
                 Event::PointerMoved(pos) if let Some(last) = painting => {
-                    let w = Waiting::then(waiting.take(), Some(last), pos, true);
+                    let w = Waiting::then(waiting.take(), Some(last), pos, true, radius);
                     waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
                     painting = Some(pos);
                 }
