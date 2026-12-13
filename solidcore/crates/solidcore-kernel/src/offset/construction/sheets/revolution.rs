@@ -31,7 +31,7 @@ use super::{
     breakpoints, greville_of, interpolate_1d_held, invalid, joint_meets, judge_patches,
     offset_patches, patch_evals, patches, point_and_normal_in, positive, prove_patches,
     record_bound, sampled_patch_bound, smooth_pole_boundary, span_of, Binomials, CertifiedOffset,
-    PatchProof, PoleSide, ProofJob, DEGREE, MAX_ROUNDS, MAX_SPANS, OP,
+    PatchProof, PoleSide, ProofJob, DEGREE, MAX_REGULARITY_PATCHES, MAX_ROUNDS, MAX_SPANS, OP,
 };
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -158,6 +158,19 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
     if !exceeds(radius, near) {
         return None;
     }
+    // from here on the recognition's tolerance is the shape's own, not the distance of the
+    // shape from the world origin's: `near` grows with `size`, so a quarter ellipse far from
+    // the origin (axes 10 and 10.01 at 1e8) was within it of a circle, and its turned net could
+    // then not converge (the offset refused, the general construction never tried). The first
+    // term is the relative tolerance at the scale of the shape's extent from its centre; the
+    // second the rounding of coordinates of magnitude `size` and of their subtraction from the
+    // centre, which keeps a genuine circle far from the origin recognised
+    let extent = net
+        .iter()
+        .flatten()
+        .map(|(x, _)| (*x - origin).length())
+        .fold(0.0_f64, f64::max);
+    let near_local = RECOGNITION * (1.0 + extent) + 64.0 * f64::EPSILON * size;
     let w0 = at(0, widest)?.1;
     let mut dirs: Vec<Vec3> = (0..n)
         .map(|i| at(i, widest).map(|(x, _)| (x - origin) / radius))
@@ -170,13 +183,13 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
     // (#29345); every point is still held to the turn below
     let (d0, wf) = (*dirs.first()?, *weights.first()?);
     if let (Some(dl), Some(wl)) = (dirs.last_mut(), weights.last_mut()) {
-        if (*dl - d0).length() <= near / radius && (*wl - wf).abs() <= RECOGNITION * wf {
+        if (*dl - d0).length() <= near_local / radius && (*wl - wf).abs() <= RECOGNITION * wf {
             *dl = d0;
             *wl = wf;
         }
     }
     // the widest column's turn a circle, which the columns below are only held to repeat
-    if !unit_circle_chain(&dirs, &weights, axis, near / radius) {
+    if !unit_circle_chain(&dirs, &weights, axis, near_local / radius) {
         return None;
     }
     let e0 = *dirs.first()?;
@@ -188,21 +201,21 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
         for (i, (dir, wi)) in dirs.iter().zip(&weights).enumerate() {
             let (pij, wij) = at(i, j)?;
             let turned = origin + axis * x + *dir * r;
-            if (pij - turned).length() > near || (wij - wi * b0).abs() > RECOGNITION * wij {
+            if (pij - turned).length() > near_local || (wij - wi * b0).abs() > RECOGNITION * wij {
                 return None;
             }
         }
     }
     // a profile closed on itself (a torus's) is left to the general net, which closes seams
     if net.iter().all(|row| match (row.first(), row.last()) {
-        (Some(f), Some(l)) => (f.0 - l.0).length() <= near,
+        (Some(f), Some(l)) => (f.0 - l.0).length() <= near_local,
         _ => false,
     }) {
         return None;
     }
     // a pole: the profile's end column one point of the base (its radius, taken through the
     // recognised centre, carries that centre's rounding and is not asked)
-    let poles = [spread(0) <= near, spread(m - 1) <= near];
+    let poles = [spread(0) <= near_local, spread(m - 1) <= near_local];
     Some(Revolution {
         origin,
         axis,
@@ -255,7 +268,7 @@ fn unit_circle_chain(dirs: &[Vec3], weights: &[f64], axis: Vec3, tol: f64) -> bo
 /// # Errors
 ///
 /// [`SolidError::NotConverged`] where the profile's net is not certified within `tol` in
-/// [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (the general net is not tried in its place); a
+/// [`MAX_ROUNDS`] rounds, [`MAX_SPANS`] spans or [`MAX_REGULARITY_PATCHES`] patches (the general net is not tried in its place); a
 /// cancel; those of the decompositions and of the net's construction.
 pub(super) fn revolution_offset(
     k: &Kernel,
@@ -266,7 +279,8 @@ pub(super) fn revolution_offset(
     revolution_offset_within(k, s, d, tol, Budget::FULL)
 }
 
-/// The rounds and spans [`revolution_offset_within`] may spend before it refuses.
+/// The rounds and spans [`revolution_offset_within`] may spend before it refuses; the patches
+/// of the net are bounded as well, by [`MAX_REGULARITY_PATCHES`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Budget {
     /// The most rounds of sampling, and then of proofs.
@@ -466,9 +480,17 @@ pub(super) fn revolution_offset_within(
         let (gub, _) = breakpoints(g.u_knots(), g.p())?;
         let (gvb, _) = breakpoints(g.v_knots(), g.q())?;
         // the budget counts every span of the net, the base's and the ones its joints hold as
-        // well as the ones refinement adds, before a patch of it is built: sampling past it
-        // starts the proofs from the base's own knots, the proofs past it refuse
-        if gub.len().max(gvb.len()) > budget.spans.saturating_add(1) {
+        // well as the ones refinement adds, before a patch of it is built, and so does their
+        // product, the patches the net holds ([`MAX_REGULARITY_PATCHES`], as the regularity
+        // test's): sampling past either starts the proofs from the base's own knots, the proofs
+        // past it refuse
+        let patch_count = gub
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(gvb.len().saturating_sub(1));
+        if gub.len().max(gvb.len()) > budget.spans.saturating_add(1)
+            || patch_count > MAX_REGULARITY_PATCHES
+        {
             if sampling {
                 sampling = false;
                 extra_profile.clear();
@@ -570,7 +592,8 @@ pub(super) fn revolution_offset_within(
             worst = worst.max(proof.bound);
         }
         if worst <= tol {
-            let record_bound = record_bound(&ub, &vb, &ps, &gub, &gvb, &gpatches, &proofs, d, &b);
+            let record_bound =
+                record_bound(k, &ub, &vb, &ps, &gub, &gvb, &gpatches, &proofs, d, &b)?;
             return Ok(Some(CertifiedOffset {
                 surface: g,
                 bound: worst,

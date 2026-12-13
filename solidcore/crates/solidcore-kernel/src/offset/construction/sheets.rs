@@ -49,7 +49,8 @@
 //! curvature on the displaced side.
 //!
 //! Deviations: not upstream. Bounds: at most [`MAX_ROUNDS`] refinement rounds and
-//! [`MAX_SPANS`] spans per direction for the offset; at most [`MAX_REGULARITY_PATCHES`]
+//! [`MAX_SPANS`] spans per direction and at most [`MAX_REGULARITY_PATCHES`] patches in all
+//! for the offset's net; at most [`MAX_REGULARITY_PATCHES`]
 //! subdivided patches for the regularity test (a loop over an explicit stack, no
 //! recursion; the kernel's cancel token is polled per round, per row of patches and per
 //! patch examined). A face is refused when a point with `Q < 0` is proved (it folds) or
@@ -95,7 +96,7 @@ mod revolution;
 pub const MAX_ROUNDS: usize = 14;
 /// The most spans in either direction of a certified offset.
 pub const MAX_SPANS: usize = 2048;
-/// The most patches [`certify_regular`] examines.
+/// The most patches [`certify_regular`] examines, and a turned net's offset may hold in all.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
 /// The degree of a certified offset in both directions (a turned net's along its circles; along
 /// its profile at least this).
@@ -2426,8 +2427,14 @@ fn judge_patches<T>(
 /// the breakpoint), or whose base patch differs, is proved again on the sides that function
 /// reads; a quarter certificate the round did not take is taken here. `None` where any of that
 /// fails (the record's writer then proves the net itself, and meets the failure there).
+///
+/// # Errors
+///
+/// A cancel, polled once per row of patches (the walk runs after the construction's last
+/// poll): it is no `None`, which leaves the caller to compute the bound itself.
 #[allow(clippy::too_many_arguments)]
 fn record_bound(
+    k: &Kernel,
     ub: &[f64],
     vb: &[f64],
     ps: &[Vec<Patch>],
@@ -2437,67 +2444,86 @@ fn record_bound(
     proofs: &[PatchProof],
     d: f64,
     b: &Binomials,
-) -> Option<f64> {
-    const IDENTITY: AxisMap = (0.0, 1.0);
+) -> Result<Option<f64>> {
     let mut proofs = proofs.iter();
     let mut worst: f64 = 0.0;
     for (iu, row) in gp.iter().enumerate() {
-        let (&a0, &b0) = (gub.get(iu)?, gub.get(iu + 1)?);
-        let (a, bb) = (
-            breakpoint_on_base(IDENTITY, a0, ub),
-            breakpoint_on_base(IDENTITY, b0, ub),
-        );
-        for (iv, gpatch) in row.iter().enumerate() {
-            let proof = proofs.next()?;
-            let (&c0, &e0) = (gvb.get(iv)?, gvb.get(iv + 1)?);
-            let (c, e) = (
-                breakpoint_on_base(IDENTITY, c0, vb),
-                breakpoint_on_base(IDENTITY, e0, vb),
-            );
-            // the base patch the record's proof reads, and the one the round read (at the
-            // patch's middle): the same where the patch lies in one base patch
-            let (ui, vi) = (span_of(ub, a), span_of(vb, c));
-            let fits = matches!(
-                (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
-                (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
-                    if u0 <= a && bb <= u1 && v0 <= c && e <= v1
-            );
-            if !fits {
-                return None;
-            }
-            let spatch = ps.get(ui)?.get(vi)?;
-            let same_patch =
-                span_of(ub, 0.5 * (a0 + b0)) == ui && span_of(vb, 0.5 * (c0 + e0)) == vi;
-            let sub = [a, bb, c, e];
-            // `include_patch_bound`, with a quarter certificate that may have to be taken here
-            // (and may fail, where the record's own proof would fail too)
-            let again = if same_patch && sub == [a0, b0, c0, e0] {
-                None
-            } else {
-                Some(error_forms_for_patch(spatch, sub, gpatch, d, b).ok()?)
-            };
-            let (whole, quarters) = match &again {
-                None => (proof.whole, proof.quarters),
-                Some(forms) => (forms.bound(d), None),
-            };
-            // (quarters only where `include_patch_bound` reads them: NaN reads them too)
-            if whole <= worst {
-                continue;
-            }
-            let quarters = match (quarters, &again) {
-                (Some(q), _) => q,
-                (None, Some(forms)) => forms.quarter_bound(d).0,
-                (None, None) => {
-                    error_forms_for_patch(spatch, sub, gpatch, d, b)
-                        .ok()?
-                        .quarter_bound(d)
-                        .0
-                }
-            };
-            worst = include_patch_bound(worst, whole, || quarters);
-        }
+        k.check_cancelled(OP)?;
+        let Some(w) = record_row_bound([ub, vb, gub, gvb], ps, (iu, row), &mut proofs, worst, d, b)
+        else {
+            return Ok(None);
+        };
+        worst = w;
     }
-    proofs.next().is_none().then_some(worst)
+    Ok(proofs.next().is_none().then_some(worst))
+}
+
+/// One row of patches of [`record_bound`]: `worst` with the row's bounds folded in, `None`
+/// where [`record_bound`] gives up.
+fn record_row_bound(
+    [ub, vb, gub, gvb]: [&[f64]; 4],
+    ps: &[Vec<Patch>],
+    (iu, row): (usize, &[Patch]),
+    proofs: &mut std::slice::Iter<'_, PatchProof>,
+    mut worst: f64,
+    d: f64,
+    b: &Binomials,
+) -> Option<f64> {
+    const IDENTITY: AxisMap = (0.0, 1.0);
+    let (&a0, &b0) = (gub.get(iu)?, gub.get(iu + 1)?);
+    let (a, bb) = (
+        breakpoint_on_base(IDENTITY, a0, ub),
+        breakpoint_on_base(IDENTITY, b0, ub),
+    );
+    for (iv, gpatch) in row.iter().enumerate() {
+        let proof = proofs.next()?;
+        let (&c0, &e0) = (gvb.get(iv)?, gvb.get(iv + 1)?);
+        let (c, e) = (
+            breakpoint_on_base(IDENTITY, c0, vb),
+            breakpoint_on_base(IDENTITY, e0, vb),
+        );
+        // the base patch the record's proof reads, and the one the round read (at the
+        // patch's middle): the same where the patch lies in one base patch
+        let (ui, vi) = (span_of(ub, a), span_of(vb, c));
+        let fits = matches!(
+            (ub.get(ui), ub.get(ui + 1), vb.get(vi), vb.get(vi + 1)),
+            (Some(&u0), Some(&u1), Some(&v0), Some(&v1))
+                if u0 <= a && bb <= u1 && v0 <= c && e <= v1
+        );
+        if !fits {
+            return None;
+        }
+        let spatch = ps.get(ui)?.get(vi)?;
+        let same_patch = span_of(ub, 0.5 * (a0 + b0)) == ui && span_of(vb, 0.5 * (c0 + e0)) == vi;
+        let sub = [a, bb, c, e];
+        // `include_patch_bound`, with a quarter certificate that may have to be taken here
+        // (and may fail, where the record's own proof would fail too)
+        let again = if same_patch && sub == [a0, b0, c0, e0] {
+            None
+        } else {
+            Some(error_forms_for_patch(spatch, sub, gpatch, d, b).ok()?)
+        };
+        let (whole, quarters) = match &again {
+            None => (proof.whole, proof.quarters),
+            Some(forms) => (forms.bound(d), None),
+        };
+        // (quarters only where `include_patch_bound` reads them: NaN reads them too)
+        if whole <= worst {
+            continue;
+        }
+        let quarters = match (quarters, &again) {
+            (Some(q), _) => q,
+            (None, Some(forms)) => forms.quarter_bound(d).0,
+            (None, None) => {
+                error_forms_for_patch(spatch, sub, gpatch, d, b)
+                    .ok()?
+                    .quarter_bound(d)
+                    .0
+            }
+        };
+        worst = include_patch_bound(worst, whole, || quarters);
+    }
+    Some(worst)
 }
 
 /// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
@@ -2973,7 +2999,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             // the bound the sheet's record states, from this round's certificates (a sampled
             // net has none: its record states the sampled bound)
             let record_bound = match judge {
-                Judge::Proved => record_bound(&ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b),
+                Judge::Proved => record_bound(k, &ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b)?,
                 Judge::Sampled => None,
             };
             return Ok(CertifiedOffset {
@@ -4044,12 +4070,24 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
 /// At an interior knot the partials are the side's alone ([`Side::Left`] the span starting
 /// there, [`Side::Right`] the one ending there), as the evaluation that asks for this normal
 /// reads them: a hull over both spans would be no side's normal where the two differ.
+///
+/// The middle is returned only where its direction is proved good enough for the offset by `d`
+/// (the caller displaces its point by `d` along the unit vector, to within `tol`): the true
+/// numerator lies within `rho` (the box's half-diagonal, the rounding of its middle included)
+/// of the middle, of length `m`, so the two unit vectors differ by at most `2 rho / m` and the
+/// displaced point by at most `2 |d| rho / m`. That is tested as `2 |d| rho <= tol m` (and
+/// `rho < m`), each side widened by `8 eps` so that the rounding of `rho`, `m` and the
+/// products cannot let a failing bound pass. Nearly parallel tangents, whose cross product's
+/// enclosure is as wide as the product itself, fail it: `None`, as for a numerator that may
+/// vanish. A box wider than its middle is long (`rho >= m`) proves nothing either, `d` or not.
 pub(crate) fn proved_normal(
     s: &Nurb,
     u: f64,
     v: f64,
     [u_side, v_side]: [Side; 2],
     about: Vec3,
+    d: f64,
+    tol: f64,
 ) -> Option<Vec3> {
     let net = witness_net(s).ok()?;
     // the span on `side` of `x`: `knot_cuts` gives a point on an inner knot twice, the span
@@ -4073,7 +4111,16 @@ pub(crate) fn proved_normal(
     }
     let mid = Vec3::new(n.x.mid(), n.y.mid(), n.z.mid());
     let len = mid.length();
-    (len > 0.0 && len.is_finite()).then_some(mid)
+    if !(len > 0.0 && len.is_finite()) {
+        return None;
+    }
+    // each component's half-width, and the rounding of its middle `0.5 (lo + hi)`
+    let half = |i: Ivl, m: f64| 0.5 * (i.hi - i.lo) + f64::EPSILON * m.abs();
+    let r = Vec3::new(half(n.x, mid.x), half(n.y, mid.y), half(n.z, mid.z));
+    let rho = r.length();
+    let slack = 8.0 * f64::EPSILON;
+    let bounded = 2.0 * d.abs() * rho * (1.0 + slack) <= tol * len * (1.0 - slack) && rho < len;
+    (bounded && rho.is_finite()).then_some(mid)
 }
 
 /// A proof that the offset of `s` by `d` (along its NURB normal) over the parameter box
@@ -6475,7 +6522,7 @@ mod tests {
         let about = Vec3::new(0.5, 0.5 * a, 0.0);
         let unit = |side| {
             // the numerator is about `2^-40` long, below `unitize`'s threshold
-            proved_normal(&s, 1.0, 0.5, [side, Side::Left], about).map_or_else(
+            proved_normal(&s, 1.0, 0.5, [side, Side::Left], about, 1.0, 1e-9).map_or_else(
                 || panic!("{side:?}: not proved"),
                 |n| n * (1.0 / n.length()),
             )
@@ -6488,6 +6535,41 @@ mod tests {
         let starting = unit(Side::Left);
         let expected = Vec3::new(0.0, 2.0, 1.0) * (1.0 / 5.0_f64.sqrt());
         assert!((starting - expected).length() <= 1e-9, "{starting:?}");
+    }
+
+    /// #28776 (review): the proved normal's direction is bounded, not just its middle's sign. A
+    /// bilinear patch `S = u A + v B` with `A = (1, 1, 1)` and `B = A + a (0, 1, -1)`, `a = 2^-52`,
+    /// has the exact numerator `a (2, -1, -1)`: no component of its enclosure holds zero, but the
+    /// enclosure is as wide as the numerator, so its middle's direction is unproved and the
+    /// offset point displaced along it by a long `d` would be off by far more than `tol`. A
+    /// patch with well-separated tangents is proved at the same `d`.
+    #[test]
+    fn a_proved_normal_bounds_its_direction() {
+        let a = det::powi(2.0, -52);
+        let patch = |a: f64| {
+            let bilinear = |bx: f64, by: f64, bz: f64| {
+                let corner = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, 1.0);
+                let (ax, ay, az) = (1.0, 1.0, 1.0);
+                Nurb::new(
+                    vec![
+                        vec![corner(0.0, 0.0, 0.0), corner(bx, by, bz)],
+                        vec![corner(ax, ay, az), corner(ax + bx, ay + by, az + bz)],
+                    ],
+                    1,
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap()
+            };
+            bilinear(1.0, 1.0 + a, 1.0 - a)
+        };
+        let about = Vec3::new(0.0, 0.0, 0.0);
+        let sides = [Side::Left, Side::Left];
+        let s = patch(a);
+        assert!(proved_normal(&s, 0.0, 0.0, sides, about, 1e3, 1e-9).is_none());
+        let straight = patch(1.0);
+        assert!(proved_normal(&straight, 0.0, 0.0, sides, about, 1e3, 1e-9).is_some());
     }
 
     /// #28775 (review): a turn is taken for a surface of revolution only where its circles are
@@ -6538,6 +6620,60 @@ mod tests {
         let turned = revolution::revolution_offset_within(&k, &circle, 0.1, 1e-6, budget)
             .unwrap()
             .expect("the circle's quarter is a turn");
+        assert!(
+            turned.circle_joints && turned.bound <= 1e-6,
+            "{}",
+            turned.bound
+        );
+    }
+
+    /// #28775 (review): the recognition's tolerance is the shape's own, not its distance from
+    /// the world origin's. A quarter ellipse with the axes `10` and `10.01`, extruded along its
+    /// axis at `z = 1e8`, was within `1e-9 (1 + 1e8)` of a circle, and its turned net could not
+    /// converge (the offset refused, the general net never tried). It is left to the general net;
+    /// the circle's quarter, the axes `10` and `10`, is still recognised there and turned.
+    #[test]
+    fn a_far_ellipse_is_not_taken_for_a_circle() {
+        let k = Kernel::default();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let far = 1e8;
+        let extruded = |[a, b]: [f64; 2]| {
+            let net = [(a, 0.0), (a, b), (0.0, b)]
+                .iter()
+                .zip([1.0, c, 1.0])
+                .map(|(&(x, y), w)| {
+                    [far, far + 1.0]
+                        .iter()
+                        .map(|&z| CPoint::new(x * w, y * w, z * w, w))
+                        .collect()
+                })
+                .collect();
+            Nurb::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let budget = revolution::Budget {
+            rounds: MAX_ROUNDS,
+            spans: MAX_SPANS,
+        };
+        let ellipse = extruded([10.0, 10.01]);
+        let taken = revolution::revolution_offset_within(&k, &ellipse, 0.1, 1e-6, budget);
+        assert!(
+            matches!(taken, Ok(None)),
+            "{:?}",
+            taken.map(|m| m.map(|m| m.bound))
+        );
+        let made = certified_offset(&k, &ellipse, 0.1, 1e-6).unwrap();
+        assert!(!made.circle_joints && made.bound <= 1e-6, "{}", made.bound);
+        let circle = extruded([10.0, 10.0]);
+        let turned = revolution::revolution_offset_within(&k, &circle, 0.1, 1e-6, budget)
+            .unwrap()
+            .expect("the far circle's quarter is a turn");
         assert!(
             turned.circle_joints && turned.bound <= 1e-6,
             "{}",

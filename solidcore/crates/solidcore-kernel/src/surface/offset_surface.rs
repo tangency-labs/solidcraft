@@ -2021,7 +2021,15 @@ impl OffsetSurface {
         // where the base's repaired tangents would take a pole's limit (a short boundary
         // that does not collapse, its normal flipped)
         let proved = if l < tol {
-            proved_base_normal(k, surface, uv, [base_u_side, base_v_side], b)?
+            proved_base_normal(
+                k,
+                surface,
+                uv,
+                [base_u_side, base_v_side],
+                b,
+                offset_distance,
+                tol,
+            )?
         } else {
             None
         };
@@ -4077,7 +4085,8 @@ fn evaluated_net<'a>(
 /// ones the base's partials were read on), where its net proves it nonzero ([`proved_normal`], the partials enclosed about the point `about`): the base is then
 /// regular there and its normal that numerator's direction, however short. `None` where the
 /// base's evaluations do not read a net ([`evaluated_net`]) or the proof fails (a pole, or a
-/// numerator below the rounding).
+/// numerator below the rounding, or one whose direction is not proved to `tol` once displaced
+/// by `offset_distance`).
 ///
 /// [`proved_normal`]: crate::offset::construction::sheets::proved_normal
 ///
@@ -4090,6 +4099,8 @@ fn proved_base_normal(
     uv: Point2,
     sides: [Side; 2],
     about: Vec3,
+    offset_distance: f64,
+    tol: f64,
 ) -> Result<Option<Vec3>> {
     use crate::offset::construction::sheets::proved_normal;
     let Some(base) = evaluated_net(k, surface)? else {
@@ -4098,7 +4109,15 @@ fn proved_base_normal(
     let Some(net) = base.gw_nurb() else {
         return Ok(None);
     };
-    Ok(proved_normal(net, uv.x, uv.y, sides, about))
+    Ok(proved_normal(
+        net,
+        uv.x,
+        uv.y,
+        sides,
+        about,
+        offset_distance,
+        tol,
+    ))
 }
 
 /// The exact order-1 L'Hôpital limit of the base's unit normal at `uv`, a point of a

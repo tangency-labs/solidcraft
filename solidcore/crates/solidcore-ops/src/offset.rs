@@ -119,8 +119,12 @@ impl Body {
 /// ([`solidcore::offset::offset_executive::p1::certified_offset_surface`]; the net a shell or a
 /// thicken puts in an offset face's place). `None` for a surface that is not an implicit offset.
 /// The flag says whether the net is the base's circles turned (#28775): then its every joint of
-/// full multiplicity is one of the base's circles, its normal turning there exactly as the base's
-/// does; a general net's normal can turn at such a joint within its bound.
+/// full multiplicity, where the net is only `C0` in its parameter, is one of two kinds, and its
+/// normal turns across each exactly as the base's does. It is one of the base's circles, or a
+/// knot of the profile: a simple interior knot of a cubic profile becomes a full-multiplicity
+/// knot of the net along the profile, not an angular joint, and there the net holds the offset's
+/// one-sided derivatives (tangent continuous where the profile is, a crease only where the base's
+/// is). A general net's normal can turn at such a joint within its bound.
 ///
 /// # Errors
 /// The kernel's: a base with no B-spline form (an offset of an offset), a net not certified within

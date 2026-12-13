@@ -4090,8 +4090,12 @@ pub fn certified_offset_surface(
 
 /// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
 /// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
-/// `C0` in its parameter, is one of the base's circles, across which its normal turns exactly as
-/// the base's does. A general net's normal can turn there within its bound.
+/// `C0` in its parameter, is one of two kinds, and its normal turns across each exactly as the
+/// base's does. It is one of the base's circles, or a knot of the profile: a simple interior knot
+/// of a cubic profile becomes a full-multiplicity knot of the net along the profile, not an
+/// angular joint, and there the net holds the offset's one-sided derivatives (tangent continuous
+/// where the profile is, a crease only where the base's is). A general net's normal can turn at
+/// such a joint within its bound.
 ///
 /// # Errors
 ///
