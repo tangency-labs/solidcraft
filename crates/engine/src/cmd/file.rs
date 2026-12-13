@@ -5162,6 +5162,10 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     copy.stamp_as = stamp;
     // The file shows the poses a previewed motion shows, as a plain export does (`scratch` drops them).
     copy.pending_poses = s.pending_poses.clone();
+    // So does the frame a previewed study shows for ordinary joints (`drag_preview`, which `scratch`
+    // drops too): its moves go over the copy's own, as `world_state` lays them. The frame itself is
+    // not copied: it stands only for the design it was worked out for, and modelling changed the copy.
+    copy.pending_moves.extend(s.drag_moves().iter().map(|(o, m)| (*o, *m)));
     let mut out = export(&mut copy, &rest)?;
     if let Some(m) = out.as_object_mut() {
         m.insert("modelled_threads".into(), json!(modelled));
