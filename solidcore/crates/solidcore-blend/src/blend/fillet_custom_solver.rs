@@ -1393,7 +1393,6 @@ impl EiffelTowerCrossSectionFsg {
                 Extent2d::from_points(Point2::new(ivl.min(), 0.0), Point2::new(ivl.max(), 1.0));
             fillet_surface.reparameterize(&domain)?;
             if crate::blend::fillet_standard_solver::p1::rails_match_surface_iso_v(
-                k,
                 &fillet_surface,
                 rail1,
                 rail2,
@@ -1430,7 +1429,6 @@ impl EiffelTowerCrossSectionFsg {
                     Extent2d::from_points(Point2::new(ivl.min(), 0.0), Point2::new(ivl.max(), 1.0));
                 fillet_surface.reparameterize(&domain)?;
                 if crate::blend::fillet_standard_solver::p1::rails_match_surface_iso_v(
-                    k,
                     &fillet_surface,
                     rail1,
                     rail2,
