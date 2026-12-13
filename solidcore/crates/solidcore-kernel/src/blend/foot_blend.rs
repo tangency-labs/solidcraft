@@ -62,7 +62,9 @@ pub use bead_end::{
     bead_pair, face_holds, face_holds_except, face_holds_over_holes, hole_loops, read_edge_use,
     BeadEnd,
 };
-use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support, with_holes};
+use bead_end::{
+    continuing_faces, held_on_any, reach_box, reaching_support, with_holes, FacesWithHoles,
+};
 
 use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
@@ -1736,7 +1738,7 @@ impl FootBlend {
     /// Checks `within`, the spans' leader parameters (none: the whole interval): each a number,
     /// from before to, inside the interval, after the one before it (spans that meet are kept).
     /// Asked before any answer, so a span the build could not use is refused whatever the faces
-    /// hold (CodeRabbit on #29090).
+    /// hold (`CodeRabbit` on #29090).
     ///
     /// # Errors
     ///
@@ -2525,7 +2527,7 @@ impl FootBlend {
         }
         // the faces each side's toe may run on onto past a split of its face, found the first
         // time a toe of that side is off its face ([`FootBlend::onward`])
-        let onward: std::cell::RefCell<[Option<Vec<(FaceId, Vec<LoopId>)>>; 2]> =
+        let onward: std::cell::RefCell<[Option<FacesWithHoles>; 2]> =
             std::cell::RefCell::new([None, None]);
         // whether the foot `p` (`uv` on support `i`) is on `face`, or on a face it runs on onto
         let on_face = |targets: &mut Toes<'_>,

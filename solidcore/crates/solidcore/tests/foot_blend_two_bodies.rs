@@ -407,7 +407,7 @@ fn a_hole_under_the_strip_is_built_over() {
 }
 
 /// The strip query refuses spans it cannot use before it answers for faces with no hole
-/// (CodeRabbit on #29090): on the whole tee, a span that is not a number, one turned round, one
+/// (`CodeRabbit` on #29090): on the whole tee, a span that is not a number, one turned round, one
 /// past the joint's ends and two that overlap are each invalid input; none (the whole joint) and
 /// spans in order are answered.
 #[test]

@@ -362,17 +362,16 @@ pub fn reach_box(points: &[Point3], grow: f64) -> crate::geom::extent3d::Extent3
     )
 }
 
+/// Faces, each with its holes ([`with_holes`]), as [`held_on_any`] reads them.
+pub type FacesWithHoles = Vec<(FaceId, Vec<LoopId>)>;
+
 /// `faces` of `target`, each with its holes ([`hole_loops`]): read once, for [`held_on_any`] to
 /// ask at every point.
 ///
 /// # Errors
 ///
 /// Those of the holes' reading.
-pub fn with_holes(
-    k: &Kernel,
-    target: &mut Brep,
-    faces: &[FaceId],
-) -> Result<Vec<(FaceId, Vec<LoopId>)>> {
+pub fn with_holes(k: &Kernel, target: &mut Brep, faces: &[FaceId]) -> Result<FacesWithHoles> {
     faces
         .iter()
         .map(|&f| Ok((f, hole_loops(k, target, f)?)))

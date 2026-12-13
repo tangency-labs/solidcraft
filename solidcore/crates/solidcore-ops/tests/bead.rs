@@ -1545,7 +1545,7 @@ fn spans_that_meet_tell_a_hole_where_they_meet() {
 }
 
 /// The hole query refuses spans the build refuses on any part, before it answers none for parts
-/// with no hole (CodeRabbit on #29090): overlapping spans on a plain tee, as on a holed one.
+/// with no hole (`CodeRabbit` on #29090): overlapping spans on a plain tee, as on a holed one.
 /// Spans that meet, and no spans (the whole joint), stay usable.
 #[test]
 fn the_hole_query_refuses_overlapping_spans_on_a_part_with_no_hole() {
