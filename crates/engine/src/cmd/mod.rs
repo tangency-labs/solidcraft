@@ -302,6 +302,8 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;

@@ -557,6 +557,10 @@ fn run_side_edge_on_along_its_line(
     solver: &FilletSolver,
     intervals: &mut ExtentNd,
 ) -> Result<bool> {
+    // The continued foot already has its own bounded parameter interval.
+    if solver.foot_trims.contains_key(&side_eu) {
+        return Ok(false);
+    }
     let Some(side_3d) = edge::curve(b, side_edge)?.cloned() else {
         return Ok(false);
     };
@@ -2811,11 +2815,16 @@ impl FilletSolver {
         let side_edge = eu::edge(b, side_eu)?;
 
         // let edgeuse->Surface UV guess = edgeuse->UVTrimCurve(GuessEdgeParameter)
-        get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
-        let mut uv_trim = eu::uv_trim_curve(b, side_eu)?
-            .0
-            .cloned()
-            .ok_or_else(|| invalid("no UV trim curve"))?;
+        let foot = ops.solver().foot_trims.get(&side_eu);
+        let mut uv_trim = if let Some(trim) = foot {
+            trim.clone()
+        } else {
+            get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
+            eu::uv_trim_curve(b, side_eu)?
+                .0
+                .cloned()
+                .ok_or_else(|| invalid("no UV trim curve"))?
+        };
         check_uv_bspline_kind(&uv_trim)?;
         let p2d = uv_trim.evaluate_point(k, guess_edge_parameter)?;
         let uv_guess = Point2::new(p2d.x, p2d.y);
