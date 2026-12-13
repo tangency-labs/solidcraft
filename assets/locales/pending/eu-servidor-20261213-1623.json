@@ -1,0 +1,33 @@
+{
+  "eu": {
+    "sketch_text.fallback_font": "Falta diren glifoek {families} erabiltzen dute",
+    "sketch_text.missing_script_font": "Letra-tipo honek ez ditu {scripts} glifoak eta ez da ordezko letra-tiporik aurkitu; aukeratu letra-tipoaren fitxategi bat",
+    "ui.drawing_balloon.parts_list": "{number}. pieza-zerrenda · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "Globo batek osagai gisa jarritako pieza bat behar du. Ertz hau diseinuaren gorputz propioan dago.",
+    "ui.drawing_balloon_tool.pick": "Egin klik marrazkiaren ikuspegi bateko piezaren ertz batean.",
+    "ui.drawing_balloon_tool.place": "Egin klik orrian globoa kokatzeko.",
+    "ui.drawing_centre_mark_tool.not_round": "Aukeratu zirkulu edo arku bat.",
+    "ui.drawing_centre_mark_tool.pick": "Egin klik marrazkiaren ikuspegi bateko zirkulu edo arku batean haren zentroa markatzeko.",
+    "ui.drawing_image_tool.files": "Irudiak",
+    "ui.drawing_image_tool.place": "Egin klik orrian irudia kokatzeko.",
+    "ui.drawing_panel.balloon": "Globoa",
+    "ui.drawing_panel.center_mark": "Zentro-marka",
+    "ui.drawing_panel.image": "Txertatu irudia",
+    "ui.drawing_panel.number": "Zenbakia",
+    "ui.drawing_panel.revision_tag": "Berrikuspen-etiketa",
+    "ui.drawing_revision_tag.lost": "Bere berrikuspen-errenkada ezabatu da. {revision} erakusten jarraitzen du.",
+    "ui.drawing_revision_tag.no_revision": "Marrazki honek ez du berrikuspenik oraindik. Gehitu lehenengo bat: {search}, eta gero {command}.",
+    "ui.drawing_revision_tag.place": "Egin klik orrian {revision} berrikuspenaren etiketa kokatzeko.",
+    "ui.drawing_revision_tag.shows": "{revision} berrikuspena erakusten du",
+    "ui.drawing_revision_tag.text_hint": "Utzi hutsik berrikuspena erakusteko.",
+    "ui.drawing_ribbon.model_dimensions_added": "Ereduaren kotak: {added} gehitu dira, {skipped} utzi dira kanpoan.",
+    "ui.drawing_ribbon.select_view_first": "Hautatu lehenik orriko ikuspegi bat.",
+    "ui.drawing_title_cell.logo": "Logotipoa…",
+    "ui.drawing_title_cell.remove_logo": "Kendu logotipoa",
+    "ui.drawing_view_to_sheet.copied": "{sheet} orrira kopiatu da.",
+    "ui.drawing_view_to_sheet.here": "Ikuspegia orri honetan dago.",
+    "ui.drawing_view_to_sheet.moved": "{sheet} orrira mugitu da.",
+    "ui.drawing_view_to_sheet.outside": "{sheet} orriko marrazki-eremutik kanpoko ikuspegiak: {count}.",
+    "ui.drawing_view_to_sheet.select_view": "Hautatu lehenik orriko ikuspegi bat."
+  }
+}

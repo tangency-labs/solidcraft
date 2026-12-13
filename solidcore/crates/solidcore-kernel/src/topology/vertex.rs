@@ -1083,6 +1083,14 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
         return Ok(false);
     }
 
+    // Not upstream (#30924): `edges` deduplicates by `EdgeId`, so a closed edge
+    // (`start_vertex == end_vertex == v`) contributes two curve ends at `v` while counting
+    // once in `sedges`. A vertex on a closed edge holds at least three edge ends (e.g. two
+    // closed loops meeting at a figure-eight tangent pinch) and cannot be squeezed out.
+    if crate::topology::edge::is_closed(b, edge1)? || crate::topology::edge::is_closed(b, edge2)? {
+        return Ok(false);
+    }
+
     // WR-727: joining the two edges removes every use of the vertex, so a use that is
     // not one of theirs (a vertex loop in another face, a shell vertex) keeps it
     for vu in vertexuses(b, v)? {
@@ -3024,6 +3032,71 @@ mod tests {
         e0.curve = Some(Curve::from(CompositeCurve::new(3)));
         e0.interval = Extent1d::from_min_max(-1.0, 0.0);
         assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+    }
+
+    /// #30924: a vertex incident to two closed loops (e.g. a figure-eight tangent pinch) or
+    /// one closed loop and one open edge holds 3 or 4 edge ends even though `vertex::edges`
+    /// deduplicates to 2 distinct edges. `is_topological_vertex` must return `false`, and
+    /// `delete_topological_vertex` must refuse with `TopologyFailure::ClosedEdge` without
+    /// mutating either edge's curve or interval.
+    #[test]
+    fn vertex_on_closed_edges_is_not_topological_and_join_leaves_edges_intact() {
+        use crate::error::topology::TopologyFailure;
+        use crate::error::Reason;
+        use crate::primitive::api_curves::create_circle;
+        use crate::topology::brep::p5::delete_topological_vertex;
+
+        let mut k = Kernel::default();
+        // Start from a 2-edge chain at v[1] = (1, 0, 0) and turn both edges into closed circles
+        // meeting tangentially at v[1] with opposite start tangents (+Y and -Y) at parameter 0.
+        let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+        let c1 = create_circle(Point3::new(-4.0, 0.0, 0.0), 5.0).unwrap();
+        let mut c2 = create_circle(Point3::new(-3.0, 0.0, 0.0), 4.0).unwrap();
+        let c2_ivl = c2.natural_interval();
+        c2.reverse_parameterization(&c2_ivl).unwrap();
+
+        for (&edge_id, curve) in e.iter().zip([c1, c2]) {
+            let ivl = curve.natural_interval();
+            let rec = b.edge_mut(edge_id).unwrap();
+            rec.vertices = [v[1], v[1]];
+            rec.curve = Some(Curve::from(curve));
+            rec.interval = ivl;
+        }
+        // Move the outer vertexuses (0 on v[0], 3 on v[2]) onto v[1] so both edges close on v[1].
+        for (old_v, vu_idx) in [(v[0], 0u32), (v[2], 3u32)] {
+            let vu = VertexuseId::from_index(vu_idx);
+            b.vertex_mut(old_v).unwrap().vertexuses.retain(|&u| u != vu);
+            b.vertexuse_mut(vu).unwrap().vertex = Some(v[1]);
+            b.vertex_mut(v[1]).unwrap().vertexuses.push(vu);
+        }
+
+        assert_eq!(edges(&b, v[1], None).unwrap(), vec![e[0], e[1]]);
+        assert!(crate::topology::edge::is_closed(&b, e[0]).unwrap());
+        assert!(crate::topology::edge::is_closed(&b, e[1]).unwrap());
+        assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+
+        let mid_of = |k: &Kernel, b: &Brep, id: EdgeId| {
+            let rec = b.edge(id).unwrap();
+            rec.curve
+                .as_ref()
+                .unwrap()
+                .evaluate_point(k, rec.interval.evaluate(0.5))
+                .unwrap()
+        };
+        let before_e0 = mid_of(&k, &b, e[0]);
+        let before_e1 = mid_of(&k, &b, e[1]);
+        let err = delete_topological_vertex(&mut k, &mut b, true, Some(v[1]), None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SolidError::Failed(ref f)
+                    if matches!(f.reason, Reason::Topology(TopologyFailure::ClosedEdge))
+            ),
+            "expected TopologyFailure::ClosedEdge, got {err:?}"
+        );
+        // Neither edge's curve was mutated before refusal.
+        assert!(mid_of(&k, &b, e[0]).distance(before_e0) < 1e-12);
+        assert!(mid_of(&k, &b, e[1]).distance(before_e1) < 1e-12);
     }
 
     /// #21340: the chain's middle vertex v1 moved `off` from its edges' common end at

@@ -293,9 +293,10 @@ fn is_format_or_bidi(c: char) -> bool {
     )
 }
 
-/// ASCII case-folded key so `Gear.sc` and `gear.sc` collide (Windows / macOS; also within one run on Linux).
+/// Case-folded, NFC key so `Gear.sc` and `gear.sc`, `Étagère.sc` and `étagère.sc`, and one name in
+/// its composed and decomposed forms collide (Windows / macOS; also within one run on Linux).
 fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    solidcraft_io::vfs::name_key(name)
 }
 
 /// File / directory names already in `folder`, keyed by [`name_key`]. Missing folder → empty.
@@ -499,8 +500,9 @@ pub(crate) fn test_fail_clear() {
 /// The components `parent` holds: those made under it, and those it only places, such as a part
 /// it shares with a subassembly read before it (#30170).
 fn children_of(doc: &Document, parent: u64) -> Vec<u64> {
-    let placed = |id: u64| doc.occurrences.iter().any(|o| o.parent == parent && o.component == id);
-    doc.components.iter().filter(|c| c.parent == parent || placed(c.id)).map(|c| c.id).collect()
+    // Gathered once: asking the occurrences again for every component is cubic over a big walk.
+    let placed: HashSet<u64> = doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.component).collect();
+    doc.components.iter().filter(|c| c.parent == parent || placed.contains(&c.id)).map(|c| c.id).collect()
 }
 
 fn owned_body_names(source: &Session, component: u64) -> Vec<String> {
@@ -547,8 +549,20 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
     if wrap {
-        let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+        let _ = import::add_in_component(
+            dest,
+            sf.kind,
+            name,
+            sf.body_names,
+            &sf.invisible,
+            &layers,
+            &materials,
+            name,
+            import::Tree::Step(&sf.import),
+            false,
+        )?;
     } else {
         let _ = import::add_into_component(
             dest,
@@ -559,6 +573,7 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
             sf.body_names,
             &sf.invisible,
             &layers,
+            &materials,
             import::Tree::StepFlat(&sf.import),
             false,
         )?;

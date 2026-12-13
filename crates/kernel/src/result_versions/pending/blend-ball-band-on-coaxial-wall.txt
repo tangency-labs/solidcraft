@@ -1,0 +1,1 @@
+blend: the booleans fillets and chamfers run inside (corners, rim cones, run-outs) take a ball a hair through a coaxial cone or cylinder all round instead of refusing it (#29896)
