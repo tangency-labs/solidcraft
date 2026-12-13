@@ -54,6 +54,9 @@ const METHODS: &[&str] = &[
     "document.selection",
     // Read only: the design's id and revision, which the agent's tools poll to see changes.
     "document.revision",
+    // Read only: the same id and revision, then a line each time the design changes, so the
+    // agent's tools need not poll (#29607).
+    "control.subscribe",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -219,6 +222,7 @@ fn reads_only(id: &str) -> bool {
                 | "render.backends"
                 | "render.settings.get"
                 | "file.slicers"
+                | "file.apps"
                 | "engine.describe"
                 | "plugin.check"
                 | "plugin.tools"
@@ -409,17 +413,42 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
     // Files, and commands that replace, reload, or close the active design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
+    // A library write changes files though it names none (only an id).
+    let file_command = id.starts_with("file.")
+        || id.starts_with("doc.")
+        || matches!(id, "render.export" | "render.start" | "document.close")
+        || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
-    let with_slicer =
-        |question: String| match params.get("slicer").and_then(Value::as_str).filter(|_| id.ends_with("save_mesh") || id.ends_with("send_to_slicer"))
-        {
-            Some(slicer) => format!("{question}, send to {}", slicer.chars().take(200).collect::<String>()),
-            None => question,
+    // An app is named by its `target`: the user added it, and the question says which one starts.
+    let with_slicer = |question: String| {
+        let program = if id.ends_with("send_to_app") {
+            params.get("target")
+        } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
+            params.get("slicer")
+        } else {
+            None
         };
+        match program.and_then(Value::as_str) {
+            // An app: the command it would start, as its template says, so the user can see what runs.
+            Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
+                Some(command) => format!(
+                    "{question}, send to {} (starts: {})",
+                    program.chars().take(200).collect::<String>(),
+                    command.chars().take(400).collect::<String>()
+                ),
+                None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+            },
+            Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+            None => question,
+        }
+    };
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
+    }
+    // A library write says which library and entry it changes, as a file command names its file.
+    if let Some(what) = crate::library_places::write_names(id, params) {
+        return Verdict::Ask(format!("{id}: {what}"));
     }
     // A real propagation saves every design above `path` under `root`: always a question, whatever
     // the paths look like (a relative `root` is still a folder on disk). A dry run writes nothing
@@ -601,6 +630,7 @@ mod tests {
     use serde_json::json;
 
     fn exec(id: &str, params: Value) -> Verdict {
+        solidcraft_engine_app::install();
         request("engine.execute", &json!({"command": id, "params": params}), 5)
     }
 
@@ -646,6 +676,26 @@ mod tests {
             matches!(exec("file.open_in_easyprint", json!({"bodies": ["Part"], "consent": true})), Verdict::Ask(a) if a.contains("upload the model"))
         );
         assert!(matches!(exec("file.send_to_slicer", json!({})), Verdict::Ask(_)));
+        // An app the user added is named in the question, and listing the apps asks nothing.
+        assert!(matches!(exec("file.send_to_app", json!({"target": "Viewer", "format": "sc"})), Verdict::Ask(a) if a.ends_with("send to Viewer")));
+        assert!(matches!(exec("file.send_to_app", json!({})), Verdict::Ask(_)));
+        // With the app known, the question shows the command it would start.
+        let known = solidcraft_engine::apps::AppTarget {
+            id: "gatetest".into(),
+            name: "Gate Test".into(),
+            program: "/opt/gatetest".into(),
+            args: vec!["--title={name}".into(), "{file}".into()],
+            ..Default::default()
+        };
+        // The app list is process-wide and every command run sets it, so another test may reset it
+        // between the two lines: try again until the question is seen with it set.
+        let asked = (0..500).any(|_| {
+            solidcraft_engine::apps::set_targets(std::slice::from_ref(&known));
+            matches!(exec("file.send_to_app", json!({"target": "gatetest"})), Verdict::Ask(a) if a.contains("starts: /opt/gatetest --title={name} {file}"))
+        });
+        solidcraft_engine::apps::set_targets(&[]);
+        assert!(asked, "the question shows the command the app would start");
+        assert!(runs(&exec("file.apps", json!({}))));
     }
 
     /// `path`, `source` and friends are also geometry (curve ids, edges, occurrence ids): those
@@ -771,6 +821,7 @@ mod tests {
     /// reads from its fields in order), still asks.
     #[test]
     fn files_under_other_keys_and_in_lists_ask() {
+        solidcraft_engine_app::install();
         let exec_as = |id: &str, p: &Value, reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
         // File parameters and the commands that are about files ask an endpoint's model; an agent
         // program has the files already.
@@ -838,6 +889,7 @@ mod tests {
     /// the turn asks both, and malformed requests are refused for both.
     #[test]
     fn an_agent_program_is_asked_nothing_about_files_an_endpoint_is() {
+        solidcraft_engine_app::install();
         let exec_as = |id: &str, p: Value, undo_left, reach| request_as("engine.execute", &json!({"command": id, "params": p}), undo_left, reach);
         let cases = [
             ("file.save", json!({})),
@@ -878,6 +930,7 @@ mod tests {
     /// Reading the design, the selection and the view never asks or is refused, whatever the agent.
     #[test]
     fn reading_never_asks_any_agent() {
+        solidcraft_engine_app::install();
         for reach in [Reach::AppOnly, Reach::OwnFiles] {
             for (method, p) in [
                 ("engine.commands", json!({})),
@@ -939,12 +992,60 @@ mod tests {
         assert_eq!(own, Verdict::Run { change: false });
     }
 
+    /// A change to a library place names its folder, so it asks first; listing only reads, and
+    /// rescanning every place runs.
+    #[test]
+    fn library_place_changes_ask() {
+        for (id, p) in [
+            ("library.places.add", json!({"path": "/srv/lib", "kind": "library"})),
+            ("library.places.remove", json!({"path": "/srv/lib"})),
+            ("library.places.set", json!({"path": "/srv/lib", "read_only": true})),
+            ("library.places.refresh", json!({"path": "/srv/lib"})),
+        ] {
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(a) if a.contains("/srv/lib")), "{id} {p}");
+        }
+        assert_eq!(exec("library.places.list", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.places.refresh", json!({})), Verdict::Run { change: true });
+    }
+
+    /// A library write changes files though it names only ids, so each asks first, and its
+    /// question says what it changes; listing a library's entries only reads.
+    #[test]
+    fn library_writes_ask() {
+        let steel = json!({"kind": "material", "value": {"name": "Steel"}});
+        let long = format!("Steel\u{7}{}", "x".repeat(300));
+        for (id, p, question) in [
+            ("library.create", json!({"place": "/srv/lib", "name": "Shop"}), "library.create: /srv/lib, Shop"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": steel}), "library.entry.add: user.shop, Steel"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": {}}), "library.entry.add: user.shop"),
+            (
+                "library.entry.edit",
+                json!({"entry": "user.shop/material-steel", "revision": "0", "definition": steel}),
+                "library.entry.edit: user.shop/material-steel, Steel",
+            ),
+            ("library.entry.remove", json!({"entry": "user.shop/material-steel", "revision": "0"}), "library.entry.remove: user.shop/material-steel"),
+            (
+                "library.entry.copy",
+                json!({"entry": "solidcraft.builtin/material-steel", "to": "user.shop"}),
+                "library.entry.copy: solidcraft.builtin/material-steel, user.shop",
+            ),
+        ] {
+            assert_eq!(exec(id, p.clone()), Verdict::Ask(question.into()), "{id} {p}");
+        }
+        // A hostile name is shown without its control characters and cut at 200 characters.
+        let Verdict::Ask(question) = exec("library.create", json!({"place": "/srv/lib", "name": long})) else { panic!("a write asks") };
+        assert_eq!(question, format!("library.create: /srv/lib, Steel{}", "x".repeat(195)));
+        // Nothing named: the command alone, as before.
+        assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
+        assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
+    }
+
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
     /// name (the read-only ones, `reads_only`, are the listed exceptions).
     #[test]
     fn every_registered_file_and_doc_command_asks() {
         let mut n = 0;
-        for spec in solidcraft_engine::command_specs() {
+        for spec in solidcraft_engine_app::command_specs() {
             if (spec.id.starts_with("file.") || spec.id.starts_with("doc.")) && !reads_only(spec.id) {
                 n += 1;
                 assert!(matches!(exec(spec.id, json!({})), Verdict::Ask(_)), "{}", spec.id);
@@ -980,6 +1081,18 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
+    /// either reach, and its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_subscribe_to_design_changes() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), json!({"changes": true}), Value::Null] {
+                assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
         }
     }
 
@@ -1068,6 +1181,7 @@ mod tests {
             ("doc.open", json!({"path": "other.sc"})),
             ("file.export", json!({"path": "x.stl"})),
             ("file.send_to_slicer", json!({"slicer": "prusa"})),
+            ("file.send_to_app", json!({"target": "viewer"})),
             ("render.export", json!({})),
         ];
         let same = |a: &Verdict, b: &Verdict| std::mem::discriminant(a) == std::mem::discriminant(b);
@@ -1110,7 +1224,7 @@ mod tests {
             ["file.open_in_easyprint", "diagnostics.crash_reports", "file.new", "file.save", "file.save_as", "doc.open", "solid.box", "edit.undo"]
         {
             for alike in look_alikes(id) {
-                assert!(solidcraft_engine::find_command(&alike).is_none(), "{alike:?} resolves");
+                assert!(solidcraft_engine_app::find_command(&alike).is_none(), "{alike:?} resolves");
                 let v = exec(&alike, json!({"path": "part.sc"}));
                 assert!(matches!(v, Verdict::Unknown(_)), "{alike:?}: {v:?}");
                 let batch = json!({"commands": [{"command": "solid.box"}, {"command": alike}]});
@@ -1126,6 +1240,7 @@ mod tests {
     /// command a request runs to its registered id (and the keys "Always allow" remembers match).
     #[test]
     fn requests_run_the_id_the_gate_decided_on() {
+        solidcraft_engine_app::install();
         let mut one = json!({"id": " FILE.Open_In_EasyPrint\u{a0}", "params": {"consent": true}});
         canonicalize("engine.execute", &mut one);
         assert_eq!(one, json!({"command": "file.open_in_easyprint", "params": {"consent": true}}));
@@ -1144,6 +1259,7 @@ mod tests {
     /// "Always allow" for a batch that asks must cover each command that asked, by its own id.
     #[test]
     fn a_batch_that_asks_is_keyed_by_the_commands_that_ask() {
+        solidcraft_engine_app::install();
         let batch = json!({"commands": [
             {"command": "solid.box"},
             {"command": "FILE.SAVE", "params": {"path": "a.sc"}},
@@ -1176,6 +1292,7 @@ mod tests {
     /// `plugin.inspect` would register first) never runs.
     #[test]
     fn plugin_code_never_runs_unasked_from_a_batch() {
+        solidcraft_engine_app::install();
         crate::i18n::install();
         let run = json!({"path": "sample", "approval": "from-inspect", "entry": "make"});
         for spelled in std::iter::once("plugin.run".to_string()).chain(spellings("plugin.run")) {
@@ -1199,6 +1316,7 @@ mod tests {
 
     #[test]
     fn undo_asks_only_past_the_turns_own_changes() {
+        solidcraft_engine_app::install();
         assert_eq!(request("engine.execute", &json!({"command": "edit.undo"}), 1), Verdict::Run { change: true });
         assert!(matches!(request("engine.execute", &json!({"command": "edit.undo"}), 0), Verdict::Ask(_)));
         let batch = json!({"commands": [{"command": "solid.box"}, {"command": "edit.undo"}, {"command": "edit.undo"}]});
@@ -1291,6 +1409,7 @@ mod tests {
     /// alone and in a batch, and the real run keeps asking.
     #[test]
     fn always_allow_for_a_dry_run_does_not_cover_a_real_run() {
+        solidcraft_engine_app::install();
         let dry = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": true}});
         let default = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs"}});
         let real = json!({"command": "assembly.propagate", "params": {"path": "part.sc", "root": "designs", "dry_run": false}});

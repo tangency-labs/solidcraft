@@ -49,6 +49,8 @@ pub struct Chain {
     /// The picks (each once, in order), then what joined them, in the order it joined.
     pub members: Vec<usize>,
     /// Edges the walk met whose smoothness the kernel left undecided: they joined nothing.
+    /// A face walk asks only the edges that could join a face (one across them not yet a
+    /// member), so an edge between two members is not listed.
     pub undecided: Vec<usize>,
 }
 
@@ -98,6 +100,8 @@ impl Smooth {
         if let Some(t) = self.known.get(&e) {
             return Ok(*t);
         }
+        #[cfg(test)]
+        tests::DECIDED.with(|n| n.set(n.get() + 1));
         give_trims(k, b, e)?;
         let t = tangent_all_along(k, b, e, angle)?;
         self.known.insert(e, t);
@@ -508,6 +512,11 @@ pub fn tangent_face_chain_ordered(
             around.dedup();
             for e in around {
                 let across = solidcore::query::edge::edge_faces(b, e)?;
+                if across.iter().all(|g| chain.contains(g)) {
+                    // every face across it has joined already (a one-face edge's only face
+                    // too): smooth or not it adds none, and deciding it is the walk's cost
+                    continue;
+                }
                 match smooth.of(k, b, e, angle)? {
                     Some(Tangency::Tangent) => {}
                     Some(Tangency::Undecided { .. }) => {
@@ -533,4 +542,76 @@ pub fn tangent_face_chain_ordered(
             _ => Err(Error::Exception),
         })
     })?
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
+mod tests {
+    use std::cell::Cell;
+
+    use super::tangent_face_chain_ordered;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    thread_local! {
+        /// Edges [`super::Smooth::of`] decided on this thread (not those it already knew).
+        pub(super) static DECIDED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A stadium's four walls as a sheet (extruded without caps): two flats and two half
+    /// cylinders, each meeting the next across a smooth vertical edge, and eight one-face
+    /// edges top and bottom. A pick of one wall joins the other three, and three faces join
+    /// across three edges: the fourth vertical edge lies between two walls that have both
+    /// joined, and a one-face edge has no face across it, so deciding any of those nine
+    /// changes nothing. The walk once decided all twelve.
+    #[test]
+    fn a_face_walk_decides_only_the_edges_that_can_join_a_face() {
+        let half_turn = std::f64::consts::FRAC_PI_2;
+        let profile = [
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [20.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [20.0, 5.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: -half_turn,
+                end: half_turn,
+            },
+            Curve::Line {
+                start: [20.0, 10.0, 0.0],
+                end: [0.0, 10.0, 0.0],
+            },
+            Curve::Arc {
+                center: [0.0, 5.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: half_turn,
+                end: 3.0 * half_turn,
+            },
+        ];
+        let sheet = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        let (record, order) = sheet.to_record().unwrap();
+        assert_eq!(record.faces.len(), 4);
+        // SolidCraft's smooth-edge angle: half a degree
+        let angle = 0.008_726_646_259_971_648;
+        DECIDED.with(|n| n.set(0));
+        let chain = tangent_face_chain_ordered(&sheet, &order, &[0], angle).unwrap();
+        let decided = DECIDED.with(Cell::get);
+        let mut members = chain.members.clone();
+        members.sort_unstable();
+        assert_eq!(members, vec![0, 1, 2, 3], "{chain:?}");
+        assert!(chain.undecided.is_empty(), "{chain:?}");
+        assert_eq!(decided, 3, "{chain:?}");
+    }
 }

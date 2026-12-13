@@ -61,7 +61,7 @@ fn bearing_block(s: &mut Session) {
 
 #[test]
 fn through_all_never_reads_as_blind_and_blind_never_as_through() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     // Through all from the pocket floor: 35 mm of material, but no depth.
     run(&mut s, "solid.hole", json!({"position": [50, 30, 35], "diameter": 35, "name": "Bore"}));
@@ -91,7 +91,7 @@ fn through_all_never_reads_as_blind_and_blind_never_as_through() {
     assert!(near(&drilled["callout"]["extent"]["depth"], 15.0), "{drilled}");
     assert_eq!(lines(&drilled), ["Ø6.00 ↧ 15.00"]);
     // An 8 mm plate's Ø6.6 through hole reads as through, not as 8 deep.
-    let mut plate = Session::default();
+    let mut plate = crate::session();
     run(&mut plate, "solid.box", json!({"length": 60, "width": 30, "height": 8, "name": "Bracket"}));
     run(&mut plate, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6.6, "name": "H"}));
     assert_eq!(lines(&callout(&mut plate, "H")), ["Ø6.60 THRU"]);
@@ -99,7 +99,7 @@ fn through_all_never_reads_as_blind_and_blind_never_as_through() {
 
 #[test]
 fn a_hole_on_a_pocket_floor_takes_its_depth_from_the_floor() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [50, 30, 35], "diameter": 35, "name": "Bore"}));
     run(&mut s, "solid.hole", json!({"position": [35, 20, 35], "diameter": 10, "depth": 10, "name": "OnFloor"}));
@@ -139,7 +139,7 @@ fn a_hole_on_a_pocket_floor_takes_its_depth_from_the_floor() {
 
 #[test]
 fn counterbore_and_countersink_callouts_keep_their_hole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(
         &mut s,
@@ -188,13 +188,13 @@ fn flange_with_points(s: &mut Session) -> Vec<String> {
 /// hole alone shows no count either way, and an unknown place is refused.
 #[test]
 fn a_callouts_count_can_go_after_its_first_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let ids = flange_with_points(&mut s);
     let at = |s: &mut Session, extra: Value| lines(&callout_with(s, "Holes", Some(&ids[0]), extra));
     assert_eq!(at(&mut s, json!({"count": "after", "decimals": 0})), ["Ø9 THRU (x6)"]);
     assert_eq!(at(&mut s, json!({"count": "before", "decimals": 0})), ["6× Ø9 THRU"]);
     assert_eq!(at(&mut s, json!({"decimals": 0})), ["6× Ø9 THRU"]);
-    let mut one = Session::default();
+    let mut one = crate::session();
     run(&mut one, "solid.box", json!({"length": 60, "width": 30, "height": 8}));
     run(&mut one, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "name": "H"}));
     assert_eq!(lines(&callout_with(&mut one, "H", None, json!({"count": "after", "decimals": 0}))), ["Ø6 THRU"]);
@@ -205,7 +205,7 @@ fn a_callouts_count_can_go_after_its_first_line() {
 
 #[test]
 fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let ids = flange_with_points(&mut s);
     for (id, (x, y)) in ids.iter().zip(POINTS) {
         let c = callout_with(&mut s, "Holes", Some(id), json!({}));
@@ -248,7 +248,7 @@ fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
 /// the merged point find its hole at (10, 0).
 #[test]
 fn both_ids_of_a_merged_sketch_point_find_its_one_hole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 5}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [-10, 0], "id": "q"}));
@@ -269,7 +269,7 @@ fn both_ids_of_a_merged_sketch_point_find_its_one_hole() {
 
 #[test]
 fn suppress_undo_and_parameter_edits_change_the_callout() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "8 mm"}));
     run(&mut s, "parameters.add", json!({"name": "deep", "expression": "12 mm"}));
@@ -321,7 +321,7 @@ fn suppress_undo_and_parameter_edits_change_the_callout() {
 
 #[test]
 fn a_single_hole_at_a_sketch_point_needs_no_point_and_is_lost_with_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
     run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "c"}));
@@ -362,7 +362,7 @@ fn a_single_hole_at_a_sketch_point_needs_no_point_and_is_lost_with_it() {
 
 #[test]
 fn a_tapped_hole_shows_its_thread_not_the_tap_drill() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [90, 30, 40], "thread": "M8", "depth": 12, "name": "Tapped"}));
     let c = callout(&mut s, "Tapped");
@@ -376,7 +376,7 @@ fn a_tapped_hole_shows_its_thread_not_the_tap_drill() {
 
 #[test]
 fn hostile_callout_input_is_refused_without_a_panic() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let ids = flange_with_points(&mut s);
     let holes = id_of(&s, "Holes");
     run(&mut s, "solid.hole", json!({"position": [0, 0, 15], "diameter": 20, "name": "Centre"}));
@@ -453,7 +453,7 @@ fn hostile_callout_input_is_refused_without_a_panic() {
 
 #[test]
 fn a_callout_reads_with_a_drawing_open_and_takes_its_unit_and_language() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
     run(&mut s, "drawing.create", json!({"language": "de-DE", "units": "in"}));
@@ -473,7 +473,7 @@ fn a_callout_reads_with_a_drawing_open_and_takes_its_unit_and_language() {
 
 #[test]
 fn a_thread_depth_of_its_own_gets_its_own_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     // Drilled 15 deep, threaded 10: the drill and the thread each say their own depth.
     run(&mut s, "solid.hole", json!({"position": [90, 30, 40], "thread": "M8", "depth": 15, "thread_depth": 10, "name": "Tapped"}));
@@ -487,7 +487,7 @@ fn a_thread_depth_of_its_own_gets_its_own_line() {
 
 #[test]
 fn a_tapped_hole_takes_every_thread_the_hole_feature_takes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     for (position, thread, name) in [([10, 30, 40], "G 1/4", "G"), ([90, 30, 40], "Rp 1/4", "Rp"), ([10, 52, 40], "1/4-20 unc", "Unc")] {
         run(&mut s, "solid.hole", json!({"position": position, "thread": thread, "depth": 12, "name": name}));
@@ -509,7 +509,7 @@ fn a_tapped_hole_takes_every_thread_the_hole_feature_takes() {
 /// `1/4-20 UNC-2B`, `-LH` likewise), read from the feature, never typed into the callout.
 #[test]
 fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "thread": "M22x1", "thread_class": "6H", "hand": "left", "depth": 15, "name": "T"}));
     let c = callout(&mut s, "T");
@@ -543,7 +543,7 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
     assert_eq!((&left["callout"]["thread"], &left["callout"]["hand"]), (&json!("M8x1"), &json!("left")), "{left}");
     assert_eq!(lines(&left), ["M8x1-LH ↧ 12.00"]);
     // Unified: the class after the series, then the hand.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "thread": "1/4-20 UNC", "thread_class": "2B", "depth": 15, "name": "U"}));
     run(
@@ -562,7 +562,7 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
 /// degrees with decimals of its own, not the lengths'; a small hole never reads 0.
 #[test]
 fn a_callouts_thread_angle_and_small_sizes_read_as_a_drawing_writes_them() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [90, 30, 40], "thread": "M8X1", "depth": 15, "name": "Upper"}));
     run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "thread": "M8x1.25", "depth": 15, "name": "Coarse"}));
@@ -589,7 +589,7 @@ fn a_callouts_thread_angle_and_small_sizes_read_as_a_drawing_writes_them() {
 
 #[test]
 fn a_hole_in_a_moved_body_follows_the_move() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6.6, "name": "H"}));
     run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 5, "depth": 4, "name": "Blind"}));
@@ -608,7 +608,7 @@ fn a_hole_in_a_moved_body_follows_the_move() {
     assert!((at(0) - 145.0).abs() < 1e-6 && (at(1) + 15.0).abs() < 1e-6 && (at(2) + 8.0).abs() < 1e-6, "{b}");
     assert!((dir(2) - 1.0).abs() < 1e-6, "{b}");
     // A copy moved away leaves the hole where it was.
-    let mut c = Session::default();
+    let mut c = crate::session();
     run(&mut c, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut c, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6.6, "name": "H"}));
     run(&mut c, "solid.move", json!({"bodies": ["Plate"], "translate": [100, 0, 0], "copy": true}));
@@ -616,7 +616,7 @@ fn a_hole_in_a_moved_body_follows_the_move() {
     assert!(near(&h["callout"]["start"][0], 15.0), "{h}");
     // Turned over about X through its middle (the Move's origin): it stays over itself, now drilled
     // upwards from z = 0, where a turn about the world's origin would put it at y = -15, z = -8.
-    let mut p = Session::default();
+    let mut p = crate::session();
     run(&mut p, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut p, "solid.hole", json!({"position": [45, 15, 8], "diameter": 5, "depth": 4, "name": "Blind"}));
     run(&mut p, "solid.move", json!({"bodies": ["Plate"], "axis": [1, 0, 0], "angle": "180 deg", "origin": [0, 15, 4]}));
@@ -631,7 +631,7 @@ fn a_hole_turned_about_a_picked_edge_follows_the_edge_where_it_is_now() {
     // The plate is turned over about its bottom front edge (picked at y = 0, z = 0), then lifted
     // 50 mm. Dragging the lift before the turn moves the edge to z = 50, and the turn follows it
     // there (#17974), so the plate ends at z 42..50 and y -30..0.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 5, "depth": 4, "name": "Blind"}));
     let about = json!({"edge": [30, 0, 0], "body": "Plate"});
@@ -651,7 +651,7 @@ fn a_hole_turned_about_a_picked_edge_follows_the_edge_where_it_is_now() {
 
 #[test]
 fn one_feature_can_drill_through_on_one_hole_and_blind_on_another() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     bearing_block(&mut s);
     // 37 deep from z = 40 at q1 (blind), and from the pocket floor at z = 35 under q2 (through).
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
@@ -666,7 +666,7 @@ fn one_feature_can_drill_through_on_one_hole_and_blind_on_another() {
 
 #[test]
 fn a_hole_in_sheet_metal_is_not_supported_yet() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R1", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
@@ -682,7 +682,7 @@ fn a_hole_in_sheet_metal_is_not_supported_yet() {
 
 #[test]
 fn a_hole_in_a_part_placed_twice_reads_once_in_the_parts_own_frame() {
-    let mut a = Session::default();
+    let mut a = crate::session();
     // `component.create` makes the new part the active one, so the plate and its hole are its.
     let made = run(&mut a, "component.create", json!({"name": "Bracket"}));
     let (part, first) = (made["component"].as_u64().unwrap_or_default(), made["occurrence"].as_u64().unwrap_or_default());
@@ -710,7 +710,7 @@ fn a_hole_in_a_part_placed_twice_reads_once_in_the_parts_own_frame() {
 /// own frame, like a hole the part drills itself.
 #[test]
 fn a_root_hole_at_a_point_on_a_moved_part_reads_in_the_parts_own_frame() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Base"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base block"}));
     run(&mut s, "component.create", json!({"name": "Cap", "parent": "root"}));
@@ -738,7 +738,7 @@ fn a_root_hole_at_a_point_on_a_moved_part_reads_in_the_parts_own_frame() {
 
 #[test]
 fn a_later_edit_of_the_holes_own_faces_reads_failed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 5, "depth": 4, "name": "Blind"}));
     assert_eq!(lines(&callout(&mut s, "Blind")), ["Ø5.00 ↧ 4.00"]);
@@ -754,7 +754,7 @@ fn a_later_edit_of_the_holes_own_faces_reads_failed() {
 /// blind hole kept its floor at the feature's depth and read resolved, at its old diameter.
 #[test]
 fn a_later_edit_that_widens_or_narrows_a_holes_wall_reads_failed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     // Ø5 holes on y = 15: blind 4 deep at x = 10 and 23, through at x = 36 and 49.
     for (name, x, depth) in [("BlindA", 10, Some(4)), ("BlindB", 23, Some(4)), ("ThruA", 36, None), ("ThruB", 49, None)] {
@@ -785,7 +785,7 @@ fn a_later_edit_that_widens_or_narrows_a_holes_wall_reads_failed() {
 
 #[test]
 fn one_hole_of_a_feature_filled_in_reads_removed_while_its_sibling_still_reads() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "q1"}));
@@ -803,7 +803,7 @@ fn one_hole_of_a_feature_filled_in_reads_removed_while_its_sibling_still_reads()
 
 #[test]
 fn a_tapped_hole_under_a_recess_gives_its_thread_depth_from_the_start_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 30, "body_name": "Block"}));
     // Counterbored 4 deep, threaded 10 below it: the thread ends 14 below the top, as the
     // drill's 20 does.
@@ -839,7 +839,7 @@ fn a_hole_whose_start_face_a_later_feature_moves_or_covers_reads_failed() {
         assert_eq!(lines(&callout(s, "H")), ["Ø6.00 ↧ 10.00"]);
     };
     // A 30 x 30 cut 4 deep lowers the top round the hole to z = 16: the hole is 6 deep now.
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s);
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 30]}));
@@ -849,14 +849,14 @@ fn a_hole_whose_start_face_a_later_feature_moves_or_covers_reads_failed() {
     let c = callout(&mut s, "H");
     assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!(moved)), "{c}");
     // The top pulled up 5: the hole is 15 deep from it now.
-    let mut p = Session::default();
+    let mut p = crate::session();
     block(&mut p);
     run(&mut p, "solid.press_pull", json!({"face": [45, 15, 20], "distance": 5}));
     assert!(solid_at(&p, 45.0, 15.0, 24.0));
     let c = callout(&mut p, "H");
     assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!(moved)), "{c}");
     // A boss joined over it buries the hole.
-    let mut b = Session::default();
+    let mut b = crate::session();
     block(&mut b);
     run(&mut b, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [5, 5, 20], "operation": "join"}));
     let c = callout(&mut b, "H");
@@ -869,7 +869,7 @@ fn a_through_hole_a_later_join_closes_reads_failed_and_another_body_below_does_n
         run(s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
         run(s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "name": "H"}));
     };
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     // A plate of its own under it, apart: the hole still goes through its plate.
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 5, "corner": [0, 0, -20], "body_name": "Below"}));
@@ -881,7 +881,7 @@ fn a_through_hole_a_later_join_closes_reads_failed_and_another_body_below_does_n
     assert_eq!(c["status"], "failed", "{c}");
     assert_eq!(c["reason"], "a later feature closed the hole or put material on its axis: it is now blind, 8.00 mm deep", "{c}");
     // A boss joined on top buries it.
-    let mut b = Session::default();
+    let mut b = crate::session();
     plate(&mut b);
     run(&mut b, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [5, 5, 8], "operation": "join"}));
     let c = callout(&mut b, "H");
@@ -892,7 +892,7 @@ fn a_through_hole_a_later_join_closes_reads_failed_and_another_body_below_does_n
 #[test]
 fn a_radial_hole_in_a_cylinder_reads_its_depth() {
     // Drilled where the evaluation puts it, on the round face: nothing after it changes it.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
     run(&mut s, "solid.hole", json!({"position": [20, 0, 25], "diameter": 6, "depth": 8, "name": "Radial"}));
     let c = callout(&mut s, "Radial");
@@ -909,7 +909,7 @@ fn plate_with_hole(s: &mut Session) {
 
 #[test]
 fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20}));
     let c = callout(&mut s, "H");
@@ -920,7 +920,7 @@ fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
 #[test]
 fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
     // Holes at x = -40, -20, 0 and 20, all through the plate (which ends at x = 50).
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}));
     let c = callout(&mut s, "H");
@@ -934,14 +934,14 @@ fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
 fn a_modeled_thread_hole_that_a_pattern_or_mirror_copies_is_refused_naming_the_thread() {
     // The thread's groove is cut into the wall, so the copies' faces are not the bore's alone:
     // the callout says that, not that it could not check the face the hole starts on.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "modeled": true, "depth": 12, "name": "T"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["T"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
     let c = callout(&mut s, "T");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("modeled thread")), "{c}");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "hand": "left", "modeled": true, "depth": 12, "name": "T"}));
     run(&mut s, "solid.mirror", json!({"features": ["T"], "plane": "YZ"}));
@@ -949,7 +949,7 @@ fn a_modeled_thread_hole_that_a_pattern_or_mirror_copies_is_refused_naming_the_t
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("modeled thread")), "{c}");
     // The cosmetic thread of the same hole is counted, as before.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 20], "thread": "M10", "modeled": false, "depth": 12, "name": "T"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["T"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
@@ -959,7 +959,7 @@ fn a_modeled_thread_hole_that_a_pattern_or_mirror_copies_is_refused_naming_the_t
 #[test]
 fn a_copy_that_lands_off_the_part_is_no_hole() {
     // Six holes 20 apart from x = -40 would end at x = 60, past the plate's end at 50: five holes.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 6, "spacing1": 20}));
     let c = callout(&mut s, "H");
@@ -970,12 +970,12 @@ fn a_copy_that_lands_off_the_part_is_no_hole() {
 #[test]
 fn the_copy_a_mirror_makes_of_a_hole_is_counted_and_one_on_the_plane_is_not() {
     // Mirrored across x = 0, the hole at -40 has a twin at 40.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
     assert_eq!(lines(&callout(&mut s, "H")), ["2× Ø6.00 THRU"]);
     // A hole on the plane is its own mirror image.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [0, 15, 8], "diameter": 6, "name": "H"}));
     run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
@@ -987,7 +987,7 @@ fn the_copy_a_mirror_makes_of_a_hole_is_counted_and_one_on_the_plane_is_not() {
 #[test]
 fn a_pattern_and_a_mirror_of_a_hole_count_all_their_copies() {
     // Two holes (-40, -20) and their mirror images (20, 40): four.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
     run(&mut s, "solid.mirror", json!({"features": ["H", "P"], "plane": "YZ"}));
@@ -999,7 +999,7 @@ fn copies_that_break_through_where_the_hole_is_blind_are_told_apart() {
     // A pocket 3 deep from x = -10 on (floor at z = 5, so 5 of the plate left). The Ø6 hole at
     // x = -40 is 6 deep (to z = 2), and so is its copy at x = -20; those at 0 and 20 start in the
     // pocket, and 6 deep from z = 5 is past the plate's underside: they are through, not this hole.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "PocketSketch"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -5], "p1": [60, 35]}));
@@ -1018,7 +1018,7 @@ fn copies_that_break_through_where_the_hole_is_blind_are_told_apart() {
 fn two_holes_of_one_feature_in_two_plates_read_their_own_plates_on_one_line() {
     // PlateB's top is flush with PlateA's: one feature drills 2 deep into both, blind in PlateA and
     // through PlateB (1.5 thick).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "body_name": "PlateA"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 1.5, "corner": [100, 0, 6.5], "body_name": "PlateB"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
@@ -1045,7 +1045,7 @@ fn two_holes_of_one_feature_in_two_plates_read_their_own_plates_on_one_line() {
 #[test]
 fn a_hole_at_a_corner_of_its_part_still_reads() {
     // Most of the rim is off the plate: the start face is checked where the hole's wall is.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [2, 2, 8], "diameter": 6, "name": "Corner"}));
     let c = callout(&mut s, "Corner");
@@ -1057,7 +1057,7 @@ fn a_hole_at_a_corner_of_its_part_still_reads() {
 fn a_later_feature_elsewhere_on_the_start_face_leaves_the_callout_resolved() {
     // A second hole 20 mm away and a fillet on the far top edge change the face the first hole
     // starts on, but not where it starts it: both callouts still read.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Block"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "diameter": 6, "depth": 10, "name": "H"}));
     run(&mut s, "solid.hole", json!({"position": [35, 15, 20], "diameter": 6, "name": "Next"}));
@@ -1093,7 +1093,7 @@ fn a_disc_across_a_counterbore_mouth_is_not_an_open_counterbore() {
     // Discs from well inside the Ø16 mouth to well outside it, and exactly its size (the disc
     // touching only the rim), 0.2 thick on the mouth plane at z = 30.
     for d in [4.0, 8.0, 8.5, 12.0, 16.0, 24.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         counterbore_block(&mut s);
         run(
             &mut s,
@@ -1108,7 +1108,7 @@ fn a_disc_across_a_counterbore_mouth_is_not_an_open_counterbore() {
         ("boss outside the mouth", json!({"base": [26, 15, 30], "axis": [0, 0, 1], "diameter": 6, "height": 0.2, "operation": "join"})),
         ("floating above", json!({"base": [15, 15, 40], "axis": [0, 0, 1], "diameter": 6, "height": 2, "operation": "join"})),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         counterbore_block(&mut s);
         run(&mut s, "solid.cylinder", cylinder);
         let c = callout(&mut s, "MB");
@@ -1121,7 +1121,7 @@ fn a_disc_across_a_counterbore_mouth_is_not_an_open_counterbore() {
 fn a_patterned_drilled_blind_hole_counts_its_copies() {
     // Copies at x = -40, -20 and 0 in a plate from x = -50 to 50 (y 15 within 0..30, radius 3):
     // each is the same drill-point hole, 5 deep to the shoulder from z = 8 in an 8 mm plate.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "H"}));
     assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 ↧ 5.00"]);
@@ -1135,7 +1135,7 @@ fn a_patterned_drilled_blind_hole_counts_its_copies() {
 fn a_blind_hole_and_its_coaxial_copy_both_count() {
     // The plate runs from z = -8 to 8: the hole goes 8 -> 3 and its mirror image -8 -> -3, 6 mm of
     // material left between them. Both are Ø6 and 5 deep below their own start faces.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 16, "corner": [-50, 0, -8], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
     assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 ↧ 5.00"]);
@@ -1152,7 +1152,7 @@ fn blind_copies_of_a_hole_on_a_curved_face_count() {
     // copies reaches the axis (12 > 3) or another copy. Four (90 degree steps) put one on the
     // hole's own axis from the other side of the part, three do not.
     for (count, expected) in [(3, "3× Ø6.00 ↧ 8.00"), (4, "4× Ø6.00 ↧ 8.00")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
         run(&mut s, "solid.hole", json!({"position": [20, 0, 25], "diameter": 6, "depth": 8, "name": "Radial"}));
         run(&mut s, "solid.pattern.circular", json!({"features": ["Radial"], "axis": "Z", "count": count}));
@@ -1183,7 +1183,7 @@ fn material_off_the_axis_inside_a_counterbore_or_its_bore_is_not_invisible() {
         ),
         ("box in the bore", "solid.box", json!({"corner": [14, 14, 15], "length": 2, "width": 2, "height": 1, "operation": "join"})),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         counterbore_block(&mut s);
         run(&mut s, command, params);
         assert_not_open(label, &callout(&mut s, "MB"));
@@ -1205,7 +1205,7 @@ fn a_plug_across_a_through_holes_mouth_closes_its_start_and_gives_no_depth() {
     // Plugs of the bore's size that fill its mouth: standing proud, flush with the start face,
     // and a thin one across it. From the start face the hole has no depth at all.
     for (z0, h) in [(7.0, 2.0), (7.0, 1.0), (7.9, 0.3)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         run(&mut s, "solid.cylinder", json!({"base": [15, 15, z0], "axis": [0, 0, 1], "diameter": 6, "height": h, "operation": "join"}));
         assert!(solid_at(&s, 15.0, 15.0, 8.0 - 0.05), "plug {z0}+{h} fills the mouth");
@@ -1216,7 +1216,7 @@ fn a_plug_across_a_through_holes_mouth_closes_its_start_and_gives_no_depth() {
     // A plug clear of the mouth, in the bore or at its exit, makes the hole blind down to the
     // plug's top: the plate's 8 less the top's height.
     for (z0, h) in [(4.0, 1.0), (0.0, 1.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         run(&mut s, "solid.cylinder", json!({"base": [15, 15, z0], "axis": [0, 0, 1], "diameter": 6, "height": h, "operation": "join"}));
         let c = callout(&mut s, "H");
@@ -1235,7 +1235,7 @@ fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() 
     // Slabs under the plate's bottom (the exit, z = 0) from x up: the bore runs x 12..18. Over
     // a third of the exit, and a hundredth inside the bore's line (the axis clear).
     for x in [16.0, 18.0 - 1e-2] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         run(&mut s, "solid.box", json!({"corner": [x, 0, -5], "length": 60.0 - x, "width": 30, "height": 5, "operation": "join"}));
         let c = callout(&mut s, "H");
@@ -1245,13 +1245,13 @@ fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() 
     // On the bore's line, and a thousandth inside it (within the hole's own tolerance), the
     // exit stays open.
     for x in [18.0, 18.0 - 1e-3] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         run(&mut s, "solid.box", json!({"corner": [x, 0, -5], "length": 60.0 - x, "width": 30, "height": 5, "operation": "join"}));
         assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"], "slab from x {x}");
     }
     // A slab across the whole exit closes the hole on its axis: blind, the plate's 8 deep.
-    let mut s = Session::default();
+    let mut s = crate::session();
     through_plate(&mut s);
     run(&mut s, "solid.box", json!({"corner": [0, 0, -5], "length": 60, "width": 30, "height": 5, "operation": "join"}));
     let c = callout(&mut s, "H");
@@ -1263,7 +1263,7 @@ fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() 
     let deep = 8.0 - top;
     assert_eq!(reason(&c), format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"), "{c}");
     // The same off the axis under a countersunk hole's exit.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "type": "countersink", "cs_diameter": 12, "cs_angle": 90, "name": "H"}));
     run(&mut s, "solid.box", json!({"corner": [16, 0, -5], "length": 44, "width": 30, "height": 5, "operation": "join"}));
@@ -1271,7 +1271,7 @@ fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() 
     assert_eq!(reason(&c), exit, "countersink: {c}");
     // A rod (Ø30 along x) drilled from a flat at z = 10 exits on its round underside; a block
     // joined under one side of that exit (y from 1, clear of the axis at y = 0).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "diameter": 30, "height": 60, "body_name": "Rod"}));
     run(&mut s, "solid.box", json!({"corner": [0, -15, 10], "length": 60, "width": 30, "height": 10, "operation": "cut"}));
     run(&mut s, "solid.hole", json!({"position": [30, 0, 10], "diameter": 6, "name": "H"}));
@@ -1281,7 +1281,7 @@ fn material_at_a_through_holes_exit_off_its_axis_reads_the_exit_not_the_start() 
     assert_eq!(reason(&c), exit, "round exit: {c}");
     // A flange joined through a wall at the plate's end, 25 under the exit and touching none of
     // the hole, is in its line past its exit.
-    let mut s = Session::default();
+    let mut s = crate::session();
     through_plate(&mut s);
     run(&mut s, "solid.box", json!({"corner": [55, 0, -30], "length": 5, "width": 30, "height": 30, "operation": "join"}));
     assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.00 THRU"], "the wall is clear of the hole's line");
@@ -1295,7 +1295,7 @@ fn a_through_hole_in_two_plates_far_apart_is_followed_into_the_far_one() {
     // One hole through two 30 x 30 x 2 plates 58 apart (the far plate's top 60 under the start):
     // the far plate is past either plate's own size (its diagonal, about 42) but within the
     // hole's reach, so the hole is followed by where its bodies lie, not by their size.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 98], "body_name": "Near"}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 38], "body_name": "Far"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 100], "diameter": 6, "name": "H"}));
@@ -1312,7 +1312,7 @@ fn a_through_hole_in_two_plates_far_apart_is_followed_into_the_far_one() {
 fn a_callout_after_only_cuts_and_sketches_measures_no_hole_space() {
     // Features that only take material away (more holes, a cut) or add none to a body (a
     // sketch) cannot have put any in the hole's space: the callout reads without a boolean.
-    let mut s = Session::default();
+    let mut s = crate::session();
     through_plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "Next"}));
     run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 5, "width": 30, "height": 3, "operation": "cut"}));
@@ -1335,7 +1335,7 @@ fn a_callout_after_only_cuts_and_sketches_measures_no_hole_space() {
 fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
     // The copy at -40 + 92 = 52 is 2 past the end at x = 50: with radius 3 it cuts a 1 mm deep
     // notch (x 49..50, y 15 +- sqrt(9 - 4)), not a Ø6 hole. The plate has one hole.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 92}));
     assert!(!solid_at(&s, 49.5, 15.0, 4.0) && solid_at(&s, 48.5, 15.0, 4.0));
@@ -1344,7 +1344,7 @@ fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
     assert_eq!(lines(&c), ["Ø6.00 THRU"]);
     assert_eq!(c["callout"]["unlike"], 1, "{c}");
     // Centres 3 apart, less than the diameter 6: the bores merge into one slot. No two Ø6 holes.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 3}));
     let c = callout(&mut s, "H");
@@ -1356,7 +1356,7 @@ fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
 fn blind_copies_with_a_counterbore_or_a_countersink_count() {
     // A Ø6.6 hole 15 deep with a Ø11 x 6.8 counterbore from the top of a 40 mm block, patterned
     // 3 times 30 apart from x = 15: x = 15, 45, 75, all inside the 100 mm block and its margin.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Block"}));
     run(
         &mut s,
@@ -1373,7 +1373,7 @@ fn blind_copies_with_a_counterbore_or_a_countersink_count() {
 fn many_blind_copies_read_in_a_pattern_of_two_hundred() {
     // 200 blind holes 10 apart, each Ø6 and 5 deep, every one inside the plate.
     let n = 200usize;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10.0 * n as f64 + 20.0, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10}));
@@ -1388,7 +1388,7 @@ fn through_copies_whose_rims_are_not_circles_count() {
     // turned about the cylinder's own axis. Three at 120 degrees are three bores; four at 90 degrees
     // are two, as the copies at 0 and 180 are one coaxial bore and so are those at 90 and 270.
     for (count, expected) in [(3, "3× Ø6.00 THRU"), (4, "2× Ø6.00 THRU")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
         run(&mut s, "solid.hole", json!({"position": [20, 0, 25], "diameter": 6, "name": "Radial"}));
         run(&mut s, "solid.pattern.circular", json!({"features": ["Radial"], "axis": "Z", "count": count}));
@@ -1399,7 +1399,7 @@ fn through_copies_whose_rims_are_not_circles_count() {
     }
     // A radial through hole in an R20 cylinder of axis Z: both rims lie on the cylinder, so neither is
     // a circle. Three copies 15 apart along Z (more than the diameter 6) are three bores.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
     run(&mut s, "solid.hole", json!({"position": [20, 0, 10], "diameter": 6, "name": "Radial"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Radial"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 15}));
@@ -1408,14 +1408,14 @@ fn through_copies_whose_rims_are_not_circles_count() {
     assert_eq!(lines(&c), ["3× Ø6.00 THRU"], "{c}");
     // A through hole tilted in a flat plate: both rims are ellipses. The copies are 20 apart along
     // x, past the diameter 6 and inside the plate (x from -50 to 50).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "direction": [0.3, 0, -1], "name": "T"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["T"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
     assert_eq!(lines(&callout(&mut s, "T")), ["3× Ø6.00 THRU"]);
     // A vertical through hole 8 off the axis of a horizontal cylinder (axis X, R20): its rims lie
     // on the cylinder and are no circles. The copies are 25 apart along the cylinder's axis.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 100, "axis": [1, 0, 0], "base": [0, 0, 0]}));
     run(&mut s, "solid.hole", json!({"position": [20, 8, 18.330302779823362], "diameter": 4, "direction": [0, 0, -1], "name": "OffT"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["OffT"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
@@ -1430,7 +1430,7 @@ fn blind_copies_on_a_cone_side_all_count_at_any_pattern_angle() {
     for (count, angle, expected) in
         [(2, Some("120 deg"), "2× Ø4.00 ↧ 6.00"), (2, Some("90 deg"), "2× Ø4.00 ↧ 6.00"), (3, None, "3× Ø4.00 ↧ 6.00"), (6, None, "6× Ø4.00 ↧ 6.00")]
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cone", json!({"radius": 20, "top_radius": 5, "height": 30, "body_name": "Cone"}));
         run(&mut s, "solid.hole", json!({"position": [12, 0, 16], "diameter": 4, "depth": 6, "direction": [0, 0, -1], "name": "Cn"}));
         let mut p = json!({"features": ["Cn"], "axis": "Z", "count": count});
@@ -1450,7 +1450,7 @@ fn parallel_blind_bores_that_never_meet_along_their_axes_are_two_holes() {
     // up from the bottom face z = -8 at x = -37, 3 from the hole's axis and parallel to it, 5 deep.
     // The circles overlap in plan (3 < 6) but the bores' stretches of the axis (z 3..8 and -8..-3)
     // are 6 apart, with material between: two blind Ø6 holes of one depth.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 16, "corner": [-50, 0, -8], "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
     run(&mut s, "solid.pattern.circular", json!({"features": ["H"], "axis": {"origin": [-38.5, 0, 0], "dir": [0, 1, 0]}, "count": 2}));
@@ -1465,7 +1465,7 @@ fn parallel_blind_bores_that_never_meet_along_their_axes_are_two_holes() {
 fn counterbores_that_run_together_or_break_out_are_not_whole_holes() {
     // A Ø6.6 hole 15 deep with a Ø11 x 6.8 counterbore from the top of a 100 x 60 x 40 block.
     let part = |spacing: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Block"}));
         run(
             &mut s,
@@ -1500,7 +1500,7 @@ fn counterbores_that_run_together_or_break_out_are_not_whole_holes() {
 fn countersinks_that_run_together_or_break_out_are_not_whole_holes() {
     // A Ø6.6 hole 15 deep with a Ø11 x 90° countersink from the top of a 100 x 60 x 40 block.
     let part = |spacing: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Block"}));
         run(
             &mut s,
@@ -1544,7 +1544,7 @@ fn a_through_copy_notched_by_an_end_not_along_its_axis_is_unlike() {
     // thickness, its wall open from top to bottom with no edge along its axis. Either way the end
     // slopes, the copy is no Ø6 hole.
     for (bottom, top) in [(48, 43), (43, 48)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
         run(&mut s, "sketch.line", json!({"points": [[-50, 0], [bottom, 0], [top, 8], [-50, 8]], "closed": true}));
         run(&mut s, "sketch.finish", json!({}));
@@ -1563,7 +1563,7 @@ fn a_through_copy_notched_by_an_end_not_along_its_axis_is_unlike() {
     // A round end: a cylinder of radius 3.5 along Y, its axis at x = 50, z = 4, joined to the end of
     // a 100 x 30 x 8 plate, reaches x = 53.5 at most. The copy at -40 + 92 = 52 spans 49..55: past the
     // round end at every height (55 > 53.5), its near side (49 < 50) in the plate.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(
         &mut s,
@@ -1585,7 +1585,7 @@ fn copies_tangent_to_the_hole_read_one_way_across_the_tolerance_band() {
     // Two Ø6 bores 6 apart touch along a line. Within 1e-6 of that (relative) they run into each
     // other and are refused for it; 1e-5 past it they are two holes.
     for spacing in [5.99999, 5.9999999, 6.0, 6.0000001] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole(&mut s);
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing}));
         let c = callout(&mut s, "H");
@@ -1593,7 +1593,7 @@ fn copies_tangent_to_the_hole_read_one_way_across_the_tolerance_band() {
         assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "through {spacing}: {c}");
     }
     let blind = |spacing: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
         run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing}));
@@ -1607,7 +1607,7 @@ fn copies_tangent_to_the_hole_read_one_way_across_the_tolerance_band() {
     let spacing = 6.00001;
     let c = blind(spacing);
     assert_eq!(lines(&c), ["2× Ø6.00 ↧ 5.00"], "blind {spacing}: {c}");
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6.00001}));
     assert_eq!(lines(&callout(&mut s, "H")), ["2× Ø6.00 THRU"]);
@@ -1619,7 +1619,7 @@ fn a_copy_that_continues_the_hole_down_its_own_axis_is_refused_for_what_it_is() 
     // hole's floor and is 5 deeper, so the part has one hole 10 deep whose floor is named for the
     // copy, and the hole has no floor of its own. A callout of 5 deep, or through, would be wrong; it
     // fails and says why.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 40, "corner": [-50, 0, 0], "body_name": "Block"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 40], "diameter": 6, "depth": 5, "name": "H"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 0, -1], "count1": 2, "spacing1": 10}));
@@ -1639,7 +1639,7 @@ fn blind_copies_in_a_torus_read_their_depth_from_the_tube() {
     // floor of the copy is there in the model). Both are 4 deep below their own start faces.
     // Moved 5 or 9 along Y in place of 7, the same working gives the floor 4 below the tube there.
     for k in [5.0_f64, 7.0, 9.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.torus", json!({"major": 20, "minor": 6, "center": [0, 0, 0], "body_name": "Ring"}));
         run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "diameter": 3, "depth": 4, "direction": [0, 0, -1], "name": "Tor"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tor"], "dir1": [0, 1, 0], "count1": 2, "spacing1": k}));
@@ -1658,7 +1658,7 @@ fn a_copy_with_its_rim_on_two_faces_is_unlike_and_the_others_count() {
     // The top end edge (x = 50, z = 8) is chamfered 3, so the chamfer runs from x = 47 to 50. The
     // copy at x = -40 + 4 * 21.5 = 46 spans x 43..49: its rim lies on the top face and on the chamfer,
     // so it is not 5 deep below one start face. The copies at -40, -18.5, 3 and 24.5 are plain.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[50, 15, 8]], "distance": 3, "body": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
@@ -1674,7 +1674,7 @@ fn reading_blind_copies_takes_time_in_proportion_to_their_number() {
     use std::time::{Duration, Instant};
     // A plate with `n` blind copies of one hole.
     let plate = |n: usize| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 10.0 * n as f64 + 20.0, "width": 30, "height": 8, "corner": [-50, 0, 0], "body_name": "Plate"}));
         run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "depth": 5, "name": "H"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10}));
@@ -1746,7 +1746,7 @@ fn a_join_plug_that_stays_a_separate_lump_closes_a_countersunk_hole() {
     // The plug is z 7..8, r = 5. The cone at z = 7 has r = 5: the plug meets the plate along that one
     // circle only (its sides are inside the cavity, r < cone radius), so the join leaves it a lump of
     // its own. It fills the hole's mouth on the axis (the point 0.004 below z = 8 is inside it).
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole_form(&mut s, true);
     cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
@@ -1763,13 +1763,13 @@ fn a_body_of_its_own_never_closes_another_bodys_hole() {
         for (label, make) in
             [("plug", (10.0, 7.0, 1.0)), ("plug in the bore", (6.0, 5.0, 3.0)), ("screw shank", (5.0, -4.0, 14.0)), ("pin", (1.0, -4.0, 14.0))]
         {
-            let mut s = Session::default();
+            let mut s = crate::session();
             plate_with_hole_form(&mut s, countersunk);
             cylinder_on_axis(&mut s, make.0, make.1, make.2, "new", Some("Part"));
             assert_through(&format!("{kind} {label}"), &callout(&mut s, "H"));
         }
         // A cover: a 20 x 20 x 1 box lying on the top face across the mouth.
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole_form(&mut s, countersunk);
         run(&mut s, "solid.box", json!({"corner": [5, 5, 8], "length": 20, "width": 20, "height": 1, "operation": "new", "body_name": "Cover"}));
         assert_through(&format!("{kind} cover"), &callout(&mut s, "H"));
@@ -1786,7 +1786,7 @@ fn join_plugs_of_every_size_close_countersunk_and_plain_holes() {
     // hole all four overlap the plate (r > 3) and also fill the bore's top 1 mm.
     for countersunk in [true, false] {
         for d in [8.0, 10.0, 11.0, 12.0] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             plate_with_hole_form(&mut s, countersunk);
             cylinder_on_axis(&mut s, d, 7.0, 1.0, "join", None);
             assert_closed(&format!("countersunk {countersunk}, plug Ø{d}"), &callout(&mut s, "H"));
@@ -1802,7 +1802,7 @@ fn a_later_cut_that_reopens_the_mouth_reads_through_again() {
     // takes the plug and nothing of the plate) leaves the countersink as it was. On the plain hole
     // (r = 3 all the way) the Ø6 cut leaves a ring (r 3..4) outside the bore: the bore is open.
     for (countersunk, d, cut) in [(true, 10.0, 10.0), (true, 8.0, 8.0), (false, 8.0, 6.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole_form(&mut s, countersunk);
         cylinder_on_axis(&mut s, d, 7.0, 1.0, "join", None);
         assert_closed(&format!("countersunk {countersunk}, plug Ø{d}, before the cut"), &callout(&mut s, "H"));
@@ -1818,7 +1818,7 @@ fn a_later_cut_that_reopens_the_mouth_reads_through_again() {
 
 #[test]
 fn the_closed_case_survives_undo_redo_and_reopening() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole_form(&mut s, true);
     cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
     assert_closed("joined", &callout(&mut s, "H"));
@@ -1827,14 +1827,22 @@ fn the_closed_case_survives_undo_redo_and_reopening() {
     run(&mut s, "edit.redo", json!({}));
     assert_closed("redone", &callout(&mut s, "H"));
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
-    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
     assert_closed("reopened", &callout(&mut reopened, "H"));
+    // Opened with the model the file keeps, not evaluated again: the lump still says which body
+    // the join split it off.
+    let saved = s.model.saved(&s.doc).expect("the model is kept");
+    let bytes = crate::io::write_design_container_with_cache(&s.doc, crate::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = crate::io::read_design_with_model(&bytes).unwrap();
+    let mut reopened = Session::opened(doc, cache.as_ref());
+    assert_eq!(reopened.model.last_recomputed, 0, "the saved model is taken as it is");
+    assert_closed("reopened with its saved model", &callout(&mut reopened, "H"));
 }
 
 #[test]
 fn which_lump_closes_the_hole_does_not_depend_on_any_body_name() {
     // The lump the join split off is renamed: still closed.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole_form(&mut s, true);
     cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "join", None);
     let lump = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Plate").unwrap_or_default();
@@ -1842,11 +1850,11 @@ fn which_lump_closes_the_hole_does_not_depend_on_any_body_name() {
     assert!(s.model.state().bodies.iter().any(|b| b.name == "Stopper"));
     assert_closed("renamed lump", &callout(&mut s, "H"));
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
-    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
     assert_closed("renamed lump, reopened", &callout(&mut reopened, "H"));
     // A body of its own named like a split-off lump ("Plate (1)") closes nothing.
     for countersunk in [true, false] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole_form(&mut s, countersunk);
         cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "new", Some("Plate (1)"));
         assert!(s.model.state().bodies.iter().any(|b| b.name == "Plate (1)"));
@@ -1870,7 +1878,7 @@ fn sixty_four_open_holes_after_a_far_join_measure_no_hole_space() {
     // (a 10 mm boss 2 high, nowhere near a hole): each callout used to cut the hole's whole
     // length out of the plate with a boolean to find nothing in it. Exact faces show the boss
     // and the plate's faces clear of every hole's space, so no boolean is made.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 800, "width": 100, "height": 10, "body_name": "Plate"}));
     for i in 0..8 {
         for j in 0..8 {
@@ -1912,7 +1920,7 @@ fn the_space_prefilter_never_changes_what_a_callout_reads() {
             ("slab at the exit", json!({"corner": [15.0 + d, 0, -3], "length": 10, "width": 30, "height": 3, "operation": "join"})),
         ];
         for (what, p) in tops {
-            let mut s = Session::default();
+            let mut s = crate::session();
             through_plate(&mut s);
             run(&mut s, "solid.box", p);
             let (c, ms) = same_with_and_without_the_prefilter(&format!("{what} at {d}"), &mut s, "H");
@@ -1932,7 +1940,7 @@ fn the_space_prefilter_never_changes_what_a_callout_reads() {
 
 #[test]
 fn the_space_prefilter_measures_what_it_cannot_place() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     through_plate(&mut s);
     // A boss tangent to the bore from outside, standing on the plate: clear, and proved so.
     run(
@@ -1945,7 +1953,7 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
     assert_eq!(ms, 0.0, "{c}");
     // Plugs across the mouth, in the bore and at the exit: never skipped, same answer.
     for (z0, h) in [(7.0, 2.0), (7.9, 0.3), (4.0, 1.0), (0.0, 1.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         cylinder_on_axis(&mut s, 6.0, z0, h, "join", None);
         let (c, _) = same_with_and_without_the_prefilter(&format!("plug {z0}+{h}"), &mut s, "H");
@@ -1953,14 +1961,14 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
     }
     // A hole turned off the axes of the model, one slanted through the plate, and a plate
     // turned with the hole in it, each with material far from the hole joined to it.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "direction": [0.3, 0, -1], "name": "H"}));
     run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
     let (c, _) = same_with_and_without_the_prefilter("a slanted hole", &mut s, "H");
     assert_eq!(c["status"], "resolved", "{c}");
     for near in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         through_plate(&mut s);
         let corner = if near { [15.0 + 2.9, 10.0, 8.0] } else { [50.0, 0.0, 8.0] };
         run(&mut s, "solid.box", json!({"corner": corner, "length": 5, "width": 5, "height": 5, "operation": "join"}));
@@ -1972,7 +1980,7 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
         }
     }
     // A far plate in the hole's line, and a hole through two plates.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 98], "body_name": "Near"}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 38], "body_name": "Far"}));
     run(&mut s, "solid.hole", json!({"position": [15, 15, 100], "diameter": 6, "name": "H"}));
@@ -1985,12 +1993,12 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
     // Counterbore, countersink and a lump the join left of its own.
     for countersunk in [false, true] {
         for (d, z) in [(10.0, 7.0), (14.0, 3.0)] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             plate_with_hole_form(&mut s, countersunk);
             cylinder_on_axis(&mut s, d, z, 1.0, "join", None);
             same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, plug Ø{d} at {z}"), &mut s, "H");
         }
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole_form(&mut s, countersunk);
         run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
         let (c, ms) = same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, far join"), &mut s, "H");
@@ -2001,7 +2009,7 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
         assert_eq!(ms, 0.0, "countersunk {countersunk}, far join: {c}");
         // A block 6.005 from the axis across the hole's line, inside the box test's reach (6 and
         // 2 thousandths of 1 + 6) but outside the countersink's space (6 less 7 thousandths).
-        let mut s = Session::default();
+        let mut s = crate::session();
         plate_with_hole_form(&mut s, countersunk);
         run(&mut s, "solid.box", json!({"corner": [21.005, 10, 8], "length": 5, "width": 10, "height": 5, "operation": "join"}));
         let (c, ms) = same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, join beside the rim"), &mut s, "H");

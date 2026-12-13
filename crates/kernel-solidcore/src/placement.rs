@@ -8,6 +8,7 @@
 //! ([`reflected`]) keeps a record of planes, splines, lines and conics with its parameters too,
 //! each face used from its other side and the edges numbered again; of other geometry it is
 //! the kernel's as well.
+use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
     SupportRecord,
@@ -189,8 +190,8 @@ impl Rigid {
             // The definition moves as the kernel moves it: its supports, leader and centre. A
             // procedural blend's bound takes in the motion's rounding, from its net ([`moved`]).
             Surface::Blend { definition } => Surface::Blend { definition: Box::new(self.blend(definition)?) },
-            // A screw sweep moves exactly with a proper rigid motion: its profile, axis and law
-            // direction; the pitch, stations and map stay, as does the handedness.
+            // A screw sweep moves exactly with a proper rigid motion: its profile, axis, law
+            // direction and offset source move. The pitch, stations and map stay.
             Surface::Sweep { definition } => Surface::Sweep { definition: Box::new(self.sweep(definition)?) },
         })
     }
@@ -202,6 +203,9 @@ impl Rigid {
         }
         let mut d = d.clone();
         d.profile = self.curve(&d.profile)?;
+        if let Some(offset) = &mut d.normal_offset {
+            offset.points = offset.points.map(|point| self.point(point));
+        }
         let SweepMotion::Screw { origin, axis, law, .. } = &mut d.motion;
         *origin = self.point(*origin);
         *axis = self.direction(*axis);
@@ -284,11 +288,11 @@ impl Rigid {
             Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
-            // A sweep's profile and axis point move; its axis, law direction and numbers that
-            // are not coordinates stay within the ceiling.
             Surface::Sweep { definition } => {
                 let SweepMotion::Screw { origin, .. } = &definition.motion;
-                self.curve_fits(&definition.profile) && self.stored_point_fits(*origin)
+                self.curve_fits(&definition.profile)
+                    && self.stored_point_fits(*origin)
+                    && definition.normal_offset.is_none_or(|offset| offset.points.into_iter().all(|point| self.stored_point_fits(point)))
             }
         }
     }
@@ -563,6 +567,45 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     Some(out)
 }
 
+/// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices
+/// and the numbers of its planes, lines and splines within `source`'s tolerance of where `motion`
+/// puts them (a motion made in several steps rounds otherwise).
+pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
+    let Some(mut moved) = moved_record(source, motion) else { return false };
+    let mut brep = brep.clone();
+    let (want, at) = (points_of(&mut moved), points_of(&mut brep));
+    if want.len() != at.len() {
+        return false;
+    }
+    for (want, at) in want.into_iter().zip(at) {
+        if want.iter().zip(&*at).all(|(a, b)| (a - b).abs() <= source.tolerance) {
+            *want = *at;
+        }
+    }
+    moved == brep
+}
+
+/// The vertices of a record and the numbers of its planes, lines and splines.
+fn points_of(brep: &mut Brep) -> Vec<&mut [f64; 3]> {
+    let mut points = Vec::new();
+    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(&mut f.nurbs)) {
+        match s {
+            Surface::Plane { origin, u_axis, v_axis } => points.extend([origin, u_axis, v_axis]),
+            Surface::Spline { points: net, .. } => points.extend(net.iter_mut().flatten()),
+            _ => {}
+        }
+    }
+    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(&mut e.nurbs)) {
+        match c {
+            Curve::Line { start, end } => points.extend([start, end]),
+            Curve::Spline { points: controls, .. } => points.extend(controls),
+            _ => {}
+        }
+    }
+    points.extend(brep.vertices.iter_mut().map(|v| &mut v.point));
+    points
+}
+
 /// A linear map that keeps handedness (rows of a matrix with positive determinant) and a
 /// translation: `p ↦ linear · p + translation`.
 struct Affine {
@@ -618,8 +661,8 @@ impl Affine {
         };
         let p = self.direction(frame.x_axis).map(|x| x * radii[0]);
         let q = self.direction(frame.y_axis).map(|x| x * radii[1]);
-        let t0 = 0.5 * (2.0 * dot(p, q)).atan2(dot(p, p) - dot(q, q));
-        let (sin, cos) = t0.sin_cos();
+        let t0 = 0.5 * (2.0 * dot(p, q)).det_atan2(dot(p, p) - dot(q, q));
+        let (sin, cos) = t0.det_sin_cos();
         let e1: [f64; 3] = std::array::from_fn(|i| cos * p[i] + sin * q[i]);
         let e2: [f64; 3] = std::array::from_fn(|i| cos * q[i] - sin * p[i]);
         let (r1, x_axis) = unit(e1)?;
@@ -775,11 +818,23 @@ impl Reflection {
         })
     }
 
-    /// The surface reflected with its (u, v): planes and splines.
+    /// The column-major affine matrix of this reflection.
+    fn matrix(&self) -> [[f64; 4]; 4] {
+        let (l, t) = (self.0.linear, self.0.translation);
+        [[l[0][0], l[1][0], l[2][0], 0.0], [l[0][1], l[1][1], l[2][1], 0.0], [l[0][2], l[1][2], l[2][2], 0.0], [t[0], t[1], t[2], 1.0]]
+    }
+
+    /// The surface reflected with its (u, v): planes and splines. A plane's axes go as a rigid
+    /// motion carries them ([`Rigid`]): a reflection keeps lengths and angles too, so each axis
+    /// keeps its length and square axes stay square. `rigid_plane_axes` reads no handedness: it
+    /// keeps the new v on the side of the mapped v, so the pair it gives is the reflected pair,
+    /// and the plane's normal comes out against the image of the old one. A plane's axes are not
+    /// always unit: a scaling maps them with the plane's parameters ([`mapped`]), and made unit
+    /// here they put every pcurve off its edge (tangency-labs/solidcore#3675).
     fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
-                let [u_axis, v_axis] = solidcore_ops::affine::orthonormal_axes(self.0.direction(*u_axis), self.0.direction(*v_axis)).ok()?;
+                let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;
                 Surface::Plane { origin: self.0.point(*origin), u_axis, v_axis }
             }
             other => self.0.surface(other)?,

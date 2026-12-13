@@ -74,7 +74,7 @@ pub struct Mesh {
 impl Mesh {
     /// Whether every triangle has one normal at its three corners (a mesh of flat facets, such
     /// as an imported STL), so its simplified levels are lit flat too
-    /// (`solidcore_tess::simplify::Level::smoothed` is for the other meshes). Normals are compared as
+    /// (`cad_geom::simplify::Level::smoothed` is for the other meshes). Normals are compared as
     /// the renderer does: as `f32`, with `-0.0` and `0.0` the same.
     #[must_use]
     pub fn is_flat_lit(&self) -> bool {
