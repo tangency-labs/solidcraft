@@ -58,6 +58,17 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// Leaves out of the sketch `entities` a Delete sends each point that ends one of its curves and
+/// that a curve left out of them also uses: an end the two share. A box round two of three joined
+/// lines takes it with them, and deleting it would take the third line, which nobody picked
+/// (#31717). It stays, with that curve; a point picked alone still takes its curves.
+fn keep_shared_ends(sk: &solidcraft_sketch::Sketch, entities: &mut Vec<String>) {
+    let picked: std::collections::BTreeSet<usize> = entities.iter().filter_map(|id| sk.curve_index(id)).collect();
+    let ends_picked = |q: usize| picked.iter().any(|&c| sk.curves.get(c).is_some_and(|c| c.kind.uses(q)));
+    let used_elsewhere = |q: usize| sk.curves.iter().enumerate().any(|(c, curve)| !picked.contains(&c) && curve.kind.uses(q));
+    entities.retain(|id| sk.curve_index(id).is_some() || sk.point_index(id).is_none_or(|q| !(ends_picked(q) && used_elsewhere(q))));
+}
+
 /// Deletes the views, annotations, tables, placed symbols and placed images `items` name in the
 /// drawing open, as one change through the record's removal
 /// ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A view takes its
@@ -75,7 +86,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && items.iter().all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. }))
     {
         let sketch = s.active_sheet_sketch.as_ref().map(|entry| entry.sketch);
-        let entities = items
+        let mut entities = items
             .iter()
             .map(|item| match item {
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
@@ -83,6 +94,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Ok(sk) = sketch_store::read_for_command(s, &json!({}), cmd) {
+            keep_shared_ends(&sk, &mut entities);
+        }
         let spec = super::find_command("sketch.delete").ok_or_else(|| EngineError::UnknownCommand("sketch.delete".into()))?;
         spec.run_nested_continuing(s, &json!({"entities":entities}))?;
         return serde_json::to_value(SelectionDeleteResult {
@@ -436,15 +450,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         sub(s, "joint.delete", json!({"joint": id}))?;
         done = true;
     }
-    // A point picked with a curve it ends, that a curve left out of the selection also uses,
-    // is an end the two share: a box round two of three joined lines takes it with them, and
-    // deleting it would take the third line, which nobody picked (#31717). It stays, with that
-    // curve; a point picked alone still takes its curves.
-    if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok().cloned()) {
-        let picked: std::collections::BTreeSet<usize> = entities.iter().filter_map(|id| sk.curve_index(id)).collect();
-        let ends_picked = |q: usize| picked.iter().any(|&c| sk.curves.get(c).is_some_and(|c| c.kind.uses(q)));
-        let used_elsewhere = |q: usize| sk.curves.iter().enumerate().any(|(c, curve)| !picked.contains(&c) && curve.kind.uses(q));
-        entities.retain(|id| sk.curve_index(id).is_some() || sk.point_index(id).is_none_or(|q| !(ends_picked(q) && used_elsewhere(q))));
+    if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok()) {
+        keep_shared_ends(sk, &mut entities);
     }
     if !entities.is_empty() {
         if s.active_sketch.is_none() {
