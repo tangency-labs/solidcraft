@@ -7048,7 +7048,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     let t = Tokens::get();
     if matches!(d.kind, Kind::Appearance(_) | Kind::Material { .. }) {
         t.form_card_width + t.form_label_width + t.space_6
-    } else if matches!(&d.kind, Kind::Motion(k) if k.wide()) {
+    } else if matches!(&d.kind, Kind::Motion(k) if k.shows_table()) {
         t.form_card_width * 3.0
     } else if matches!(d.kind, Kind::Weld(_)) {
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
