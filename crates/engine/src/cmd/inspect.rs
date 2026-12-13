@@ -135,7 +135,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              unsaved (changes its file does not hold, as document.inspect's dirty), disk ({len, modified_ns}: size in bytes and \
              modification time in nanoseconds since the Unix epoch as a decimal string, when it was opened or last saved; \
              null without a file, in the browser, or when they could not be read), \
-             document_id (as document.revision). In a plugin run: the design the run started on, as it was before the run. Read-only",
+             document_id (as document.revision), version (the SolidCraft version that answers this, \
+             from its running build). In a plugin run: the design the run started on, as it was before the run. Read-only",
         ),
     CommandSpec::new("sketch.inspect", "Inspect Sketch", crate::checked!("sketch.inspect", sketch_inspect))
         .at("SKETCH", "INSPECT")
@@ -164,6 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.threads", "List Threads", crate::checked!("model.threads", model_threads))
         .icon("inspect")
         .noundo()
+        .read_only()
         .contract(&THREADS_CONTRACT)
         .output(output_schema_for::<ModelThreads>),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
@@ -789,6 +791,7 @@ impl Session {
             unsaved: self.is_dirty(),
             disk: self.disk.map(|d| DiskStamp { len: d.len, modified_ns: d.modified_ns.map(|ns| ns.to_string()) }),
             document_id: self.document_id.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
             param_warnings: Vec::new(),
         }
     }
@@ -1267,6 +1270,8 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces: a point on each, on the named body or the nearest one, or a face's name (#22984).
     let mut faces: Vec<(String, cad_values::Vec3)> = Vec::new();
+    // The points given so far, to tell two picks at one point apart.
+    let mut points: Vec<cad_values::Vec3> = Vec::new();
     // Each body's pick reach, worked out once for the call when a point names no body.
     let mut reach: Option<Vec<Option<solidcraft_geom::Aabb3>>> = None;
     if let Some(list) = p.get("faces") {
@@ -1283,9 +1288,17 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let pt = crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3)).ok_or_else(wrong)?;
+            // Two picks on parts placed apart can be one point in their own frames: each takes
+            // the body under its own pick, not the first one's.
+            let nth = points.iter().filter(|q| **q == pt).count();
+            points.push(pt);
             let body = match v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body")) {
                 Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
-                None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
+                // A pick on the placed model names the body under it: read in that body's frame,
+                // the point can also lie on a body in another frame (#419).
+                None => super::features::picked_bodies_nth(s, pt, nth)
+                    .and_then(|under| under.into_iter().find(|n| st.body(n).is_some_and(|b| face_at(b, pt))))
+                    .or_else(|| body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt)),
             };
             // A clear at the point a look is stored at takes that look away, face or no face: a
             // rebuild can leave the point on none, and its look could not be removed (#29206).
@@ -1755,7 +1768,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
+    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d, _)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
     let user = s
         .doc
         .user_materials

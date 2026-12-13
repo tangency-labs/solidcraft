@@ -38,6 +38,10 @@ macro_rules! unpaged_preferences {
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
             #[serde(deserialize_with = "themes_that_read")]
             custom_themes: Vec<crate::theme_files::ThemeFile> = Vec::new();
+            /// Command dialogs docked beside the navigation bar: per dialog title, "left" or "right" of
+            /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
+            /// away; no Preferences page shows or resets it, like a panel's place.
+            dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
@@ -70,6 +74,14 @@ macro_rules! unpaged_preferences {
             /// the Sketch Palette's Feature Options while it runs with a pen and kept; no Preferences page
             /// shows or resets it. Off: the stroke places a line, as before the shake.
             line_pen_shake_tangent_arc: bool = true;
+            /// The user's library places, in the order their libraries are used, after the built-in library
+            /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "places_that_read")]
+            library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// My Library: the folder new libraries are saved to, listed right after the built-in library.
+            /// Empty where there is no data folder (the browser): then there is no My Library.
+            my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
@@ -205,6 +217,11 @@ macro_rules! unpaged_preferences {
             /// the environment or the organization turns them off. A build without the `usage-stats`
             /// feature keeps the value and does nothing with it.
             usage_statistics: bool = true;
+            /// The side of the navigation bar a command's value box is docked to (#25568): "left",
+            /// "right" or "inward" (above a bar at the bottom, below one at the top); empty: not docked,
+            /// the box opens by its handle. Set by dropping the box near the bar or away from it; no
+            /// Preferences page shows or resets it, like a panel's place.
+            value_box_dock: String = String::new();
             /// A small dot at every vertex wherever edges are drawn (#7834). Off by default: the viewport
             /// draws edges only, as it always has.
             vertex_markers: bool = false;
