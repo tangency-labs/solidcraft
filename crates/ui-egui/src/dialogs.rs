@@ -7430,7 +7430,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
-                let unknown = crate::tool_form::unknown_variable(&app.session.doc, error);
+                // Section Analysis saves numeric planes and slice widths. No expression
+                // survives for the command to turn into a parameter.
+                let unknown = match d.kind {
+                    Kind::Section { .. } => None,
+                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+                };
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;

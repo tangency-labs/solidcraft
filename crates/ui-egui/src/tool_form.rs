@@ -214,7 +214,11 @@ fn show(
             enter
         }
 
-        Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
+        Element::Step { label, value, hint, step, advance } => {
+            let enter = kit::step_row(ui, label, value, hint, step, advance);
+            offer_variable(ui, value);
+            enter
+        }
         Element::Text { label, value, placeholder, changed } => {
             let (entered, edited) = kit::text_row(ui, label, value, placeholder);
             if let Some(changed) = changed {
