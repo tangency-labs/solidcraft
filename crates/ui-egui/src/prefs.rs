@@ -11879,6 +11879,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A card Windows reports twice (once more for a virtual monitor's driver) is one choice: the
+    /// card is saved by its name. The list shows it once, and the next card below it (#32060).
+    #[test]
+    fn graphics_card_picker_lists_a_card_reported_twice_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        // The second report of the card is told apart only by its description: the name decides.
+        let card = ("Discrete card".to_string(), "Discrete card (DiscreteGpu, Dx12)".to_string());
+        let again = ("Discrete card".to_string(), "Discrete card (VirtualGpu, Dx12)".to_string());
+        let software = ("Basic Render Driver".to_string(), "Basic Render Driver (Cpu, Dx12)".to_string());
+        h.app.services.graphics_adapters = vec![card, again, software];
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:0").is_some(), "the card is listed");
+        assert!(crate::scenario::handle_at("dialog:list:graphics_card:2").is_none(), "the card is listed once");
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:1"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Basic Render Driver", "the second entry is the next card");
+        h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:list:graphics_card:0"}})).unwrap();
+        assert_eq!(h.app.preferences.graphics_adapter, "Discrete card");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));
