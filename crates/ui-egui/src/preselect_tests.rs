@@ -297,6 +297,24 @@ fn offset_plane_takes_a_sketch_as_its_plane() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
 }
 
+/// #31406: a circle of a finished sketch selected in the view is no axis for Circular Pattern.
+#[test]
+fn a_selected_sketch_circle_is_not_a_circular_patterns_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Ring"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[40,0],"diameter":10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Ring").unwrap().id;
+    let circle = h.app.session.doc.sketch(sketch).unwrap().curves[0].id.clone();
+    h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: circle }];
+    h.app.start("solid.pattern.circular");
+    h.frames(1);
+    let d = h.app.dialog.as_ref().unwrap();
+    let axis = d.inputs.iter().find(|i| i.label == "Axis").unwrap();
+    assert!(axis.items.is_empty(), "{:?}", axis.items);
+}
+
 /// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
 /// window's curve.
 #[test]

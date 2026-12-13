@@ -2091,7 +2091,8 @@ impl Dialog {
                 continue;
             }
             // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
-            // window that takes sketch curves, as Rib and Web do (#31406).
+            // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
+            // takes it: a circle is no axis.
             let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
                 .then(|| match sel {
                     Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
@@ -2107,6 +2108,7 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
+                    && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty())
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
