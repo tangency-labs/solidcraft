@@ -853,6 +853,45 @@ fn a_named_body_takes_a_pick_on_coincident_faces_even_when_hidden() {
     assert!((body_volume(&mut s, "Small") - 600.0).abs() < 1e-6);
 }
 
+/// The two halves of a split hold the cut face under one name, so a pick on it is on both bodies
+/// and a feature cannot tell which to change. The refusal says that and names the bodies (it said
+/// the reference "no longer exists as it was picked", though it was picked a moment before), and
+/// `body` takes either half.
+#[test]
+fn a_face_pick_on_the_cut_face_of_a_split_asks_for_the_body() {
+    for (command, params) in [
+        ("solid.draft", json!({"faces": [[10, 17.5, 5.5]], "angle": 3, "neutral": "XY"})),
+        ("solid.shell", json!({"faces": [[10, 17.5, 5.5]], "thickness": 1})),
+        ("solid.offset_face", json!({"faces": [[10, 17.5, 5.5]], "distance": 1})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+        run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+        let before = s.doc.features.len();
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(!refused.contains("no longer exists"), "{command}: {refused}");
+        assert!(refused.contains("Body1 and Body1 (1)") && refused.contains("`body`"), "{command}: {refused}");
+        assert_eq!(s.doc.features.len(), before, "{command}: the refused feature is not kept");
+        let mut named = params.clone();
+        named["body"] = json!("Body1 (1)");
+        run(&mut s, command, named);
+    }
+}
+
+/// With two picks, the tie is recorded for the first only. When the pick that is lost is another
+/// (here the cut face of a split part), the refusal must not blame the first pick's bodies.
+#[test]
+fn a_lost_second_pick_is_not_explained_by_the_first_picks_flush_bodies() {
+    let mut s = Session::default();
+    flush_boxes(&mut s);
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [110, 0, 0], "normal": [1, 0, 0]}}));
+    let before = s.doc.features.len();
+    let refused = s.execute("solid.offset_face", &json!({"faces": [[15, 0, 7.5], [110, 10, 5]], "distance": 1})).unwrap_err().to_string();
+    assert!(!refused.contains("Big and Small"), "{refused}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// A pick on one body's own face, with several bodies in the design, saves that body in the
 /// feature, so rebuilds don't depend on which body is nearest.
 #[test]
@@ -1881,4 +1920,47 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     let on_first = if world.bodies[0].name == "Stock" { Pt::new(10.0, 10.0, 20.0) } else { Pt::new(45.0, 5.0, 40.0) };
     assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
     same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
+}
+
+/// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
+#[test]
+fn a_negative_face_extrude_cuts_a_filleted_cylinder_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":10,"body_name":"Body1"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[10,0,10]],"radius":2}));
+    run(&mut s, "solid.extrude", json!({"face":[0,0,10],"face_body":"Body1","distance":-9,"operation":"cut"}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["closed"], true);
+    // Start with pi*10^2*10, remove the radius-8 cap down 9 mm, and the
+    // outer top corner rounded at R2. Revolving the removed corner about Z
+    // gives 2*pi*integral_0^2 (8+x)*(2-sqrt(4-x^2)) dx
+    // = 2*pi*(8*(4-pi)+4/3).
+    let expected = 1000.0 * PI - 64.0 * PI * 9.0 - 2.0 * PI * (8.0 * (4.0 - PI) + 4.0 / 3.0);
+    let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-5, "{volume} vs {expected}");
+}
+
+/// Refs #2939: clearance on a partial spherical pocket must accept both face-edit commands.
+#[test]
+fn spherical_pocket_offset_and_press_pull_preserve_clearance_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 20}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 20], "radius": 10, "operation": "cut"}));
+    for (command, params, radius) in [
+        ("solid.offset_face", json!({"faces": [[0, 0, 10]], "distance": -0.5}), 10.5_f64),
+        ("solid.press_pull", json!({"face": [0, 0, 9.5], "distance": 0.5}), 10.0_f64),
+    ] {
+        run(&mut s, command, params);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1);
+        assert_eq!(m["bodies"][0]["closed"], true);
+        // The sphere's centre is on the box's top; its lower hemisphere is the pocket.
+        let want = 30.0 * 30.0 * 20.0 - 2.0 * PI * cad_geom::det::powi(radius, 3) / 3.0;
+        let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-3, "{command}: {got} vs {want}");
+    }
 }

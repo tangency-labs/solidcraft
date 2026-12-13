@@ -252,6 +252,8 @@ pub struct OffsetExecutive {
     merge_results: bool,
     create_offset_solid: bool,
     shell_faces: Vec<FaceId>,
+    /// The cavity source's collapsed triangles were given planar charts.
+    pub(super) recharted_shell_triangles: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -415,6 +417,7 @@ impl OffsetExecutive {
             merge_results: false,
             create_offset_solid: false,
             shell_faces: Vec::new(),
+            recharted_shell_triangles: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -1391,12 +1394,14 @@ impl OffsetExecutive {
                 );
                 let extension = if let Some((thread, definition)) = thread.filter(|_| margin != 0.0)
                 {
-                    crate::sweep::screw::continue_screw_support(
+                    let lift = crate::sweep::screw::retained_screw_lift(base, definition);
+                    crate::sweep::screw::continue_screw_support_with_lift(
                         kernel,
                         definition,
                         margin,
                         thread.turns,
                         self.approximation_tol_3d,
+                        lift,
                     )?
                 } else {
                     // (a margin of zero: the base itself)
@@ -2859,8 +2864,18 @@ impl OffsetExecutive {
                                 if eu::faceuse(original, edgeuse)? == Some(faceuse) {
                                     let radial = input_edgeuse_radial(original, edgeuse)?;
                                     let radial_faceuse = input_edgeuse_faceuse(original, radial)?;
+                                    let beside = input_faceuse_face(original, radial_faceuse)?;
                                     for radial_face in self.faceuse_to_faces.seconds(radial_faceuse)
                                     {
+                                        // (not upstream, solidcore#3454) the two meet again,
+                                        // away from this edge: the merge finds that cut
+                                        if self.opening_cuts_again(
+                                            original,
+                                            result,
+                                            [(face, offset_face), (beside, radial_face)],
+                                        )? {
+                                            continue;
+                                        }
                                         relate_surface_pair(
                                             result,
                                             &mut no_ssi,
@@ -2934,6 +2949,45 @@ impl OffsetExecutive {
         );
         self.offset_brep = offset;
         result
+    }
+
+    /// (not upstream, solidcore#3454) Whether the offsets of two faces of `original` that
+    /// share an edge, each given with its face, meet a second time away from that edge:
+    /// one face is open, on a plane, and the other's offset is on another kind of surface
+    /// and passes through that plane ([`passes_plane`]). The open face's copy stays on
+    /// its plane and the edge the two share lies in it, where the other's offset ends; so
+    /// an offset with vertices on both sides of the plane crosses it elsewhere too (the
+    /// far side of a cylinder lying through an opening's plane), and that cut is not the
+    /// edge the two already share. A plane meets a plane in one line only, so two plane
+    /// faces stay related.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    fn opening_cuts_again(
+        &self,
+        original: &Brep,
+        offset: &Brep,
+        pair: [(FaceId, FaceId); 2],
+    ) -> Result<bool> {
+        let [first, second] = pair;
+        for ((open, _), (_, other)) in [(first, second), (second, first)] {
+            if !self.shell_faces.contains(&open) {
+                continue;
+            }
+            let Some(plane) = super::consumed::plane(original, open)? else {
+                continue;
+            };
+            let planar = offset
+                .face(other)?
+                .surface
+                .as_ref()
+                .is_none_or(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            if !planar && passes_plane(offset, other, plane)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Builds a face from the supplied offset surface (`BuildOffsetOfFaceuse`).
@@ -3932,6 +3986,26 @@ fn relates_mated_offsets(
         return Ok(true);
     }
     tangent_sector()
+}
+
+/// (not upstream, solidcore#3454) Whether face `f` of the offset body `offset` passes
+/// through `plane`: one of its vertices lies beyond the plane and one on the other side,
+/// each by more than its own tolerance and the body's (far above the rounding of its
+/// height over the plane).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn passes_plane(offset: &Brep, f: FaceId, plane: super::consumed::Plane) -> Result<bool> {
+    let (mut beyond, mut short) = (false, false);
+    for vertex in face_vertices(offset, f)? {
+        let vertex = offset.vertex(vertex)?;
+        let height = plane.normal.dot(vertex.point - plane.origin);
+        let clear = offset.tolerance() + vertex.tolerance;
+        beyond |= height > clear;
+        short |= height < -clear;
+    }
+    Ok(beyond && short)
 }
 
 fn relate_surface_pair(
