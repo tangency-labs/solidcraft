@@ -1006,6 +1006,14 @@ impl HeldBody for Loopback {
         Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
     }
 
+    fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        // solidcore's integration on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(crate::topo::own_face_area(&self.body, face, accuracy)))
+    }
+
     fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
         // solidcore's exact test on its own body; ids are its record's indices.
         let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
@@ -1431,6 +1439,20 @@ mod tests {
             assert_eq!(given.record(), want.record(), "{what}");
             assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
         }
+    }
+
+    /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
+    /// as solidcore's on its own body, with no record made: every face of a drilled box.
+    #[test]
+    fn a_held_bodys_face_areas_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
+            assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

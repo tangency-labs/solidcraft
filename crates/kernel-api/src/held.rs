@@ -565,6 +565,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The exact area (mm²) of face `face` (its [`HeldTopology`] id), as trimmed, to within
+    /// `accuracy` of it (relative), `Ok(None)` when the kernel cannot tell: what telling a face of
+    /// no area from a sliver asks. `None`: the router integrates the record's.
+    fn face_area(&self, _face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        None
+    }
+
     /// The kernel's own full validity check of the body: what the router asks of a body a
     /// feature keeps (the check at the end of a feature). `faces`: the faces to check, by
     /// [`HeldTopology`] id (`None`: the whole body; a kernel may check the whole body anyway).
