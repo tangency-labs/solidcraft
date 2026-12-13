@@ -161,10 +161,7 @@ fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: u
         .iter()
         .map(|x| {
             // Checked before narrowing: on wasm32 `as usize` would wrap a huge count to a small one.
-            x.as_i64()
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|v| *v >= 1 && *v <= most)
-                .ok_or_else(|| "bad knot multiplicity".to_string())
+            x.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1 && *v <= most).ok_or_else(|| "bad knot multiplicity".to_string())
         })
         .collect::<R<_>>()?;
     let raw: Vec<f64> = values.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
