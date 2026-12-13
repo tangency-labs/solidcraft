@@ -11864,6 +11864,81 @@ fn end_plate_inspect_lists_the_free_ends_that_fit() {
     assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
+/// #30889: on a mitred end the inspect reply's section (the sketch's outline) and the default
+/// plate are where the member meets the end plate's back face: on the end face itself for
+/// outward plates; for inward ones, moved along the tilt by the depth the member is cut back,
+/// 10 for a plate 10 thick and 22 with a face plate 12 thick on it (45°: tan = 1).
+#[test]
+fn end_plate_on_a_mitred_end_draws_the_section_where_the_member_meets_the_plate() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let end = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let middle = |lo: f64, hi: f64| (lo + hi) / 2.0;
+    let mut got = Vec::new();
+    for (direction, face) in [("outward", None), ("inward", None), ("inward", Some(12.0))] {
+        let mut p = json!({"faces": [end.clone()], "direction": direction});
+        if let Some(t) = face {
+            p["face_plate"] = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": t});
+        }
+        let id = run(&mut s, "frame.end_plate", p)["feature"].as_u64().unwrap();
+        let reply = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+        let outline: Vec<[f64; 2]> =
+            reply["section"][0].as_array().unwrap().iter().map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap()]).collect();
+        let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+            ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+        });
+        let solidcraft_doc::FeatureKind::FrameEndPlate { plate, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+        let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+        got.push(([middle(lo[0], hi[0]), middle(lo[1], hi[1])], [middle(num(&plate.x0), num(&plate.x1)), middle(num(&plate.y0), num(&plate.y1))]));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let [(face_own, _), (ten, _), (twenty_two, _)] = got[..] else { panic!("{got:?}") };
+    assert!(face_own[0].abs() < 1e-6 && face_own[1].abs() < 1e-6, "outward: on the end face, about its centre: {got:?}");
+    assert!((ten[0].abs() - 10.0).abs() < 1e-6 && ten[1].abs() < 1e-6, "inward 10: moved 10 along the tilt: {got:?}");
+    assert!((twenty_two[0] - 2.2 * ten[0]).abs() < 1e-6 && twenty_two[1].abs() < 1e-6, "inward 10 + 12: 22 the same way: {got:?}");
+    for (section, plate) in &got {
+        assert!((section[0] - plate[0]).abs() < 1e-3 && (section[1] - plate[1]).abs() < 1e-3, "the default plate centred on the section: {got:?}");
+    }
+}
+
+/// The default plate covers every end's section where its member meets the plate: a symmetric
+/// profile takes mitres that slope opposite ways on one type, their sections moved apart.
+#[test]
+fn an_inward_default_plate_covers_each_ends_section_where_its_member_meets_it() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let a = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let b = face_pick(&s, "B", [18.5, 18.5, 0.0], [r, -r, 0.0]);
+    let face_plate = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": 12});
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [a, b], "face_plate": face_plate}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(id).unwrap();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, plate, .. } = &f.kind else { panic!() };
+    assert_eq!(ends.len(), 2, "both ends on one type");
+    let (vals, before) = (s.doc.evaluation_values(), s.model.state_before(id));
+    let boxes: Vec<([f64; 2], [f64; 2])> = ends
+        .iter()
+        .map(|e| {
+            let fr = solidcraft_doc::end_plate::end_frame(&s.doc, &vals, f.component, &before, e).unwrap();
+            fr.section_at(22.0)[0].iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+                ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+            })
+        })
+        .collect();
+    let centre = |(lo, hi): ([f64; 2], [f64; 2])| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (c0, c1) = (centre(boxes[0]), centre(boxes[1]));
+    assert!((c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() > 40.0, "the two sections lie apart: {boxes:?}");
+    let lo = [boxes[0].0[0].min(boxes[1].0[0]), boxes[0].0[1].min(boxes[1].0[1])];
+    let hi = [boxes[0].1[0].max(boxes[1].1[0]), boxes[0].1[1].max(boxes[1].1[1])];
+    let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+    let got = [num(&plate.x0), num(&plate.y0), num(&plate.x1), num(&plate.y1)];
+    let want = [lo[0] - 20.0, lo[1] - 20.0, hi[0] + 20.0, hi[1] + 20.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-3), "both sections and 20 all round: {got:?} {want:?}");
+}
+
 /// The faces an end can be (what `fitting` tries, and the view picks through the frame while the
 /// Endplate Connector picks ends): a member's faces across its line, not those along it.
 #[test]
@@ -12257,6 +12332,23 @@ fn end_plate_hostile_params_never_panic() {
     }
 }
 
+#[test]
+fn redefining_a_trim_in_a_turned_component_reads_its_world_plane_as_the_command_did() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BarLine"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[100, 0, 0], [300, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [40, 70, 0], "capture": true}));
+    run(&mut s, "frame.member", json!({"sketch": "BarLine", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Bar"}));
+    let params = json!({"members": ["Bar"], "to": {"plane": {"origin": [160, 0, 0], "normal": [1, 0, 0]}}});
+    let trim = run(&mut s, "frame.trim", params.clone())["feature"].as_u64().unwrap();
+    let made = s.doc.feature(trim).unwrap().kind.clone();
+    run(&mut s, "timeline.redefine", json!({"feature": trim, "command": "frame.trim", "params": params}));
+    assert_eq!(s.doc.feature(trim).unwrap().kind, made);
+}
+
 /// Column `C` (an I-beam 200 x 200, web 8, flanges 12) along Y at x 600, turned so a flange faces
 /// −X at x 500, and the 40 tube `B` along X from the origin to it, turned the same way so its
 /// plate's x runs across the flange. With `B`'s end at x 500, picked.
@@ -12374,6 +12466,30 @@ fn end_plate_edits_keep_the_mating_surface() {
     params["face_plate"] = json!({"x0": -80, "x1": 80, "y0": -60, "y1": 60, "thickness": 8});
     redefine(&mut s, &params);
     assert_eq!(mating_of(&s, "Plates"), None);
+}
+
+/// In an inch design a mating hole of `1 - w` is 1 in less `w` (0.2 in), as the rebuild reads it: the
+/// command accepts it, and the flange loses four holes of 0.8 in (20.32 mm), not a refusal for
+/// 1 mm less 5.08 mm.
+#[test]
+fn end_plate_mating_sizes_beside_a_parameter_read_in_the_designs_unit() {
+    let (mut s, end) = beam_onto_column();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let before = measured(&mut s, "C").1;
+    run(
+        &mut s,
+        "frame.end_plate",
+        json!({"faces": [end], "name": "Plates",
+            "plate": {"x0": "-80 mm", "x1": "80 mm", "y0": "-60 mm", "y1": "60 mm", "thickness": "10 mm"},
+            "holes": [{"x": "50 mm", "y": "30 mm"}, {"x": "-50 mm", "y": "30 mm"}, {"x": "50 mm", "y": "-30 mm"}, {"x": "-50 mm", "y": "-30 mm"}],
+            "mating": {"hole": "1 - w"}}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(mating_of(&s, "Plates").and_then(|m| m.hole), Some("1 - w".into()));
+    let lost = before - measured(&mut s, "C").1;
+    let want = 4.0 * PI * 10.16 * 10.16 * 12.0;
+    assert!(rel(lost, want) < 1e-3, "{lost} vs {want}");
 }
 
 /// Mating numbers that won't do never drop the holes silently: a size out of range is a warning

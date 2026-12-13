@@ -7,7 +7,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGridMode, Direction, FeatureKind, MAX_CUT_CELLS, SketchId};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
+use super::features::{add_feature, built_length, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
 use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
@@ -74,7 +74,7 @@ fn size_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<solidcraft
     check_expr(s, &e, Kind::Length, cmd, key)?;
     // A bare number means the design's unit: the minimum is checked on the length it will be.
     let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-    let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+    let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
     if !(v.is_finite() && v >= CELL_GRID_MIN_SIZE) {
         return Err(bad(cmd, format!("`{key}` must be at least {CELL_GRID_MIN_SIZE} mm, not {v} mm")));
     }
@@ -204,7 +204,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
             for (c, axis) in coords.into_iter().zip(["x", "y"]) {
                 let e = expr(&serde_json::json!({ "v": c }), "v").ok_or_else(want)?;
                 let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-                let x = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
+                let x = built_length(s, &typed).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
                 if !(x.is_finite() && x.abs() < 1e9) {
                     return Err(bad(cmd, format!("cell_origin {axis} is out of range")));
                 }
@@ -319,7 +319,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &e, Kind::Length, cmd, "corner_radius")?;
             // A bare number means the design's unit.
             let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-            let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("corner_radius: {err}")))?;
+            let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("corner_radius: {err}")))?;
             if !(v.is_finite() && v >= 0.0) {
                 return Err(bad(cmd, format!("`corner_radius` must be 0 or more, not {v} mm")));
             }
@@ -342,7 +342,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &e, Kind::Length, cmd, "margin")?;
             // A bare number means the design's unit.
             let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-            let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("margin: {err}")))?;
+            let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("margin: {err}")))?;
             if !(v.is_finite() && v >= 0.0) {
                 return Err(bad(cmd, format!("`margin` must be 0 or more, not {v} mm")));
             }
@@ -369,7 +369,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let d = req_expr(cmd, p, "depth").map_err(|_| bad(cmd, "give `depth` or `through_all: true`"))?;
         check_expr(s, &d, Kind::Length, cmd, "depth")?;
-        let v = s.doc.eval(&d, Kind::Length).map_err(|err| bad(cmd, format!("depth: {err}")))?;
+        let v = built_length(s, &d).map_err(|err| bad(cmd, format!("depth: {err}")))?;
         if !(v.is_finite() && v > 0.0) {
             return Err(bad(cmd, format!("`depth` must be more than 0, not {v}")));
         }
