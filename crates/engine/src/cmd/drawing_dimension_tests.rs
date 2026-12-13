@@ -5940,6 +5940,58 @@ fn a_flat_pattern_dimension_follows_its_flat() {
     assert_eq!(read(&mut s, &hole)["status"], "ok", "{}", read(&mut s, &hole));
 }
 
+/// A stepped plate, the review's case: an L-shaped 2 mm base, 100 wide to y = 40 and 50 wide to
+/// y = 60, with a flange of 20 on its y = 60 edge. On the flat two outline edges face +y: the
+/// flange's free edge (x 0 to 50) and the step at y = 40 (x 50 to 100). A dimension from the free
+/// edge to the bottom edge follows a flange grown by 4 mm, within the 10 mm reach (five
+/// thicknesses), and reads what `sheet.flat_pattern` reports. Grown by 25 mm the free edge is
+/// beyond the reach and the step is another edge facing +y, so the dimension is ambiguous: it never
+/// reads the step instead. Grown back, it reads the free edge again.
+#[test]
+fn a_flat_edge_moved_beyond_its_reach_beside_another_facing_its_way_is_ambiguous() {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [50, 40], [50, 60], [0, 60], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    let flange = run(&mut s, "sheet.flange", json!({"edges": [[25, 60, 2]], "height": 20}))["feature"].clone();
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    // The outline's highest y on the flange's side (x < 50) is its free edge; the lowest, its bottom.
+    let ys = |s: &mut Session| {
+        let flat = in_the_model(s, "sheet.flat_pattern", json!({}));
+        let points: Vec<[f64; 2]> = flat["outline"][0].as_array().unwrap().iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]).collect();
+        let free = points.iter().filter(|p| p[0] < 50.0 - 1e-6).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let low = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let step = points.iter().filter(|p| p[0] > 50.0 + 1e-6).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        (free, low, step)
+    };
+    let (free, low, step) = ys(&mut s);
+    assert!(free > 60.0 && (step - 40.0).abs() < 1e-9, "free edge {free}, step {step}");
+    let added = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [25, free]}, "b": {"edge": [50, low]}}}));
+    assert!((value_of(&added) - (free - low)).abs() < 1e-9, "{added}");
+    let d = added["dimension"].clone();
+    let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": d}));
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 24}}));
+    let (moved, low, _) = ys(&mut s);
+    assert!((moved - free - 4.0).abs() < 1e-6, "{free} → {moved}");
+    let near = read(&mut s);
+    assert_eq!(near["status"], "ok", "{near}");
+    assert!((value_of(&near) - (moved - low)).abs() < 1e-9, "{near}");
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 45}}));
+    let (far, _, _) = ys(&mut s);
+    assert!((far - free - 25.0).abs() < 1e-6, "{free} → {far}");
+    let beyond = read(&mut s);
+    assert_eq!(beyond["status"], "ambiguous", "{beyond}");
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 20}}));
+    let back = read(&mut s);
+    assert_eq!(back["status"], "ok", "{back}");
+    assert!((value_of(&back) - (free - low)).abs() < 1e-9, "{back}");
+}
+
 /// A flat pattern dimension goes only on a flat pattern view, names places the flat has, and a
 /// saved one names finite places: each refused in words, nothing added.
 #[test]

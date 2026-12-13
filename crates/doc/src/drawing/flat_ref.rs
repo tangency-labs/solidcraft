@@ -2,9 +2,11 @@
 //! edge, a bend line, a corner where two straight edges meet, or a round cut-out. A flat's panels
 //! and bends carry no feature history, so a reference is the flat's own geometry, saved where it
 //! lay and which way it faced: it is found again as the nearest one of its kind that faces the
-//! same way (a bend line or a round cut-out only within [`REACH_THICKNESSES`] of where it was), so
-//! a dimension follows its edge when a flange gets taller or the K-factor changes, is lost when the
-//! flat has no such place, and is ambiguous when two are as near. Coordinates are the flat's own,
+//! same way, within [`REACH_THICKNESSES`] of where it was. An edge or a corner that is the only one
+//! facing its way is found however far it moved, so a dimension follows a flange's free edge when
+//! the flange gets taller. A dimension is lost when the flat has no such place, and ambiguous when
+//! two are as near, or when the nearest of several facing the same way is beyond the reach: it
+//! never quietly measures another place. Coordinates are the flat's own,
 //! as `sheet.flat_pattern` reports them, before the view's quarter turn.
 
 use cad_geom::loop_lines::{LoopCorner, StraightRun, circle_marks, facing, foot, loop_circle, parallel, same_way, straight_runs};
@@ -127,8 +129,9 @@ pub struct FlatFeatures {
 /// How far, in sheet thicknesses, a bend line or a round cut-out may lie from where a reference
 /// saved it and still be found as the one it names. A change of K-factor, bend radius or thickness
 /// moves them by less than a thickness; a removed one is then lost, never taken for another.
-/// Edges and corners have no such reach: a taller flange moves its free edge as far as it grows, and
-/// they are told apart by the way they face.
+/// An edge or a corner has no such reach while it is the only one facing its way (a taller flange
+/// moves its free edge as far as it grows); with others facing that way, one beyond the reach is
+/// ambiguous ([`followed`]).
 pub const REACH_THICKNESSES: f64 = 5.0;
 
 /// What two places' distances from a saved place may differ by and still tie: then neither is the
@@ -143,6 +146,17 @@ fn one<T: Copy>(mut found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Sta
         [] => Err(lost()),
         [first, second, ..] if second.0 - first.0 <= TIE => Err(Status::Ambiguous(Vec::new())),
         [first, ..] => Ok(first.1),
+    }
+}
+
+/// The edge or corner of `found` (all facing the saved way) that a reference names: the only one,
+/// however far it moved; else the nearest within `reach`, ambiguous when none is, as a stepped
+/// outline's other edge might be the one nearer to where a moved edge was.
+fn followed<T: Copy>(found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status) -> std::result::Result<T, Status> {
+    match found.as_slice() {
+        [only] => Ok(only.1),
+        [] => Err(lost()),
+        _ => one(found, reach, || Status::Ambiguous(Vec::new())),
     }
 }
 
@@ -171,9 +185,9 @@ impl FlatFeatures {
     }
 
     /// Where `r` is on this flat: the nearest place of its kind that faces its way (an edge's
-    /// normal, a bend's line either way, both of a corner's normals), a bend line within
-    /// [`REACH_THICKNESSES`] of where it was. Lost when the flat has none, ambiguous when two are as
-    /// near.
+    /// normal, a bend's line either way, both of a corner's normals) within [`REACH_THICKNESSES`] of
+    /// where it was, or an edge or a corner that is the only one facing its way ([`followed`]). Lost
+    /// when the flat has none, ambiguous when two are as near or several are and none is in reach.
     pub fn find(&self, r: &FlatRef) -> std::result::Result<FlatPlace, Status> {
         let at = v(r.at());
         let lost = |what: &'static str| move || Status::lost(format!("the flat pattern has no {what} now"));
@@ -181,7 +195,7 @@ impl FlatFeatures {
         match r {
             FlatRef::Edge { away, .. } => {
                 let found = self.edges.iter().filter(|e| same_way(e.away, v(*away))).map(|e| (to_line([e.a, e.b]), FlatPlace::Line([e.a, e.b])));
-                one(found.collect(), f64::INFINITY, lost("straight edge facing that way"))
+                followed(found.collect(), self.reach(), lost("straight edge facing that way"))
             }
             FlatRef::Bend { along, .. } => {
                 let way = [Vec2::ZERO, v(*along)];
@@ -190,7 +204,11 @@ impl FlatFeatures {
             }
             FlatRef::Corner { away, .. } => {
                 let found = self.corners.iter().filter(|c| same_way(c.away[0], v(away[0])) && same_way(c.away[1], v(away[1])));
-                one(found.map(|c| (c.at.dist(at), FlatPlace::Point(c.at))).collect(), f64::INFINITY, lost("corner between edges facing those ways"))
+                followed(
+                    found.map(|c| (c.at.dist(at), FlatPlace::Point(c.at))).collect(),
+                    self.reach(),
+                    lost("corner between edges facing those ways"),
+                )
             }
             FlatRef::Hole { .. } => self.hole(r).map(|(centre, _)| FlatPlace::Point(centre)),
         }
@@ -330,6 +348,27 @@ mod tests {
         assert!(matches!(f.find(&FlatRef::Bend { at: [50.0, 31.0], along: [-1.0, 0.0] }), Err(Status::Lost(..))));
         assert_eq!(f.hole(&FlatRef::Hole { at: [39.0, 35.0] }), Ok((Vec2::new(30.0, 35.0), 5.0)));
         assert!(matches!(f.hole(&FlatRef::Hole { at: [50.0, 46.0] }), Err(Status::Lost(..))));
+    }
+
+    /// A stepped outline, the review's case: two edges face +y, at y = 40 (x 50 to 100) and y = 60
+    /// (x 0 to 50). One saved on the y = 60 edge at (25, 60) still finds it 9 mm on (a flange grown
+    /// that much). Once that edge has moved to y = 85 it is 25 mm away and the y = 40 edge 32 mm
+    /// (√(25² + 20²)), neither within the 10 mm reach, so the reference is ambiguous, never read on
+    /// the y = 40 edge.
+    #[test]
+    fn a_stepped_outlines_edge_moved_far_is_ambiguous() {
+        let run = |a: [f64; 2], b: [f64; 2]| StraightRun { a: v(a), b: v(b), away: Vec2::new(0.0, 1.0) };
+        let stepped = |top: f64| FlatFeatures {
+            edges: vec![run([100.0, 40.0], [50.0, 40.0]), run([50.0, top], [0.0, top])],
+            thickness: 2.0,
+            ..FlatFeatures::default()
+        };
+        let saved = FlatRef::Edge { at: [25.0, 60.0], away: [0.0, 1.0] };
+        assert_eq!(stepped(69.0).find(&saved), Ok(FlatPlace::Line([Vec2::new(50.0, 69.0), Vec2::new(0.0, 69.0)])));
+        assert_eq!(stepped(85.0).find(&saved), Err(Status::Ambiguous(Vec::new())));
+        // Alone, the same edge is followed however far it moved.
+        let alone = FlatFeatures { edges: vec![run([50.0, 85.0], [0.0, 85.0])], thickness: 2.0, ..FlatFeatures::default() };
+        assert_eq!(alone.find(&saved), Ok(FlatPlace::Line([Vec2::new(50.0, 85.0), Vec2::new(0.0, 85.0)])));
     }
 
     /// A place as near two of its kind names neither: ambiguous.
