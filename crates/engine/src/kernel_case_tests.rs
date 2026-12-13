@@ -68,3 +68,24 @@ fn a_refused_fillet_rebuilds_as_a_rig_entry_with_its_code() {
     let fits = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "0.5 mm"});
     assert!(rebuild(&s, "solid.fillet", &fits, "abc123").is_err(), "a fillet that builds has no case");
 }
+
+/// #19546: the application's error for a failed operation names the design's feature and body
+/// (here a refused fillet reported under its feature's name); the case built from it names
+/// neither, in its entry or its records.
+#[test]
+fn a_case_holds_no_name_the_applications_error_quotes() {
+    let s = wall();
+    let fillet = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+    let mut scratch = s.scratch();
+    let case = solidcraft_kernel::kernel_case("solid.fillet", "abc123", || {
+        scratch.execute("solid.fillet", &fillet).map_err(|e| format!("feature `Customer bracket` on body `Secret wall`: {e}"))
+    })
+    .unwrap();
+    let entry: Value = serde_json::from_slice(&case.entry).unwrap();
+    assert!(entry["outcome"].get("engine_error").is_none(), "{}", entry["outcome"]);
+    assert!(entry["outcome"]["kernel_error"].is_string());
+    let text = format!("{}{}", String::from_utf8_lossy(&case.entry), gunzip(&case.bodies));
+    for name in ["Customer bracket", "Secret wall", "Private sketch"] {
+        assert!(!text.contains(name), "{name} in the case");
+    }
+}

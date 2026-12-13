@@ -58,7 +58,9 @@ fn failing(events: &[Event]) -> Option<usize> {
 }
 
 /// The kernel case of a traced run that failed with `error` in `command`: the failing call and the
-/// calls that made its operands, with the records those started from.
+/// calls that made its operands, with the records those started from. `error` is the
+/// application's, which may name the design's features and bodies, so the case does not hold it:
+/// the failing call's own error and code say what failed.
 ///
 /// # Errors
 /// Why there is none: the failure is no kernel call's, or a body it needs came from nothing traced.
@@ -144,7 +146,9 @@ pub(crate) fn of_failure(events: &[Event], command: &str, error: &str, commit: &
         "calls": calls,
         "bodies": bodies,
         "result": [],
-        "outcome": {"ran": false, "engine_error": error, "kernel_error": kernel_error},
+        // the kernel's own words only: the application's error (`error`) quotes the design's
+        // feature and body names, and the case holds none of them
+        "outcome": {"ran": false, "kernel_error": kernel_error},
         "traced_ops": ops,
         "fixes": crate::smlib_trace::fixes(),
         "solidcraft": commit,
