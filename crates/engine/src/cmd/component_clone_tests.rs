@@ -1572,6 +1572,36 @@ fn paste_new_refuses_world_capture_through_external_placement_of_shared_descenda
     assert!(err.contains("outside the copied component tree"), "{err}");
 }
 
+/// A copy made by Paste New asks for its own bodies' names, not its source's: with a
+/// configuration that suppresses the source and not the copy, the copy keeps `Plate (2)`, which
+/// the copied features after it use, instead of taking `Plate` from the suppressed source.
+#[test]
+fn paste_new_copies_keep_their_names_where_a_configuration_suppresses_the_source() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"name":"First","length":10,"width":10,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.move", json!({"bodies":["Plate"],"translate":[0,0,5]}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = |s: &Session| {
+        s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().clone()
+    };
+    let first = copied(&s);
+    let key = format!("suppress:{}", first.name);
+    run(&mut s, "config.configure", json!({"params":[],"features":["First", first.name.clone()]}));
+    run(&mut s, "config.row", json!({"name":"Both","values":{"suppress:First":false, key.clone():false}}));
+    run(&mut s, "config.row", json!({"name":"Without","values":{"suppress:First":true, key.clone():false}}));
+    run(&mut s, "config.activate", json!({"row":"Without"}));
+    assert_eq!(copied(&s).body_names, ["Plate (2)"]);
+    let moved = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Move { .. })).unwrap().id;
+    assert_eq!(s.model.result(moved).and_then(|r| r.error.clone()), None);
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    let plate = state.body("Plate (2)").unwrap_or_else(|| panic!("{names:?}"));
+    near(solidcraft_kernel::measure(&plate.body).unwrap().centroid.z, 10.0);
+    assert_eq!(names, ["Plate (2)"]);
+    assert_eq!(copied(&s).requested_body_names, ["Plate (2)"]);
+}
+
 #[test]
 fn paste_new_and_move_copy_keep_external_hole_on_reassigned_component() {
     for via_move_copy in [false, true] {
