@@ -1818,7 +1818,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
     }
-    if two_distances && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+    if (two_distances || taper_grabbed) && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
         // The viewport press queued restoring the old form field after release. The canvas
         // editor now has the keyboard, so that stale restoration must not take it back.
         d.restore_value_focus = false;
@@ -3696,7 +3696,8 @@ fn taper_handle(
         let txt = format!("{deg:.1}");
         *value = format!("{}°", txt.trim_end_matches('0').trim_end_matches('.'));
     }
-    r.is_pointer_button_down_on() || r.dragged()
+    // A press by another button is the view's (its menu, the camera), not a grab.
+    (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
 }
 
 /// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
