@@ -3140,10 +3140,16 @@ impl RegularityForms {
         let qu_x_qv = cross_bounded(&qu, &qv, b)?;
         let q_x_qv = cross_bounded(&q, &qv, b)?;
 
-        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically on v = 1.
-        let g = dot_bounded(&quu, &q_x_qu, b)?;
-        let Some(g_tilde) = g.div_v1() else {
-            return Ok(None);
+        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically there.
+        // If Q is independent of v, g is identically zero, as is its quotient.
+        let g_tilde = if dv_q == 0 {
+            Bounded::exact(Bernstein2::constant(0.0))
+        } else {
+            let g = dot_bounded(&quu, &q_x_qu, b)?;
+            let Some(quotient) = g.div_v1() else {
+                return Ok(None);
+            };
+            quotient
         };
 
         let (au_tilde, av, n_tilde, r_vec, w2, l_form, m_form, n_form) = if let Some(w) =
