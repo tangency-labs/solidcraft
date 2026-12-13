@@ -19738,6 +19738,11 @@ fn sequential_fillet_over_acute_convex_mitre_seam() {
 /// A prism on a closed spline (two cubic halves meeting with vertical tangents) with its top
 /// rim rounded at `r`: its two rounds are procedural blends.
 fn spline_prism_rim_rounded(r: f64) -> Body {
+    spline_prism_rim_rounded_along([0.0, 0.0, 1.0], r)
+}
+
+/// [`spline_prism_rim_rounded`], its profile extruded along `direction`.
+fn spline_prism_rim_rounded_along(direction: [f64; 3], r: f64) -> Body {
     let bezier = |p: [[f64; 2]; 4]| Curve::Nurbs {
         degree: 3,
         points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
@@ -19747,22 +19752,14 @@ fn spline_prism_rim_rounded(r: f64) -> Body {
         bezier([[-20.0, 0.0], [-20.0, 15.0], [20.0, 18.0], [20.0, 0.0]]),
         bezier([[20.0, 0.0], [20.0, -12.0], [-20.0, -15.0], [-20.0, 0.0]]),
     ];
-    let body = extrude(
-        &profile,
-        [0.0, 0.0, 1.0],
-        10.0,
-        0.0,
-        DraftCorner::Curvature,
-        true,
-    )
-    .unwrap();
+    let body = extrude(&profile, direction, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
     let (record, order) = body.to_record().unwrap();
     let top: Vec<usize> = (0..record.edges.len())
         .filter(|&i| {
             record.edges[i]
                 .vertices
                 .iter()
-                .all(|&v| record.vertices[v as usize].point[2] == 10.0)
+                .all(|&v| record.vertices[v as usize].point[2] > 5.0)
         })
         .collect();
     assert_eq!(top.len(), 2, "the top rim is the two halves");
@@ -20154,12 +20151,14 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
 /// fewer per station, the curve its net's row to rounding. The net keeps every station's knot
 /// three times. The spline prism's side is two Bezier patches meeting at y = 0, so off y = 0 no
 /// station sits on a knot line of either support, and every inner knot of a rail there is double.
+/// The prism is extruded obliquely: a round between the cap and a side pushed straight out of it
+/// is built in closed form on the profile, not traced (#27669).
 #[test]
 fn a_traced_rounds_rails_hold_a_double_knot_where_their_net_is_c1() {
     use solidcore::nurbs::b_spline_surface::SurfParamType;
     use solidcore::topology::edgeuse::p1 as eu1;
     all_fixes();
-    let body = spline_prism_rim_rounded(2.0);
+    let body = spline_prism_rim_rounded_along([0.2, 0.0, 1.0], 2.0);
     solidcore_ops::session::with_body("rail knots", &body, |k, b| {
         let mut rails = 0;
         for &f in &b.face_list().to_vec() {
