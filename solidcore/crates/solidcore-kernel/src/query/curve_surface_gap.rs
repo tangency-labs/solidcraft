@@ -65,6 +65,7 @@ use crate::{Result, SolidError};
 
 mod cone_residual;
 pub(crate) mod polynomial_pieces;
+mod screw_cylinder_section;
 
 /// A direction's knot samples (parameter, spacing, span index) and its slack.
 /// A direction's pieces of a box, its overshoot, and the part past a knot line taken as an
@@ -3432,16 +3433,16 @@ pub fn curve_face_gap_bound_within_counted(
 }
 
 /// Encloses a retained cubic screw rail's gap to the extended cylinder.
-pub(crate) fn cubic_rail_cylinder_gap(
+fn cubic_rail_cylinder_gap(
     k: &Kernel,
     cone: &crate::surface::cone::Cone,
     curve: &BSplineCurve,
-    range: [f64; 2],
 ) -> Result<Option<f64>> {
+    let interval = curve.natural_interval();
     let Ok(curve) = NurbsCurve::of(curve) else {
         return Ok(None);
     };
-    cone_residual::cone_curve_gap_bound(k, cone, &curve, range)
+    cone_residual::cone_curve_gap_bound(k, cone, &curve, [interval.min(), interval.max()])
 }
 
 /// Not upstream (tangency-labs/solidcraft#21215 review): [`curve_face_gap_bound_within`]
