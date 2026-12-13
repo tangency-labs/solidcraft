@@ -11,8 +11,11 @@ never edit `BASE` or `RESULT_VERSIONS` in `../../result_versions.rs`, or another
   boolean: a cut whose flat end grazes a cylindrical face keeps the face whole (#27975)
   ```
 
-- The families are `make`, `boolean`, `blend`, `offset`, `split` and `exchange` (`Family` in
-  `../../result_versions.rs`). A change to two families adds two files.
+- The families are `make`, `boolean`, `blend`, `offset`, `split`, `exchange` and `sketch`
+  (`Family` in `../../result_versions.rs`). A change to two families adds two files.
+- `sketch` is the sketch solver and what a sketch feature makes of its curves (offsets,
+  profiles): a solver change that solves some sketch to another place, or solves one that failed
+  before, adds a `sketch-` file, so designs saved with the old solve solve it again on open.
 
 Each file raises its family's number by one: the build reads this folder (`crates/kernel/build.rs`)
 and gives each family its `BASE` number plus the number of its files here. Two pull requests that

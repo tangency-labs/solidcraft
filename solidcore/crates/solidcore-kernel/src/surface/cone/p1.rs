@@ -139,6 +139,7 @@ use crate::error::{
     ignore_status, ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
@@ -148,7 +149,9 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{max3, BIG_DOUBLE, EFF_ZERO, INFINITE_PARAMETER, PI, UNDEF_DOUBLE};
+use crate::math::{
+    max3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, INFINITE_PARAMETER, PI, UNDEF_DOUBLE,
+};
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
     BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
@@ -812,8 +815,9 @@ impl Cone {
     /// TopRadius, StartAngle, EndAngle, Height, bSwapUV, bInsideOut,
     /// bMakeNurbGenCurve)`), without NURB. The semi-angle is
     /// `atan2(top - bot, height)` in degrees (`0` when the radii agree within
-    /// `SM_EFF_ZERO`); the generator line runs from `origin + bot_radius X` over the
-    /// heights `[0, height]`.
+    /// `SM_EFF_ZERO`), stepped up by a few ulps where a top radius of zero would
+    /// otherwise come out below zero (tangency-labs/solidcore#3689); the generator line
+    /// runs from `origin + bot_radius X` over the heights `[0, height]`.
     #[must_use]
     pub fn new_bounded(
         origin: Point3,
@@ -849,6 +853,36 @@ impl Cone {
         let radius_diff = top_radius - bot_radius;
         if radius_diff.abs() > EFF_ZERO {
             cone.semi_angle_deg = det::atan2(radius_diff, height) * 180.0 / PI;
+            // Not upstream (tangency-labs/solidcore#3689): the radius at the top is
+            // `bot + tan(semi-angle) height` (`Self::radius`), the semi-angle kept in
+            // degrees, so it carries the angle's rounding times `height / cos^2`. A top on
+            // the axis of a nearly flat cone came out below zero (-6.9e-12 for a radius of
+            // 100 falling over 0.1), past the cone check's `-EFF_ZERO` (`Bad Cone Radius`).
+            // The semi-angle is stepped up to the next doubles, each widening the top,
+            // until the radius there is not negative: the nearest representable angle
+            // whose cone does not pass its apex. The bottom radius is `bot` exactly, and a
+            // top radius above zero has nothing to step for. A few steps cover the
+            // rounding of `atan2`, the degrees and `tan`. The stepped angle is kept only
+            // where its top radius is the requested one within `EFF_ZERO_SQRT (1 + bot)`,
+            // the tolerance within which this module takes two end radii as one
+            // (`Cone::rebuild_step_from_nurb_parameters`, WR-385): on a cone so flat that
+            // one step of the angle moves the top by more (radius 1e6 falling over 1e-6:
+            // one step about 220), no double angle gives the requested top, and the angle
+            // is kept as `atan2` gave it, refused as before.
+            if top_radius >= 0.0 {
+                let rounded = cone.semi_angle_deg;
+                for _ in 0..16 {
+                    if cone.radius(height) >= 0.0 {
+                        break;
+                    }
+                    cone.semi_angle_deg = next_up(cone.semi_angle_deg);
+                }
+                let top = cone.radius(height);
+                let near = (top - top_radius).abs() <= EFF_ZERO_SQRT * (1.0 + bot_radius.abs());
+                if !(top >= 0.0 && near) {
+                    cone.semi_angle_deg = rounded;
+                }
+            }
         }
 
         // The parameterization of the generator is the height from the origin.
@@ -1105,6 +1139,31 @@ impl Cone {
         cylinder.finish_canonical(k, OP_CYL_CANONICAL)
     }
 
+    /// Construct a cylinder from a written analytic placement. For a signed
+    /// coordinate axis, the quarter-turn of the reference direction is exact.
+    /// Form both radial axes from that direction so the stored frame has one scale.
+    ///
+    /// # Errors
+    /// Those of [`Self::create_canonical_cylinder`].
+    pub fn create_canonical_cylinder_from_written_frame(
+        k: &Kernel,
+        placement: &Axis2Placement,
+        radius: f64,
+    ) -> Result<Self> {
+        let axis = placement.z_axis();
+        let x = placement.x_axis();
+        let y = placement.y_axis();
+        let placement = if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
+            && axis.dot(x) == 0.0
+            && axis.dot(y) == 0.0
+        {
+            Axis2Placement::from_stored(placement.origin(), x, axis.cross(x))
+        } else {
+            *placement
+        };
+        Self::create_canonical_cylinder(k, &placement, radius)
+    }
+
     /// The cylinder of `radius` about the placement's Z axis over the angles
     /// `start_angle..end_angle` (degrees) and the height `[0, height]` along it, with its NURB.
     ///
@@ -1240,18 +1299,8 @@ impl Cone {
     /// allows for it.
     #[must_use]
     pub fn distance_lower_bound(&self, point: Point3) -> Option<f64> {
-        if !self.rev.planar_generator {
-            return None;
-        }
-        let frame = &self.rev.position;
-        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
-        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
-        let square =
-            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
-        if !(unit(x) && unit(y) && unit(z) && square) {
-            return None;
-        }
-        let d = point - frame.origin();
+        let (x, y, z) = self.orthonormal_axes()?;
+        let d = point - self.rev.position.origin();
         let h = d.dot(z);
         let rho = det::hypot(d.dot(x), d.dot(y));
         let slope = self.tan_semi_angle();
@@ -1268,6 +1317,65 @@ impl Cone {
         let size = 1.0 + (point - self.rev.position.origin()).length() + self.base_radius.abs();
         self.distance_lower_bound(point)
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
+    }
+
+    /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
+    /// `tolerance` from the cylinder carried on past its domain both ways along the axis, past
+    /// the margin [`Self::misses_by`] allows for rounding. `false` for a cone that is not a
+    /// cylinder ([`Self::is_cylinder`]) and where the frame is not known in closed form
+    /// ([`Self::distance_lower_bound`]). Across the axis the segment is a 2D segment and the
+    /// cylinder a circle between the radii at the segment's ends' heights: the distance from
+    /// the axis is convex along a segment, so the segment lies inside by more than `tolerance`
+    /// when both its ends do, and outside when its point nearest the axis does. A ray along a
+    /// bore's axis (a hole's, square to the face it is drilled in) is answered here without a
+    /// solve.
+    #[must_use]
+    pub fn segment_misses_by(&self, a: Point3, b: Point3, tolerance: f64) -> bool {
+        if !self.is_cylinder() {
+            return false;
+        }
+        let Some((x, y, z)) = self.orthonormal_axes() else {
+            return false;
+        };
+        let origin = self.rev.position.origin();
+        let (da, db) = (a - origin, b - origin);
+        let (ra, rb) = (self.radius(da.dot(z)), self.radius(db.dot(z)));
+        // (the radius is linear along the axis: between the ends' radii when both have one sign)
+        if (ra * rb).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        let (ra, rb) = (ra.abs(), rb.abs());
+        let size = 1.0 + da.length().max(db.length()) + self.base_radius.abs();
+        let margin = tolerance + 1.0e-9 * size;
+        let (pa, pb) = (
+            Point2::new(da.dot(x), da.dot(y)),
+            Point2::new(db.dot(x), db.dot(y)),
+        );
+        let inside = det::hypot(pa.x, pa.y).max(det::hypot(pb.x, pb.y)) < ra.min(rb) - margin;
+        let (ex, ey) = (pb.x - pa.x, pb.y - pa.y);
+        let span = ex * ex + ey * ey;
+        let t = if span > 0.0 {
+            (-(pa.x * ex + pa.y * ey) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let nearest = det::hypot(pa.x + t * ex, pa.y + t * ey);
+        let outside = nearest > ra.max(rb) + margin;
+        (inside || outside) && margin.is_finite()
+    }
+
+    /// The axes of the cone's frame, when its generator is planar and the frame orthonormal to
+    /// `1e-12` ([`Self::distance_lower_bound`]).
+    fn orthonormal_axes(&self) -> Option<(Vec3, Vec3, Vec3)> {
+        if !self.rev.planar_generator {
+            return None;
+        }
+        let frame = &self.rev.position;
+        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
+        let square =
+            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
+        (unit(x) && unit(y) && unit(z) && square).then_some((x, y, z))
     }
 
     /// The canonical data (`GetCanonical`).
@@ -2640,6 +2748,30 @@ mod tests {
     }
 
     #[test]
+    fn a_written_cylinder_uses_one_scale_for_both_radial_axes() {
+        let center = Vec3::new(0.0, 0.0, 40.0);
+        let x = Vec3::new(0.8178681931579773, 0.5754056122601737, 0.0);
+        let y = Vec3::new(-0.5754056122601736, 0.8178681931579772, 0.0);
+        let placement = Axis2Placement::from_stored(center, x, y);
+        let ordinary = Cone::create_canonical_cylinder(&k(), &placement, 5.0).unwrap();
+        assert_ne!(ordinary.canonical().origin.y_axis(), Vec3::Z.cross(x));
+
+        let cylinder =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &placement, 5.0).unwrap();
+        let frame = cylinder.canonical().origin;
+        assert_eq!(frame.origin(), center);
+        assert_eq!(frame.x_axis(), x);
+        assert_eq!(frame.y_axis(), Vec3::Z.cross(x));
+        assert_eq!(cylinder.canonical().radius, 5.0);
+
+        let tilted = Axis2Placement::new(center, Vec3::Y, Vec3::new(1.0, 0.0, 1.0));
+        let ordinary = Cone::create_canonical_cylinder(&k(), &tilted, 5.0).unwrap();
+        let written =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &tilted, 5.0).unwrap();
+        assert_eq!(written.canonical(), ordinary.canonical());
+    }
+
+    #[test]
     fn cylinders() {
         let e = Cone::create_canonical_cylinder(&k(), &std_placement(), 0.0).unwrap_err();
         assert_eq!(e.upstream_status(), Some(SM_ERR));
@@ -3312,6 +3444,40 @@ mod tests {
             assert_eq!(typed.is_port_failure(), before.is_port_failure());
             assert_eq!(typed.is_status_answer(), before.is_status_answer());
             assert_eq!(typed.surface_failure(), Some(&failure));
+        }
+    }
+
+    /// tangency-labs/solidcore#3689: `new_bounded` keeps its semi-angle in degrees, and a top
+    /// radius of 0 on a nearly flat cone came out below zero (a radius of 100 falling over
+    /// 0.1: about -7e-12, past the cone check's -1e-12). The top is not below zero now, and
+    /// within the module's end-radius tolerance of 0. Where no double angle gives the
+    /// requested top (a radius of 1e6 falling to 1e-6 over 1e-6, one step of the angle
+    /// moving the top by hundreds), the angle stays as `atan2` gives it, whether the
+    /// stepped top lands above or below the requested one.
+    #[test]
+    fn issue_3689_a_top_on_the_axis_is_not_below_zero_and_an_unreachable_top_keeps_its_angle() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let cone = |bot: f64, top: f64, h: f64| {
+            Cone::new_bounded(o, x, y, bot, top, 0.0, 360.0, h, false, false, false)
+        };
+        for h in [0.1, 1.0] {
+            let top = cone(100.0, 0.0, h).top_radius();
+            assert!(
+                (0.0..=EFF_ZERO_SQRT * 101.0).contains(&top),
+                "height {h}: top radius {top}"
+            );
+        }
+        // The stepped top is refused on either side of the requested one: above it for
+        // 1e6 falling to 1e-6 over 1e-6, below it for 1e6 falling to 57569.84... over
+        // 2.0e-9 (one step from a top below zero lands near 20011).
+        for (bot, top, h) in [
+            (1e6, 1e-6, 1e-6),
+            (1e6, 57_569.841_370_447_29, 2.018_417_581_734_393e-9),
+        ] {
+            let atan2 = det::atan2(top - bot, h) * 180.0 / PI;
+            let kept = cone(bot, top, h).semi_angle_deg();
+            assert_eq!(kept.to_bits(), atan2.to_bits(), "{bot} to {top} over {h}");
         }
     }
 }
