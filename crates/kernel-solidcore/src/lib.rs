@@ -132,6 +132,8 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29710_tests;
+#[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
@@ -418,6 +420,7 @@ pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::body_distance;
+pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
@@ -736,6 +739,7 @@ pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
+pub use surface_extend::extend_surface_growing_target;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
