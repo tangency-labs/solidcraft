@@ -313,8 +313,6 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
-    /// Show the classic top-of-panel harness/model/config dropdown strip (`agent_legacy_header_controls`).
-    pub legacy_header_controls: bool,
     /// Cross-harness models and thinking effort choices for the composer quick selector.
     pub composer_models: super::ComposerModelCatalog,
 }
@@ -355,7 +353,6 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
-            legacy_header_controls: app.preferences.agent_legacy_header_controls,
             composer_models: super::composer_model_catalog(app),
         }
     }
@@ -1260,10 +1257,13 @@ fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow
     let _ = (chat, view, flow, prefs);
     #[cfg(not(target_arch = "wasm32"))]
     if !view.shared {
-        if view.legacy_header_controls {
+        if shows_legacy_top_strip(chat) {
             ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
-        } else if has_top_status_controls(chat, view) {
-            ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+        } else if let Some(warning) = &view.model_warning {
+            ui_kit::assistant_controls(ui, |ui| {
+                let t = Tokens::get();
+                ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+            });
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1409,10 +1409,13 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
         solidcraft_ui_registry::publish_rect("agent_chat:providers", ui.clip_rect());
         if shared {
             new_chat_confirmation(chat, ui);
-            if view.legacy_header_controls {
+            if shows_legacy_top_strip(chat) {
                 ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
-            } else if has_top_status_controls(chat, view) {
-                ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+            } else if let Some(warning) = &view.model_warning {
+                ui_kit::assistant_controls(ui, |ui| {
+                    let t = Tokens::get();
+                    ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+                });
             }
         }
         picker(chat, view, ui);
@@ -1789,12 +1792,30 @@ fn composer_harness_options_item(opts: &super::ComposerHarnessOptions) -> ui_kit
     row
 }
 
+/// Appends trailing agent management actions (`Add agent...` and `AI settings...`) to the composer menu.
+#[cfg(not(target_arch = "wasm32"))]
+fn append_composer_trailing_items(items: &mut Vec<ui_kit::Item>) {
+    items.push(ui_kit::Item::sep());
+    items.push(
+        ui_kit::Item::action("composer_add_agent", tr!("ui.ai_add_agent"), "")
+            .with(serde_json::json!({ "kind": "add_agent" }))
+            .alias("agent_chat:composer_add_agent"),
+    );
+    items.push(
+        ui_kit::Item::action("composer_open_settings", tr!("ui.ai_settings"), "")
+            .with(serde_json::json!({ "kind": "open_settings" }))
+            .alias("agent_chat:composer_open_settings"),
+    );
+}
+
 /// Builds the declarative `ui_kit::Item` tree for the cross-harness composer model menu.
 #[cfg(not(target_arch = "wasm32"))]
 fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_kit::Item> {
     if catalog.entries.is_empty() {
         let note = if catalog.probing { tr!("ui.agent_chat_models_listing") } else { tr!("ui.ai_visible_models_empty") };
-        return vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", note, "").on(false)];
+        let mut items = vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", note, "").on(false)];
+        append_composer_trailing_items(&mut items);
+        return items;
     }
 
     let mut items = Vec::new();
@@ -1863,6 +1884,7 @@ fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_ki
         items.push(ui_kit::Item::sep());
         items.push(ui_kit::Item::action("composer_models_probing", tr!("ui.agent_chat_models_listing"), "").on(false));
     }
+    append_composer_trailing_items(&mut items);
     items
 }
 
@@ -1885,6 +1907,8 @@ fn composer_model_action_from_item(item: &ui_kit::Item) -> Option<PanelAction> {
             option_id: params.get("option_id")?.as_str()?.to_owned(),
             value: params.get("value")?.as_str()?.to_owned(),
         }),
+        "add_agent" => Some(PanelAction::AddAgent),
+        "open_settings" => Some(PanelAction::OpenSettings),
         _ => None,
     }
 }
@@ -2187,44 +2211,22 @@ fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
     }
 }
 
-/// Whether any connection / warning / auth status control needs to appear above the transcript.
-/// Harness, model, effort, mode, and harness-specific options live in the composer model selector.
+/// Whether the top switcher strip is needed because the panel is not cleanly connected
+/// (disconnected, starting, error, or waiting for sign-in).
 #[cfg(not(target_arch = "wasm32"))]
+fn shows_legacy_top_strip(chat: &AgentChat) -> bool {
+    !matches!(chat.state(), State::Ready | State::Busy)
+}
+
+/// Whether any top-of-panel strip (connection/auth fallback or model warning) needs to appear
+/// above the transcript.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn has_top_status_controls(chat: &AgentChat, view: &PanelView) -> bool {
-    let starting = chat.state() == State::Starting;
-    view.model_warning.is_some() || starting || !chat.state().running() || (chat.state().shows_auth_status() && chat.auth_status.is_some())
+    shows_legacy_top_strip(chat) || view.model_warning.is_some()
 }
 
-/// Compact top-of-panel status controls shown only when disconnected, connecting, warning, or authenticating.
-#[cfg(not(target_arch = "wasm32"))]
-fn top_status_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    if let Some(warning) = &view.model_warning {
-        ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
-    }
-    let starting = chat.state() == State::Starting;
-    if starting || !chat.state().running() {
-        ui.horizontal(|ui| {
-            let b = if starting {
-                ui_kit::button(ui, tr!("ui.agent_chat_stop"), ui_kit::Button::Normal).backing_on_hover_text(tr!("ui.agent_chat_stop_tip"))
-            } else {
-                let label = if chat.state() == State::Failed { "ui.agent_chat_retry" } else { "ui.agent_chat_connect" };
-                ui_kit::button(ui, tr_by_id(label), ui_kit::Button::Normal)
-            };
-            solidcraft_ui_registry::publish_handle("agent_chat:connect", b.rect.center());
-            if b.clicked() {
-                chat.actions.push(if starting { PanelAction::Disconnect } else { PanelAction::Connect });
-            }
-        });
-    }
-    if chat.state().shows_auth_status()
-        && let Some(a) = &chat.auth_status
-    {
-        ui.label(RichText::new(a).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small));
-    }
-}
-
-/// Classic top switcher strip kept behind `agent_legacy_header_controls` (`false` by default).
+/// Top switcher strip shown when the panel is not cleanly connected (disconnected, starting,
+/// failed, or awaiting sign-in).
 #[cfg(not(target_arch = "wasm32"))]
 fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -3168,6 +3170,21 @@ mod config_ui_tests {
             composer_model_action_from_item(plan_item),
             Some(PanelAction::SetComposerConfigToggle { agent_id: "claude".into(), option_id: "mode".into(), value: "plan".into() })
         );
+        let add_item = items.iter().find(|it| it.id == "composer_add_agent").expect("trailing add agent item");
+        assert_eq!(composer_model_action_from_item(add_item), Some(PanelAction::AddAgent));
+        let settings_item = items.iter().find(|it| it.id == "composer_open_settings").expect("trailing AI settings item");
+        assert_eq!(composer_model_action_from_item(settings_item), Some(PanelAction::OpenSettings));
+        let empty_items = composer_model_menu_items(&super::ComposerModelCatalog::default());
+        assert!(empty_items.iter().any(|it| it.id == "composer_add_agent"), "empty catalog keeps Add agent action");
+        assert!(empty_items.iter().any(|it| it.id == "composer_open_settings"), "empty catalog keeps AI settings action");
+
+        // Top strip stays hidden while connected (Ready/Busy) and appears on disconnected/error/auth states.
+        assert!(!shows_legacy_top_strip(&app.agent_chat));
+        for state in [State::Off, State::Starting, State::Failed, State::Exited, State::NeedsAuth] {
+            app.agent_chat.state = Some(state);
+            assert!(shows_legacy_top_strip(&app.agent_chat), "top strip should show for {state:?}");
+        }
+        app.agent_chat.state = Some(State::Ready);
 
         let prefs = AgentPanelPrefs { popped: false, window: None };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 720.0));
@@ -5037,7 +5054,6 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
-            legacy_header_controls: false,
             composer_models: Default::default(),
         }
     }
