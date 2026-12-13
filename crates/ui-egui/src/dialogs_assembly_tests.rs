@@ -5916,6 +5916,148 @@ fn interference_window_copies_its_results() {
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
 }
 
+/// Edit Feature of a surface command (or a Pipe along edges) that keeps the faces or edges it was
+/// picked on, in a moved or turned component: OK on an unchanged form took the shown points for
+/// points of the component. Offset, Extend, Untrim, Blend, Patch, Fillet, Chamfer and Pipe were
+/// refused ("no face of PB at [70, 35, 25]"), and Unstitch and Reverse Normal kept the shown
+/// points as their picks.
+#[test]
+fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
+    fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
+        h.app.run("sketch.create", json!({"plane": plane, "name": name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    fn patch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2], body: &str) {
+        sketch(h, name, plane, p0, p1);
+        h.app.run("surface.patch", json!({"sketch": name, "body_name": body})).unwrap();
+    }
+    let block = |h: &mut crate::scenario::Harness| {
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+    };
+    type Make = Box<dyn Fn(&mut crate::scenario::Harness) -> u64>;
+    let run = |command: &'static str, params: Value| -> Make {
+        Box::new(move |h| h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap())
+    };
+    let cases: Vec<(&str, Make)> = vec![
+        (
+            "surface.offset",
+            Box::new(move |h| {
+                block(h);
+                h.app.run("surface.offset", json!({"faces": [[30, 20, 20]], "body": "PB", "distance": 3, "name": "Off"})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.unstitch",
+            Box::new(move |h| {
+                block(h);
+                h.app.run("surface.unstitch", json!({"body": "PB", "faces": [[30, 20, 20]]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.reverse_normal",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                h.app.run("surface.reverse_normal", json!({"body": "Srf", "faces": [[20, 20, 0]]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extend",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                h.app.run("surface.extend", json!({"body": "Srf", "edges": [[40, 20, 0]], "distance": 5})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.patch",
+            Box::new(move |h| {
+                block(h);
+                run("surface.patch", json!({"edges": [[30, 0, 20], [60, 20, 20], [30, 40, 20], [0, 20, 20]], "body": "PB"}))(h)
+            }),
+        ),
+        (
+            "surface.blend",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "U", json!("XY"), [50, 0], [90, 40], "Srf3");
+                h.app
+                    .run("surface.blend", json!({"from": {"body": "Srf", "edges": [[40, 20, 0]]}, "to": {"body": "Srf3", "edges": [[50, 20, 0]]}}))
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "surface.fillet",
+            Box::new(|h| {
+                patch(h, "S", json!("XY"), [0, 0], [40, 40], "Srf");
+                patch(h, "T", json!("XZ"), [0, 0], [40, 30], "Srf2");
+                h.app
+                    .run(
+                        "surface.fillet",
+                        json!({"a": {"body": "Srf", "point": [20, 20, 0]}, "b": {"body": "Srf2", "point": [20, 0, -15]}, "radius": 4}),
+                    )
+                    .unwrap()["feature"]
+                    .as_u64()
+                    .unwrap()
+            }),
+        ),
+        (
+            "solid.pipe",
+            Box::new(move |h| {
+                block(h);
+                run(
+                    "solid.pipe",
+                    json!({"path_body": "PB", "path_edges": [[30, 0, 20], [60, 20, 20]], "diameter": 2, "operation": "new", "body_name": "Tube"}),
+                )(h)
+            }),
+        ),
+    ];
+    for (command, make) in &cases {
+        for (placing, matrix) in [
+            ("moved", json!({"translate": [40, 15, 5]})),
+            ("turned", json!({"matrix": [[0, -1, 0, 10], [0.8660254037844386, 0, -0.5, 20], [0.5, 0, 0.8660254037844386, 3]]})),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+            let id = make(&mut h);
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let mut mv = matrix.clone();
+            mv["occurrence"] = json!(occ(&h.app, "Part"));
+            h.app.run("occurrence.move", mv).unwrap();
+            let shown = |app: &SolveApp| {
+                let state = app.session.world_state().unwrap();
+                let volumes: Vec<_> = state
+                    .bodies
+                    .iter()
+                    .map(|b| format!("{}: {:.3}", b.name, solidcraft_engine::doc::kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume)))
+                    .collect();
+                // Numbers to a millionth (a turned component's points come back with float dust),
+                // and a length typed bare or in mm alike (the form writes `2 mm` for a saved `2`).
+                fn rounded(v: &mut Value) {
+                    match v {
+                        Value::String(text) => *v = json!(text.trim_end_matches(" mm")),
+                        Value::Number(n) => *v = json!((n.as_f64().unwrap_or(0.0) * 1e6).round() / 1e6),
+                        Value::Array(items) => items.iter_mut().for_each(rounded),
+                        Value::Object(fields) => fields.values_mut().for_each(rounded),
+                        _ => {}
+                    }
+                }
+                let mut kind = serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+                rounded(&mut kind);
+                (kind, volumes)
+            };
+            let before = shown(&h.app);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command} {placing}: {e}"));
+            assert_eq!(shown(&h.app), before, "{command} {placing}: after an unchanged OK");
+        }
+    }
+}
+
 /// The Motion Trace dialog's preview, a frame of its rows at a time.
 mod motion_trace_preview {
     use super::*;
