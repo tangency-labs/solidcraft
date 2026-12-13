@@ -1,10 +1,12 @@
 {
   "en": {
-    "hub.settings_add": "Add project",
+    "hub.settings_add": "+ Add project",
     "hub.settings_add_tip": "Add a project that reads its files from a source",
     "hub.settings_automatic": "Automatic",
     "hub.settings_browse": "Browse…",
     "hub.settings_browse_tip": "Choose a folder on this computer",
+    "hub.settings_close_tip": "Close this project's settings",
+    "hub.settings_column_source": "Source",
     "hub.settings_empty": "No projects yet. Add one to see its files in the hub.",
     "hub.settings_every": "Frequency",
     "hub.settings_keychain_error": "The keychain could not keep the secret: {error}",
@@ -23,6 +25,7 @@
     "hub.settings_secret_saved": "Saved in the keychain; type to replace it",
     "hub.settings_sync": "Synchronization",
     "hub.settings_sync_hint": "How often projects read their source again. A project can choose its own.",
+    "hub.settings_sync_hub": "Hub ({mode})",
     "hub.settings_sync_mode": "Mode",
     "hub.settings_title": "Hub settings"
   }

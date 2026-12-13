@@ -768,6 +768,13 @@ impl Menu {
     pub fn button_items(response: &Response, items: &[Item]) -> Option<Item> {
         Self::button_items_output(response, items).picked
     }
+    /// [`Menu::button_items`] whose popup takes `fill`, for a menu that drops from a panel's
+    /// title and reads as part of the panel.
+    pub fn button_items_filled(response: &Response, items: &[Item], fill: egui::Color32) -> Option<Item> {
+        let id = response.id.with("shared_menu");
+        response.ctx.data_mut(|data| data.insert_temp(id.with("fill"), fill));
+        Self::button_items_output(response, items).picked
+    }
     pub fn context_items_output(response: &Response, items: &[Item]) -> MenuOutput {
         Self::adapter(response, items, true, false)
     }
@@ -1137,7 +1144,11 @@ impl Menu {
                     .interactable(interactive)
                     .show(ctx, |ui| {
                         ui.set_width(content_width + margin.x);
-                        Self::show_frame(ui, Self::frame(), body).inner
+                        let mut frame = Self::frame();
+                        if let Some(fill) = ctx.data(|data| data.get_temp::<egui::Color32>(id.with("fill"))) {
+                            frame.fill = fill;
+                        }
+                        Self::show_frame(ui, frame, body).inner
                     })
             };
             if !response.inner.sizing {

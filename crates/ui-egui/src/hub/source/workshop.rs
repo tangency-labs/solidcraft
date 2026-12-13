@@ -33,6 +33,11 @@ impl SourceType for WorkshopType {
         true
     }
 
+    /// The Workshop comes from a link on its site, not from the settings window.
+    fn offered(&self) -> bool {
+        false
+    }
+
     fn default_name(&self, _settings: &BTreeMap<String, String>) -> String {
         tr!("hub.source_workshop").to_string()
     }

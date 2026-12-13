@@ -453,7 +453,10 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
     let shown = path.to_string_lossy().into_owned();
     app.set_status(String::new(), false);
     match item.kind {
-        Kind::Model => app.open_chosen_file_read_only(&shown),
+        Kind::Model => {
+            crate::hub::add_workshop_project(app);
+            app.open_chosen_file_read_only(&shown);
+        }
         Kind::Plugin if !crate::plugin_install::from_addresses() => {
             let _ = std::fs::remove_file(path);
             file_only(app);

@@ -655,6 +655,19 @@ pub fn add_folder_project(app: &mut SolveApp, name: &str, folder: &str) {
     app.hub.open = true;
 }
 
+/// Add the Workshop to the hub as a project, unless it is there already: the settings window does
+/// not offer it, a model opened from a link on the Workshop's site brings it in.
+pub fn add_workshop_project(app: &mut SolveApp) {
+    let projects = &mut app.preferences.hub_projects;
+    if projects.iter().any(|p| p.source == "workshop") {
+        return;
+    }
+    let Some(ty) = source::source_type("workshop") else { return };
+    let id = config::fresh_id(projects);
+    projects.push(ProjectConfig { id, name: ty.default_name(&Default::default()), source: ty.id().into(), settings: Default::default(), sync: None });
+    app.hub.reload = true;
+}
+
 fn search_id() -> Id {
     Id::unique("sc_hub_search")
 }
@@ -788,6 +801,8 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
     let mut rest = body;
     if header(hub, &mut band(ui, &mut rest, HEADER, "header"), now) {
         settings::open(app, hub);
+        // The window is drawn after the panel: the next frame shows it, without waiting for input.
+        ctx.request_repaint();
     }
     let foot = Rect::from_min_max(pos2(body.left(), body.bottom() - FOOTER), body.max);
     footer(app, hub, ui, foot);
@@ -805,6 +820,7 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         crate::scenario::publish_target("hub:add_project", add.rect);
         if add.clicked() {
             settings::open(app, hub);
+            ctx.request_repaint();
         }
         return;
     }
@@ -935,7 +951,7 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) -> bool {
     };
     let mut entries: Vec<Item> = hub.projects.iter().enumerate().map(entry).collect();
     entries.extend([Item::sep(), Item::action("hub:manage", tr!("hub.manage_projects"), "settings").alias("hub:manage")]);
-    if let Some(picked) = Menu::button_items(&response, &entries) {
+    if let Some(picked) = Menu::button_items_filled(&response, &entries, t.panel_header) {
         if picked.id == "hub:manage" {
             settings = true;
         } else if let Some(i) = hub.projects.iter().enumerate().position(|(i, _)| picked.id == format!("hub:to:{i}")) {

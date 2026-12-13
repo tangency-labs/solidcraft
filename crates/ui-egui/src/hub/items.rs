@@ -358,7 +358,15 @@ fn card(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face) -
     if face.art.is_none() && !node.is_folder() {
         crate::icons::paint_icon(ui.painter(), Rect::from_center_size(picture.center(), Vec2::splat(56.0)), kind_icon(node), 1.0);
     }
-    let asked = details::show(hub, &response, rect, node);
+    // The card's own arrow sits on the picture's bottom right corner, over a disc of the panel.
+    let asked = if node.is_folder() {
+        details::show(hub, &response, rect, node)
+    } else {
+        let side = t.form_close_size;
+        let more = Rect::from_min_size(picture.right_bottom() - vec2(side + t.space_6, side + t.space_6), Vec2::splat(side));
+        ui.painter().circle_filled(more.center(), side / 2.0, t.panel.gamma_multiply(0.85));
+        arrow(hub, ui, rect, more, node)
+    };
     act.or(asked)
 }
 
@@ -366,7 +374,10 @@ fn card(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face) -
 fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, depth: usize, tree: bool, now: f64) -> Option<Act> {
     let t = Tokens::get();
     let folder = node.is_folder();
-    let mark = pos2(rect.right() - t.space_10, rect.center().y);
+    // A design's arrow ends the row, its sync mark just before it.
+    let side = t.form_close_size.min(rect.height());
+    let more = Rect::from_center_size(pos2(rect.right() - side / 2.0, rect.center().y), Vec2::splat(side));
+    let mark = pos2(if folder { rect.right() } else { more.left() } - t.space_10, rect.center().y);
     let end = mark.x - t.space_10;
     let handle = format!("hub:{}", node.name);
     let secondary = if folder || hub.query().is_some() { face.detail.clone() } else { when(node.modified) };
@@ -397,7 +408,7 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
         rename(hub, ui, Rect::from_min_max(pos2(left, rect.top()), pos2(end, rect.bottom())));
     }
     sync_mark(hub, ui, mark, node, face, false);
-    let asked = out.resp.as_ref().and_then(|response| details::show(hub, response, rect, node));
+    let asked = if folder { out.resp.as_ref().and_then(|response| details::show(hub, response, rect, node)) } else { arrow(hub, ui, rect, more, node) };
     act.or(asked)
 }
 

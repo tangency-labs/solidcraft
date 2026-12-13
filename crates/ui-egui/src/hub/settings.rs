@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Id, Sense, Ui, vec2};
+use egui::{Id, Sense, Ui, Vec2, vec2};
 use solidcraft_theme::Tokens;
 
 use super::HubState;
@@ -45,7 +45,6 @@ impl Draft {
         Draft {
             sync,
             projects: projects.to_vec(),
-            selected: (!projects.is_empty()).then_some(0),
             stored,
             keychain,
             ..Default::default()
@@ -77,9 +76,10 @@ impl Draft {
         self.removing = None;
     }
 
+    /// Open project `index`'s settings, or close them when they are open already.
     pub(crate) fn select(&mut self, index: usize) {
         if index < self.projects.len() {
-            self.selected = Some(index);
+            self.selected = (self.selected != Some(index)).then_some(index);
         }
     }
 
@@ -232,6 +232,8 @@ struct Acts {
     add: Option<String>,
     select: Option<usize>,
     remove: Option<usize>,
+    /// Close the settings of the project being edited.
+    close: bool,
     browse: Option<(String, String, String)>,
 }
 
@@ -250,6 +252,9 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ctx: &egui::Context) 
     }
     if let Some(i) = acts.select {
         draft.select(i);
+    }
+    if acts.close {
+        draft.selected = None;
     }
     if let Some(i) = acts.remove {
         draft.removing = Some(i);
@@ -322,7 +327,7 @@ fn modal<'a>(ctx: &egui::Context, window: &ui_kit::Window<'a>, valid: bool, body
     }
     let t = Tokens::get();
     let frame = Container::new(ctx, Surface::Window).frame(ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(0.0);
-    let width = (t.form_card_width * 2.0).min(ctx.content_rect().width());
+    let width = (t.form_card_width * 3.0).min(ctx.content_rect().width() - 2.0 * t.space_24).max(0.0);
     let inner = (width - frame.total_margin().sum().x).max(0.0);
     let shown = Container::new(ctx, Surface::Window)
         .modal(Id::unique("sc_hub_settings_modal"))
@@ -379,50 +384,33 @@ fn body(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
 
     ui.add_space(t.space_8);
     ui_kit::heading(ui, tr!("hub.settings_projects"));
-    if draft.projects.is_empty() {
-        ui_kit::empty_box(ui, "hub:settings:empty", tr!("hub.settings_empty"));
-    }
-    let width = ui.available_width();
-    for i in 0..draft.projects.len() {
-        let icon = source_type(&draft.projects[i].source).map_or("folder", |ty| ty.icon());
-        let label = draft.display_name(i);
-        let selected = draft.selected == Some(i);
-        ui.horizontal(|ui| {
-            let r = icon_row(ui, &format!("hub_settings_project_{i}"), icon, &label, selected, width - t.control_height - ui.spacing().item_spacing.x);
-            solidcraft_ui_registry::publish_target(&format!("hub:settings:project:{i}"), r.rect);
-            if r.clicked() {
-                acts.select = Some(i);
-            }
-            let (at, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), Sense::hover());
-            let remove = ui_kit::icon_button_at(ui, at, "delete", tr!("hub.settings_remove_tip"));
-            solidcraft_ui_registry::publish_target(&format!("hub:settings:remove:{i}"), remove.rect);
-            if selected {
-                solidcraft_ui_registry::publish_target("hub:settings:remove", remove.rect);
-            }
-            if remove.clicked() {
-                acts.remove = Some(i);
-            }
+
+    // The table fills the width; a project being edited narrows it and its settings open beside it.
+    let editing = draft.selected.filter(|i| *i < draft.projects.len());
+    let key = Id::unique("sc_hub_settings_editor");
+    let open = if super::animated(ui.ctx()) { ui.ctx().animate_bool_with_time(key, editing.is_some(), 0.18) } else { f32::from(u8::from(editing.is_some())) };
+    let full = ui.available_width();
+    let gap = t.space_12;
+    let pane = ((full - gap) * EDITOR_SHARE).max(0.0);
+    let table_w = (full - (pane + gap) * open).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(vec2(table_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(table_w);
+            projects_table(ui, draft, acts);
+            ui.add_space(t.space_6);
+            add_button(ui, acts);
         });
-    }
-    let add = ui_kit::compact_dropdown_menu(ui, "sc_hub_settings_add", tr!("hub.settings_add"), |ui| {
-        let w = ui.available_width();
-        for ty in TYPES.iter().filter(|ty| ty.available()) {
-            let r = icon_row(ui, &format!("hub_settings_add_{}", ty.id()), ty.icon(), ty.label(), false, w);
-            solidcraft_ui_registry::publish_target(&format!("hub:settings:add:{}", ty.id()), r.rect);
-            if r.clicked() {
-                acts.add = Some(ty.id().to_string());
-            }
+        if let Some(i) = editing.filter(|_| open > 0.0) {
+            ui.add_space(gap);
+            let width = (full - table_w - gap).max(0.0);
+            ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(width);
+                ui.set_opacity(open);
+                editor(ui, draft, i, browse, acts);
+            });
         }
     });
-    solidcraft_ui_registry::publish_target("hub:settings:add", add.rect);
-    let add = add.backing_on_hover_text(tr!("hub.settings_add_tip"));
-    drop(add);
 
-    if let Some(i) = draft.selected.filter(|i| *i < draft.projects.len()) {
-        ui.add_space(t.space_8);
-        ui_kit::heading(ui, &draft.display_name(i));
-        project_form(ui, draft, i, browse, acts);
-    }
     if let Some((i, field)) = draft.missing().first() {
         let msg = tr!("hub.settings_required", project = &draft.display_name(*i), field = (field.label)());
         ui.add_space(t.space_4);
@@ -430,6 +418,114 @@ fn body(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) {
     }
     if let Some(why) = draft.error.clone() {
         ui_kit::text(ui, &why, ui_kit::Text::Error("hub:settings:save_error"));
+    }
+}
+
+/// The part of the width a project's settings take beside the table.
+const EDITOR_SHARE: f32 = 0.5;
+
+/// "+ Add project": straight away when one kind of source can be added, else a menu of them.
+fn add_button(ui: &mut Ui, acts: &mut Acts) {
+    let offered: Vec<_> = TYPES.iter().filter(|ty| ty.available() && ty.offered()).collect();
+    let label = tr!("hub.settings_add");
+    let r = if let [only] = offered.as_slice() {
+        let r = ui_kit::button(ui, label, ui_kit::Button::Normal);
+        if r.clicked() {
+            acts.add = Some(only.id().to_string());
+        }
+        r
+    } else {
+        ui_kit::compact_dropdown_menu(ui, "sc_hub_settings_add", label, |ui| {
+            let w = ui.available_width();
+            for ty in &offered {
+                let r = icon_row(ui, &format!("hub_settings_add_{}", ty.id()), ty.icon(), ty.label(), false, w);
+                solidcraft_ui_registry::publish_target(&format!("hub:settings:add:{}", ty.id()), r.rect);
+                if r.clicked() {
+                    acts.add = Some(ty.id().to_string());
+                }
+            }
+        })
+    };
+    solidcraft_ui_registry::publish_target("hub:settings:add", r.rect);
+    drop(r.backing_on_hover_text(tr!("hub.settings_add_tip")));
+}
+
+/// How project `p` synchronises, as its row says it.
+fn sync_text(p: &ProjectConfig, hub: SyncMode) -> String {
+    let mode = |m: SyncMode| match m {
+        SyncMode::Manual => tr!("hub.settings_manual").to_string(),
+        SyncMode::Auto(e) => e.label().to_string(),
+    };
+    match p.sync {
+        Some(own) => mode(own),
+        None => tr!("hub.settings_sync_hub", mode = &mode(hub)).to_string(),
+    }
+}
+
+/// The projects, a row each: name, kind of source, synchronisation. A click opens its settings,
+/// a second click closes them.
+fn projects_table(ui: &mut Ui, draft: &Draft, acts: &mut Acts) {
+    let columns = [
+        ui_kit::Column::new(tr!("hub.settings_name"), 1.4).flex(),
+        ui_kit::Column::new(tr!("hub.settings_column_source"), 1.0).flex(),
+        ui_kit::Column::new(tr!("hub.settings_sync"), 1.2).flex(),
+    ];
+    ui_kit::table_fitted(ui, "hub_settings_projects", &columns, tr!("hub.settings_empty"), |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (i, p) in draft.projects.iter().enumerate() {
+            let ty = source_type(&p.source);
+            let selected = draft.selected == Some(i);
+            let name = draft.display_name(i);
+            let source = ty.map_or_else(|| p.source.clone(), |ty| ty.label().to_string());
+            let sync = sync_text(p, draft.sync);
+            let r = table.row(ui, &p.id, selected, |row| {
+                row.cell(|ui| {
+                    let t = Tokens::get();
+                    let (at, _) = ui.allocate_exact_size(Vec2::splat(t.space_14), Sense::hover());
+                    crate::icons::paint_ink(ui.painter(), at, ty.map_or("folder", |ty| ty.icon()), t.form_dim);
+                    cell(ui, &name);
+                });
+                row.cell(|ui| cell(ui, &source));
+                row.cell(|ui| cell(ui, &sync));
+            });
+            solidcraft_ui_registry::publish_target(&format!("hub:settings:project:{i}"), r.rect);
+            if r.clicked() {
+                acts.select = Some(i);
+            }
+        }
+    });
+}
+
+/// A cell's text, not selectable, so a click on it reaches the row (#23396).
+fn cell(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(text).selectable(false).truncate());
+}
+
+/// The settings of project `i`, beside the table: its name and close button, its fields, its
+/// synchronisation, and the button that takes it out of the hub.
+fn editor(ui: &mut Ui, draft: &mut Draft, i: usize, browse: bool, acts: &mut Acts) {
+    let t = Tokens::get();
+    let left = ui.max_rect().left() - t.space_6;
+    t.secondary_vline(ui.painter(), left, ui.max_rect().y_range(), t.border);
+    // The project's name as the pane's heading, the button that closes the pane at its right.
+    let top = ui.cursor().min.y;
+    let side = t.form_close_size;
+    let close_at = egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - side, top), Vec2::splat(side));
+    ui.allocate_ui(vec2((ui.available_width() - side - t.space_6).max(0.0), side), |ui| {
+        ui_kit::text(ui, &draft.display_name(i), ui_kit::Text::Report("hub:settings:project_name", false));
+    });
+    let close = ui_kit::icon_button_at(ui, close_at, "close", tr!("hub.settings_close_tip"));
+    solidcraft_ui_registry::publish_target("hub:settings:close_project", close.rect);
+    if close.clicked() {
+        acts.close = true;
+    }
+    ui.add_space(t.space_4);
+    project_form(ui, draft, i, browse, acts);
+    ui.add_space(t.space_8);
+    let remove = ui_kit::button(ui, tr!("hub.settings_remove"), ui_kit::Button::DangerOutlined).backing_on_hover_text(tr!("hub.settings_remove_tip"));
+    solidcraft_ui_registry::publish_target("hub:settings:remove", remove.rect);
+    if remove.clicked() {
+        acts.remove = Some(i);
     }
 }
 
@@ -603,6 +699,21 @@ mod tests {
     }
 
     #[test]
+    fn the_workshop_is_not_offered_and_a_second_click_closes_a_project() {
+        let offered: Vec<&str> = TYPES.iter().filter(|ty| ty.offered()).map(|ty| ty.id()).collect();
+        assert_eq!(offered, ["folder"], "the Workshop comes from a link on its site");
+        let mut d = draft();
+        assert_eq!(d.selected, None, "the table opens full width");
+        d.select(0);
+        assert_eq!(d.selected, Some(0));
+        d.select(0);
+        assert_eq!(d.selected, None);
+        let follows = sync_text(&d.projects[0], SyncMode::Manual);
+        d.projects[0].sync = Some(SyncMode::Manual);
+        assert_ne!(sync_text(&d.projects[0], SyncMode::Manual), follows, "its own setting reads apart from the hub's");
+    }
+
+    #[test]
     fn sync_choices_keep_the_frequency() {
         let auto = SyncMode::Auto(Every::Hour1);
         assert_eq!(mode_from_index(auto, 1), auto);
@@ -661,8 +772,17 @@ mod tests {
         }
         assert!(h.app.hub.settings.is_some());
         click(&mut h, &mut t, "hub:settings:add");
-        click(&mut h, &mut t, "hub:settings:add:folder");
-        assert_eq!(h.app.hub.settings.as_ref().map(|d| d.projects.len()), Some(1), "the project is added to the draft");
+        assert_eq!(h.app.hub.settings.as_ref().map(|d| d.projects.len()), Some(1), "only folders can be added: the button adds one at once");
+        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), Some(0), "the new project's settings open beside the table");
+        // Its settings close, and a click on its row opens them again.
+        click(&mut h, &mut t, "hub:settings:close_project");
+        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), None);
+        for _ in 0..4 {
+            t += 0.05;
+            frame(&mut h, t, vec![]);
+        }
+        click(&mut h, &mut t, "hub:settings:project:0");
+        assert_eq!(h.app.hub.settings.as_ref().and_then(|d| d.selected), Some(0));
         assert!(h.app.preferences.hub_projects.is_empty(), "nothing is saved before OK");
         // A required folder is empty: OK does nothing.
         click(&mut h, &mut t, "dialog:ok");

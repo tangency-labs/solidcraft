@@ -193,6 +193,11 @@ pub trait SourceType: Sync {
     fn fields(&self) -> &'static [Field];
     /// Whether this build can use it (a folder needs a file system: not in the browser).
     fn available(&self) -> bool;
+    /// Whether the settings window offers to add a project of this kind. A kind that arrives
+    /// another way (the Workshop, from a link in the browser) says no.
+    fn offered(&self) -> bool {
+        true
+    }
     /// The name a new project of this kind takes from its settings.
     fn default_name(&self, settings: &BTreeMap<String, String>) -> String;
     /// Make the source for a project with these settings.
