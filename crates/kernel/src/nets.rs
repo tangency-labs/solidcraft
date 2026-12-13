@@ -1,8 +1,11 @@
 //! The router's control nets ([`solidcraft_kernel_api::ControlNets`]), as
 //! `solidcraft_kernel::nets`: the control net of the B-spline surface a face lies on, for a client
-//! to show, and the findings on it for a client's hints.
+//! to show, and the findings on it for a client's hints. The stub build reads no face, so it
+//! refuses both as a body with no exact faces ([`NetRefused::NoRecord`]).
 
-use solidcraft_kernel_api::{ControlNets, OpKind};
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::ControlNets;
+use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
     CreaseRun, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetRefused, RemovedKnot,
@@ -10,6 +13,7 @@ pub use solidcraft_kernel_api::nets::{
 };
 
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The control net of the B-spline surface face `face` of `body` lies on (its index in the body's
@@ -20,7 +24,13 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 /// `max_points` points, a mesh body, a surface the kernel does not read.
 pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.face_net(body, face, max_points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, max_points);
+            Err(NetRefused::NoRecord)
+        }
     }
 }
 
@@ -32,6 +42,12 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
 /// As [`face_net`].
 pub fn check_net(body: &crate::Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.check_net(body, face, max_points, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, max_points, tolerance);
+            Err(NetRefused::NoRecord)
+        }
     }
 }

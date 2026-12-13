@@ -298,7 +298,6 @@ pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 pub mod mesh_fit;
 /// A morph's checks, answered by the kernel that runs the call.
 pub mod morph;
-#[cfg(feature = "solidcore")]
 pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod ops;

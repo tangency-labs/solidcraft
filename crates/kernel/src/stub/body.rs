@@ -627,6 +627,10 @@ impl Body {
         Vec::new()
     }
 
+    /// Classify `mesh`'s display edges (seams, smooth and sharp) from the body's faces: the stub
+    /// reads no face, so the mesh keeps the flags it has.
+    pub fn flag_mesh_edges(&self, _mesh: &mut Mesh) {}
+
     /// The plane a sketch on face `index` lies in: undecided, not an answer to keep, as the stub
     /// reads no face.
     #[must_use]
@@ -2219,6 +2223,11 @@ mod tests {
         assert!(!body.has_cached_mass() && !body.has_cached_exact_bounds());
         assert!(!body.seed_cached_measure_bits(None, None));
         assert!(body.try_record().is_err());
+        let nets = crate::nets::MAX_NET_POINTS;
+        assert_eq!(crate::nets::face_net(&body, 0, nets), Err(crate::nets::NetRefused::NoRecord));
+        assert_eq!(crate::nets::check_net(&body, 0, nets, 1e-3).map(|_| ()), Err(crate::nets::NetRefused::NoRecord));
+        assert_eq!(face_surface_kind(&body, 99), FaceSurfaceKind::Other);
+        assert!(fire_rays_at(&[&body], &[(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0))], true)[0][0].hit.is_err());
         assert!(export_mesh_refuses(&body));
         assert!(placed_mesh(&solidcraft_kernel_api::Mesh::default(), &[[0.0; 4]; 4]).is_none());
     }
