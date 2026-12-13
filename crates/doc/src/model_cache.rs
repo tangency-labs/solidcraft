@@ -816,6 +816,10 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+        if !st.split_off.is_empty() {
+            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
+        }
         // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
         // `model.threads` lists it after the design is opened again (#26387).
         if !st.modelled_threads.is_empty() {
@@ -1271,7 +1275,7 @@ impl SavedModel {
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
         if records.get("surface_sheets").is_some() {
             for s in list("surface_sheets")? {
-                surface_sheets.push(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?);
+                surface_sheets.push(Arc::new(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?));
                 surface_weight.push(1usize.saturating_add(serde_json::to_vec(s).map_or(usize::MAX, |b| b.len()) / 64));
             }
         }
@@ -1443,8 +1447,8 @@ impl SavedModel {
                         .map(|i| {
                             index(Some(i), surface_sheets.len()).and_then(|i| surface_sheets.get(i).cloned().ok_or_else(|| bad("saved model: sheet")))
                         })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
+                        .collect::<Result<crate::SurfaceSheets>>()?,
+                    None => crate::SurfaceSheets::default(),
                 },
                 construct: decode(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
@@ -1485,6 +1489,17 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Older saved models have none: their joins named no piece they split off.
+                split_off: match s.get("split_off") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<String>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|names| names.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: split pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
@@ -2412,7 +2427,6 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceSweep { .. }
         | FeatureKind::SurfaceLoft { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceExtend { .. }
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
@@ -2421,9 +2435,12 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         }
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
-        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceMatch { .. } | FeatureKind::SurfaceFair { .. } | FeatureKind::SurfaceMorph { .. } => {
-            Some(Family::Offset)
-        }
+        // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // Meshes read and remade, and parts repaired: bodies built from records.
         FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,
@@ -2657,9 +2674,9 @@ mod tests {
         assert_eq!(sheet_pos, sheet_neg, "PartialEq treats 0.0 and -0.0 as equal");
         assert_ne!(neg_zero_positions(&sheet_pos), neg_zero_positions(&sheet_neg));
 
-        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos], ..ModelState::default() });
-        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()], ..ModelState::default() });
-        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg], ..ModelState::default() });
+        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos].into(), ..ModelState::default() });
+        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()].into(), ..ModelState::default() });
+        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg].into(), ..ModelState::default() });
 
         let mut w = Writer::default();
         assert_eq!(w.surface_sheets(&st_pos), Some(vec![0]));

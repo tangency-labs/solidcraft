@@ -4654,6 +4654,45 @@ fn a_unit_on_import_matches_importing_in_millimetres_then_scaling() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #31568: a Hole at every point of a sketch (no `points` named, as the Hole window's All Sketch
+/// Points sends it) on a sketch with only a line, whose ends are no hole sites, was refused with
+/// "`points` must list 1…10000 sketch point ids", naming a list the caller never gave. The message
+/// says the sketch has nothing to drill at. An explicit empty list is still refused as before, and
+/// a sketch past the history marker or suppressed (not built, so its points are not read) says
+/// which.
+#[test]
+fn a_hole_at_a_sketch_with_no_points_says_the_sketch_has_none() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "Lines"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let hole = json!({"type": "drilled", "depth": "5 mm", "sketch": "Lines", "diameter": "6 mm"});
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch has no points or circle centres to drill at"), "{err}");
+    assert!(!err.contains("`points`"), "{err}");
+    let mut listed = hole.clone();
+    listed["points"] = json!([]);
+    let err = s.execute("solid.hole", &listed).unwrap_err().to_string();
+    assert!(err.contains("`points` must list 1…10000 sketch point ids"), "{err}");
+    assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).count(), 0);
+    // A sketch with a point but past the history marker is not built: it is not said to have none.
+    run(&mut s, "sketch.edit", json!({"sketch": "Lines"}));
+    run(&mut s, "sketch.point", json!({"point": [30, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch is past the history marker"), "{err}");
+    run(&mut s, "timeline.rollback", json!({}));
+    // A suppressed sketch is not built either, and is said to be suppressed, not past the marker.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": true}));
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch is suppressed: unsuppress it"), "{err}");
+    assert!(!err.contains("history marker"), "{err}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": false}));
+    s.execute("solid.hole", &hole).unwrap();
+}
+
 #[test]
 fn holes_at_sketch_points_threads_and_components() {
     let mut s = Session::default();
@@ -13893,11 +13932,11 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
-pub(crate) fn w23_sheet_of(s: &Session) -> String {
+pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
 
-pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+pub(crate) fn id_of(reply: &Value) -> u64 {
     solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 
