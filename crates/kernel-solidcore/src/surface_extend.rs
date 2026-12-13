@@ -492,18 +492,25 @@ type Joined = std::result::Result<(brep::Brep, solidcore_ops::history::History),
 /// `piece` with the two edges at each of its record's `vertices` joined, and the edit's history;
 /// `Err(())` where solidcore does not join them (or cannot take the piece).
 fn joined_at(piece: &brep::Brep, vertices: &[usize]) -> Result<Joined> {
-    crate::guard("Extend", || {
-        let body = Body::from_record(piece.clone())?;
-        let Some(form) = body.ops_body() else { return Ok(Err(())) };
-        let (ops, order) = &*form;
-        match solidcore_ops::stitch::join_edges_at(ops, order, vertices) {
-            Ok((joined, edit)) => {
-                let (record, _) = joined.to_record().map_err(|e| joining(e.to_string()))?;
-                Ok(Ok((record, edit)))
-            }
-            Err(e) => join_refusal(e).map(Err),
+    crate::guard("Extend", || joined_in(&Body::from_record(piece.clone())?, vertices))
+}
+
+/// [`joined_at`] on `body`, the piece made a body. A piece solidcore-ops cannot convert is an
+/// error of its own, split as [`join_refusal`] splits the join's: a kernel defect converting it
+/// is [`KernelError::Internal`], a cancelled, re-entered or out-of-fuel conversion or a refused
+/// record fails the extension ([`Body::ops_body_result`]). The join never ran, so none is the
+/// crease; only the join's own refusal is.
+fn joined_in(body: &Body, vertices: &[usize]) -> Result<Joined> {
+    const WHAT: &str = "extend: joining the edges beside the extension";
+    let form = body.ops_body_result(WHAT, || KernelError::Failed(format!("{WHAT}: the piece has no exact form")))?;
+    let (ops, order) = &*form;
+    match solidcore_ops::stitch::join_edges_at(ops, order, vertices) {
+        Ok((joined, edit)) => {
+            let (record, _) = joined.to_record().map_err(|e| joining(e.to_string()))?;
+            Ok(Ok((record, edit)))
         }
-    })
+        Err(e) => join_refusal(e).map(Err),
+    }
 }
 
 /// A failure joining the edges beside an extension.
@@ -1540,6 +1547,24 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// The neighbouring piece's conversion for the join keeps its errors, as
+    /// [`a_kernel_defect_joining_the_edges_is_internal`] keeps the join's: a kernel defect
+    /// converting it stays [`KernelError::Internal`], a refusal to take it fails the extension;
+    /// neither is the crease, since the join never ran.
+    #[test]
+    fn a_piece_the_kernel_cannot_convert_is_no_crease() {
+        for (internal, defect) in [(true, true), (false, false)] {
+            let mut piece = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            piece.ops =
+                std::sync::Arc::new(crate::form_cell::FormCell::refused_for(crate::body::OpsRefusal { why: "test refusal".into(), internal }));
+            match joined_in(&piece, &[0]) {
+                Err(KernelError::Internal(m)) if defect => assert!(m.contains("test refusal"), "{m}"),
+                Err(KernelError::Failed(m)) if !defect => assert!(m.contains("test refusal"), "{m}"),
+                other => panic!("internal {internal}: {:?}", other.err()),
+            }
+        }
+    }
 
     /// A kernel defect while joining the edges beside the extension stays
     /// [`KernelError::Internal`]; a cancelled join fails the extension; a refusal, the edges

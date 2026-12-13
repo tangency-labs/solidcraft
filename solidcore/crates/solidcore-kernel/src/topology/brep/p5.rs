@@ -1040,11 +1040,15 @@ fn prepare_vertex_join(
             match_speed(&mut deleted_copy, speeds)?;
         } else if curved {
             // at one parameter, where the survivor's curve does not run on over the deleted
-            // edge: a line and an arc met there tangent are two curves all the same
+            // edge: a line and an arc met there tangent are two curves all the same. The
+            // copies checked are the ones joined, as plain B-splines, so a circle's arc joins
+            // a spline piece of its circle as where the parameters differ.
+            surviving_copy = plain_bspline(surviving_copy)?;
+            deleted_copy = plain_bspline(deleted_copy)?;
             junction_speeds(
-                &plain_bspline(surviving_copy.copy(k)?)?,
+                &surviving_copy,
                 join_survivor,
-                &plain_bspline(deleted_copy.copy(k)?)?,
+                &deleted_copy,
                 join_deleted,
                 edge_length(k, b, deleted, deleted_interval)?,
                 max_gap,
@@ -1071,6 +1075,19 @@ fn prepare_vertex_join(
             surviving_copy.create_analytic_curve(k, &surviving_copy.natural_interval())?
         {
             surviving_copy = analytic;
+        }
+        // Not upstream (#30988): between curves, where a piece is not straight, a joined curve
+        // that is would have dropped it (the B-spline join's line test, made at the gap, takes
+        // a short arc running on from a line for a line and joins the chord): two curves
+        if curved {
+            let strict =
+                crate::math::min2(b.edge(survivor)?.tolerance, b.edge(deleted)?.tolerance) / 1000.0;
+            if surviving_copy
+                .is_line(k, vertex::IS_LINE_SAMPLES, strict)?
+                .is_some()
+            {
+                return Err(named(TopologyFailure::CurvesNotOneCurve));
+            }
         }
         let interval = surviving_copy.natural_interval();
         (Some(surviving_copy), interval)
@@ -6073,5 +6090,112 @@ mod tests {
         remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
         assert!(b.vertex(joint).is_ok());
         assert_eq!(brep_bytes(&k, &b), original);
+    }
+
+    /// #30988: half the unit circle as a circle (0 to 180 degrees, ending at (-1, 0)), then the
+    /// next, shorter quarter as a rational B-spline (control points (-1, 0), (-1, -1), (0, -1),
+    /// weights 1, 1/sqrt 2, 1) held from the circle's last parameter on, three times as fast.
+    /// They meet at one parameter, the circle does not run on over the spline, and the two are
+    /// one curve there. The circle's own join takes only a circle, so the two are joined as
+    /// plain B-splines: one edge from (1, 0) to (0, -1), every sample on the unit circle.
+    #[test]
+    fn between_curves_a_circle_and_a_spline_of_it_at_one_parameter_join() {
+        use crate::topology::edge;
+        let mut k = Kernel::default();
+        let circle = Curve::from(
+            crate::curve::ellipse::Ellipse::new_circle(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 180.0),
+                1.0,
+                &crate::curve::ellipse::EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let t = circle.natural_interval().max();
+        let spline = bezier(
+            &[
+                Point3::new(-1.0, 0.0, 0.0),
+                Point3::new(-1.0, -1.0, 0.0),
+                Point3::new(0.0, -1.0, 0.0),
+            ],
+            t,
+            t + 3.0,
+            Some(&[1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+        );
+        let (mut b, joint, circle_edge, spline_edge) = two_wire_edges(&mut k, circle, spline, true);
+        remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+        assert!(b.vertex(joint).is_err(), "not joined");
+        let left: Vec<EdgeId> = [circle_edge, spline_edge]
+            .into_iter()
+            .filter(|&e| b.edge(e).is_ok())
+            .collect();
+        let [kept] = left.as_slice() else {
+            panic!("{} edges left", left.len())
+        };
+        let ends = [
+            edge::start_vertex(&b, *kept).unwrap().unwrap(),
+            edge::end_vertex(&b, *kept).unwrap().unwrap(),
+        ]
+        .map(|v| b.vertex(v).unwrap().point);
+        let far = [Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, -1.0, 0.0)];
+        assert!(
+            far.iter()
+                .all(|p| ends.iter().any(|q| q.distance(*p) < 1e-12)),
+            "{ends:?}"
+        );
+        let curve = edge_curve(&b, *kept).unwrap();
+        let interval = b.edge(*kept).unwrap().interval;
+        for i in 0..=40 {
+            let q = curve
+                .evaluate_point(&k, interval.evaluate(f64::from(i) / 40.0))
+                .unwrap();
+            assert!(
+                (q.distance(Point3::ZERO) - 1.0).abs() < 1e-9 && q.z == 0.0,
+                "{q:?} off the circle"
+            );
+        }
+    }
+
+    /// #30988: a 3 mm line running into a tangent arc of radius 10 and length 0.01 (turning
+    /// 0.001 rad from the origin about (0, 10)), the edges and vertex at tolerance 1e-5. The arc
+    /// leaves the line's run by 10 (1 - cos 0.001) = 5e-6, within the gap, so the junction
+    /// check lets the pair through; the B-spline join's line test would then take both for a
+    /// line and join the chord. The arc is no line (its sagitta 1.25e-6 is far above the
+    /// straightness test's 1e-8): refused as two curves, the B-rep as it was, whether the arc
+    /// is held from the line's last parameter on or apart from it.
+    #[test]
+    fn between_curves_a_line_into_a_short_tangent_arc_is_not_joined_as_a_chord() {
+        use crate::math::det;
+        let mut k = Kernel::default();
+        let (r, theta) = (10.0_f64, 0.001_f64);
+        for start in [1.0, 5.0] {
+            let arc = bezier(
+                &[
+                    Point3::ZERO,
+                    Point3::new(r * det::tan(theta / 2.0), 0.0, 0.0),
+                    Point3::new(r * det::sin(theta), r * (1.0 - det::cos(theta)), 0.0),
+                ],
+                start,
+                start + 1.0,
+                Some(&[1.0, det::cos(theta / 2.0), 1.0]),
+            );
+            let straight = bezier(&[Point3::new(-3.0, 0.0, 0.0), Point3::ZERO], 0.0, 1.0, None);
+            let (mut b, joint, kept, other) = two_wire_edges(&mut k, straight, arc, true);
+            for e in [kept, other] {
+                b.edge_mut(e).unwrap().tolerance = 1e-5;
+            }
+            b.vertex_mut(joint).unwrap().tolerance = 1e-5;
+            assert!(vertex::is_topological_vertex_between_curves(&k, &mut b, joint).unwrap());
+            let original = brep_bytes(&k, &b);
+            remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+            assert!(
+                b.vertex(joint).is_ok() && b.edge(other).is_ok(),
+                "joined at {start}"
+            );
+            assert_eq!(brep_bytes(&k, &b), original);
+        }
     }
 }
