@@ -615,10 +615,22 @@ host   ToolSetsSet { enabled: Vec<String> }
 guest  ToolSetsChanged { enabled: Vec<String> }
 ```
 
-A tool set is a named group of the guest's tools (SolidCraft: Sketch, Model; FieldCraft: Mesh,
-Loads, Results, Import). The host chooses how much of the guest to show; the user can open more from
-inside the guest, which the guest reports. With `surfaces`, the host's workspace switcher is where
-the user picks the set, and the `Ribbon` part holds its tools.
+A tool set is a named group of the guest's tools: on its own, one of the guest's workspaces
+(FieldCraft: Mesh, Model, Results), each with its own ribbon tabs. The guest offers them in `Hello`;
+the host chooses how much of the guest to show; the user can open more from inside the guest, which
+the guest reports.
+
+- **One set enabled:** the guest shows that workspace, its tabs only.
+- **Several enabled: one workspace.** The guest shows them together: one tab row with every tab of
+  every set enabled, in the order the sets were offered and each set's own order, a tab several
+  sets have (FieldCraft's Tools) once, at the end. Choosing a tab makes its set the one the guest
+  works in, so everything else the guest shows (its browser, its results panel) follows the tab.
+  `ToolSetsChanged` is not sent for that: the sets enabled have not changed.
+- With `surfaces`, the `Ribbon` part holds that tab row, and the host's workspace switcher shows
+  the guest as one workspace of the host's, named by the host for what it does, not for the app or
+  its sets (SolidCraft: Simulation, with every FieldCraft set enabled). The guest's own workspaces
+  are not rows of the host's switcher: workspaces are the host's to name and order.
+- On its own the guest keeps its workspaces apart, each its own switcher row.
 
 ## Fences
 
@@ -641,6 +653,9 @@ guest's. Neither side waits on its CPU.
 | Linux (Vulkan) | `VulkanMemory { allocation_size: u64, memory_type_index: u32 }` | `VulkanSemaphore` (timeline semaphore, opaque fd) | the file descriptor, by `SCM_RIGHTS` on the message |
 | Windows (Direct3D 12) | `Dx12Resource { handle: u64 }` | `Dx12Fence { handle: u64 }` | the NT handle's value in the guest; the host duplicates it out of the guest process, which it started |
 | macOS (Metal) | `IoSurface { port: u32 }` | `MetalSharedEvent { port: u32 }` | a Mach port; `port` is its index in the ports sent beside the message |
+
+Version 1 names the texture handles `VulkanOpaqueFd { allocation_size, memory_type_index }`,
+`Dx12SharedHandle { handle }` and `IoSurface { id }` (the global id below), and has no fence handles.
 
 On Vulkan the host imports a texture with exactly the creation parameters the guest exported it
 with. Each texture's ownership is transferred between the two processes' queues with

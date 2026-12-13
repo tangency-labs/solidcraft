@@ -29,8 +29,12 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
-/// The workspace's name in the switcher and the menu: the app's own name, not translated.
+/// The app's own name, not translated: in its messages and under the workspace's row.
 pub const LABEL: &str = "FieldCraft";
+/// The workspace's id (`ui.workspace`): one Simulation workspace, whatever FieldCraft's own
+/// workspaces are. SolidCraft enables every one of them and FieldCraft shows their tabs in one
+/// row; on its own FieldCraft keeps them apart.
+pub const WORKSPACE: &str = "simulation";
 /// Its icon in the switcher and the menu.
 pub const ICON: &str = "display";
 
@@ -54,23 +58,21 @@ pub fn active(app: &SolveApp) -> bool {
     }
 }
 
-/// Show the FieldCraft workspace, starting FieldCraft when it is not running; `tool_set` names the
-/// FieldCraft workspace to show (`mesh`, `model`, `results`), else the one shown last.
-pub(crate) fn enter(app: &mut SolveApp, tool_set: Option<&str>) -> Result<(), String> {
+/// Show the Simulation workspace, starting FieldCraft when it is not running.
+pub(crate) fn enter(app: &mut SolveApp) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        desktop::enter(app, tool_set)
+        desktop::enter(app)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (app, tool_set);
+        let _ = app;
         Err("FieldCraft opens inside SolidCraft only in the desktop app".to_owned())
     }
 }
 
-/// The Workspace menu's FieldCraft rows: one per FieldCraft workspace once it runs (each `id`,
-/// label and line), else one that starts it.
-pub(crate) fn menu_rows(app: &SolveApp) -> Vec<(String, String, String)> {
+/// The Workspace menu's Simulation row (`id` and label), when FieldCraft is on this computer.
+pub(crate) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         desktop::menu_rows(app)
@@ -82,7 +84,7 @@ pub(crate) fn menu_rows(app: &SolveApp) -> Vec<(String, String, String)> {
     }
 }
 
-/// The workspace id shown now (`fieldcraft:<tool set>`), while the FieldCraft workspace is.
+/// The workspace id shown now ([`WORKSPACE`]), while the Simulation workspace is.
 pub(crate) fn current_id(app: &SolveApp) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -95,17 +97,9 @@ pub(crate) fn current_id(app: &SolveApp) -> Option<String> {
     }
 }
 
-/// The switcher's name while the FieldCraft workspace is shown: the FieldCraft workspace's.
-pub(crate) fn switcher_name(app: &SolveApp) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        desktop::switcher_name(app)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        LABEL.to_owned()
-    }
+/// The workspace's name in the switcher and the menu.
+pub(crate) fn switcher_name() -> String {
+    tr!("ui.workspace_simulation").to_string()
 }
 
 /// Leave the FieldCraft workspace for another; FieldCraft keeps running out of sight.
@@ -190,7 +184,7 @@ mod desktop {
     use std::process::Command;
 
     use craft_embed::host::{Host, HostConfig, HostEvent};
-    use craft_embed::protocol::{Role, SaveOutcome, ToolSet};
+    use craft_embed::protocol::{Role, SaveOutcome};
     use craft_embed::locate::Known;
     use craft_embed::ui::GuestPanel;
     use serde_json::{Value, json};
@@ -212,10 +206,8 @@ mod desktop {
     pub(super) struct Hosted {
         which: EmbedApp,
         known: Known,
-        /// The tool sets shown: the FieldCraft workspace chosen.
+        /// The tool sets shown: every FieldCraft workspace, unless the opener chose.
         tool_sets: Vec<String>,
-        /// The tool sets FieldCraft offers: its workspaces.
-        offered: Vec<ToolSet>,
         host: Host,
         panel: GuestPanel,
         /// FieldCraft's ribbon, in SolidCraft's ribbon card.
@@ -242,50 +234,26 @@ mod desktop {
         state.hosted.is_some() || (state.render_state.is_some() && craft_embed::locate::locate(&known(EmbedApp::Fieldcraft)).is_some())
     }
 
-    pub(super) fn enter(app: &mut SolveApp, tool_set: Option<&str>) -> Result<(), String> {
-        let wanted: Option<Vec<String>> = tool_set.map(|set| vec![set.to_owned()]);
+    pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
         let state = &mut app.embed_workspace.desktop;
-        if let Some(hosted) = &mut state.hosted {
+        if state.hosted.is_some() {
             state.shown = true;
-            if let Some(wanted) = wanted.filter(|wanted| *wanted != hosted.tool_sets) {
-                hosted.host.set_tool_sets(wanted.clone());
-                hosted.tool_sets = wanted;
-            }
             return Ok(());
         }
-        app.run("app.embed.open", json!({"tool_sets": wanted})).map(|_| ())
+        app.run("app.embed.open", json!({})).map(|_| ())
     }
 
-    pub(super) fn menu_rows(app: &SolveApp) -> Vec<(String, String, String)> {
-        let state = &app.embed_workspace.desktop;
-        match &state.hosted {
-            Some(hosted) if !hosted.offered.is_empty() => hosted
-                .offered
-                .iter()
-                .map(|set| (format!("fieldcraft:{}", set.id), format!("{} · {}", hosted.known.label, set.name), set.description.clone()))
-                .collect(),
-            _ if available(app) => vec![("fieldcraft".to_owned(), super::LABEL.to_owned(), String::new())],
-            _ => Vec::new(),
+    pub(super) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
+        if app.embed_workspace.desktop.hosted.is_some() || available(app) {
+            vec![(super::WORKSPACE.to_owned(), super::switcher_name())]
+        } else {
+            Vec::new()
         }
     }
 
     pub(super) fn current_id(app: &SolveApp) -> Option<String> {
         let state = &app.embed_workspace.desktop;
-        let hosted = state.hosted.as_ref().filter(|_| state.shown)?;
-        Some(match hosted.tool_sets.first() {
-            Some(set) => format!("fieldcraft:{set}"),
-            None => "fieldcraft".to_owned(),
-        })
-    }
-
-    pub(super) fn switcher_name(app: &SolveApp) -> String {
-        let state = &app.embed_workspace.desktop;
-        let Some(hosted) = &state.hosted else { return super::LABEL.to_owned() };
-        hosted
-            .tool_sets
-            .first()
-            .and_then(|id| hosted.offered.iter().find(|set| set.id == *id))
-            .map_or_else(|| hosted.known.label.to_owned(), |set| set.name.clone())
+        (state.shown && state.hosted.is_some()).then(|| super::WORKSPACE.to_owned())
     }
 
     pub(super) fn command(app: &mut SolveApp, command: &str, mut v: Value) -> Result<Value, String> {
@@ -344,7 +312,6 @@ mod desktop {
             which,
             known,
             tool_sets,
-            offered: Vec::new(),
             host,
             panel: GuestPanel::default(),
             ribbon: GuestPanel::part(Role::Ribbon),
@@ -479,14 +446,12 @@ mod desktop {
             match event {
                 HostEvent::Connected { app, tool_sets } => {
                     log::info!("embed: {app} is running inside SolidCraft");
-                    // Its first workspace until SolidCraft chooses another.
-                    if hosted.tool_sets.is_empty()
-                        && let Some(first) = tool_sets.first()
-                    {
-                        hosted.tool_sets = vec![first.id.clone()];
+                    // Every one of its workspaces, shown as one (its tabs in one row), unless the
+                    // opener chose (`app.embed.open {tool_sets}`).
+                    if hosted.tool_sets.is_empty() && !tool_sets.is_empty() {
+                        hosted.tool_sets = tool_sets.iter().map(|set| set.id.clone()).collect();
                         hosted.host.set_tool_sets(hosted.tool_sets.clone());
                     }
-                    hosted.offered = tool_sets;
                 }
                 HostEvent::Exited(reason) => {
                     log::warn!("embed: {} stopped: {reason}", hosted.known.label);

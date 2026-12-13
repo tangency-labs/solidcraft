@@ -69,11 +69,8 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if workspace == "fieldcraft" {
-        return crate::embed_workspace::enter(app, None);
-    }
-    if let Some(tool_set) = workspace.strip_prefix("fieldcraft:") {
-        return crate::embed_workspace::enter(app, Some(tool_set));
+    if workspace == crate::embed_workspace::WORKSPACE {
+        return crate::embed_workspace::enter(app);
     }
     if !matches!(workspace, "design" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
