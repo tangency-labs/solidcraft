@@ -1579,7 +1579,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
     let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.record() == b.record())
+        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
     };
     let changed: Vec<&str> = st
         .bodies

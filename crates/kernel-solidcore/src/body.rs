@@ -1532,6 +1532,22 @@ impl Body {
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
     }
 
+    /// Edge `edge` (canonical index) when its curve is one straight line
+    /// ([`crate::point_path::edge_line`]): its ends and unit direction. `None` past the body's
+    /// edges, for a mesh body, and for a curved or degenerate edge. A body another kernel holds
+    /// reads the exact curve its kernel gives ([`Body::edge_exact`]), and its record (counted
+    /// there) only when its kernel gives none.
+    #[track_caller]
+    pub fn edge_line(&self, edge: usize) -> Option<crate::point_path::EdgeLine> {
+        if self.is_mesh() {
+            return None;
+        }
+        if self.held_body().is_some() {
+            return crate::point_path::record_edge_line(&edge_of_exact(self.edge_exact(edge)?));
+        }
+        crate::point_path::edge_line(&self.record, edge)
+    }
+
     /// Face `face`'s surface exactly (canonical index), in the exchange form
     /// ([`solidcraft_kernel_api::FaceExact`]): what comparing a free-form face with another
     /// takes. `None` past the body's faces. A body another kernel holds asks its kernel

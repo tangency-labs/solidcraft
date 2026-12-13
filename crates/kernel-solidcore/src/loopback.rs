@@ -1252,7 +1252,8 @@ mod tests {
     /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
     /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
     /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
-    /// first guess is the axis itself). No edge reads the record.
+    /// first guess is the axis itself). A straight edge reads as the same line. No edge reads
+    /// the record.
     #[test]
     fn a_held_edge_projects_as_solidcore_projects_it() {
         let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
@@ -1266,6 +1267,7 @@ mod tests {
             let held = hold(solid.clone());
             for e in 0..=solid.edge_count() {
                 assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                assert_eq!(held.edge_line(e), solid.edge_line(e), "{what}: edge {e}");
                 for plane in &planes {
                     let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
                     assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
