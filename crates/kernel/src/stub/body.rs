@@ -25,6 +25,7 @@ pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
+use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 fn refused<T>(what: &str) -> Result<T> {
@@ -56,6 +57,43 @@ pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
 static NO_TOPOLOGY: Topology =
     Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
+
+/// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
+/// keeps none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelFormMask;
+
+/// A body's kernel forms without the body ([`Body::kernel_forms`]). The stub keeps no form of its
+/// own, so there is nothing to let go; it tells whether the body is gone and whose forms these are.
+#[derive(Clone, Debug)]
+pub struct KernelForms(std::sync::Weak<dyn HeldBody>);
+
+impl KernelForms {
+    /// Lets the forms go: the stub keeps none.
+    pub fn release(&self) {}
+
+    /// Whether a form is kept now: never in the stub.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        false
+    }
+
+    /// Whether the body, with every clone of it, is gone.
+    #[must_use]
+    pub fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
+    /// Has `count` go up whenever a form is kept again after it was let go: the stub keeps none,
+    /// so it never does.
+    pub fn tell(&self, _count: &Arc<std::sync::atomic::AtomicU64>) {}
+
+    /// Whether these are `body`'s forms.
+    #[must_use]
+    pub fn of(&self, body: &Body) -> bool {
+        std::ptr::addr_eq(self.0.as_ptr(), Arc::as_ptr(&body.held))
+    }
+}
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -148,6 +186,21 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
     }
 
+    /// The record prepared for hidden lines: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
+        unanswered("Body::outline_prepared", None)
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: a body
+    /// another kernel holds is that kernel's to read, so there is nothing to read here.
+    ///
+    /// # Errors
+    /// None: the stub holds only other kernels' bodies.
+    pub fn reads_back(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
     #[must_use]
     pub fn is_mesh(&self) -> bool {
@@ -212,6 +265,21 @@ impl Body {
 
     /// Hands the kernel forms kept for the body to `out`. The stub keeps none.
     pub fn take_kernel_form(&self, _out: &mut Vec<LetGoForm>) {}
+
+    /// Which kernel forms the body holds now: none in the stub.
+    #[must_use]
+    pub fn kernel_forms_snapshot(&self) -> KernelFormMask {
+        KernelFormMask
+    }
+
+    /// Releases the kernel forms made since `before`: the stub made none.
+    pub fn release_kernel_forms_since(&self, _before: KernelFormMask) {}
+
+    /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
+    #[must_use]
+    pub fn kernel_forms(&self) -> KernelForms {
+        KernelForms(Arc::downgrade(&self.held))
+    }
 
     /// Edges with polylines.
     ///
@@ -654,6 +722,13 @@ impl Body {
         }
     }
 
+    /// Edge `edge` when its curve is one straight line: the stub build reads no line from a
+    /// curve, so none (counted).
+    #[must_use]
+    pub fn edge_line(&self, _edge: usize) -> Option<solidcraft_kernel_api::body_values::EdgeLine> {
+        unanswered("Body::edge_line", None)
+    }
+
     /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
     /// [`EdgeCurveKind::Other`] past the edges, or (counted) where its kernel gives no curve.
     #[must_use]
@@ -813,6 +888,54 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
 /// Always, in the stub build: it reads no face.
 pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
     refused("planar faces on a plane")
+}
+
+/// The seam edges `picks` mean.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn pick_edges(_body: &Body, _picks: &[EdgePick]) -> Result<Vec<usize>> {
+    refused("continuity picks")
+}
+
+/// The continuity of the seams `edges` of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no seam.
+pub fn seam_diagnostics(_body: &Body, _edges: &[usize], _samples: usize, _tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
+    refused("continuity")
+}
+
+/// The points of the edges that continue the edges `picks` take tangentially.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] as edge indices.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// Whether the tangent chain of the edge at `pick` closes on itself.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_closes(_body: &Body, _pick: Vec3) -> Result<bool> {
+    refused("a tangent chain")
+}
+
+/// Points along each edge of the tangent chain past the picked edges.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_beyond_points(_body: &Body, _picks: &[Vec3], _per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
+    refused("a tangent chain")
 }
 
 /// Whether `a` and `b` share area: counted, and not decided, in the stub build.

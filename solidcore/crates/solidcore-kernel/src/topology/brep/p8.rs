@@ -959,7 +959,8 @@ pub fn create_faces_with_curves(
 
 /// `MakeFacesWithCurves`: [`p7::make_face_with_curves`] on `surface` (over `uv_domain`,
 /// `orientation`) when the surface has no `C0` knots; otherwise the surface is split at
-/// its creases (in `U` when it has `U` creases, else in `V`), the loop curves are split
+/// its creases (in `U` when it has `U` creases, else in `V`; a piece split in `U` that
+/// keeps a `V` crease is split again in `V`, #31814), the loop curves are split
 /// where the crease iso curves cross them and the crossing iso curve segments are
 /// inserted into the loops, each loop is assigned to the sub-patch containing it, and
 /// one face is made per outer loop group of each sub-patch (failures skipped). With
@@ -1476,31 +1477,66 @@ pub fn make_faces_with_curves(
                 orientations: single_orients,
                 loop_points: loop_points.clone(),
             };
-            let r = p7::make_face_with_curves(
-                k,
-                b,
-                region,
-                face_input,
-                src_to_use,
-                &sub_domain,
-                orientation,
-                None,
-                fenv.this_face,
-                fenv.env,
-            );
+            // A piece split in U keeps any V crease (#31814): it is split again, in V, so
+            // that each face lies on a piece with no crease, as a surface creased in V
+            // alone is. (Upstream makes a face on the piece as it is.)
+            let (piece_u, piece_v) =
+                match src_to_use.find_knots_by_max_continuity(k, ContinuityType::C0, false) {
+                    Ok(knots) => knots,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // (unread, the piece is made a face as it is)
+                    Err(_) => (Vec::new(), Vec::new()),
+                };
+            let r = if piece_u.is_empty() && piece_v.is_empty() {
+                p7::make_face_with_curves(
+                    k,
+                    b,
+                    region,
+                    face_input,
+                    src_to_use,
+                    &sub_domain,
+                    orientation,
+                    None,
+                    fenv.this_face,
+                    fenv.env,
+                )
+                .map(|made| NewFaces {
+                    region: made.region,
+                    shell: made.shell,
+                    faces: made.face.into_iter().collect(),
+                    ..NewFaces::default()
+                })
+            } else {
+                // The piece's loops run their curves forwards, as a caller's do: the crease
+                // segments the split put in run reversed on one side, and the second split's
+                // loop curve split and its crossing test read a curve's own direction as the
+                // loop's (a reversed one gets its halves and neighbours the wrong way round).
+                let mut face_input = face_input;
+                forwards(k, &mut face_input)?;
+                make_faces_with_curves(
+                    k,
+                    b,
+                    region,
+                    face_input,
+                    src_to_use,
+                    &sub_domain,
+                    orientation,
+                    fenv,
+                )
+            };
             match r {
                 Ok(made) => {
-                    if let Some(face) = made.face {
+                    if !made.faces.is_empty() {
                         if made.region.is_some() {
                             out.region = made.region;
                         }
                         if made.shell.is_some() {
                             out.shell = made.shell;
                         }
-                        out.faces.push(face);
                         if let Some(u) = surface_uses.get_mut(ii) {
-                            *u += 1;
+                            *u += made.faces.len();
                         }
+                        out.faces.extend(made.faces);
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1513,6 +1549,35 @@ pub fn make_faces_with_curves(
     }
     let _ = surface_uses; // (unused sub-patches are dropped)
     Ok(out)
+}
+
+/// Each curve of `input` its loop runs reversed ([`OrientType::Opposite`]) turned into a
+/// reversed copy run forwards ([`OrientType::Same`]): the same loops, every curve running
+/// the loop's way. A curve that can't be reversed (an iso or composite curve) is kept as it
+/// is (#31814).
+fn forwards(k: &Kernel, input: &mut FaceCurvesInput) -> Result<()> {
+    let curves: Vec<Option<&mut Curve>> = match (input.uv_curves.as_mut(), input.curves_3d.as_mut())
+    {
+        (Some(uv), _) => uv.iter_mut().map(Some).collect(),
+        (None, Some(c3)) => c3.iter_mut().map(Option::as_mut).collect(),
+        (None, None) => return Ok(()),
+    };
+    for (curve, orient) in curves.into_iter().zip(input.orientations.iter_mut()) {
+        let Some(curve) = curve.filter(|_| *orient == OrientType::Opposite) else {
+            continue;
+        };
+        let mut reversed = curve.clone();
+        let interval = reversed.natural_interval();
+        match reversed.reverse_parameterization(k, &interval) {
+            Ok(_) => {
+                *curve = reversed;
+                *orient = OrientType::Same;
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// `SmTol::MapTo1d(tol, param, curve)`: `tol` over the curve's first derivative at
@@ -1746,6 +1811,116 @@ mod tests {
             assert_eq!(e.kind(), caught.kind(), "{caught:?}");
             assert_eq!(code(&e), Some(SM_ERR));
             assert_eq!(e.cause(), Some(&caught));
+        }
+    }
+
+    /// #31814: a biquadratic patch with a `C0` crease at 0.5 in both U and V is split in both
+    /// directions: a face for each piece a loop group covers, each on a piece with no crease
+    /// left, and the B-rep passes the check. Split in U alone, each face kept its V crease
+    /// (`Bad Surf Discontinuity`, and `Bad CurveKink` on the edges crossing it). The loops are
+    /// the goldens' `topology.brep_p8` `make_faces_uv_crease_uv_*` ones: the full square and an
+    /// inner one across both creases (4 faces, 2 before), and a strip left of the U crease
+    /// across the V one (2 faces, 1 before). (A hole across a crease is not split in either
+    /// direction: the crease segment would join two loops, and the split only parts one.)
+    #[test]
+    fn a_surface_creased_in_u_and_v_is_split_in_both() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        // degree 2, 4 spans, the middle knot doubled: a crease at 0.5
+        let knots = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let n = knots.len() - 3;
+        let net: Vec<Vec<CPoint>> = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        let h = 0.1 * ((i * 7 + j * 3) % 5) as f64 - 0.2;
+                        CPoint::new(i as f64 / (n - 1) as f64, j as f64 / (n - 1) as f64, h, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let surface = || {
+            let nl = NlSurface::new(net.clone(), 2, 2, knots.clone(), knots.clone()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nl, false))
+        };
+        // A UV rectangle's four sides, counterclockwise; reversed, clockwise.
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64, reversed: bool| {
+            let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            let sides: Vec<Curve> = (0..4)
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                    Curve::from(Line::from_points(
+                        Point3::new(a[0], a[1], 0.0),
+                        Point3::new(b[0], b[1], 0.0),
+                        2,
+                    ))
+                })
+                .collect();
+            if reversed {
+                sides.into_iter().rev().collect()
+            } else {
+                sides
+            }
+        };
+        let cases = [
+            ("full", vec![rect(0.0, 0.0, 1.0, 1.0, false)], 4),
+            ("inner", vec![rect(0.1, 0.2, 0.9, 0.8, false)], 4),
+            ("left", vec![rect(0.1, 0.1, 0.4, 0.9, false)], 2),
+        ];
+        for (name, loops, faces) in cases {
+            let orientations = loops
+                .iter()
+                .enumerate()
+                .flat_map(|(i, l)| {
+                    vec![
+                        if i == 0 {
+                            OrientType::Same
+                        } else {
+                            OrientType::Opposite
+                        };
+                        l.len()
+                    ]
+                })
+                .collect();
+            let input = FaceCurvesInput {
+                loops: loops.iter().map(Vec::len).collect(),
+                curves_3d: None,
+                uv_curves: Some(loops.into_iter().flatten().collect()),
+                orientations,
+                loop_points: Vec::new(),
+            };
+            let (made, mut b) = with_brep(|k, b, fenv| {
+                make_faces_with_curves(
+                    k,
+                    b,
+                    None,
+                    input,
+                    surface(),
+                    &unit_box(),
+                    OrientType::Same,
+                    fenv,
+                )
+            });
+            let made = made.unwrap();
+            assert_eq!(
+                made.faces.len(),
+                faces,
+                "{name}: a face per piece the loops cover"
+            );
+            let mut k = Kernel::default();
+            for &f in &made.faces {
+                let s = b.face(f).unwrap().surface.clone().unwrap();
+                let (u, v) = s
+                    .find_knots_by_max_continuity(&k, ContinuityType::C0, false)
+                    .unwrap();
+                assert!(
+                    u.is_empty() && v.is_empty(),
+                    "{name}: face {f:?} keeps a crease: u {u:?}, v {v:?}"
+                );
+            }
+            let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+            assert!(sound.check.is_valid(), "{name}: {:?}", sound.check);
         }
     }
 
