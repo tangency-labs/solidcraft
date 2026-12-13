@@ -533,6 +533,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Which sides of the plane through `point` with normal `normal` immediately enter the
+    /// body's material, decided on the exact faces. What a hole or a spot face asks of the
+    /// bodies its start touches. `None`: the router reads the record's.
+    fn material_sides_at(&self, _point: [f64; 3], _normal: [f64; 3]) -> Option<Result<crate::body_values::MaterialSides, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
