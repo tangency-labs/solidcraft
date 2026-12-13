@@ -334,7 +334,7 @@ impl OffsetExecutive {
         let r = self.close_loop_gaps_in(kernel, original, &mut b, notifications);
         self.set_offset_brep(b);
         let segments = r?;
-        self.cap_vertex_gaps(kernel, &segments, notifications)?;
+        self.cap_vertex_gaps(kernel, original, &segments, notifications)?;
         Ok(segments.iter().flat_map(|s| [s.from, s.to]).collect())
     }
 
@@ -1094,7 +1094,8 @@ impl OffsetExecutive {
             .clone();
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol)?;
+        let exact = self.create_offset_solid();
+        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: straight
         // where that lies on the face's surface, else the face's section by the plane of
@@ -1177,6 +1178,18 @@ impl OffsetExecutive {
             ));
         }
         output.vertex.ok_or_else(|| null("split without vertex"))?;
+        // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
+        // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
+        // the offset edge a sheet's side wall is built on (a thickened sheet only)
+        if let Some([kept, rest]) = output.edges.filter(|_| self.create_offset_solid()) {
+            let mut kept_is_segment = false;
+            for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
+                kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
+            }
+            if kept_is_segment {
+                self.move_edgeuse_sources(b, kept, rest)?;
+            }
+        }
         // the segment as the face's loop runs: from the vertex to the gap where the gap is
         // at the edge use's start, else from the gap to the vertex
         Ok(Some(if at_start {
@@ -1184,6 +1197,40 @@ impl OffsetExecutive {
         } else {
             (gap_end, vertex_point, reversed(bridge)?)
         }))
+    }
+
+    /// (#29124) The original edge uses related to the uses of offset edge `from`, related
+    /// instead to the use of edge `to` on the same face with the same orientation (`from`
+    /// and `to` the two parts of one split edge). A use with no such match keeps its
+    /// relation.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the relation.
+    fn move_edgeuse_sources(&mut self, b: &Brep, from: EdgeId, to: EdgeId) -> Result<()> {
+        let to_uses = b.edge(to)?.edgeuses.clone();
+        for old in b.edge(from)?.edgeuses.clone() {
+            let sources = self.edgeuse_to_edgeuses.firsts(old);
+            if sources.is_empty() {
+                continue;
+            }
+            let face = eu::face(b, old)?;
+            let orient = eu::orientation(b, old)?;
+            let mut matched = None;
+            for &new in &to_uses {
+                if eu::face(b, new)? == face && eu::orientation(b, new)? == orient {
+                    matched = Some(new);
+                }
+            }
+            let Some(new) = matched else {
+                continue;
+            };
+            for source in sources {
+                self.edgeuse_to_edgeuses.remove_pair(source, old)?;
+                self.edgeuse_to_edgeuses.relate_pair(source, new)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether offset face `f`'s upward loops run against the loops of the input's face use
@@ -1483,8 +1530,9 @@ impl OffsetExecutive {
                     piece.reverse_parameterization(&whole)?;
                 }
                 let ext_dom = ext.natural_uv_domain_with_nurb(kernel)?;
-                let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol)?;
-                let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol)?;
+                let exact = self.create_offset_solid();
+                let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol, exact)?;
+                let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol, exact)?;
                 if ok_ext && ok_g {
                     if found.is_some() {
                         ambiguous = true;
@@ -2038,7 +2086,8 @@ fn straight_edge_ends(
 /// the surface only where a proved bound on its distance from it over the whole chord,
 /// every rounding counted, is within `tol` (`curve_surface_gap_bound_within`; on a plane the
 /// chord's control points bound it at once, so a chord on a plane stays straight). `false`
-/// where the bound is not proved.
+/// where the bound is not proved. `exact_offset` (a thickened sheet, #29124) bounds an offset
+/// surface through its base's exact net.
 ///
 /// # Errors
 ///
@@ -2049,6 +2098,7 @@ fn chord_on_surface(
     ext_domain: &Extent2d,
     chord: &BSplineCurve,
     tol: f64,
+    exact_offset: bool,
 ) -> Result<bool> {
     let ivl = chord.natural_interval();
     for ii in 1..4 {
@@ -2074,6 +2124,7 @@ fn chord_on_surface(
         [ivl.min(), ivl.max()],
         CHORD_BOUND_FLOOR * tol,
         [tol, tol],
+        exact_offset,
     )?;
     Ok(bound.is_some_and(|g| g <= tol))
 }
@@ -2270,7 +2321,12 @@ impl OffsetExecutive {
     /// one other within the larger of the two segments' tolerances. A chain that does not
     /// close is closed by the straight stretch from its last end to its first only where an
     /// offset edge runs along all of it: a straight edge with both its ends within the
-    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A polygon of three or more corners on one plane within the
+    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A chain at a corner
+    /// of a sheet's rim, where a thickened sheet's side walls are built (`create_offset_solid`,
+    /// the vertex of two lamina edges), is closed through the corner instead: the two walls
+    /// end there on the straight lines from the corner to the ends of their offset edges,
+    /// which the chain joins (a loft from a circle to a rectangle, whose faces' offsets meet
+    /// the top edges' offsets at two points of their crease). A polygon of three or more corners on one plane within the
     /// chain's tolerance, twice its area more than that tolerance times its perimeter, is
     /// filled; any other chain is left as it is (the result is then judged as before). The
     /// face is kept out of the face extensions: it closes the gap exactly.
@@ -2281,10 +2337,12 @@ impl OffsetExecutive {
     fn cap_vertex_gaps(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         segments: &[GapSegment],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        if segments.len() < 2 {
+        // (#29124) a thickened sheet's rim corner closes a single segment's chain
+        if segments.is_empty() || (segments.len() < 2 && !self.create_offset_solid()) {
             return Ok(());
         }
         let mut polygons: Vec<CapPolygon> = Vec::new();
@@ -2350,7 +2408,22 @@ impl OffsetExecutive {
                     sides.push(reversed(c.bridge.clone())?);
                 }
                 let mut along = None;
-                if !closed {
+                // (#29124) at a corner of a sheet's rim the side walls of its two edges end
+                // on the original vertex: their ends close the chain through it
+                let rim = match s
+                    .vertex
+                    .filter(|_| !closed && self.create_offset_solid())
+                    .filter(|_| chain.iter().all(|c| c.vertex == s.vertex))
+                {
+                    Some(v) => rim_corner(original, v)?,
+                    None => None,
+                };
+                if let Some(corner) = rim {
+                    corners.push(end);
+                    sides.push(None);
+                    corners.push(corner);
+                    sides.push(None);
+                } else if !closed {
                     if chain.len() < 2 {
                         continue;
                     }
@@ -2906,6 +2979,25 @@ fn bordered_elsewhere(b: &Brep, s: &GapSegment) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// (#29124) The point of original vertex `v` where it is a corner of a sheet's rim: the
+/// vertex of two lamina edges, the two side walls of a thickened sheet ending on it there.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn rim_corner(original: &Brep, v: VertexId) -> Result<Option<Point3>> {
+    let mut lamina = 0_usize;
+    for e in crate::topology::vertex::edges(original, v, None)? {
+        if eu::edge_is_lamina(original, e)? {
+            lamina += 1;
+        }
+    }
+    if lamina != 2 {
+        return Ok(None);
+    }
+    Ok(Some(original.vertex(v)?.point))
 }
 
 /// Whether the curve of edge `e` over its interval and `bridge` over its own are proved
@@ -4225,7 +4317,7 @@ mod tests {
                 sols[0].solution_value
             );
         }
-        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol).unwrap());
+        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol, false).unwrap());
 
         let ruling = BSplineCurve::create_line_segment(
             3,
@@ -4233,7 +4325,7 @@ mod tests {
             Point3::new(0.5, 0.5, 0.0),
         )
         .unwrap();
-        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol).unwrap());
+        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol, false).unwrap());
 
         let mut plane = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
@@ -4245,7 +4337,7 @@ mod tests {
         plane.make_nurb().unwrap();
         let plane = Surface::from(plane);
         let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
-        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol).unwrap());
+        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol, false).unwrap());
     }
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
