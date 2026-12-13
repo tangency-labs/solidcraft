@@ -1,0 +1,59 @@
+{
+  "en": {
+    "prefs.origin_plane_layout": "Origin planes",
+    "prefs.origin_plane_layout_corner": "Corner squares",
+    "prefs.origin_plane_layout_crossing": "Crossing planes",
+    "prefs.origin_plane_layout_note": "Corner squares: small squares on one side of the origin, the same size at any zoom. Crossing planes: larger squares centered on the origin, a little larger than the model."
+  },
+  "en-GB": {
+    "prefs.origin_plane_layout_note": "Corner squares: small squares on one side of the origin, the same size at any zoom. Crossing planes: larger squares centred on the origin, a little larger than the model."
+  },
+  "cs": {
+    "prefs.origin_plane_layout": "Roviny počátku",
+    "prefs.origin_plane_layout_corner": "Čtverce v rohu",
+    "prefs.origin_plane_layout_crossing": "Protínající se roviny",
+    "prefs.origin_plane_layout_note": "Čtverce v rohu: malé čtverce na jedné straně počátku, stejně velké při každém přiblížení. Protínající se roviny: větší čtverce se středem v počátku, o něco větší než model."
+  },
+  "de": {
+    "prefs.origin_plane_layout": "Ursprungsebenen",
+    "prefs.origin_plane_layout_corner": "Eckquadrate",
+    "prefs.origin_plane_layout_crossing": "Gekreuzte Ebenen",
+    "prefs.origin_plane_layout_note": "Eckquadrate: kleine Quadrate auf einer Seite des Ursprungs, bei jedem Zoom gleich groß. Gekreuzte Ebenen: größere, im Ursprung zentrierte Quadrate, etwas größer als das Modell."
+  },
+  "ar": {
+    "prefs.origin_plane_layout": "مستويات الأصل",
+    "prefs.origin_plane_layout_corner": "مربعات ركنية",
+    "prefs.origin_plane_layout_crossing": "مستويات متقاطعة",
+    "prefs.origin_plane_layout_note": "مربعات ركنية: مربعات صغيرة على جانب واحد من الأصل، بالحجم نفسه عند أي تكبير. مستويات متقاطعة: مربعات أكبر متمركزة على الأصل، أكبر قليلًا من النموذج."
+  },
+  "he": {
+    "prefs.origin_plane_layout": "מישורי הראשית",
+    "prefs.origin_plane_layout_corner": "ריבועים בפינה",
+    "prefs.origin_plane_layout_crossing": "מישורים חוצים",
+    "prefs.origin_plane_layout_note": "ריבועים בפינה: ריבועים קטנים בצד אחד של הראשית, באותו גודל בכל זום. מישורים חוצים: ריבועים גדולים יותר שמרכזם בראשית, מעט גדולים מהמודל."
+  },
+  "ja": {
+    "prefs.origin_plane_layout": "原点平面",
+    "prefs.origin_plane_layout_corner": "隅の正方形",
+    "prefs.origin_plane_layout_crossing": "交差する平面",
+    "prefs.origin_plane_layout_note": "隅の正方形: 原点の片側に置かれる小さな正方形で、ズームしても同じ大きさです。交差する平面: 原点を中心とする大きな正方形で、モデルより少し大きくなります。"
+  },
+  "ko": {
+    "prefs.origin_plane_layout": "원점 평면",
+    "prefs.origin_plane_layout_corner": "모서리 사각형",
+    "prefs.origin_plane_layout_crossing": "교차 평면",
+    "prefs.origin_plane_layout_note": "모서리 사각형: 원점 한쪽에 있는 작은 사각형으로, 확대/축소해도 크기가 같습니다. 교차 평면: 원점을 중심으로 하는 더 큰 사각형으로, 모델보다 조금 큽니다."
+  },
+  "vi": {
+    "prefs.origin_plane_layout": "Các mặt phẳng gốc",
+    "prefs.origin_plane_layout_corner": "Hình vuông ở góc",
+    "prefs.origin_plane_layout_crossing": "Mặt phẳng giao nhau",
+    "prefs.origin_plane_layout_note": "Hình vuông ở góc: các hình vuông nhỏ ở một phía của gốc, cùng kích thước ở mọi mức thu phóng. Mặt phẳng giao nhau: các hình vuông lớn hơn có tâm tại gốc, lớn hơn mô hình một chút."
+  },
+  "zh": {
+    "prefs.origin_plane_layout": "原点平面",
+    "prefs.origin_plane_layout_corner": "角落方块",
+    "prefs.origin_plane_layout_crossing": "相交平面",
+    "prefs.origin_plane_layout_note": "角落方块：位于原点一侧的小方块，缩放时大小不变。相交平面：以原点为中心的较大方块，比模型稍大。"
+  }
+}

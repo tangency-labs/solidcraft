@@ -20,6 +20,7 @@ pub mod cage_symmetry;
 pub mod chain;
 pub mod circle_points;
 pub mod constraint;
+pub mod crossing_squares;
 pub mod cylinder;
 pub mod det;
 pub mod drawing_break;
