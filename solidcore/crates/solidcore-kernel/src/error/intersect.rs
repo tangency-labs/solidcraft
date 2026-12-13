@@ -338,6 +338,10 @@ pub enum IntersectFailure {
     /// A touch the loop crossing found on the face's seam drops to a uv point that is not on
     /// the surface's seam. Class `failed`.
     SeamTouchOffSeam,
+    /// A body's section by a plane does not join into closed loops: a loop stays open at the
+    /// failure's site (not upstream, #25109). Class `failed`; its cause is the `Unsupported`
+    /// it is. solidcore-ops reads it as its own `SectionOpen`.
+    SectionNotClosed,
     /// The basic intersector was asked for a self intersection, which it does not test.
     /// [`ErrorKind::Unsupported`].
     SelfIntersectionUnsupported,
@@ -497,6 +501,7 @@ impl IntersectFailure {
             | Self::PositionNotAnEnd
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SelfIntersectionUnsupported
             | Self::SingularPointInside
             | Self::SphereTrimNotCertified { .. }
@@ -623,6 +628,7 @@ impl IntersectFailure {
             | Self::PointClassNotInserted
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SphereTrimNotCertified { .. }
             | Self::SqueezeStalled
             | Self::StepTangentTooShort
@@ -819,6 +825,7 @@ impl core::fmt::Display for IntersectFailure {
             Self::SeamTouchOffSeam => {
                 f.write_str("the seam touch does not drop onto the surface's seam")
             }
+            Self::SectionNotClosed => f.write_str(crate::error::OPEN_SECTION),
             Self::SelfIntersectionUnsupported => {
                 f.write_str("the basic intersector does not test self intersection")
             }
@@ -1034,6 +1041,7 @@ pub(super) mod tests {
                 ErrorKind::OutsideDomain,
             ),
             (IntersectFailure::SeamTouchOffSeam, ErrorKind::Failed),
+            (IntersectFailure::SectionNotClosed, ErrorKind::Failed),
             (
                 IntersectFailure::SphereTrimNotCertified {
                     why:
@@ -1431,6 +1439,7 @@ pub(super) mod tests {
                 K::Failed,
             ),
             (F::SeamTouchOffSeam, SM_ERR, K::Failed),
+            (F::SectionNotClosed, SM_ERR, K::Failed),
             (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::Missing),
             (F::SqueezeStalled, SM_ERR, K::Failed),
             (F::RepairDidNotSettle { restarts: 4 }, SM_ERR, K::Failed),

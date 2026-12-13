@@ -22,9 +22,16 @@ pub const MAX_REPLY: u64 = 64 << 20;
 /// How long a reply may take: kernel operations (booleans, fillets) on big parts can take a while.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the app may take to answer a request sent [`Request::once`]: a little longer than its
-/// control server waits for a long request (3600 s), so its "still running" reply arrives first.
-pub const ONCE_TIMEOUT: Duration = Duration::from_secs(3720);
+/// How much longer than the app's own wait a client waits, so the app's "still running" reply
+/// arrives first.
+pub const PATIENT_MARGIN: Duration = Duration::from_secs(120);
+
+/// How long the app may take to answer a request sent [`Request::once`]: its control server's
+/// wait for a long request ([`crate::server::LONG_WAIT`]) and [`PATIENT_MARGIN`].
+pub const ONCE_TIMEOUT: Duration = Duration::from_secs(crate::server::LONG_WAIT.as_secs() + PATIENT_MARGIN.as_secs());
+
+/// How long the app may take to answer `control.capabilities`, which its server answers at once.
+const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long connecting to the app may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -212,6 +219,9 @@ pub struct Connection {
     progress_interval: Duration,
     /// Optional out-of-band cancellation flag checked during `control.pending` waits.
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// The app's patient wait on the connection with this serial, once a read timed out there
+    /// (`None`: the app answers "still running" within the client's own timeout).
+    patient: Option<(u64, Option<Duration>)>,
 }
 
 impl Connection {
@@ -237,6 +247,7 @@ impl Connection {
             progress_sink: None,
             progress_interval: SINK_PROGRESS_EVERY,
             cancel_flag: None,
+            patient: None,
         }
     }
 
@@ -400,29 +411,73 @@ impl Connection {
     /// first when not connected. Any failure closes the connection (a timed-out read leaves a
     /// late reply on the stream).
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
+        self.roundtrip_waiting(line, false)
+    }
+
+    /// [`Connection::roundtrip`]; with `patient`, a read that times out goes on while the app's
+    /// patient wait lasts ([`Connection::patient_left`]).
+    fn roundtrip_waiting(&mut self, line: &str, patient: bool) -> std::io::Result<String> {
         if self.conn.is_none() {
             self.connect()?;
         }
-        let Some((reader, writer)) = self.conn.as_mut() else { return Err(std::io::Error::other("not connected")) };
+        let Some((_, writer)) = self.conn.as_mut() else { return Err(std::io::Error::other("not connected")) };
+        let started = Instant::now();
         // One write: a request that loses its newline still reaches the app as a request.
         let sent = writer.write_all(format!("{line}\n").as_bytes()).and_then(|()| writer.flush());
         if let Err(e) = sent {
             self.disconnect();
             return Err(e);
         }
-        let mut reply = String::new();
-        let n = match reader.by_ref().take(MAX_REPLY).read_line(&mut reply) {
-            Ok(n) => n,
-            Err(e) => {
-                self.disconnect();
-                return Err(e);
+        let mut reply = Vec::new();
+        let mut extended = false;
+        let read = loop {
+            let Some((reader, _)) = self.conn.as_mut() else { break Err(std::io::Error::other("not connected")) };
+            let left = MAX_REPLY.saturating_sub(u64::try_from(reply.len()).unwrap_or(MAX_REPLY));
+            match reader.by_ref().take(left).read_until(b'\n', &mut reply) {
+                Ok(n) if n == 0 || !reply.ends_with(b"\n") => {
+                    break Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+                }
+                Ok(_) => break String::from_utf8(reply).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                Err(e) if patient && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                    let Some(left) = self.patient_left(started) else { break Err(e) };
+                    self.set_read_timeout(left);
+                    extended = true;
+                }
+                Err(e) => break Err(e),
             }
         };
-        if n == 0 || !reply.ends_with('\n') {
+        if read.is_err() {
             self.disconnect();
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+        } else if extended {
+            self.set_read_timeout(READ_TIMEOUT);
         }
-        Ok(reply)
+        read
+    }
+
+    /// How much longer a request sent at `started` may wait for its reply when this connection's
+    /// app holds every request up to its patient wait before saying it is still running (the
+    /// Assistant's endpoint: a person may have to allow the request): that wait and
+    /// [`PATIENT_MARGIN`], as [`ONCE_TIMEOUT`] is for a batch. `None` on any other connection, or
+    /// once that time is up.
+    fn patient_left(&mut self, started: Instant) -> Option<Duration> {
+        let wait = match self.patient {
+            Some((serial, wait)) if serial == self.serial => wait,
+            _ => {
+                let wait = self.ask_patient_wait();
+                self.patient = Some((self.serial, wait));
+                wait
+            }
+        }?;
+        wait.saturating_add(PATIENT_MARGIN).checked_sub(started.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    /// The app's patient wait (`patient_wait_ms` in `control.capabilities`), asked on a
+    /// connection of its own, since this one waits for its reply. A connection to the same
+    /// listener is as patient as this one.
+    fn ask_patient_wait(&self) -> Option<Duration> {
+        let mut side = Connection::new(self.app, &self.addr, self.explicit_token.as_deref());
+        let capabilities = side.quick("control.capabilities", json!({}), CAPABILITIES_TIMEOUT).ok()?;
+        capabilities.get("patient_wait_ms").and_then(Value::as_u64).map(Duration::from_millis)
     }
 
     fn roundtrip_with_timeout(&mut self, line: &str, timeout: Option<Duration>) -> std::io::Result<String> {
@@ -432,16 +487,19 @@ impl Connection {
         if let Some(t) = timeout {
             self.set_read_timeout(t);
         }
-        let reply = self.roundtrip(line);
+        let reply = self.roundtrip_waiting(line, true);
         if timeout.is_some() {
             self.set_read_timeout(READ_TIMEOUT);
         }
         reply
     }
 
+    /// Set on the socket the replies are read from. On Windows a cloned socket keeps its own
+    /// receive timeout, so setting it on the writer left every read at the [`READ_TIMEOUT`] taken
+    /// at connect time: a batch gave up after 300 s while the app went on running it.
     fn set_read_timeout(&self, t: Duration) {
-        if let Some((_, writer)) = &self.conn {
-            writer.set_read_timeout(Some(t)).ok();
+        if let Some((reader, _)) = &self.conn {
+            reader.get_ref().set_read_timeout(Some(t)).ok();
         }
     }
 
