@@ -685,6 +685,26 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
         crate::text::sketch_text_font_note_in(&[], None, "A\u{0915}B", false, false),
         Some(SketchTextFontNote { fallback_families: Vec::new(), missing_scripts: vec!["Devanagari"] })
     );
+
+    // Primary has base letter U+0915 but lacks combining virama U+094D; fallback has both.
+    let base_only = build_font("Base Only Dev", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(0, 0, 500, 700)] }]);
+    let base_path = folder.0.join("base-only.ttf");
+    std::fs::write(&base_path, base_only).unwrap();
+    let seq_font = build_font(
+        "Seq Fallback Dev",
+        &[
+            Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] },
+            Glyph { ch: '\u{094D}', advance: 200, contours: vec![block(0, -100, 150, 0)] },
+        ],
+    );
+    let seq_dir = Folder::new("indic-seq-fallback");
+    std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
+    let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
+    let (seq_geom, unresolved) =
+        crate::text::lay_text_in(std::slice::from_ref(&seq_dir.0), &base_data, false, "\u{0915}\u{094D}", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(!unresolved, "combining sequence moved to fallback that covers both base and mark");
+    assert_eq!(seq_geom.len(), 8, "both base and mark outlined from fallback");
 }
 
 #[test]

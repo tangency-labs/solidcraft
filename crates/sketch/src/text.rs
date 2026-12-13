@@ -276,9 +276,10 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
-    /// The font's bytes and face index, for shaping a right-to-left line.
+    /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
     bytes: &'a [u8],
     index: u32,
+    weight: Option<f32>,
     /// What shaping needs from the font, read the first time a right-to-left line asks (None: the font cannot be shaped).
     shaper: std::cell::OnceCell<Option<harfrust::ShaperData>>,
 }
@@ -341,6 +342,7 @@ impl<'a> TextMetrics<'a> {
             line_spacing: style.line_spacing,
             bytes: font.bytes(),
             index: font.index,
+            weight: font.weight,
             shaper: std::cell::OnceCell::new(),
             face,
         })
@@ -493,7 +495,10 @@ impl<'a> TextMetrics<'a> {
         use harfrust::{Direction, Feature, ShapeOptions, Tag, UnicodeBuffer};
         let font = harfrust::FontRef::from_index(self.bytes, self.index).ok()?;
         let data = self.shaper.get_or_init(|| Some(harfrust::ShaperData::new(&font))).as_ref()?;
-        let shaper = data.shaper(&font).build();
+        let instance = self
+            .weight
+            .map(|value| harfrust::ShaperInstance::from_variations(&font, [harfrust::Variation { tag: Tag::new(b"wght"), value }]));
+        let shaper = data.shaper(&font).instance(instance.as_ref()).build();
         let kerning_off = [Feature::new(Tag::new(b"kern"), 0, ..)];
         let first = laying.glyphs.len();
         let mut buffer = UnicodeBuffer::new();
@@ -624,7 +629,42 @@ fn font_spans(
         let current = spans.last().map(|(_, face)| *face);
         let face = match unicode_bidi::bidi_class(ch) {
             L | R | AL => own(ch),
-            NSM => current.map_or_else(|| own(ch), |face| has(face, ch).then_some(face)),
+            NSM => match current {
+                None => own(ch),
+                Some(face) if has(face, ch) => Some(face),
+                // In sketch text, if the current primary face has the base letter but lacks a
+                // combining mark, move the whole combining sequence to a fallback that covers it.
+                Some(0) if !require_all => {
+                    let fb = found.get(&ch).copied().filter(|&f| has(f, ch));
+                    if let Some(fb) = fb
+                        && let Some((last_span, last_face)) = spans.last_mut()
+                        && *last_face == 0
+                        && let Some(seq) = line.get(last_span.clone())
+                        && let Some((base_rel, _)) =
+                            seq.char_indices().rev().find(|(_, c)| unicode_bidi::bidi_class(*c) != NSM)
+                    {
+                        let seq_start = last_span.start + base_rel;
+                        if line
+                            .get(seq_start..last_span.end)
+                            .is_some_and(|s| s.chars().all(|c| has(fb, c)))
+                        {
+                            let end = last_span.end;
+                            if seq_start > last_span.start {
+                                last_span.end = seq_start;
+                                spans.push((seq_start..end, fb));
+                            } else {
+                                *last_face = fb;
+                            }
+                            Some(fb)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => None,
+            },
             BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
             _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
         };
@@ -814,7 +854,7 @@ fn sketch_fallback_faces(
 /// The outlines of `text` set in the face `data` (`slant`: slanted, as the font has no italic),
 /// falling back per run for missing complex-script characters in `dirs`.
 #[allow(clippy::too_many_arguments)]
-fn lay_text_in(
+pub(crate) fn lay_text_in(
     dirs: &[PathBuf],
     data: &FontData,
     slant: bool,
@@ -836,10 +876,22 @@ fn lay_text_in(
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
     let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
-    let unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
+    let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
     let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
     let mut faces = vec![&metrics];
     faces.extend(&other_metrics);
+    if !unresolved_complex && !found.is_empty() {
+        unresolved_complex = text.split('\n').any(|line| {
+            font_spans(line, &faces, &found, false).is_ok_and(|spans| {
+                spans.iter().any(|(span, face)| {
+                    *face == 0
+                        && line.get(span.clone()).is_some_and(|s| {
+                            s.chars().any(|ch| is_complex_script(ch) && !metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty())
+                        })
+                })
+            })
+        });
+    }
     let own_em = f64::from(metrics.units_per_em());
     let scales: Vec<f64> = faces.iter().map(|f| k * own_em / f64::from(f.units_per_em())).collect();
     let shears: Vec<f64> = std::iter::once(shear)
