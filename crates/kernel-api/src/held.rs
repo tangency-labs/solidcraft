@@ -636,6 +636,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// How the body's lumps meet (positions as in [`HeldBody::parts`], the lower first): each pair
+    /// that shares a face, an edge or a vertex, with the most it shares. Pairs not listed are
+    /// apart. `None`: the router reads the record's.
+    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
