@@ -8,12 +8,13 @@
 //! | [`OffsetSpec`]           | none (unified specification for shell, thicken, solid offset, per-face) |
 //! | [`RawOffsetSurface`]     | none (closed, oriented raw offset surface `Σ` feeding Stage S3) |
 //! | [`sheets`]               | none (S1 sheet preparation: exact analytics, inverted swallowtails, certified nets) |
-//! | [`verify`]               | none (certified closedness check using [`crate::offset::curve_on_surfaces`]) |
+//! | [`edges`]                | none (S2 per-edge classification, SSI mitres, certified offsets, ruled step walls)  |
+//! | [`verify`]               | none (certified closedness check using [`crate::offset::curve_on_surfaces`])        |
 //!
 //! **Series layout (`#13827`):**
-//! - Part (a) (this module): S2 core types, [`sheets`], and certified [`verify`].
-//! - Part (b): pure per-edge mitre classification, SSI mitres, certified tangent offsets, and
-//!   unified ruled step walls (`edges`).
+//! - Part (a) (landed in #28109): S2 core types, [`sheets`], and certified [`verify`].
+//! - Part (b) (this PR): pure per-edge mitre classification, SSI mitres, certified tangent
+//!   offsets, and unified ruled step walls ([`edges`]).
 //! - Part (c): per-vertex mitre graphs, apex caps, and `build_raw_offset_surface` (`vertices`).
 //! - Follow-up wiring PR: Stages S3–S5 (arrangement, winding-number cavity rule, extraction)
 //!   switching [`crate::offset::offset_executive::p1::OffsetExecutive`] onto this pipeline and
@@ -24,6 +25,7 @@
 //! global or thread-local state, deterministic `BTreeMap`/`Vec` ordering, and cancellation
 //! polled inside loops.
 
+pub mod edges;
 pub mod sheets;
 pub mod verify;
 
@@ -35,6 +37,7 @@ use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::vector3d::Point3;
 use solidcore_kernel::kernel::Kernel;
+use solidcore_kernel::math::PI;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::Surface;
 use solidcore_kernel::topology::{EdgeId, FaceId, VertexId};
@@ -99,15 +102,16 @@ pub struct MitreOptions {
     /// Angular threshold (radians) below which two faces meeting at an edge are classified
     /// as tangent.
     pub tangency_tol_rad: f64,
-    /// Angular tolerance (radians) passed to surface-surface intersection.
-    pub angle_tol_rad: f64,
+    /// SSI tracer step-angle limit (radians) passed to surface-surface intersection.
+    /// This controls marching step curvature during tracing, not a tangency or mitre tolerance.
+    pub ssi_angle_tol_rad: f64,
 }
 
 impl Default for MitreOptions {
     fn default() -> Self {
         Self {
             tangency_tol_rad: 1e-3,
-            angle_tol_rad: 1e-4,
+            ssi_angle_tol_rad: 20.0 * PI / 180.0,
         }
     }
 }

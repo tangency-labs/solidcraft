@@ -4389,6 +4389,9 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
         q["occurrence"] = json!(occurrence);
         q["path"] = json!(path);
         q["space"] = json!("world");
+        // The bodies were named on purpose; a rigid group lifts the move to the grounded assembly
+        // holding them (#31152), which stays grounded.
+        q["move_grounded"] = json!(true);
         spec.run_nested(s, &q)?;
         moved.push(occurrence);
     }
@@ -7150,7 +7153,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                     _ => &named,
                 };
                 let st = s.model.state();
-                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| bad(cmd, "no face at `position`; give `direction`"))?;
+                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
+                    // A mesh body has no faces: name it and the way out, not `direction` (#31200).
+                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, position);
+                    bad(cmd, why.as_deref().unwrap_or("no face at `position`; give `direction`"))
+                })?;
                 (solidcraft_doc::dir_expr(d), d)
             }
         },
@@ -7314,6 +7321,17 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let to = match to.map(|t| t.0) {
         Some(point) if to_ref.is_none() && position_in_component && crate::frames::mapped() => {
             let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid hole component frame"))?;
+            Some(solidcraft_doc::apply_point(&inverse, point))
+        }
+        // A position picked on a placed body reaches here in that body's frame: the point it
+        // drills to, given in the world as the pick was, goes into the same frame.
+        Some(point)
+            if to_ref.is_none()
+                && !position_in_component
+                && crate::frames::mapped()
+                && let Some(frame) = crate::frames::picked_frame(position) =>
+        {
+            let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid hole body frame"))?;
             Some(solidcraft_doc::apply_point(&inverse, point))
         }
         other => other,
