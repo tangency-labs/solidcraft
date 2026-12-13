@@ -856,6 +856,45 @@ fn timeline_folders_are_command_backed_saved_undoable_and_follow_feature_ids() {
     assert!(s.doc.timeline_groups.is_empty());
 }
 
+/// `timeline.delete` and `timeline.suppress` with the history rolled back name, in `failing`, the
+/// features after the marker that they break, as `selection.delete` does (#3471). Before, only
+/// the features before the marker were checked, so the reply said nothing broke and the error
+/// marks turned up only once the history was rolled forward. With the marker before or after the
+/// feature, the reply is the one the same change at the end of the history gives.
+#[test]
+fn deleting_or_suppressing_in_a_rolled_back_history_names_the_features_after_the_marker_it_breaks() {
+    // A, B, C with the marker at `marker`: C cuts the plate A makes; B makes another body.
+    let design = |marker: Option<usize>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "A", "body_name": "Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"name": "B", "body_name": "Other", "corner": [30, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "C", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+        );
+        if let Some(position) = marker {
+            run(&mut s, "timeline.roll_to", json!({"position": position}));
+        }
+        s
+    };
+    for (cmd, params) in [("timeline.delete", json!({"feature": "A"})), ("timeline.suppress", json!({"feature": "A", "suppressed": true}))] {
+        for marker in [None, Some(0), Some(1), Some(2)] {
+            let mut s = design(marker);
+            let reply = run(&mut s, cmd, params.clone());
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            let cut = s.doc.find_feature("C").map(|f| f.id).unwrap();
+            let error = s.model.result(cut).and_then(|r| r.error.clone()).expect("C fails without the plate it cuts");
+            assert_eq!(reply["failing"], json!([{"feature": "C", "error": error}]), "{cmd}, marker {marker:?}: {reply}");
+            // What breaks nothing says nothing, rolled back too.
+            let mut other = params.clone();
+            other["feature"] = json!("B");
+            let reply = run(&mut design(marker), cmd, other);
+            assert!(reply.get("failing").is_none(), "{cmd}, marker {marker:?}: {reply}");
+        }
+    }
+}
+
 /// #14884: deleting the last feature behind the rollback marker leaves the marker at the end of
 /// the history. Nothing is rolled back then, but the commands that move bodies, features and
 /// placements into a component still refused as if it were. While a feature is still behind the
@@ -4133,7 +4172,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(rec.native, "frozen valid body must set native: true");
     let st = s.model.state();
     let mb = st.body("Block").unwrap();
-    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(solidcraft_kernel::Checked::Passed)));
 
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -5456,4 +5495,37 @@ fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
     let id = coil(&mut s, json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}));
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"turns": 8}}));
     assert_eq!(sizing_of(&s, id).and_then(|c| c.size_by).as_deref(), Some("height_revolutions"));
+}
+
+/// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
+/// them out, as it leaves out a STEP import's text: in a large assembly they made a reply of
+/// hundreds of MB, and the caller got a closed connection instead of the feature.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
+    use solidcraft_doc::FeatureKind;
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-records-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Bracket"}));
+    let f = s.doc.find_feature("Bracket").unwrap();
+    assert!(matches!(&f.kind, FeatureKind::Import { records: Some(_), .. }), "the linked design is kept as records");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    assert!(def.get("records").is_none(), "the records are left out: {}", def.to_string().len());
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    assert!(omitted.contains(&"records"), "the reply says what it left out: {omitted:?}");
+    assert!(inspected.to_string().len() < 16 * 1024, "{inspected}");
+    // The design keeps them.
+    assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
+    let _ = std::fs::remove_dir_all(&dir);
 }

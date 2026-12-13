@@ -999,10 +999,10 @@ impl OriginPlaneNames {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedOriginDisplay", into = "SavedOriginDisplay")]
 pub enum OriginDisplay {
-    /// Also what a value this version doesn't know reads as (`lenient`).
-    #[default]
     Shown,
-    /// Shown until the design has a body, as the model is at the history marker.
+    /// Shown until the first sketch starts or the design has a body, as the model is at the history marker.
+    /// The default, also for a value this version doesn't know (`lenient`); a saved `false` stays Shown.
+    #[default]
     Automatic,
     Hidden,
 }
@@ -13025,7 +13025,8 @@ mod tests {
     fn origin_visibility_keeps_the_old_on_off_values() {
         crate::i18n::install();
         use OriginDisplay::{Automatic, Hidden, Shown};
-        assert_eq!(Prefs::default().hide_origin, Shown);
+        assert_eq!(Prefs::default().hide_origin, Automatic, "the default");
+        assert_eq!(lenient(&json!({"zoom_reverse":true})).hide_origin, Automatic, "never saved");
         for (saved, choice, written) in [
             (json!(false), Shown, json!(false)),
             (json!(true), Hidden, json!(true)),
@@ -13039,12 +13040,12 @@ mod tests {
         }
         for unknown in [json!("sometimes"), json!(1), json!(null), json!([true]), json!({"hidden":true})] {
             let read = lenient(&json!({"hide_origin":unknown, "zoom_reverse":true}));
-            assert_eq!((read.hide_origin, read.zoom_reverse), (Shown, true), "{unknown}");
+            assert_eq!((read.hide_origin, read.zoom_reverse), (Automatic, true), "{unknown}");
         }
 
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        for (key, choice) in [("hidden", Hidden), ("shown", Shown), ("automatic", Automatic)] {
+        for (key, choice) in [("hidden", Hidden), ("automatic", Automatic), ("shown", Shown)] {
             h.call("ui.prefs", json!({"open":"Design"}));
             let handle = format!("prefs:hide_origin:{key}");
             super::reveal_preference(&mut h, &handle);
@@ -13054,19 +13055,19 @@ mod tests {
         }
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.hide_origin, Automatic, "the choice is saved");
+        assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
         assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
         assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic, "Cancel takes it back");
+        assert_eq!(h.app.preferences.hide_origin, Shown, "Cancel takes it back");
         h.call("ui.prefs", json!({"open":"Design"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(h.app.preferences.hide_origin, Shown, "Restore Defaults");
+        assert_eq!(h.app.preferences.hide_origin, Automatic, "Restore Defaults");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.hide_origin, Automatic);
+        assert_eq!(h.app.preferences.hide_origin, Shown);
     }
 
     /// The snap-suppress choice and Direct interaction read in the user's language: the classic

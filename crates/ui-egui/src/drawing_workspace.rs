@@ -42,6 +42,10 @@ pub struct State {
     note: Option<note::Draft>,
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
+    /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
+    /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again
+    /// when the session or any of those changes.
+    browser_bodies: std::collections::HashMap<u64, (u64, view_bodies::ReadFrom, Option<std::sync::Arc<[view_bodies::Listed]>>)>,
     detail: Option<detail::Draft>,
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
@@ -4102,6 +4106,64 @@ mod tests {
         assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
     }
 
+    /// Everything on a sheet stays selected: after going to Design and back, and when more is added to
+    /// the selection (Shift+click). The Sheet kept only some kinds when it put its picks away and back,
+    /// and before each command, so a centre mark, a centre line, a GD&T frame or a datum was lost, and
+    /// Delete left them on the sheet (#23234).
+    #[test]
+    fn every_kind_of_sheet_object_stays_selected() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+        let hole = json!({"radius": 3, "height": 40, "base": [20, -10, 5], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [175, 140]})).unwrap();
+        let view = made["view"].clone();
+        h.frames(4);
+        let edges = h.app.session.model.state().body("Block").unwrap().mesh().edges.len();
+        let on_edge = |index: usize| json!({"body": "Block", "index": index});
+        // The first edge the front view takes for each: the hole's rim for the centre mark, a straight edge for the datum
+        // and the frame naming it. The centre line runs between two of the box's corners.
+        let marked = (0..edges).any(|i| h.app.run("drawing.center_mark.add", json!({"view": view, "edge": on_edge(i), "overshoot_mm": 2.0})).is_ok());
+        let line = json!({"view": view, "a": [0, 0, 0], "b": [40, 0, 0], "overshoot_mm": 2.0});
+        h.app.run("drawing.center_line.add", line).unwrap();
+        let datum_edge =
+            (0..edges).find(|i| h.app.run("drawing.gdt.datum.add", json!({"view": view, "controls": {"edge": on_edge(*i)}, "at": [0, 30]})).is_ok());
+        let frame = json!({"view": view, "controls": {"edge": on_edge(datum_edge.unwrap())}, "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+        h.app.run("drawing.gdt.frame.add", frame).unwrap();
+        h.frames(3);
+        assert!(marked, "a centre mark on the hole");
+
+        let drawing = the_drawing(&h);
+        let on = drawing.on_sheet(drawing.sheets[0].id);
+        let objects = [on.views[0], on.centre_marks[0], on.centre_lines[0], on.feature_frames[0], on.datum_features[0]];
+        let items: Vec<_> = objects.iter().map(|&object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object }).collect();
+        // Shift+click: the four picked first are still there once the view is added to them.
+        h.app.run("select.set", json!({"items": &items[1..]})).unwrap();
+        h.frames(2);
+        h.app.run("select.set", json!({"items": &items[..1], "add": true})).unwrap();
+        h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(lost.is_empty() && kept.len() == items.len(), "adding to the selection keeps what was picked before; lost {lost:?}");
+
+        // Design and back: all five are still selected.
+        enter(&mut h.app, false).unwrap();
+        h.frames(2);
+        enter(&mut h.app, true).unwrap();
+        h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(
+            lost.is_empty() && kept.len() == items.len(),
+            "a view, a centre mark, a centre line, a frame and a datum are still selected after Design and back; lost {lost:?}"
+        );
+    }
+
     /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
     /// opens beside it, as it does beside Drawing Settings.
     #[test]
@@ -4490,5 +4552,36 @@ mod tests {
         h.step(&json!({"widget": "OK"})).unwrap();
         h.frames(2);
         assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top));
+    }
+    #[test]
+    fn workspace_redo_keeps_model_and_drawing_histories_separate() {
+        let mut h = Harness::new();
+        let drawing = drawing_with_a_view(&mut h);
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        assert!(!active(&h.app));
+        assert_eq!(h.app.session.open_drawing, drawing, "leaving Drawing keeps the drawing open");
+        h.app.run("solid.box", serde_json::json!({"length":5,"width":5,"height":5})).unwrap();
+        let features = h.app.session.doc.features.len();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        assert_eq!(h.app.session.open_drawing, drawing, "the same drawing");
+        let views = |h: &Harness| h.app.session.drawing("test").unwrap().views.len();
+        assert_eq!(views(&h), 1);
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(views(&h), 0, "undo in Drawing takes back the drawing's step");
+        assert_eq!(h.app.session.doc.features.len(), features, "and not the model's");
+        crate::workspace::enter(&mut h.app, "render").unwrap();
+        assert_eq!(h.app.session.open_drawing, drawing, "Render leaves Drawing the same way");
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), features - 1, "undo in Design takes back the model's step");
+        assert_eq!(views(&h), 0, "and leaves the drawing's alone");
+        h.app.run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), features);
+        assert_eq!(views(&h), 0);
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(views(&h), 1);
+        assert_eq!(h.app.session.doc.features.len(), features);
+        assert_eq!(h.app.session.open_drawing, drawing);
     }
 }
