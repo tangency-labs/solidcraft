@@ -5403,6 +5403,411 @@ fn pattern_and_mirror_of_an_offset_face_raise_the_copied_face() {
     }
 }
 
+/// #31414: an Offset Face or Draft that names its body (`body: "Block"`) repeats on each copy of
+/// that body when the pattern or mirror copies the box too. Before, the copy kept looking on the
+/// original `Block` and failed with "invalid input: no face at [80, 0, 5]".
+#[test]
+fn pattern_and_mirror_of_named_body_offset_face_and_draft_edit_each_copied_body() {
+    let draft_volume = 16000.0 - 2000.0 * 5.0_f64.to_radians().det_tan();
+    let cases = [
+        ("offset_face", json!({"body": "Block", "faces": [[20, 0, 5]], "distance": 3, "name": "Edit1"}), 17200.0),
+        ("draft", json!({"body": "Block", "faces": [[20, 0, 5]], "angle": 5, "neutral": "XY", "name": "Edit1"}), draft_volume),
+    ];
+    for (kind, edit_params, each_want) in cases {
+        for (copy, copy_params) in [
+            ("solid.pattern.rectangular", json!({"features": ["BlockBox", "Edit1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60})),
+            ("solid.mirror", json!({"features": ["BlockBox", "Edit1"], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+            let edit_cmd = if kind == "offset_face" { "solid.offset_face" } else { "solid.draft" };
+            run(&mut s, edit_cmd, edit_params.clone());
+            let r = run(&mut s, copy, copy_params);
+            assert!(r["error"].is_null(), "{kind} {copy}: {r}");
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 2, "{kind} {copy}");
+            for b in &st.bodies {
+                let v = b.measure().unwrap().volume;
+                assert!(rel(v, each_want) < 1e-6, "{kind} {copy} {}: {v} vs {each_want}", b.name);
+            }
+        }
+    }
+}
+
+/// #31414: a Delete Face that names its body (`body: "Block"`) deletes the copied face on each
+/// copied body, both with `heal: true` and with `heal: false` followed by `surface.stitch`.
+#[test]
+fn pattern_of_named_body_delete_face_edits_each_copied_body() {
+    // Heal on: delete a pocket's floor/side face on a box, pattern box + DeleteFace.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 3, "height": 12, "operation": "cut", "targets": ["Block"], "name": "Hole1"}));
+    run(&mut s, "face.delete", json!({"body": "Block", "faces": [[3, 0, 5]], "heal": true, "name": "DeleteFace1"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "Hole1", "DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    for b in &st.bodies {
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 16000.0) < 1e-6, "{}: {v}", b.name);
+    }
+
+    // Heal off + Stitch: mirror/pattern of box + named-body DeleteFace + Stitch.
+    let mut s2 = Session::default();
+    run(&mut s2, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s2, "face.delete", json!({"body": "Block", "faces": [[20, 0, 5]], "heal": false, "name": "DeleteFace1"}));
+    run(&mut s2, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Opening"}));
+    run(&mut s2, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "solid.extrude", json!({"sketch": "Opening", "distance": 2.0, "taper": -45, "operation": "new", "body_name": "Cap"}));
+    run(&mut s2, "face.delete", json!({"faces": [[20, 0, 5]], "body": "Cap", "heal": false}));
+    run(&mut s2, "surface.stitch", json!({"bodies": ["Block", "Cap"], "name": "Stitch1"}));
+    let r = run(
+        &mut s2,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "DeleteFace1", "Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    let st2 = s2.model.state();
+    assert_eq!(st2.bodies.len(), 2);
+    for b in &st2.bodies {
+        assert!(!b.body.is_surface(), "{} should be solid", b.name);
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 16000.0 + CAP) < 1e-6, "{}: {v}", b.name);
+    }
+}
+
+/// #31414: chained edits in one pattern (`[BlockBox, Fillet1, OffsetFace1(body: "Block")]` and
+/// `[BlockBox, Fillet1, DeleteFace1(body: "Block")]`) still find the copied body after the Fillet
+/// wraps its lineage in a Stage operand.
+#[test]
+fn pattern_of_chained_fillet_and_named_body_face_edit_finds_staged_copy() {
+    let round = 10.0 * (4.0 - PI);
+    // Fillet + OffsetFace on +X face.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[-20, -20, 5]], "radius": 2, "name": "Fillet1"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[20, 0, 5]], "distance": 3, "name": "OffsetFace1"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "Fillet1", "OffsetFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    for b in &st.bodies {
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 17200.0 - round) < 1e-6, "{}: {v}", b.name);
+    }
+
+    // Fillet + DeleteFace on the filleted corner face (heals back to the sharp box).
+    let mut s2 = Session::default();
+    run(&mut s2, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s2, "solid.fillet", json!({"body": "Block", "edges": [[-20, -20, 5]], "radius": 2, "name": "Fillet1"}));
+    let fillet_pt = -20.0 + 2.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    run(&mut s2, "face.delete", json!({"body": "Block", "faces": [[fillet_pt, fillet_pt, 5.0]], "heal": true, "name": "DeleteFace1"}));
+    let r = run(
+        &mut s2,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "Fillet1", "DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    let st2 = s2.model.state();
+    assert_eq!(st2.bodies.len(), 2);
+    for b in &st2.bodies {
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 16000.0) < 1e-6, "{}: {v}", b.name);
+    }
+}
+
+/// #31414: when a pattern does NOT copy the named body (`Base`), a named-body OffsetFace on a
+/// boss joined onto `Base` still edits the copied bosses on `Base`.
+#[test]
+fn pattern_of_boss_and_named_body_offset_face_without_copying_base_keeps_base() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 5, "corner": [10, 15, 10], "operation": "join", "targets": ["Base"], "name": "Boss1"}),
+    );
+    run(&mut s, "solid.offset_face", json!({"body": "Base", "faces": [[15, 20, 15]], "distance": 3, "name": "OffsetFace1"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss1", "OffsetFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    assert!(r["error"].is_null(), "{r}");
+    let want = 40000.0 + 2.0 * (10.0 * 10.0 * 8.0);
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+}
+
+/// #31414: inside a moved/rotated component, a pattern in `Part` of a box and a named-body
+/// OffsetFace or Draft edits both the original and the copied body; and a pattern from `root`
+/// of a joined boss and a named-body OffsetFace on `Base` (`PickFrames.at = Some(...)`) edits both
+/// bosses on `Base`.
+#[test]
+fn pattern_of_moved_component_named_body_offset_face_and_draft() {
+    let draft_volume = 16000.0 - 2000.0 * 5.0_f64.to_radians().det_tan();
+    for (kind, edit_cmd, edit_params, each_want) in [
+        ("offset_face", "solid.offset_face", json!({"body": "Block", "faces": [[20, 0, 5]], "distance": 3, "name": "Edit1"}), 17200.0),
+        ("draft", "solid.draft", json!({"body": "Block", "faces": [[20, 0, 5]], "angle": 5, "neutral": "XY", "name": "Edit1"}), draft_volume),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+        run(&mut s, edit_cmd, edit_params);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "occurrence.move",
+            json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0], "translate": [10, 20, 5]}),
+        );
+        run(&mut s, "component.capture_position", json!({}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["BlockBox", "Edit1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+        assert!(r["error"].is_null(), "{kind}: {r}");
+        let ws = s.world_state().unwrap();
+        assert_eq!(ws.bodies.len(), 2, "{kind}");
+        for b in &ws.bodies {
+            let v = b.measure().unwrap().volume;
+            assert!(rel(v, each_want) < 1e-6, "{kind} {}: {v} vs {each_want}", b.name);
+        }
+    }
+
+    // Pattern from `root` of a joined boss and a named-body OffsetFace on `Base` in a moved component.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 5, "corner": [10, 15, 10], "operation": "join", "targets": ["Base"], "name": "Boss1"}),
+    );
+    run(&mut s, "solid.offset_face", json!({"body": "Base", "faces": [[15, 20, 15]], "distance": 3, "name": "OffsetFace1"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0], "translate": [10, 20, 5]}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss1", "OffsetFace1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}));
+    assert!(r["error"].is_null(), "root pattern: {r}");
+    let want = 40000.0 + 2.0 * (10.0 * 10.0 * 8.0);
+    assert!(rel(volume(&mut s), want) < 1e-6, "root pattern: {} vs {want}", volume(&mut s));
+}
+
+/// #31414: when a multi-body creator makes two bodies and a named-body OffsetFace edits only one
+/// (`BlockB`), a pattern of both features edits only each copy of `BlockB` and leaves `BlockA`
+/// unchanged.
+#[test]
+fn pattern_of_multi_body_extrude_and_named_body_offset_face_edits_only_matching_copy() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, -20], "p1": [80, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sk", "distance": 10, "operation": "new", "name": "TwoBoxes"}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2);
+    run(&mut s, "body.rename", json!({"body": names[0], "name": "BlockA"}));
+    run(&mut s, "body.rename", json!({"body": names[1], "name": "BlockB"}));
+    run(&mut s, "solid.offset_face", json!({"body": "BlockB", "faces": [[80, 0, 5]], "distance": 3, "name": "OffsetFace1"}));
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["TwoBoxes", "OffsetFace1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 60}));
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 4);
+    let mut vols: Vec<f64> = st.bodies.iter().map(|b| b.measure().unwrap().volume).collect();
+    vols.sort_by(f64::total_cmp);
+    assert!(rel(vols[0], 16000.0) < 1e-6 && rel(vols[1], 16000.0) < 1e-6, "{vols:?}");
+    assert!(rel(vols[2], 17200.0) < 1e-6 && rel(vols[3], 17200.0) < 1e-6, "{vols:?}");
+}
+
+/// #31414: skipping an instance in a pattern of a box and a named-body OffsetFace keeps the
+/// remaining instances paired with their own copied bodies.
+#[test]
+fn pattern_with_skipped_instance_and_named_body_offset_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[20, 0, 5]], "distance": 3, "name": "OffsetFace1"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "OffsetFace1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 60, "skip": [2]}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    for b in &st.bodies {
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 17200.0) < 1e-6, "{}: {v}", b.name);
+    }
+}
+
+/// #31414: a Fillet or Chamfer that names `body: "Block"` on an edge shared with a touching body
+/// `Other` blends each copy of `Block` when patterned together, leaving `Other` and its copies
+/// untouched.
+#[test]
+fn pattern_of_named_body_fillet_and_chamfer_on_touching_bodies_blends_only_named_copy() {
+    let round = 40.0 * (4.0 - PI);
+    let bevel = 40.0 * 2.0;
+    for (cmd, param, blend_loss) in [("solid.fillet", "radius", round), ("solid.chamfer", "distance", bevel)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [20, 0, 0], "body_name": "Other", "name": "OtherBox"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block", "name": "BlockBox"}));
+        let mut p = json!({"body": "Block", "edges": [[20, 20, 10]], "tangent_chain": false, "name": "Blend1"});
+        p[param] = json!(2);
+        run(&mut s, cmd, p);
+        let r = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["OtherBox", "BlockBox", "Blend1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 60}),
+        );
+        assert!(r["error"].is_null(), "{cmd}: {r}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 4, "{cmd}");
+        let mut vols: Vec<f64> = st.bodies.iter().map(|b| b.measure().unwrap().volume).collect();
+        vols.sort_by(f64::total_cmp);
+        let want_block = 8000.0 - blend_loss;
+        assert!(rel(vols[0], want_block) < 1e-6 && rel(vols[1], want_block) < 1e-6, "{cmd}: {vols:?} vs {want_block}");
+        assert!(rel(vols[2], 16000.0) < 1e-6 && rel(vols[3], 16000.0) < 1e-6, "{cmd}: {vols:?}");
+    }
+}
+
+/// #31414: a Thread with `faces: [{"body": "Pin", ...}]` (`target_bodies`) threads each copied
+/// body when patterned together with the cylinder, including when `body_name_template` renames
+/// the copied bodies (`modelled_threads` records follow the renamed body).
+#[test]
+fn pattern_of_cylinder_and_named_body_thread_threads_each_copy() {
+    for modeled in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "body_name": "Pin", "name": "PinCyl"}));
+        run(
+            &mut s,
+            "solid.thread",
+            json!({"faces": [{"body": "Pin", "point": [4, 0, 5]}], "designation": "M8", "modeled": modeled, "name": "Thread1"}),
+        );
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["PinCyl", "Thread1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+        assert!(r["error"].is_null(), "modeled={modeled}: {r}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2, "modeled={modeled}");
+        if modeled {
+            let full = std::f64::consts::PI * 16.0 * 10.0;
+            for b in &st.bodies {
+                let v = b.measure().unwrap().volume;
+                assert!(v < full - 1.0, "modeled={modeled} {}: {v} should be threaded (< {full})", b.name);
+            }
+        } else {
+            let mut bodies: Vec<&str> = st.threads.iter().map(|t| t.body.as_str()).collect();
+            bodies.sort_unstable();
+            assert_eq!(bodies.len(), 2, "cosmetic threads: {bodies:?}");
+            assert_ne!(bodies[0], bodies[1], "cosmetic threads should target distinct bodies");
+        }
+    }
+
+    // With `body_name_template`, modelled thread records must also be remapped to the final name.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "body_name": "Pin", "name": "PinCyl"}));
+    run(&mut s, "solid.thread", json!({"faces": [{"body": "Pin", "point": [4, 0, 5]}], "designation": "M8", "modeled": true, "name": "Thread1"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PinCyl", "Thread1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "body_name_template": "Pin-{i}"}),
+    );
+    assert!(r["error"].is_null(), "template: {r}");
+    let st = s.model.state();
+    assert!(st.body("Pin-1").is_some(), "expected Pin-1 in {:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+    let mut thread_bodies: Vec<&str> = st.modelled_threads.values().flatten().map(|t| t.body.as_str()).collect();
+    thread_bodies.sort_unstable();
+    assert_eq!(thread_bodies, vec!["Pin", "Pin-1"]);
+}
+
+/// #31414 review: when a multi-body constructor makes `A` and `B` and `skip_members` excludes
+/// only `A` in the first copy, the copied named-body OffsetFace on `A` falls back to `A` rather
+/// than redirecting to `B`'s copy.
+#[test]
+fn pattern_of_multi_body_extrude_excluding_named_member_keeps_original_body_fallback() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [140, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sk", "distance": 10, "operation": "new", "name": "TwoBoxes"}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2);
+    run(&mut s, "body.rename", json!({"body": names[0], "name": "A"}));
+    run(&mut s, "body.rename", json!({"body": names[1], "name": "B"}));
+    run(&mut s, "solid.offset_face", json!({"body": "A", "faces": [[20, 20, 10]], "distance": 0.01, "name": "OffsetA"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["TwoBoxes", "OffsetA"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 5, "skip_members": [[2, "TwoBoxes", 0]]}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 3);
+    // Original A receives the initial offset + fallback copy offset = 10.02 mm height.
+    let v_a = st.body("A").unwrap().measure().unwrap().volume;
+    assert!(rel(v_a, 40.0 * 40.0 * 10.02) < 1e-6, "A: {v_a}");
+    // B and its copy remain untouched at 10.0 mm height.
+    for b in st.bodies.iter().filter(|b| b.name != "A") {
+        let v = b.measure().unwrap().volume;
+        assert!(rel(v, 16000.0) < 1e-6, "{}: {v}", b.name);
+    }
+}
+
+/// #31414 review: patterning `solid.move` (`copy: true`) together with a named-body OffsetFace on
+/// the moved copy does not apply the offset a second time to the live copy.
+#[test]
+fn pattern_of_move_copy_and_named_body_offset_face_does_not_double_offset() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, 60, 0], "copy": true, "body_name": "B", "name": "MoveCopy"}));
+    run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [[20, 80, 10]], "distance": 0.01, "name": "OffsetB"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["MoveCopy", "OffsetB"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 3);
+    let v_b = st.body("B").unwrap().measure().unwrap().volume;
+    let v_copy = st.bodies.iter().find(|b| b.name != "A" && b.name != "B").unwrap().measure().unwrap().volume;
+    let want = 40.0 * 40.0 * 10.01;
+    assert!(rel(v_b, want) < 1e-6, "B: {v_b} vs {want}");
+    assert!(rel(v_copy, want) < 1e-6, "B copy: {v_copy} vs {want}");
+}
+
+/// #31414 review: patterning a plural cosmetic Thread together with only one of its target
+/// cylinders from `root` groups the resolved faces by owner component so both targets succeed.
+#[test]
+fn pattern_from_root_of_one_cylinder_and_plural_thread_groups_by_component() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 50, "base": [0, 0, 0], "body_name": "CylA", "name": "MakeA"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 50, "base": [20, 0, 0], "body_name": "CylB", "name": "MakeB"}));
+    run(
+        &mut s,
+        "solid.thread",
+        json!({
+            "faces": [{"body": "CylA", "point": [4, 0, 25]}, {"body": "CylB", "point": [24, 0, 25]}],
+            "designation": "M8",
+            "modeled": false,
+            "name": "ThreadBoth"
+        }),
+    );
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["MakeA", "ThreadBoth"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 5}));
+    assert!(r["error"].is_null(), "{r}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 3);
+    assert!(st.threads.iter().any(|t| t.body == "CylA"));
+    assert!(st.threads.iter().any(|t| t.body == "CylB"));
+    assert!(st.threads.iter().any(|t| t.body != "CylA" && t.body != "CylB"), "copied cylinder should also be threaded: {:?}", st.threads);
+}
+
 /// #18048: a pattern or mirror of a Draft drafts the copied face instead of failing with
 /// "Draft1 cannot be patterned or mirrored yet". A 20 x 20 x 20 pad joined on a 100 x 40 x 10
 /// plate has its side at x = 10 drafted 5 deg about its bottom edge (neutral plane z = 10): the
@@ -10161,6 +10566,49 @@ fn a_pattern_of_a_first_placement_with_a_turned_component_active_copies_along_th
             let want = if k == 12 { want + 104.0 } else { *want };
             assert!((got - want).abs() < 1e-9, "{active}: {:?}", o.transform);
         }
+    }
+}
+
+/// A pattern given `components` and `occurrences` copied each component from its first placement
+/// and dropped the placements picked, with no warning: a circular pattern of a part's second
+/// placement round an axis 10 mm from it put its copies 310 mm away, round the first one. Both
+/// are now refused, and `occurrences` alone copies the placement picked.
+#[test]
+fn a_pattern_given_components_and_occurrences_is_refused_not_copied_from_the_first_placement() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "Screw"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 30, "base": [0, 0, 0], "axis": "Z", "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [300, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let axis = json!({"origin": [310, 0, 0], "dir": [0, 0, 1]});
+    let placed = s.doc.occurrences.len();
+    let features = s.doc.features.len();
+    let both = [
+        ("solid.pattern.circular", json!({"components": ["Screw"], "occurrences": [[second]], "axis": axis, "count": 4, "name": "Ring"})),
+        ("solid.pattern.rectangular", json!({"components": ["Screw"], "occurrences": [[second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40})),
+    ];
+    for (id, p) in both {
+        let error = s.execute(id, &p).map(|r| format!("placed {r}")).unwrap_or_else(|e| e.to_string());
+        assert!(error.contains("not both"), "{id}: {error}");
+        assert_eq!((s.doc.occurrences.len(), s.doc.features.len()), (placed, features), "{id}: nothing is placed");
+    }
+    // The placement picked, alone: its copies go round the axis, 10 mm from it.
+    let r = run(&mut s, "solid.pattern.circular", json!({"occurrences": [[second]], "axis": axis, "count": 4}));
+    let mut at: Vec<[f64; 2]> = r["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let o = s.doc.occurrences.iter().find(|o| Some(o.id) == id.as_u64()).unwrap();
+            let t: Vec<f64> = o.transform.iter().flatten().copied().collect();
+            [t[12], t[13]]
+        })
+        .collect();
+    at.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let want = [[310.0, -10.0], [310.0, 10.0], [320.0, 0.0]];
+    assert_eq!(at.len(), want.len(), "{r}");
+    for (got, want) in at.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{at:?}");
     }
 }
 

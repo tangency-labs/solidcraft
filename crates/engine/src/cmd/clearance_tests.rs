@@ -11,6 +11,9 @@ use solidcraft_geom::mesh_distance::box_gap;
 use super::nearest_lists;
 use crate::Session;
 
+#[path = "clearance_reuse_tests.rs"]
+pub(super) mod reuse;
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,

@@ -3772,6 +3772,25 @@ fn runs_on_across_seam(
     }))
 }
 
+/// Whether the rail end `record` lies on an edge use of one of `concave_rims` (not the fork's,
+/// #24779; [`calc_end_edge_geom`]).
+///
+/// # Errors
+/// Those of the edge use's edge.
+fn on_concave_rim(
+    target: &Brep,
+    record: &crate::blend::fillet_geom::p1::FilletVertex,
+    concave_rims: &[EdgeId],
+) -> Result<bool> {
+    if concave_rims.is_empty() || record.point_class() != PointClassType::Edgeuse {
+        return Ok(false);
+    }
+    let Some(EntityRef::Edgeuse(on)) = record.point_class_object() else {
+        return Ok(false);
+    };
+    Ok(concave_rims.contains(&edge_of(target, on)?))
+}
+
 /// The fork's `SmBlendCorner::CalcEndEdgeGeom` (41a39ec) before its closing
 /// `SmFilletCorner::CalcCornerEdgeGeom`, which the caller runs: an End at a smooth vertex
 /// computes its cap's edges ([`calc_end_cap_edges`]), unless its edge runs on there across a
@@ -3780,7 +3799,10 @@ fn runs_on_across_seam(
 /// side edge's line past the edge's end, or, in a cliff overflow (`cliff_overflow`), off
 /// the fillet — is, in a cliff overflow, left open (`note_open_end`, the end rib deleted),
 /// else refused naming the radius at which the rail reaches the side edge's far end
-/// ([`EndRefusal`]).
+/// ([`EndRefusal`]). Not the fork's (#24779): a concave round's End of mixed convexity whose
+/// side edge is one of `concave_rims`, the rims of a cliff overflow's concave overflow trim
+/// (whose walls continued trim the blend over them), is left open the same way, whether its
+/// rail passes over that edge or touches it, not refused.
 ///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for missing vertices, edge uses, faces, surfaces or curves;
@@ -3795,6 +3817,7 @@ pub fn calc_end_edge_geom(
     corner: &mut FilletCorner,
     solvers: &dyn SweptSolvers,
     cliff_overflow: bool,
+    concave_rims: &[EdgeId],
     note_open_end: &mut dyn FnMut(EdgeuseId, VertexId, FaceId, bool) -> Result<()>,
 ) -> Result<EndEdges> {
     let end = corner.blend.map(|b| b.end).unwrap_or_default();
@@ -3816,6 +3839,11 @@ pub fn calc_end_edge_geom(
     // rail that misses the side edge of the other convexity passes over it, and the round
     // would run on past the end face, adding material over it: refused, naming the largest
     // radius whose rail still ends on that edge (54a4ee7, RefuseEndOverflowingSideEdge).
+    // Not the fork's (#24779): where that side edge is a rim of the concave overflow trim
+    // (`concave_rims`: the rail runs off its face across it into the void, or touches it), the
+    // end face continued cuts the blend there and the trim at creases keeps what lies inside
+    // the body: left open below as a convex blend's mixed rib is.
+    let mut concave_passes_over = false;
     let first_is_side = match corner.edges.first() {
         Some(&e) => pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace,
         None => false,
@@ -3841,6 +3869,10 @@ pub fn calc_end_edge_geom(
                 continue;
             };
             let record = pseudo.fillet_vertex(fv)?;
+            if on_concave_rim(target, record, concave_rims)? {
+                concave_passes_over = true;
+                break;
+            }
             if record.status() != FilStatus::NoIntRailEu
                 || record.point_class() != PointClassType::Edgeuse
             {
@@ -3886,14 +3918,16 @@ pub fn calc_end_edge_geom(
     // Not the fork's (SolidCraft #27668): a convex blend's End of mixed convexity (its rib
     // across the end face continued and the cap's two edges), in a cliff overflow, where a
     // rail ran off its face into the body's material before its side edge ended it: left
-    // open below as a single-rib End is, its cap with it
+    // open below as a single-rib End is, its cap with it; so is a concave one whose rail
+    // passes over its side edge (#24779, above)
     let mixed_rib = match corner.edges.first().copied() {
         Some(rib)
             if cliff_overflow
                 && end == super::BlendEnd::OnEndFace
                 && corner.edges.len() == 3
                 && first_is_side
-                && mixed_end_rail_in_material(k, target, pseudo, corner, rib)? =>
+                && (concave_passes_over
+                    || mixed_end_rail_in_material(k, target, pseudo, corner, rib)?) =>
         {
             Some(rib)
         }
@@ -4013,6 +4047,11 @@ pub fn calc_end_edge_geom(
                 SolverOperation::Minimize,
             )?;
             off = !on_side.success || on_side.distance > corner.approx_tol_3d;
+        }
+        // (#24779) a rail end on a rim of the concave overflow trim (a touch where the rail
+        // is nowhere on its face): the wall continued trims the blend there instead
+        if !off && concave_passes_over && on_concave_rim(target, record, concave_rims)? {
+            off = true;
         }
         if off {
             *miss = true;

@@ -25,7 +25,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, stored,
+    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -1289,9 +1289,10 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             realigned = Some((next_inherited, Vec::new()));
                         }
                     } else {
-                        let out = realign_linked_bodies(
+                        let out = realign_linked_bodies_with_records(
                             old_source_names,
                             "",
+                            None,
                             None,
                             "",
                             solidcraft_io::StepNames::default(),
@@ -1300,6 +1301,8 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             &link.inherited,
                             &feature.body_names,
                             &other_bodies,
+                            &f.link_faces,
+                            &faces,
                         );
                         f.body_names = out.body_names;
                         if !f.link_threads.is_empty() {
@@ -1952,7 +1955,7 @@ fn read_was_remembered(
 fn import_source_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> u64 {
     match records {
         Some(r) => {
-            let key = r.digest().map_or((0, 0), |d| (d.hash, d.bytes));
+            let key = solidcraft_kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
             digest(&(1u8, step.as_bytes(), key))
         }
         None => digest(&(0u8, step.as_bytes())),
@@ -4478,7 +4481,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     .iter()
                     .find(|(_, link)| {
                         selected_configuration(link) == configuration
-                            && link_target(&resolve(s.path.as_deref(), &link.path)) == target
+                            && same_link_target(&link_target(&resolve(s.path.as_deref(), &link.path)), &target)
                             && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                                 == importer.as_ref().map(|i| (&i.id, linked_options(&options)))
                     })
@@ -4851,13 +4854,13 @@ pub(crate) fn linked_coupling_refusal(s: &Session, a: u64, b: u64) -> Option<Str
     ))
 }
 
-/// Why component `component` can't go to a design file of its own: a flexible occurrence of a
-/// linked subassembly is inside it, whose joints and pose would not go with it. `None` otherwise.
-pub(super) fn flexible_inside_refusal(s: &Session, component: u64) -> Option<String> {
+/// Why the components in `subtree` can't go to a design file of their own: a flexible occurrence
+/// of a linked subassembly is inside them, whose joints and pose would not go along. `None`
+/// otherwise.
+pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::BTreeSet<u64>) -> Option<String> {
     let flexible: std::collections::BTreeSet<u64> =
         s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.flexible.keys().copied()).collect();
-    let inside =
-        s.doc.occurrences.iter().find(|o| flexible.contains(&o.id) && (o.parent == component || s.doc.component_within(o.parent, component)))?;
+    let inside = s.doc.occurrences.iter().find(|o| flexible.contains(&o.id) && subtree.contains(&o.parent))?;
     Some(format!(
         "{} is a flexible occurrence of a linked subassembly: make it rigid (component.link_mode) first, since its joints and its pose stay in this design",
         inside.name
@@ -5199,10 +5202,11 @@ fn apply_evaluated_link(
                     &link.source_names
                 };
                 let renamed_source = if link.step_names.is_none() { source_names_as_now(stored, &eval.kind, &eval.body_names) } else { None };
-                let out = realign_linked_bodies(
+                let out = realign_linked_bodies_with_records(
                     renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
                     old.1.as_deref(),
+                    None,
                     &file.display().to_string(),
                     naming,
                     flat_names,
@@ -5210,6 +5214,8 @@ fn apply_evaluated_link(
                     &link.inherited,
                     &eval.body_names,
                     &other_bodies,
+                    &f.link_faces,
+                    &eval.faces,
                 );
                 f.body_names = out.body_names;
                 realigned = Some((out.inherited, out.removed));
@@ -6353,12 +6359,8 @@ struct RealignedBodies {
     matched_count: usize,
 }
 
-/// Match each body of a linked design (for both changed and unchanged body counts) to its prior
-/// slot, if any. Surviving bodies keep their stored assembly name and inherited baseline
-/// (preserving local renames and overrides); unmatched new bodies get their new source name
-/// (disambiguated against all prior assembly names and other features' bodies) and a fresh
-/// baseline (`LinkedBodyProperties::default()`) so [`inherit_properties`] takes the source's
-/// material and appearance rather than inheriting a deleted body's name or overrides.
+/// [`realign_linked_bodies_with_records`] by names alone (no new records, no face names).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn realign_linked_bodies(
     old_source_names: &[String],
@@ -6384,9 +6386,111 @@ fn realign_linked_bodies(
         old_inherited,
         new_names,
         other_bodies,
+        &[],
+        &[],
     )
 }
 
+/// A body name without the numbers that tell same-named bodies apart (`Pin (2)`, `Pin (Sub:2)`,
+/// `Pin (2) (3)` are all `Pin`): which body holds which number follows build order.
+fn name_family(name: &str) -> &str {
+    let mut base = name.trim();
+    while let Some(inner) = base.strip_suffix(')') {
+        match inner.rsplit_once(" (") {
+            Some((head, tag)) if !head.trim().is_empty() && !tag.contains(['(', ')']) => base = head.trim_end(),
+            _ => break,
+        }
+    }
+    base
+}
+
+/// For each body of a linked design's new version, the body of the old version that is the same
+/// body, told by the names the design gives their faces (`old_faces` / `new_faces`, by body).
+/// Those names hold the numbers of the design's features, so they follow a body whatever name or
+/// numbered suffix it has now. A pair is kept when each body is the other's best match on face
+/// names that only one body has on each side, and both bodies' names are the same but for such
+/// a suffix: two unrelated designs number their features alike, so their faces alone prove
+/// nothing. For the same reason a pair yields to an exact name still carried by an unpaired body
+/// on the other side. Nothing is paired where either side has no face names.
+fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], old_source: &[String], new_names: &[String]) -> Vec<Option<usize>> {
+    use std::collections::{HashMap, HashSet};
+    if old_faces.len() != old_source.len() || new_faces.len() != new_names.len() || old_faces.is_empty() || new_faces.is_empty() {
+        return Vec::new();
+    }
+    // Each face name to the one body that has it; `None` when several do.
+    fn owners(faces: &[Vec<String>]) -> HashMap<&str, Option<usize>> {
+        let mut owner: HashMap<&str, Option<usize>> = HashMap::new();
+        for (k, names) in faces.iter().enumerate() {
+            for name in names.iter().filter(|n| !n.is_empty()) {
+                owner.entry(name.as_str()).and_modify(|o| *o = o.filter(|was| *was == k)).or_insert(Some(k));
+            }
+        }
+        owner
+    }
+    // The body of `to` that shares the most of `from`'s face names, when one does more than any other.
+    fn best(names: &[String], own: usize, from: &HashMap<&str, Option<usize>>, to: &HashMap<&str, Option<usize>>) -> Option<usize> {
+        let mut votes: HashMap<usize, usize> = HashMap::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            if seen.insert(name.as_str())
+                && from.get(name.as_str()) == Some(&Some(own))
+                && let Some(Some(k)) = to.get(name.as_str())
+            {
+                *votes.entry(*k).or_insert(0) += 1;
+            }
+        }
+        let top = votes.values().copied().max()?;
+        let mut leaders = votes.iter().filter(|(_, n)| **n == top).map(|(k, _)| *k);
+        let first = leaders.next();
+        if leaders.next().is_some() { None } else { first }
+    }
+    let (old_owner, new_owner) = (owners(old_faces), owners(new_faces));
+    let mut pairs: Vec<Option<usize>> = new_faces
+        .iter()
+        .enumerate()
+        .map(|(j, names)| {
+            let k = best(names, j, &new_owner, &old_owner)?;
+            let back = best(&old_faces[k], k, &old_owner, &new_owner);
+            let family = name_family(&new_names[j]);
+            (back == Some(j) && !family.is_empty() && family == name_family(&old_source[k])).then_some(k)
+        })
+        .collect();
+    // A name that a body left unpaired still carries on the other side is the better witness:
+    // the old body's exact name on a new body the faces don't pair (a body added in place of
+    // it, or another design whose features happen to be numbered alike), or the new body's
+    // exact name on an unpaired old body. Such a pair is left to the names. Dropping a pair can
+    // leave another name unpaired, so this runs until nothing changes.
+    loop {
+        let paired_old: HashSet<usize> = pairs.iter().flatten().copied().collect();
+        let unpaired_new: HashSet<&str> = new_names.iter().zip(&pairs).filter(|(_, p)| p.is_none()).map(|(n, _)| n.as_str()).collect();
+        let unpaired_old: HashSet<&str> = old_source.iter().enumerate().filter(|(k, _)| !paired_old.contains(k)).map(|(_, n)| n.as_str()).collect();
+        let mut dropped = false;
+        for (j, pair) in pairs.iter_mut().enumerate() {
+            if let Some(k) = *pair
+                && (unpaired_new.contains(old_source[k].as_str()) || unpaired_old.contains(new_names[j].as_str()))
+            {
+                *pair = None;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            return pairs;
+        }
+    }
+}
+
+/// Match each body of a linked design (for both changed and unchanged body counts) to its prior
+/// slot, if any. Surviving bodies keep their stored assembly name and inherited baseline
+/// (preserving local renames and overrides); unmatched new bodies get their new source name
+/// (disambiguated against all prior assembly names and other features' bodies) and a fresh
+/// baseline (`LinkedBodyProperties::default()`) so [`inherit_properties`] takes the source's
+/// material and appearance rather than inheriting a deleted body's name or overrides.
+///
+/// A body that the names the design gives its faces show to be the same one
+/// (`old_faces` / `new_faces`, by body, as `Feature::link_faces` holds them) is matched first,
+/// whatever its name ([`same_bodies_by_faces`]): a numbered name (`Pin (2)`) that passed to
+/// another body in the design doesn't take this body's assembly name, overrides and baseline
+/// with it. The rest match by source name, then by the raw solid name in `new_records`.
 #[allow(clippy::too_many_arguments)]
 fn realign_linked_bodies_with_records(
     old_source_names: &[String],
@@ -6400,6 +6504,8 @@ fn realign_linked_bodies_with_records(
     old_inherited: &[LinkedBodyProperties],
     new_names: &[String],
     other_bodies: &std::collections::HashSet<String>,
+    old_faces: &[Vec<String>],
+    new_faces: &[Vec<String>],
 ) -> RealignedBodies {
     let parsed_source: Option<Vec<String>>;
     let old_source: Option<&[String]> = if !old_source_names.is_empty() && old_source_names.len() == old_names.len() {
@@ -6408,9 +6514,12 @@ fn realign_linked_bodies_with_records(
         parsed_source = old_source_body_names(old_step, old_records, file, naming, flat_names).filter(|was| was.len() == old_names.len());
         parsed_source.as_deref()
     };
+    let same_bodies = old_source.map(|src| same_bodies_by_faces(old_faces, new_faces, src, new_names)).unwrap_or_default();
+    let same_body = |j: usize| same_bodies.get(j).copied().flatten();
 
     if let Some(src) = old_source
         && src == new_names
+        && (0..new_names.len()).all(|j| same_body(j).is_none_or(|k| k == j))
     {
         return RealignedBodies {
             body_names: old_names.to_vec(),
@@ -6460,10 +6569,24 @@ fn realign_linked_bodies_with_records(
     // (old_slot, kept_assembly_name)
     let mut matches: Vec<Option<(usize, Option<String>)>> = Vec::with_capacity(new_names.len());
 
+    // Pass 0: a body its faces show to be the same one keeps its slot, so its old name can't
+    // match another body below.
+    for k in (0..new_names.len()).filter_map(same_body) {
+        claimed.insert(k);
+    }
+
     // Pass 1: resolve every surviving body first so its stored assembly name is reserved before
     // any unmatched new body is named. Deterministic nth-occurrence matching pairs duplicate
     // source names (e.g. multiple bodies named "Bolt") in order.
-    for name in new_names {
+    for (j, name) in new_names.iter().enumerate() {
+        if let Some(k) = same_body(j) {
+            let kept_name = old_names.get(k).filter(|n| !n.is_empty()).cloned();
+            if let Some(ref kept) = kept_name {
+                claimed_names.insert(kept.clone());
+            }
+            matches.push(Some((k, kept_name)));
+            continue;
+        }
         let occ = if name.is_empty() {
             None
         } else {
@@ -7234,10 +7357,9 @@ fn relink_placement(
     // A link made for it keeps its design's components as this placement's link did; one that
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
-    let there =
-        s.doc.links.values().any(|other| {
-            selected_configuration(other) == configuration && link_target(&resolve(s.path.as_deref(), &other.path)) == link_target(file)
-        });
+    let there = s.doc.links.values().any(|other| {
+        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+    });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
         "configuration": configuration.and_then(|c| c.row), "parameters": parameters_json(configuration),
@@ -7608,6 +7730,8 @@ fn take_design(
                 &inherited,
                 &sf.body_names,
                 &other_bodies,
+                &f.link_faces,
+                &faces,
             );
             // With `names: "keep"` (default), if the body count is unchanged and no surviving body
             // matched by source name (e.g. relinking a single-body part to another part), leave
@@ -13229,6 +13353,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-legacy-digest-buffer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // The real path: the digest cache is keyed by it, and macOS's temporary folder is a link.
+        let dir = dir.canonicalize().unwrap();
 
         let part = dir.join("part.sc");
         let asm = dir.join("asm.sc");
@@ -14064,6 +14190,41 @@ mod tests {
             assert_eq!(s.doc.body_material("sub"), "Copper", "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.links[&comp].source_names[..2], ["Tube", "Body1"], "structure={structure}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a disk that ignores case and Unicode form (macOS, Windows) one file can be typed several
+    /// ways. Inserting it again with `reuse` finds the link it already has, instead of making a
+    /// second component for the same file. A case-sensitive disk has no such pair: the test skips it.
+    #[test]
+    fn reuse_finds_the_link_to_a_file_typed_in_another_case_or_form() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-reuse-spelling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        for (made, typed) in [("bracket.sc", "Bracket.sc"), ("caf\u{e9}.sc", "cafe\u{301}.sc"), ("\u{e9}tag\u{e8}re.sc", "\u{c9}TAG\u{c8}RE.sc")] {
+            save_box(&dir.join(made), 5.0);
+            if !dir.join(typed).exists() {
+                continue;
+            }
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": dir.join(made)}));
+            let components = s.doc.components.len();
+            run(&mut s, "component.insert_design", json!({"path": dir.join(typed), "reuse": true}));
+            assert_eq!(s.doc.links.len(), 1, "{made} typed as {typed}: {:?}", s.doc.links.values().map(|l| &l.path).collect::<Vec<_>>());
+            assert_eq!(s.doc.components.len(), components, "{typed} reuses the component of {made}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_targets_with_unlike_names_are_not_one_target() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-targets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save_box(&dir.join("a.sc"), 5.0);
+        save_box(&dir.join("b.sc"), 6.0);
+        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
