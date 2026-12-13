@@ -12,6 +12,8 @@ use solidcraft_ui_egui::{
 };
 use std::collections::HashMap;
 
+/// A bearing in a grounded housing on a `kind` joint along Y, with the handles on and the
+/// bearing's face at y = -20 selected, in Japanese. Returns the joint.
 fn bearing(kind: &str) -> (Harness, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;

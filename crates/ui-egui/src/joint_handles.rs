@@ -840,6 +840,8 @@ mod tests {
         h
     }
 
+    /// A grounded base and an arm joined by a `kind` joint along `axis` (from the arm's side when
+    /// `reverse`), with the handles on, an arm face selected and a top view. Returns the joint.
     fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
         let mut h = handles_on();
         for (name, corner, size) in [("Base", [-5, -5, 0], [10, 10, 5]), ("Arm", [-3, -3, 5], [63, 6, 5])] {
@@ -1295,6 +1297,8 @@ mod tests {
         }
     }
 
+    /// The joint step sizes and the handles setting survive a save and refuse bad values; files
+    /// without them read the defaults (handles off).
     #[test]
     fn precision_settings_persist_validate_and_read_old_preferences() {
         let mut app = SolveApp::new(Default::default(), Default::default());

@@ -8474,6 +8474,8 @@ mod tests {
         assert!(!h.app.preferences.extrude_view_isometric && !h.app.preferences.extrude_view_return);
     }
 
+    /// Each listed preference, set away from its default, goes back to it only when the page that
+    /// now owns it is reset.
     #[test]
     fn moved_preferences_reset_only_on_their_new_page() {
         use super::*;
