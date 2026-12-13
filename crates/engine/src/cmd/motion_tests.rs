@@ -1393,7 +1393,6 @@ fn flush_align_onto_a_turned_plane(capture: bool) -> Session {
         json!({"occurrence": b, "from": [40.1, 10.3, 7.7], "to_plane": {"origin": [41.4, 6.4, 7.7], "normal": [3, 1, 2]}, "capture": capture}),
     );
     let moved = &reply["world_transform"];
-    println!("flush align world_transform {moved}");
     let row = |r: usize| (0..4).map(|c| moved[r][c].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>();
     assert!(row(3)[..3] != [0.0, 0.0, 0.0] && row(3)[..3].iter().all(|v| v.abs() < 1e-9), "premise: only rounding is left: {moved}");
     s
