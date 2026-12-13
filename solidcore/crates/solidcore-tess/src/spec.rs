@@ -338,9 +338,9 @@ mod welded_tests {
             ],
         );
         let degenerate = EvalSurface::Plane {
-            origin: K::ZERO,
-            du: K::ZERO,
-            dv: K::ZERO,
+            origin: (K::ZERO).into(),
+            du: (K::ZERO).into(),
+            dv: (K::ZERO).into(),
         };
         let shared_a = Vec3::new(1.0, 0.0, 0.0);
         let shared_b = Vec3::new(0.0, 1.0, 0.0);
