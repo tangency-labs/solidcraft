@@ -3928,6 +3928,45 @@ fn a_sheet_paints_only_the_runs_of_marks_on_screen() {
     assert!(kept_xs().iter().any(|x| *x > 5000.0), "the far square is kept, where it was tessellated");
 }
 
+/// A run is tessellated within the painter's clip, which leaves out what lies wholly outside it: a
+/// pan that brings that part inside the clip tessellates the run again, so its ink isn't cut off
+/// (#30733).
+#[test]
+fn a_run_cut_by_the_clip_is_tessellated_again_when_a_pan_shows_more_of_it() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // One run of two squares: one inside the clip, one just past its right edge at 100 mm.
+    let scene = Scene {
+        size_mm: Vec2::new(200.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![square(90.0), square(101.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let clip = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 1000.0));
+    let xs = |at: &OnScreen, visible: Aabb2| -> Vec<f32> {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint(&ui.painter().with_clip_rect(clip), at, visible, [Color32::BLACK; 5], 1.0, &pictures)
+        })
+        .shapes;
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>()).collect()
+    };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let painted = xs(&at, Aabb2 { min: Vec2::new(0.0, -50.0), max: Vec2::new(100.0, 50.0) });
+    assert!(painted.iter().any(|x| (895.0..=955.0).contains(x)), "the square inside the clip: {painted:?}");
+    assert!(painted.iter().all(|x| *x < 1000.0), "the square past the clip is left out: {painted:?}");
+    // Panned 10 mm: the second square is inside the clip now, at 910 to 960 points.
+    let panned = OnScreen { target: Vec2::new(10.0, 0.0), ..at };
+    let painted = xs(&panned, Aabb2 { min: Vec2::new(10.0, -50.0), max: Vec2::new(110.0, 50.0) });
+    assert!(painted.iter().any(|x| (795.0..=855.0).contains(x)), "the first square, moved with the pan: {painted:?}");
+    assert!(painted.iter().any(|x| (905.0..=965.0).contains(x)), "the second square shows, not cut off: {painted:?}");
+}
 /// A fill's triangles share their corners in its mesh: the same triangles as its triangulation,
 /// each corner once, not three new corners a triangle (#30733).
 #[test]
