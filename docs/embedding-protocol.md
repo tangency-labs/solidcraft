@@ -257,9 +257,11 @@ part's open menus and tooltips.
 - Without `fences`, the guest has waited for its GPU work to finish before it sends `FrameReady`.
   With `fences`, it sends at once and `ready_at` is the point its GPU signals when the frame is
   done; the host's GPU waits on it before it samples.
-- `RequestFrame` asks for one `DrawNext`. The host answers at the start of its next frame that
-  shows the guest. While the panel is hidden or minimized it does not answer, so a hidden guest
-  stops drawing. A guest that animates sends `RequestFrame` with each frame. A guest that changes
+- `RequestFrame` asks for one `DrawNext`. The host answers at the start of its next frame. While
+  the panel is hidden it still answers: the guest's pass then draws only its placed parts, or
+  nothing, so it keeps up with what the host sends it (a design to load, a view to take) and its
+  first frame once shown is current. While the window is minimized the host does not answer, so
+  the guest stops. A guest that animates sends `RequestFrame` with each frame. A guest that changes
   after input sends one when the change happens.
 - A guest may send `FrameReady` without a `DrawNext` when it must, for example to answer a
   `Resize`, but it does not draw on a timer.
@@ -290,8 +292,13 @@ host   Shown { shown: bool }
   (its cards, bars, compass and legend) keeps inside `clear`. The host sends `Resize` again when
   only `clear` changes (a ribbon folded or unfolded). Wayland: `xdg_toplevel` has no such hint;
   Android's window insets and CSS's `env(safe-area-inset-*)` are the same idea.
-- `Shown { shown: false }` means the panel is hidden (another tab is in front, the window is
-  minimized). The guest keeps its state and draws nothing until `Shown { shown: true }`.
+- `Shown { shown: false }` means the panel is hidden (another tab or workspace is in front). The
+  guest keeps its state current and draws nothing into the panel until `Shown { shown: true }`.
+- Once the panel is shown again, the frame on show is the one the guest drew before it was hidden
+  (another design, another view). A host that has its own picture of the same view shows that until
+  the guest's first frame drawn since (SolidCraft: its Design view stands in for the Simulation
+  workspace's first frames), so the user never sees the stale frame or the view turn to the new
+  one.
 
 ## Input
 
@@ -545,8 +552,11 @@ what FieldCraft meshes and simulates). The file is named, never sent (rule 3).
   the way its own Open would, keeping its model (mesh, loads, steps, results) in its own file that
   refers to the design.
 - `DesignChanged` names the file again after the design changed: after every host save, and, for a
-  copy, after an edit settles. The guest takes the new geometry and keeps what still applies to it,
-  as it does when the design file it refers to changes on disk.
+  copy, after an edit settles. The host sends it while the guest runs, its panel shown or hidden:
+  an edit made in another workspace goes to the guest once the user pauses (SolidCraft: half a
+  second), so the guest has taken it, in the background, by the time its workspace shows. The
+  guest takes the new geometry and keeps what still applies to it, as it does when the design file
+  it refers to changes on disk.
 - `bodies` names the bodies the host's user is working on, as the guest names them after opening
   the design (an assembly's part: its bodies). The guest shows them alone and works on them (meshes
   them, solves them); the rest of the design stays as context. Empty: the whole design.

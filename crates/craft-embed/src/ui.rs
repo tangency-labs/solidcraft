@@ -427,6 +427,18 @@ impl GuestPanel {
         ui.painter_at(rect).image(id, shown, filled(frame), egui::Color32::WHITE);
     }
 
+    /// Keep the guest's surface placed at the rest of `ui` and grant its frame, drawing nothing and
+    /// taking no input: for a host that shows its own view there until the guest has drawn a frame
+    /// since its panel was shown again ([`Host::panel_current`]). Returns the rectangle.
+    pub fn place(&mut self, ui: &egui::Ui, host: &mut Host) -> egui::Rect {
+        let rect = ui.available_rect_before_wrap();
+        self.track_size(ui.ctx(), host, rect, true);
+        if ui.ctx().input(|input| input.viewport().visible()) != Some(false) {
+            host.begin_frame();
+        }
+        rect
+    }
+
     /// Fill the rest of `ui` with the guest's surface. Call every frame, after [`Host::poll`].
     pub fn show(&mut self, ui: &mut egui::Ui, host: &mut Host, render_state: &egui_wgpu::RenderState) -> egui::Response {
         let rect = ui.available_rect_before_wrap();

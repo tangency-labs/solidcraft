@@ -153,6 +153,9 @@ pub struct Host {
     look_serial: u32,
     /// Whether the host shows the panel, as last told to the guest.
     shown: bool,
+    /// Whether the panel's frame on show was drawn since the panel was last shown: until then it is
+    /// what the guest drew before it was hidden (another design, another view).
+    panel_fresh: bool,
 }
 
 impl Host {
@@ -219,6 +222,7 @@ impl Host {
             look: None,
             look_serial: 0,
             shown: true,
+            panel_fresh: false,
         })
     }
 
@@ -306,6 +310,7 @@ impl Host {
                     let previous = view.frame.replace(shown);
                     if surface == Surface::Panel {
                         self.frame_rate.frame(&[]);
+                        self.panel_fresh |= self.shown;
                     }
                     if let Some(previous) = previous {
                         self.release_when_done(surface, previous.key);
@@ -509,9 +514,10 @@ impl Host {
         (self.config.width, self.config.height)
     }
 
-    /// Call once at the start of every host frame that shows the guest: when the guest asked for
-    /// a frame, it is told to draw now. A panel that is not shown never calls this, so a hidden
-    /// guest draws nothing.
+    /// Call once at the start of every host frame while the guest runs, its panel shown or not
+    /// (not while the window is minimized): when the guest asked for a frame, it is told to draw
+    /// now. A guest whose panel is hidden draws only its placed parts, or nothing, in that pass, so
+    /// it keeps up with what the host sends it (a design, a view) without drawing its panel.
     pub fn begin_frame(&mut self) {
         if self.frame_requested && self.connected && !self.exited {
             self.frame_requested = false;
@@ -658,8 +664,16 @@ impl Host {
     pub fn set_shown(&mut self, shown: bool) {
         if self.shown != shown {
             self.shown = shown;
+            self.panel_fresh &= !shown;
             self.send_quietly(&HostToGuest::Shown { shown });
         }
+    }
+
+    /// Whether the panel has a frame the guest drew since its panel was last shown. Until it has,
+    /// its frame on show is the one from before it was hidden (another design, another view), and a
+    /// host that can shows its own view in its place ([`crate::ui::GuestPanel::place`]).
+    pub fn panel_current(&self) -> bool {
+        self.panel_fresh
     }
 
     /// The host's design is gone (feature `design`); the guest keeps its model.
