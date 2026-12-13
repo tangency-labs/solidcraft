@@ -13209,6 +13209,9 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open": "Layout"}));
         super::reveal_preference(&mut h, "prefs:dialog_side:left");
+        let left_at = crate::scenario::handle_at("prefs:dialog_side:left").unwrap();
+        let right_at = crate::scenario::handle_at("prefs:dialog_side:right").unwrap();
+        assert!(left_at.x < right_at.x, "Left option must appear to the left of Right");
         h.step(&json!({"click": {"handle": "prefs:dialog_side:left"}})).unwrap();
         assert_eq!(h.app.preferences.dialog_side, DialogSide::Left);
         h.call("ui.prefs", json!({"button": "cancel"}));

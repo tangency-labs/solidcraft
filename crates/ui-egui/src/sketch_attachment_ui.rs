@@ -385,8 +385,8 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let side = crate::shell::dialog_side(app);
-    let placement = crate::shell::dialog_placement(app, viewport, side);
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
+    let placement = if side == crate::frame::Side::Left { crate::shell::dialog_placement(app, viewport, side) } else { viewport };
+    let top = crate::shell::dialog_top(app, placement, placement.bottom(), side);
     let edge = egui::pos2(side.anchor_x(placement), top);
     let moved = crate::frame::dock_offset(ctx, "sc_redefine");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);

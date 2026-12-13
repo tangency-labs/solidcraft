@@ -7256,18 +7256,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let side = crate::shell::dialog_side(app);
-    let placement = crate::shell::dialog_placement(app, vp, side);
-    let top = if takes_full_height(&d.kind) {
-        crate::shell::content_rect(app, placement).top()
-    } else {
-        crate::shell::panel_top(app, placement, placement.bottom(), side)
-    };
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
         app.dialog = Some(d);
         return;
     }
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, vp, side);
+    let top = if takes_full_height(&d.kind) {
+        crate::shell::content_rect(app, placement).top()
+    } else {
+        crate::shell::dialog_top(app, placement, placement.bottom(), side)
+    };
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let edge = egui::pos2(side.anchor_x(placement), top);
@@ -7357,7 +7357,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
-    let max_width = crate::shell::dialog_max_width(side, edge.x, drag_bounds);
+    let max_width = crate::shell::dialog_max_width(side, anchor.x, drag_bounds);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };

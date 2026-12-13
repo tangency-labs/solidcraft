@@ -90,7 +90,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.material_card_review = Some(window);
         return;
     }
-    let side = crate::frame::Side::Right;
+    let side = crate::shell::dialog_side(app);
     let (_, docked) = crate::shell::floating_editor_anchor(app, ctx);
     let title = tr!("ui.material_review.title");
     let moved = crate::frame::dock_offset(ctx, "material_card_review");
@@ -104,7 +104,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         side,
         ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
     )
-    .width((solidcraft_theme::Tokens::get().form_card_width * 3.0).min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
+    .width((solidcraft_theme::Tokens::get().form_card_width * 3.0).min(crate::shell::dialog_max_width(side, docked.x, drag_bounds)));
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
     let header = ToolHeader { icon: solidcraft_engine::find_command("material.properties.validate").map_or("", |c| c.icon), title };
     let host = ToolHost::new(panel, header, ToolActions::confirm(true), "material_card_review", moved, docked);

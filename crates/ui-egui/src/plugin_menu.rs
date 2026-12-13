@@ -3275,7 +3275,7 @@ fn docked_card<'a>(
     }
     let side = crate::shell::dialog_side(app);
     let placement = crate::shell::dialog_placement(app, vp, side);
-    let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
+    let docked = egui::pos2(side.anchor_x(placement), crate::shell::dialog_top(app, placement, placement.bottom(), side));
     let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
     let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);

@@ -727,12 +727,12 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.dialog_side"), tr!(app, "prefs.dialog_side_note"), |ui| {
-                    let sides = [crate::prefs::DialogSide::Right, crate::prefs::DialogSide::Left];
-                    let mut selected = sides.iter().position(|s| *s == app.preferences.dialog_side).unwrap_or(0);
+                    let sides = [crate::prefs::DialogSide::Left, crate::prefs::DialogSide::Right];
+                    let mut selected = sides.iter().position(|s| *s == app.preferences.dialog_side).unwrap_or(1);
                     if ui_kit::segmented(
                         ui,
                         &mut selected,
-                        &[tr!(app, "ui.right"), tr!(app, "prefs.left")],
+                        &[tr!(app, "prefs.left"), tr!(app, "ui.right")],
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) && let Some(side) = sides.get(selected)
                     {
@@ -740,7 +740,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 });
                 let side_row = tr!(app, "prefs.dialog_side");
-                for (label, key) in [("ui.right", "right"), ("prefs.left", "left")] {
+                for (label, key) in [("prefs.left", "left"), ("ui.right", "right")] {
                     if let Some(at) = crate::scenario::handle_at(&format!("dialog:{side_row}:{}", app.tr_by_id(label))) {
                         crate::scenario::publish_handle(&format!("prefs:dialog_side:{key}"), at);
                     }

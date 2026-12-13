@@ -507,7 +507,7 @@ struct ProductionSnapshot {
     document: DocumentId,
     sketch_owner: Option<(DocumentId, u64)>,
     sketch_placement_attempt: Option<(u64, LogicalRect, u64)>,
-    sketch_dialog_side: Option<crate::prefs::DialogSide>,
+    sketch_dialog_side: crate::prefs::DialogSide,
     sketch_side_attempt: Option<(u64, LogicalRect, crate::prefs::DialogSide)>,
     /// Canvas or Decal has shown the Sketch panel since it started in a sketch: the panel opens
     /// and comes to the front once per run, so the tool's frame mode is in view (#18405).
@@ -542,7 +542,7 @@ impl ProductionState {
             visible: Product::all_map(|product| product.visible(app)),
             sketch_owner: None,
             sketch_placement_attempt: None,
-            sketch_dialog_side: None,
+            sketch_dialog_side: app.preferences.dialog_side,
             sketch_side_attempt: None,
             image_tool_shown: false,
             bom_focus_attempt: None,
@@ -1293,12 +1293,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
     let dialog_side = app.preferences.dialog_side;
     let target_zone = target_sketch_options_zone(dialog_side);
+    let side_changed = snapshot.sketch_dialog_side != dialog_side;
     let layout = integration.runtime().layout().layout();
     let instance = InstanceId::new(product.id())?;
     let existing = layout.instance(&instance).ok();
     let on_target_side = sketch_options_on_side(layout, target_zone)?;
     if existing.is_some_and(|panel| panel.requested_open) && on_target_side {
-        snapshot.sketch_dialog_side = Some(dialog_side);
+        snapshot.sketch_dialog_side = dialog_side;
         snapshot.sketch_side_attempt = None;
     }
     // Canvas or Decal started in the sketch: open the panel and bring it to the front once, so the
@@ -1310,22 +1311,22 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         && let Some(panel) = existing
     {
         snapshot.image_tool_shown = true;
-        let in_front = panel.requested_open
-            && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance)
-            && on_target_side;
+        let needs_move = side_changed && !on_target_side;
+        let in_front =
+            panel.requested_open && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance) && !needs_move;
         if !in_front {
-            let destination = (!on_target_side).then(|| sketch_options_destination(integration, layout, target_zone)).transpose()?;
-            let mutation = if panel.requested_open {
+            let destination = needs_move.then(|| sketch_options_destination(integration, layout, target_zone)).transpose()?;
+            let mutations = if panel.requested_open {
                 match destination {
-                    Some(destination) => Mutation::Move { instance, destination },
-                    None => Mutation::Focus { instance },
+                    Some(destination) => vec![Mutation::Move { instance: instance.clone(), destination }, Mutation::Focus { instance }],
+                    None => vec![Mutation::Focus { instance }],
                 }
             } else {
-                Mutation::Open { kind: panel.kind.clone(), instance, destination }
+                vec![Mutation::Open { kind: panel.kind.clone(), instance, destination }]
             };
             let revision = integration.runtime().layout().inspect().revision;
             drop(snapshot);
-            return match app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations: vec![mutation] }) {
+            return match app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations }) {
                 Ok(_) => Ok(()),
                 Err(reason) if reason.rule == Rule::NoSpace => Ok(()),
                 Err(reason) => Err(reason),
@@ -1333,7 +1334,7 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         }
     }
     if existing.is_some_and(|panel| panel.requested_open) {
-        if snapshot.sketch_dialog_side != Some(dialog_side) && !on_target_side {
+        if side_changed && !on_target_side {
             let revision = integration.runtime().layout().inspect().revision;
             let attempt = app.universal_panel_frame().map(|frame| (revision, frame.layout.capacity, dialog_side));
             if attempt.is_none() || snapshot.sketch_side_attempt == attempt {
@@ -1364,9 +1365,7 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         return Ok(());
     }
     snapshot.sketch_placement_attempt = attempt;
-    let needs_reposition = existing.is_none_or(|panel| {
-        panel.memory.location.zone() != target_zone || (snapshot.sketch_dialog_side != Some(dialog_side) && target_zone == Zone::Left)
-    });
+    let needs_reposition = existing.is_none() || side_changed;
     drop(snapshot);
 
     let kind = PanelKind::new(product.kind())?;
