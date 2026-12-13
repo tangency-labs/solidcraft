@@ -2,7 +2,7 @@
 //! Evaluation remains the shared surface BRDF; no radiance clamp or changed material model.
 use super::{Ray, Result, TraceError};
 use crate::job::RectangleLightOptions;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{OpaqueSurface, unit_direction};
 use std::f64::consts::{PI, TAU};

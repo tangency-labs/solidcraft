@@ -1,6 +1,6 @@
 //! Prepared transactions preserve live state until accepted and reject stale sources.
 use crate::Session;
-use serde_json::json;
+use solidcraft_derive::json;
 use std::sync::Arc;
 
 fn commands() -> Vec<(String, serde_json::Value)> {
@@ -150,7 +150,7 @@ fn prepared_model_commands_keep_authoring_and_selection_stale_guards_after_sheet
         match change {
             0 => session.revision += 1,
             1 => session.model_focus = true,
-            2 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            2 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             3 => session.selection = vec![crate::Sel::Drawing { drawing, object: u64::MAX }],
             5 => {
                 let (drawing, object) = other.unwrap();
@@ -191,7 +191,7 @@ fn revision_context_selection_and_replaced_document_reject_old_work() {
             0 => session.revision += 1,
             1 => session.active_component = 17,
             2 => session.active_occurrence_path = Some(vec![1]),
-            3 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            3 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             _ => session = Session::default(),
         }
         let document = session.doc.clone();
@@ -221,7 +221,7 @@ fn view_invalidation_keeps_prepared_form_edits_current_across_tab_revision_jumps
         session.accept_commands(prepared).unwrap();
         assert_eq!(session.authoring_revision(), authoring, "adopting a transient Form edit must not invent a document/model change");
         assert_eq!(session.execute("form.prototype.inspect", &json!({})).unwrap()["undo"], 1);
-        assert_eq!(session.forms_prototype.as_ref().unwrap().cage.points[0], solidcore_record::Vec3::new(-6., -5., 5.));
+        assert_eq!(session.forms_prototype.as_ref().unwrap().cage.points[0], solidcraft_kernel::api::record::Vec3::new(-6., -5., 5.));
     }
 }
 
@@ -270,11 +270,17 @@ fn view_invalidation_does_not_hide_authored_source_context_or_support_changes() 
             }
             3 => session.active_component = 17,
             4 => session.active_occurrence_path = Some(vec![1]),
-            5 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            5 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             6 => {
-                session
-                    .pending_moves
-                    .insert(41, crate::doc::rigid(solidcore_record::Vec3::X, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0));
+                session.pending_moves.insert(
+                    41,
+                    crate::doc::rigid(
+                        solidcraft_kernel::api::record::Vec3::X,
+                        solidcraft_kernel::api::record::Vec3::ZERO,
+                        solidcraft_kernel::api::record::Vec3::Z,
+                        0.0,
+                    ),
+                );
             }
             7 => {
                 let document = session.doc.clone();

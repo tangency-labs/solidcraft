@@ -21,7 +21,7 @@ pub struct Editor {
     pub(super) renaming: Option<(String, String)>,
     pub(super) drafts: std::collections::BTreeMap<(String, String), String>,
     /// The configuration table at a design revision: the command's answer and its shown cells.
-    pub(super) table: Option<std::sync::Arc<(u64, Value, super::Table)>>,
+    pub(super) table: Option<std::sync::Arc<((u64, u64), Value, super::Table)>>,
     /// The Add Column menu's filter text, and whether the menu was open last frame (the filter
     /// takes focus when the menu opens and is cleared when it closes).
     pub(super) column_filter: String,
@@ -38,6 +38,7 @@ impl Default for Editor {
                 name: "New rule".into(),
                 enabled: true,
                 length_unit: None,
+                enforce_on_edit: false,
                 condition: RuleCondition::Always,
                 effect: RuleEffect::DriveParameter { parameter: String::new(), expression: "10".into() },
             },
@@ -264,6 +265,8 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                         editor.preview = Some(result);
                         editor.preview_revision = app.session.revision;
                         *error = None;
+                        // The preview built the row: the table reads again what it failed on (#28994).
+                        editor.table = None;
                     }
                     Err(e) => {
                         editor.preview = None;

@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::model::{Curve, CurveKind, Sketch};
@@ -211,6 +211,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                 infinite: false,
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
+                cut_from: None,
             });
         }
         if bad {

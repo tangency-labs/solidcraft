@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
@@ -372,7 +367,7 @@ pub enum Analytic {
 }
 
 impl Analytic {
-    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+    pub(crate) fn kernel(self) -> solidcore::query::same_surface::Analytic {
         use solidcore::query::same_surface::Analytic as K;
         let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
         match self {
@@ -440,4 +435,166 @@ pub fn same_surface(
     );
     solidcore::query::same_surface::same_surface(&a.kernel(), &b.kernel(), tol, &region)
         .map_err(crate::error::status)
+}
+
+/// Whether two revolved face surfaces (`PlacedRevolution` or `RationalSpline` recognised as a
+/// revolution, adjusting outward-normal parity when recognition reverses the natural normal) lie
+/// on the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`
+/// (`solidcore::query::same_surface::same_revolution`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] if either surface cannot convert; [`Error::Refused`] for a negative or
+/// non-finite tolerance.
+pub fn same_revolution(
+    a: &Surface,
+    a_out: bool,
+    b: &Surface,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    let a = solidcore_convert::surface(a).map_err(|_| Error::Argument)?;
+    let b = solidcore_convert::surface(b).map_err(|_| Error::Argument)?;
+    solidcore::query::same_surface::same_revolution(&a, a_out, &b, b_out, tol)
+        .map_err(crate::error::status)
+}
+
+/// The analytic surface `found` (a plane, cylinder, cone, sphere or torus a reader recognised in a
+/// face's NURBS) rebuilt on `form`, that NURBS as written, so a written face reads back to the same
+/// numbers (#24663): the kernel's `AnalyticSupport::build`, which proves that `form` lies on `found`
+/// and evaluates as it at its own parameters, keeps `found`'s placement, radii and semi-angle, and
+/// takes `form` as its NURB. `None` where `found` has no analytic support.
+///
+/// # Errors
+/// The kernel's: `form` off `found` or not its parametrisation, those of the recognisers and
+/// evaluations, a cancellation.
+pub fn analytic_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+        Some(support) => support.build(k, form).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The cone of `placement`, `base_radius` and signed `semi_angle_deg` (degrees), a reader's own
+/// numbers for a face it wrote as a cone, on `form`, that face's NURBS as written: the kernel's
+/// `AnalyticSupport::build`, which proves that `form` lies on the cone and evaluates as it at its
+/// own parameters, and takes `form` as its NURB. For a form too narrow to give the cone back by
+/// recognition (#29944: a band 0.008 mm wide 14 m from the axis).
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn cone_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    placement: solidcore::geom::axis2_placement::Axis2Placement,
+    base_radius: f64,
+    semi_angle_deg: f64,
+) -> solidcore::Result<solidcore::surface::surface::Surface> {
+    solidcore::surface::implicit::AnalyticSupport::Cone {
+        placement,
+        base_radius,
+        semi_angle_deg,
+    }
+    .build(k, form)
+}
+
+use solidcore::query::walls_square::Wall;
+
+/// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)
+/// follows the faces beside it: the kernel's [`walls_draft`](solidcore::query::walls_square::walls_draft)
+/// of each face beside it, along every edge they share, with the two faces' outward normals at
+/// that edge's middle ([`crate::Body::face_normal_at_edge`]). A normal the kernel cannot give
+/// there (no side faces out, a pole) makes it [`Draft::Other`]. `None` when `face` is past the
+/// record's or is not a plane.
+#[must_use]
+pub fn walls_draft_to(
+    body: &crate::Body,
+    order: &crate::order::Order,
+    record: &Brep,
+    face: usize,
+) -> Option<Draft> {
+    use solidcore::query::walls_square::{walls_draft, WallAt};
+    let f = record.faces.get(face)?;
+    if !matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) {
+        return None;
+    }
+    let mut beside = Vec::new();
+    for e in f.loops.iter().flat_map(|l| match l {
+        Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
+        Loop::Vertex { .. } => Vec::new(),
+    }) {
+        let Some(edge) = record.edges.get(e) else {
+            return Some(Draft::Other);
+        };
+        for g in edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .filter(|g| *g != face)
+        {
+            let at = (|| {
+                let normal = body.face_normal_at_edge(order, e, g).ok()?.value;
+                let face_normal = body.face_normal_at_edge(order, e, face).ok()?.value;
+                let wall = record
+                    .faces
+                    .get(g)
+                    .map_or(Wall::Other, |w| wall(&w.surface));
+                Some(WallAt {
+                    wall,
+                    normal,
+                    face_normal,
+                })
+            })();
+            match at {
+                Some(at) => beside.push(at),
+                None => return Some(Draft::Other),
+            }
+        }
+    }
+    walls_draft(&wall(&f.surface), &beside)
+}
+
+pub use solidcore::query::walls_square::Draft;
+
+/// A record surface as the kernel's [`walls_square`](solidcore::query::walls_square::walls_square)
+/// takes it.
+fn wall(s: &Surface) -> Wall {
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => Wall::Plane {
+            u: *u_axis,
+            v: *v_axis,
+        },
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => Wall::PlaneThrough {
+            origin: *origin,
+            u_point: *u_point,
+            v_point: *v_point,
+        },
+        Surface::Cylinder { frame, .. } => Wall::Cylinder {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Cone { frame, .. } => Wall::Cone {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Spline { points, .. } => Wall::Net(
+            points
+                .iter()
+                .map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect())
+                .collect(),
+        ),
+        Surface::RationalSpline { homogeneous, .. } => Wall::Net(homogeneous.clone()),
+        _ => Wall::Other,
+    }
 }

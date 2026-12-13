@@ -11,8 +11,8 @@ use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
 use super::view::{View, ViewKind};
 use super::{
-    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch, SketchFill,
-    Source, Symbol, damaged, ids,
+    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch,
+    SketchFill, Source, Symbol, damaged, ids,
 };
 use crate::blob::{self, Blob};
 use crate::format::{CheckNumbers as _, DRAWING, Newer};
@@ -170,13 +170,7 @@ impl NewerDrawing {
         })?;
         plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: Dimension| [Some(d.view), None])?;
         plan.read(value, "balloons", "balloon", super::balloon::MAX_BALLOONS, |b: Balloon| [Some(b.view), b.parts_list])?;
-        plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| {
-            let owner = match note.anchor {
-                Anchor::Sheet(sheet) => Some(sheet),
-                anchor => anchor.view(),
-            };
-            [owner, None]
-        })?;
+        plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| [owner(&note.anchor), None])?;
         plan.read(value, "tables", "table", super::table::MAX_TABLES, |table: SheetTable| {
             let source = match table.kind {
                 Kind::PartsList(list) => Some(list.of.source),
@@ -197,6 +191,15 @@ impl NewerDrawing {
         })?;
         plan.read(value, "patterns", "pattern", super::MAX_PATTERN_SNAPSHOTS, |_: PatternSnapshot| [None, None])?;
         plan.read(value, "symbols", "symbol", super::symbol::MAX_SYMBOLS, |_: Symbol| [None, None])?;
+        plan.read(value, "placed_symbols", "placed symbol", super::symbol::MAX_PLACEMENTS, |placed: PlacedSymbol| {
+            [owner(&placed.anchor), Some(placed.symbol)]
+        })?;
+        plan.read(value, "feature_frames", "feature control frame", super::gdt::MAX_FEATURE_FRAMES, |f: super::gdt::FeatureFrame| {
+            [Some(f.view), f.controls.dimension()]
+        })?;
+        plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
+            [Some(d.view), d.controls.dimension()]
+        })?;
         plan.read(value, image::FILES, "image", image::MAX_IMAGES, |_: ImageFile| [None, None])?;
         plan.read(value, image::PLACED, "placed image", image::MAX_SHEET_IMAGES, |image: SheetImage| [Some(image.sheet), Some(image.image)])?;
         plan.read(value, image::LOGOS, "title block logo", super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS, |logo: image::LogoCell| {
@@ -363,6 +366,9 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "fills" => d.fills.len(),
         "patterns" => d.patterns.len(),
         "symbols" => d.symbols.len(),
+        "placed_symbols" => d.placed_symbols.len(),
+        "feature_frames" => d.feature_frames.len(),
+        "datum_features" => d.datum_features.len(),
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),
@@ -370,6 +376,14 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "/revisions/issued" => d.revisions.issued().len(),
         "/revisions/tags" => d.revisions.tags().len(),
         _ => 0,
+    }
+}
+
+/// The sheet or the view a note, or anything anchored as one, sits on.
+fn owner(anchor: &Anchor) -> Option<u64> {
+    match anchor {
+        Anchor::Sheet(sheet) => Some(*sheet),
+        anchor => anchor.view(),
     }
 }
 

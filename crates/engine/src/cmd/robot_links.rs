@@ -44,13 +44,22 @@ impl LinkedDesigns for RobotDesigns {
         let (doc, saved) = parse_design_bytes(&Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
         let selected = selected_configuration(link);
         if let Some(selected) = selected
-            && doc.configs.row_identity(selected.row) != selected.identity
+            && let Some(row) = selected.row
+            && doc.configs.row_identity(row) != selected.identity
         {
-            return Err(format!("{shown}: configuration `{}` was replaced; select a configuration again", selected.row));
+            return Err(format!("{shown}: configuration `{row}` was replaced; select a configuration again"));
         }
         let (mut part, _) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), Some(&shown), self.validation);
         if let Some(selected) = selected {
-            part.execute("config.activate", &json!({"row": selected.row})).map_err(|e| format!("{shown}: {e}"))?;
+            if let Some(row) = selected.row {
+                part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
+            }
+            if let Some(values) = selected.parameters {
+                let mut next = (*part.doc).clone();
+                next.set_parameters_within_limits(values.pairs()).map_err(|e| format!("{shown}: {e}"))?;
+                *part.doc_mut() = next;
+                part.refresh();
+            }
         }
         if let Some(e) = part.model.results.iter().find_map(|r| r.error.clone()) {
             return Err(format!("{shown}: the design has a feature that fails ({e})"));

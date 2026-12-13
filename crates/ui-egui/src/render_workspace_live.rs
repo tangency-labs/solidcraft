@@ -14,6 +14,7 @@ use solidcraft_engine::{
     doc::Document,
     render::job::{CpuProgressiveOptions, JobHandle, JobId, Phase},
 };
+use solidcraft_viewport::Camera;
 
 use super::{ImageMethod, ribbon};
 use crate::ui_kit::BackingTooltipExt as _;
@@ -59,6 +60,7 @@ struct Pending {
 }
 struct Picture {
     generation: u64,
+    camera: Camera,
     job: JobId,
     sequence: u32,
     samples: u32,
@@ -75,6 +77,8 @@ pub(crate) struct State {
     identity: Option<Identity>,
     generation: u64,
     due: f64,
+    /// Camera under a held navigation gesture in the preceding canvas pass.
+    held_camera: Option<Camera>,
     attempted: bool,
     pending: Option<Pending>,
     running: Option<OwnedJob>,
@@ -175,6 +179,7 @@ impl State {
                 let image = super::decode_render_image(png, info.width, info.height, limits, ctx.input(|i| i.max_texture_side))?;
                 Ok(Picture {
                     generation: job.generation,
+                    camera: status.request.camera,
                     job: info.job,
                     sequence,
                     samples,
@@ -379,8 +384,12 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &Context) {
     let now = ctx.input(|input| input.time);
     tick_at(app, ctx, now);
 }
+pub(super) fn hold_navigation(app: &mut SolveApp) {
+    app.render_workspace.live.held_camera = Some(app.cam);
+}
 fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
     let mut state = std::mem::take(&mut app.render_workspace.live);
+    let navigating = state.held_camera.take() == Some(app.cam);
     state.poll_capture();
     state.reap_draining();
     if state.final_request.is_some() {
@@ -451,7 +460,7 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
         state.attempted = true;
     }
     state.poll_pixels(ctx);
-    if state.pending.is_none() && state.running.is_none() && state.draining.is_empty() && !state.attempted && now >= state.due {
+    if !navigating && state.pending.is_none() && state.running.is_none() && state.draining.is_empty() && !state.attempted && now >= state.due {
         state.attempted = true;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(identity) = &state.identity {
@@ -577,7 +586,18 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
     }
 }
 pub(crate) fn has_picture(app: &SolveApp) -> bool {
-    enabled(app) && app.render_workspace.live.picture.is_some()
+    let state = &app.render_workspace.live;
+    enabled(app)
+        && state.picture.as_ref().is_some_and(|picture| {
+            // Outside a navigation gesture, keep the last observed request on screen until
+            // the next tick observes the camera change. Picking still checks the camera now.
+            app.render_workspace.view.live_paused
+                || (state.held_camera.is_none() && (picture.generation == state.generation || picture.camera == app.cam))
+        })
+}
+/// The model on the Live canvas is a framing aid until the renderer supplies the lighting.
+pub(super) fn waiting_for_picture(app: &SolveApp) -> bool {
+    enabled(app) && !app.render_workspace.view.live_paused && !has_picture(app)
 }
 /// Describe the image that is actually painted, including a retained previous capture.
 /// The selected draft method cannot rename pixels produced by another executor.

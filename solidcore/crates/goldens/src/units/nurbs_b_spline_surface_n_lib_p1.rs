@@ -1253,7 +1253,7 @@ fn gen_static(rng: &mut Rng) -> OpIn {
                     None
                 },
                 // with a base surface upstream drops the curve with SmSurface::DropCurve,
-                // which crashes for a standalone surface (plan/findings.md)
+                // which crashes for a standalone surface
                 base: None,
                 tol: *rng.choose(&[1e-2, 1e-3, 1e-4]).unwrap_or(&1e-3),
             }

@@ -18,8 +18,9 @@
 //!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
 //!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
 //!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
-//! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. The
-//!   bundle is never replaced in place from the background.
+//! - macOS: the `.dmg` is verified and held until the user chooses Quit and update. The
+//!   disk image opens after SolidCraft exits, then the user drags the app to Applications.
+//!   The bundle is never replaced in place from the background (#18844).
 //! - Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz`: never replaced; the window shows the command.
 
 use std::io::{Read, Write};
@@ -84,8 +85,8 @@ pub enum Outcome {
     Restart(PathBuf),
     /// Start this installer (program, arguments) after SolidCraft exits.
     Installer(PathBuf, Vec<String>),
-    /// The disk image was opened for the user.
-    Opened(PathBuf),
+    /// A verified disk image, waiting until the user quits to open in Finder (#18844).
+    DmgReady(PathBuf),
 }
 
 /// `SHA256SUMS.txt` lines (`<hex>  <name>` or `<hex> *<name>`): the lowercase hex for `name`.
@@ -129,6 +130,22 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     (
         PathBuf::from("powershell"),
         vec!["-NoProfile".into(), "-NonInteractive".into(), "-WindowStyle".into(), "Hidden".into(), "-Command".into(), script],
+    )
+}
+
+/// Start Finder only after the running process has fully exited. The native host spawns
+/// this detached helper during App::drop, while its own process may still hold the old app
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source.
+pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".into(),
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"".into(),
+            "solidcraft-dmg-update".into(),
+            parent_pid.to_string(),
+            dmg.to_string_lossy().to_string(),
+        ],
     )
 }
 
@@ -177,6 +194,8 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
+    pub feed_url: Option<String>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -211,9 +230,23 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get)) {
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
@@ -353,7 +386,7 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             }
             Ok(Outcome::Installer(PathBuf::from("msiexec"), args))
         }
-        Method::Dmg => Ok(Outcome::Opened(package.to_path_buf())),
+        Method::Dmg => Ok(Outcome::DmgReady(package.to_path_buf())),
     }
 }
 

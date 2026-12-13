@@ -219,7 +219,7 @@ fn issue_1453_shelled_cone_volume_is_exact() {
 
 /// #1130's dome (a sphere r20 above z = 0) shelled 2 inward, its base open: the rim
 /// between the inner sphere and the base plane is the circle r18 (the port never marched
-/// it, plan/findings/offset.offset_geometry_creation--issue-1130-not-reproduced-in-port.md),
+/// it, finding `offset.offset_geometry_creation--issue-1130-not-reproduced-in-port`),
 /// and the exact analytic mate keeps it so.
 #[test]
 fn issue_1453_shelled_dome_rim_stays_exact() {
