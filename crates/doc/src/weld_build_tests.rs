@@ -216,6 +216,29 @@ fn a_fillet_round_a_stud_away_from_the_origin_builds_from_its_record() {
     assert!((there - here).abs() <= 1e-4 * here, "convex: at the origin {here}, at (650, -550) {there}");
 }
 
+/// #24180 W19 item 2: a fillet built over a hole under its toe names the part the hole is in, by
+/// the name the weld knows it by: a hole through the base under the leg (x from -9 to -5, y from
+/// -5 to 5), legs 5, the parts named "Web" and "Base".
+#[test]
+fn a_fillet_over_a_hole_under_its_toe_names_the_part() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-9.0, -5.0, -1.0], [-5.0, 5.0, 9.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let (w, b) = ([-4.0, -15.0, 20.0], [-15.0, -15.0, 8.0]);
+    let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("Base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &[("Web", &web), ("Base", &base)]).unwrap();
+    let told: Vec<_> = got.notices.iter().filter_map(WeldNotice::told).collect();
+    let [hole] = told.as_slice() else { panic!("{:?}", got.notices) };
+    assert_eq!(hole.code, "hole_under_toe");
+    assert_eq!(hole.words, [("part", "Base".to_owned())]);
+    assert_eq!(hole.values, [("joint", 1.0)]);
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
