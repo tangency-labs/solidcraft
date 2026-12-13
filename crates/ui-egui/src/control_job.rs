@@ -145,7 +145,9 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
 /// assembly, #20484): they run on a copy too, whatever the preference, since an answer from the
-/// design as it was when asked has no order to keep.
+/// design as it was when asked has no order to keep. A reading
+/// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
+/// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
     "drawing.scene",
     "drawing.view.snapshot",
@@ -179,6 +181,18 @@ const READ_ON_A_COPY: &[&str] = &[
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
     "inspect.center_of_mass",
+    // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
+    // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
+    "inspect.compare",
+    // Exact point classification against a body, called again and again for many points.
+    "inspect.classify_points",
+    // Every hole of every body, and the screws fitted in them.
+    "inspect.hole_stacks",
+    "inspect.fastener_rationalize",
+    // Every face of every shown body, by default.
+    "inspect.minimum_radius",
+    // Every triangle of the shown bodies, projected.
+    "inspect.silhouette",
 ];
 
 /// Exports and readings computing at once; more run here (or wait when copy-read slots are full).
@@ -326,13 +340,30 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
         return None;
     }
+    // Colouring the regions' faces is an undo step: it must land in the window's design.
+    if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
+        return None;
+    }
     Some((id, params))
 }
 
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
-    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties") {
+    if matches!(
+        id,
+        "model.edges"
+            | "model.faces"
+            | "inspect.machinability"
+            | "inspect.center_of_mass"
+            | "assembly.mass_properties"
+            | "inspect.compare"
+            | "inspect.classify_points"
+            | "inspect.hole_stacks"
+            | "inspect.fastener_rationalize"
+            | "inspect.minimum_radius"
+            | "inspect.silhouette"
+    ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -1183,7 +1214,7 @@ fn steady(command: &str, params: &Value) -> bool {
 /// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
 /// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
 /// they read on the window's session, and the parts' edges and faces are read where they show
-/// now.
+/// now. A comparison may colour faces (an undo step), so a batch's runs here.
 fn answered_ahead(id: &str) -> bool {
     READ_ON_A_COPY.contains(&id)
         && !matches!(
@@ -1197,6 +1228,7 @@ fn answered_ahead(id: &str) -> bool {
                 | "model.edges"
                 | "model.faces"
                 | "inspect.machinability"
+                | "inspect.compare"
         )
 }
 

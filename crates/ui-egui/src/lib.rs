@@ -279,6 +279,8 @@ mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]
 mod apply_off_thread_tests;
+#[cfg(test)]
+mod copy_read_audit_tests;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
