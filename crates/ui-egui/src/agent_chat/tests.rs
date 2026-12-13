@@ -1532,6 +1532,92 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Claude Code's own read and search tools (`Read`, `Find`/`Glob`, `grep`) may also read files and
+/// folders inside any folder the user explicitly listed under Preferences → Assistant → Allowed
+/// Folders (`agent_allowed_paths`), without attaching them to each chat. Reads outside those
+/// folders, path-traversal steps, symlinks escaping the folder, and all writes remain declined.
+#[test]
+fn claude_code_reads_files_in_allowed_folders() {
+    let d = attachable("allowed_folders");
+    let (library, sub, outside) = (d.join("library"), d.join("library").join("bearings"), d.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let part_note = sub.join("bk25.txt");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&part_note, b"bk25").unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::All);
+    app.preferences.agent_allowed_paths.push(library.to_string_lossy().into_owned());
+
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+
+    // Read a file inside an allowed folder (not attached in the chat).
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, question(1, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "file inside allowed folder");
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once without chat noise");
+
+    // Find/Glob on the allowed folder and a nested subfolder.
+    on_permission(&mut app, question(2, format!("Find `{}` `*`", sub.display()), Some("search"), opts(), Some(&sub)));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "nested subfolder inside allowed folder");
+    on_permission(&mut app, question(3, format!("Find `{}` `*`", library.display()), Some("search"), opts(), Some(&library)));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "allowed folder itself");
+
+    // Reads outside allowed folders and path traversal remain declined.
+    agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
+    on_permission(&mut app, question(4, "Read secret.txt".into(), Some("read"), opts(), Some(&secret)));
+    assert!(declined(4), "outside allowed folders");
+    on_permission(&mut app, question(5, "Read secret.txt".into(), Some("read"), opts(), Some(&library.join("../outside/secret.txt"))));
+    assert!(declined(5), "stepping out of allowed folder");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, sub.join("escape.txt")).unwrap();
+        on_permission(&mut app, question(6, "Read escape.txt".into(), Some("read"), opts(), Some(&sub.join("escape.txt"))));
+        assert!(declined(6), "symlink escaping allowed folder");
+    }
+
+    // Writes inside an allowed folder remain strictly declined (read-only confinement).
+    let write_q = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(sub.join("new.txt")),
+        ..question(7, format!("Write {}", sub.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write_q);
+    assert!(declined(7), "writes remain blocked even inside allowed folders");
+
+    // Allowed folders persist across New chat, are ignored while organization policy locks
+    // `ai_permissions`, and removing the folder immediately revokes access.
+    new_chat(&mut app);
+    on_permission(&mut app, question(8, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert_eq!(answer(8).as_deref(), Some("permission: 8 Some(\"allow\")"), "allowed folder persists after New chat");
+    for mode in ["ask", "all"] {
+        app.policy = crate::policy::Policy::from_json(&format!(r#"{{"AiPermissions": "{mode}"}}"#));
+        crate::policy::enforce(&mut app);
+        let key = if mode == "ask" { 9 } else { 10 };
+        on_permission(&mut app, question(key, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+        assert!(declined(key), "allowed folder ignored when AiPermissions policy locks ai_permissions ({mode})");
+    }
+    app.policy = crate::policy::Policy::default();
+    app.preferences.agent_allowed_paths.clear();
+    on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
+    assert!(declined(11), "removing folder from Preferences revokes read access");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Claude Code's adapter started by a command that doesn't name it (a wrapper script, `node
 /// …/dist/index.js`) reads nothing unsent either, under Allow everything: a question the adapter
 /// names as one of its read tools is declined, while the same question from an agent that names
