@@ -2638,6 +2638,34 @@ fn tilted_circular_nurbs_edges_project_as_ellipses() {
     assert!((curves[0]["minor_radius"].as_f64().unwrap() - 6.4).abs() < 1e-7, "{curves:?}");
 }
 
+/// A Split Face edge across a cylinder, projected into a sketch on the splitting plane, is that
+/// edge: its ellipse, half-axes 10 along x and 10 / cos 30° along y. The edge lies between two
+/// pieces of one smooth surface, so the projection's pick passed it over and took the nearest
+/// other edge, the cylinder's top rim, when that was close enough (the 30 mm cylinder: an ellipse
+/// through (10, 5), #31921), and refused the pick when it was not (the 40 mm one).
+#[test]
+fn a_split_face_edge_on_a_cylinder_projects_as_itself() {
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
+    for height in [30.0, 40.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": height, "body_name": "Body3"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 10]], "body": "Body3", "plane": {"origin": [0, 0, 20], "normal": [0, -sin, cos]}}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
+        // A point on the edge, 60° round from +X, on the long piece of the split.
+        let (x, y) = (5.0, 10.0 * 60f64.to_radians().det_sin());
+        let r = run(&mut s, "sketch.project", json!({"refs": [{"edge": [x, y, 20.0 + y * sin / cos], "body": "Body3"}]}));
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        let link = r["links"][0]["link"].as_str().unwrap();
+        let points: Vec<cad_values::Vec2> = sk.link_curves(link).into_iter().flat_map(|ci| sk.polyline(ci)).collect();
+        assert!(!points.is_empty(), "height {height}: {r}");
+        for q in points {
+            let e = (q.x / 10.0).det_powi(2) + (q.y * cos / 10.0).det_powi(2);
+            assert!((e - 1.0).abs() < 1e-6, "height {height}: {q:?} is off the split edge's ellipse");
+        }
+    }
+}
+
 #[test]
 fn tilted_circles_project_to_exact_ellipses_and_splines_stay_splines() {
     let mut s = Session::default();

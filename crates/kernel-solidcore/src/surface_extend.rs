@@ -741,10 +741,16 @@ fn never_meets(e: &KernelError) -> bool {
 /// ([`past_the_body`]). Where the extension long enough to pass the whole body ([`reach_of`]) is
 /// too long ([`too_long`]), a shorter one is built, as [`up_to`] does: only a body the extension
 /// reaches before it is too long is accepted (the stop says where part of it never meets the body).
+/// Where no shortened length is stopped whole by the body as it is, the longest one is stopped by
+/// the faces it meets first, as the whole extension is: a body smaller than the extension (a lid
+/// narrower than the edge) is still reached.
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
     let inside = (0..body.face_count()).map(|f| crate::surface_untrim::face_point(body, f)).collect::<Result<Vec<_>>>()?;
     let mut missed = None;
     let mut shortened = false;
+    // the longest shortened extension that missed part of the body, with the stop's refusal: where
+    // no length is cut whole, the faces it meets first may still stop it
+    let mut longest: Option<(f64, Body, KernelError)> = None;
     let attempt = |length: f64| -> Result<Option<(Body, Vec<usize>)>> {
         let (long, _) = match continued(body, at, picked, length, mode) {
             Ok(made) => made,
@@ -755,22 +761,40 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
         };
         match crate::surface_trim::stop_extension(&long, body, &inside, target) {
             Ok(cut) => Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()))),
-            // a shortened extension that misses part of the body is too short: the search goes on
+            // a shortened extension that misses part of the body may be too short: the search goes
+            // on, the longest such kept
             Err(e) if shortened && never_meets(&e) => {
-                missed.get_or_insert(e);
+                missed.get_or_insert(e.clone());
+                if longest.as_ref().is_none_or(|(l, _, _)| length > *l) {
+                    longest = Some((length, long, e));
+                }
                 Ok(None)
             }
             // the whole extension passes the body by in part: the faces it meets first stop it
-            Err(e) if never_meets(&e) => {
-                let met = crate::surface_trim::faces_met_first(&long, body, &inside, target)?;
-                let met = stopping_faces(body, target, met, e)?;
-                let cut = past_the_body(body, &long, &inside, target, &met)?;
-                Ok(Some((cut, met.into_iter().map(|(f, _)| f).collect())))
-            }
+            Err(e) if never_meets(&e) => met_first(body, &long, &inside, target, e).map(Some),
             Err(e) => Err(e),
         }
     };
-    match searched(reach_of(body, at, target)?, attempt)? {
+    let found = searched(reach_of(body, at, target)?, attempt);
+    match &found {
+        Ok(Reach::Cut(_)) => {}
+        Err(e) if halts(e) => {}
+        // No length was stopped whole by the body as it is (missed in part, or a longer one
+        // lengthening again failed): a body smaller than the extension (part of the longest
+        // shortened one never meets it) is stopped by the faces it meets first, as where the
+        // whole extension builds ([`past_the_body`]'s checks guard it). Where that refuses too,
+        // the search's own answer is said.
+        _ => {
+            if let Some((_, long, e)) = longest {
+                match met_first(body, &long, &inside, target, e) {
+                    Ok(cut) => return Ok(cut),
+                    Err(e) if halts(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    match found? {
         Reach::Cut(cut) => Ok(cut),
         Reach::Missed => {
             Err(missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())))
@@ -779,6 +803,16 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
             Err(KernelError::Invalid("the extension folds over itself or leaves its surface before it reaches the body it extends up to".into()))
         }
     }
+}
+
+/// `long`, an extension of `body` that passes `target` by in part (`missed`, the stop's refusal),
+/// stopped by the surfaces of the target's faces it meets first ([`stopping_faces`],
+/// [`past_the_body`]), with those faces.
+fn met_first(body: &Body, long: &Body, inside: &[Vec3], target: &Body, missed: KernelError) -> Result<(Body, Vec<usize>)> {
+    let met = crate::surface_trim::faces_met_first(long, body, inside, target)?;
+    let met = stopping_faces(body, target, met, missed)?;
+    let cut = past_the_body(body, long, inside, target, &met)?;
+    Ok((cut, met.into_iter().map(|(f, _)| f).collect()))
 }
 
 /// The most faces of a target whose surfaces, extended, cut an extension past it.
@@ -1909,6 +1943,33 @@ mod tests {
             let e = extend_surface(&s, &at, &with(mode, ExtendLimit::UpToBody(&stop), true)).unwrap_err();
             assert!(e.to_string().contains("not supported yet"), "{mode:?}: {e}");
         }
+    }
+
+    /// Up to a body smaller than the extension where the whole extension folds (CodeRabbit on
+    /// #31359): the half cylinder (radius 10, x from 10 over y = 10 to -10) cut by the slanted
+    /// plane z = 15 - 0.3 y, its top edge moved up. Unrolled, the top is z = 15 - 3 sin(s/10),
+    /// whose radius of curvature at its low point is 33.3, so the extension the body's reach asks
+    /// (fifty body sizes) folds or leaves the surface, and shorter ones are built. A lid x -3..3, y 0..12, z 20..22 is narrower than the arc: every
+    /// shortened extension misses it in part, and its underside z = 20, extended, stops the whole
+    /// top there, as up to that face alone: the half cylinder up to z = 20, 200 pi, ending on the
+    /// lid.
+    #[test]
+    fn a_folding_extension_up_to_a_narrower_lid_stops_on_it() {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::new(0.0, 0.3, 1.0)).unwrap());
+        let cut = crate::trim(&sheet, &tool, Vec3::new(0.0, 10.0, 1.0)).unwrap();
+        let at = [Vec3::new(0.0, 10.0, 12.0)];
+        let lid = crate::box_solid(Vec3::new(-3.0, 0.0, 20.0), Vec3::new(3.0, 12.0, 22.0)).unwrap();
+        let out = extend_surface(&cut, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&lid), true)).unwrap();
+        let want = 200.0 * PI;
+        assert!(rel(area(&out), want) < 1e-3, "{} vs {want}", area(&out)); // (measured on meshes)
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.max.z - 20.0).abs() < 1e-6, "{bb:?}");
+        let face = crate::surfaces::nearest_face(&lid, Vec3::new(0.0, 10.0, 20.0)).unwrap();
+        let under = SplitTool::Face { body: &lid, face };
+        let one = extend_surface(&cut, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&under), true)).unwrap();
+        assert!(rel(area(&one), area(&out)) < 1e-6, "{} vs {}", area(&one), area(&out));
     }
 
     /// A face met first whose surface, extended, cuts the surface itself is left out while

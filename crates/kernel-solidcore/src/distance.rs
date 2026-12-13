@@ -556,6 +556,12 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
 /// closest point or refuses the solve.
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
+    // is made.
+    if let Some(given) = b.held_closest_to_point(p, to) {
+        let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+    }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
@@ -586,6 +592,17 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
+    if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+        && ha.backend() == hb.backend()
+        && let Some(given) = crate::guard("interiors disjoint", || ha.interiors_disjoint(hb).transpose().map_err(crate::KernelError::from))
+            .unwrap_or_else(|e| {
+                log::warn!("the bodies {} holds give no interference answer ({e}); their records answer", ha.backend());
+                None
+            })
+    {
+        return given;
+    }
     let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };
