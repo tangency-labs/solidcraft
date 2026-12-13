@@ -111,9 +111,9 @@ pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_ma
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported,
-    RadiusLaw, RunOnColumn, StoredBody, Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
+    HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
+    Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,

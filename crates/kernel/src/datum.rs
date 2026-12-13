@@ -320,7 +320,11 @@ pub fn arc_curve(center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f6
 pub fn edge_line(b: &Body, edge: usize) -> Result<Line> {
     match which(OpKind::Datum) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Ok(Solidcore.edge_line(exact_record(b)?, edge)?),
+        Which::Solidcore => match b.held_edge_datum(edge) {
+            // The kernel holding the body reads the edge: its line, or the refusal by name.
+            Some(d) => d.line.ok_or(KernelError::Datum(DatumRefusal::NotStraight { edge: Some(edge) })),
+            None => Ok(Solidcore.edge_line(exact_record(b)?, edge)?),
+        },
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("edge_line")),
     }
@@ -333,7 +337,10 @@ pub fn edge_line(b: &Body, edge: usize) -> Result<Line> {
 pub fn edge_circle(b: &Body, edge: usize) -> Result<(Vec3, Vec3, f64)> {
     match which(OpKind::Datum) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Ok(Solidcore.edge_circle(exact_record(b)?, edge)?),
+        Which::Solidcore => match b.held_edge_datum(edge) {
+            Some(d) => d.circle.ok_or(KernelError::Datum(DatumRefusal::NotCircular { edge: Some(edge) })),
+            None => Ok(Solidcore.edge_circle(exact_record(b)?, edge)?),
+        },
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("edge_circle")),
     }
