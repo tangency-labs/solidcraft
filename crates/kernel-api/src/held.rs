@@ -907,6 +907,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The band of the planar face of `body` at `at` that runs `width` wide along the face's outer
+    /// loop (`outside`) or its inner loop raised by `height` along the face's outward normal (a
+    /// plastic part's lip): the band's walls continue the walls below, the rest of the face stays.
+    /// Held by this kernel, with its history over `[body]`. Refusals are [`crate::LipRefusal`]'s
+    /// where they apply. `None`: the band is built from solidcore's form of the body.
+    fn raise_band(
+        &self,
+        _body: &dyn HeldBody,
+        _at: crate::Vec3,
+        _width: f64,
+        _height: f64,
+        _outside: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A surface body of the open or closed `chains` on `plane` extruded from `start` to `end`
     /// along its normal, held by this kernel, with its history over no operands. `None`: the
     /// router runs solidcore's.
