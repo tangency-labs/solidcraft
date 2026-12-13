@@ -107,6 +107,7 @@ pub mod edit;
 pub mod end_cap;
 pub mod end_plate;
 pub mod export_stamp;
+pub mod face_dxf;
 pub mod face_edits;
 pub mod fastener_rationalize;
 pub mod features;

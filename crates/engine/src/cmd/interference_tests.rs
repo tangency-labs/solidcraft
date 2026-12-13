@@ -1022,6 +1022,127 @@ fn a_box_moved_into_another_is_hinted_named_and_told_unintended() {
     assert!(intents.contains(&("Box2+Box3".into(), "unintended".into())), "{i}");
 }
 
+// `inspect.interference` lets go of the kernel forms it makes, as `inspect.clearance` does: the
+// exact box of a body placed with a turn is measured on its SMLib form, which the body kept until
+// the scene changed.
+//
+// Bench: `cargo test -p solidcraft-engine --lib cmd::interference::tests::turned_bodies_kernel_forms_bench -- --ignored --nocapture`.
+
+/// A 20 x 20 x 6 mm plate with four holes as the part `Plate`, placed `cols` x `rows` times turned
+/// 30 degrees about Z: 21 mm apart along X, where neighbours overlap, and 24 mm apart along Y,
+/// where only their boxes meet.
+fn turned_plates(cols: usize, rows: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for at in [[5, 5], [15, 5], [5, 15], [15, 15]] {
+        run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 8, "base": [at[0], at[1], -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for _ in 1..cols * rows {
+        run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [0, 0, 0]}));
+    }
+    // The cosine and sine of 30 degrees.
+    let (c, n) = (0.866_025_403_784_438_6, 0.5);
+    let mut doc = (*s.doc).clone();
+    assert_eq!(doc.occurrences.len(), cols * rows);
+    for (k, o) in doc.occurrences.iter_mut().enumerate() {
+        let (x, y) = ((k % cols) as f64 * 21.0, (k / cols) as f64 * 24.0);
+        o.transform = [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    }
+    Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
+}
+
+/// The bodies of the scene that keep a kernel form.
+fn holding_forms(s: &Session) -> Vec<String> {
+    s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
+}
+
+/// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
+/// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
+/// the forms again.
+#[test]
+fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
+    let p = json!({});
+    let mut s = turned_plates(3, 2);
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 6);
+    let warm = world.bodies[0].name.clone();
+    assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
+    world.bodies[0].body.exact_bounds().unwrap();
+    assert_eq!(holding_forms(&s), vec![warm.clone()]);
+
+    let first = now(&mut s, &p);
+    let reference = old(&mut turned_plates(3, 2), &p);
+    assert_eq!(answer(&first), answer(&reference));
+    assert_eq!(first["count"].as_u64(), Some(4), "{first}");
+    assert_eq!(holding_forms(&s), vec![warm], "only the form held before the call is kept");
+
+    // Without the pairs it kept, the call checks them again on forms made afresh.
+    if let Ok(mut cache) = s.interference_cache.lock() {
+        cache.clear();
+    }
+    assert_eq!(answer(&now(&mut s, &p)), answer(&reference));
+}
+
+/// The resident memory of this process (KiB), 0 where it cannot be read.
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// FNV-1a of `text`, to compare replies to the bit across runs.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
+/// is over every form is let go, then made again on this thread, and the resident memory that
+/// takes is read (indicative: the allocator does not hand freed memory back, so the release
+/// itself shows nothing). The times: `cold_ms` a first call on a scene of its own, kept to the
+/// end; `ms` the measured call, on a second scene; `release_ms` letting go after it of the forms
+/// the call kept; `remake_ms` making them all again. Run with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn turned_bodies_kernel_forms_bench() {
+    let elapsed_ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut first = turned_plates(8, 6);
+    let t = std::time::Instant::now();
+    now(&mut first, &json!({}));
+    let cold_ms = elapsed_ms(t);
+    let mut s = turned_plates(8, 6);
+    let bodies = s.world_state().unwrap().bodies.len();
+    let held_before = holding_forms(&s).len();
+    let rss_before = rss_kib();
+    let t = std::time::Instant::now();
+    let r = now(&mut s, &json!({}));
+    let ms = elapsed_ms(t);
+    let held_after = holding_forms(&s).len();
+    let rss_after = rss_kib();
+    let world = s.world_state().unwrap();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        b.body.release_kernel_form();
+    }
+    let release_ms = elapsed_ms(t);
+    let rss_released = rss_kib();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        assert!(b.body.smlib_refusal().is_none(), "{}", b.name);
+    }
+    let remake_ms = elapsed_ms(t);
+    let forms_kib = rss_kib().saturating_sub(rss_released);
+    println!(
+        "INTERFERENCE_KERNEL_FORMS bodies={bodies} held_before={held_before} held_after={held_after} overlaps={} intersected={} answer_fnv={:016x} forms_kib={forms_kib} kept_kib={} rss_growth_kib={} cold_ms={cold_ms:.1} ms={ms:.1} release_ms={release_ms:.2} remake_ms={remake_ms:.1}",
+        r["count"],
+        r["pairs_intersected"],
+        fnv(&answer(&r)),
+        forms_kib * held_after as u64 / bodies.max(1) as u64,
+        rss_after.saturating_sub(rss_before),
+    );
+    drop(first);
+}
+
 // `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
 // one that answered a pair answers it as checking it again would, without the pair's contact
 // test or boolean. The handler as it was before the cache is kept here as the reference, and
@@ -1615,4 +1736,53 @@ fn pair_cache_bench() {
     println!("| contact tests, repeated call | {} | {} | {} |", cold.0, warm.0, speedup(cold.0 as f64, warm.0 as f64));
     println!("| exact checks (booleans), repeated call | {} | {} | {} |", cold.1, warm.1, speedup(cold.1 as f64, warm.1 as f64));
     println!("| time in ms, repeated call (indicative) | {old_ms:.1} | {again_ms:.1} | {} |", speedup(old_ms, again_ms));
+}
+
+/// Two 8 mm plates 2 mm apart with `n` Ø6.6 holes on a 20 mm grid six wide, and a Ø6 pin through
+/// each hole pair: `2 n` pairs whose boxes meet, every one clear by its contact test.
+fn pinned_plates(n: u32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 100, "height": 8, "corner": [0, 0, 10], "operation": "new", "body_name": "P2"}));
+    for k in 0..n {
+        let (x, y) = (10.0 + 20.0 * f64::from(k % 6), 10.0 + 20.0 * f64::from(k / 6));
+        run(&mut s, "solid.cylinder", json!({"radius": 3.3, "height": 22, "base": [x, y, -2], "operation": "cut", "targets": ["P1", "P2"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, y, -6], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    s
+}
+
+/// Pins through two plates, each plate in a pair with every pin: answered as the old handler
+/// answers, every pair cleared by its contact test.
+#[test]
+fn pins_through_plates_answer_as_the_old_handler_does() {
+    let mut s = pinned_plates(6);
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (12, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+}
+
+/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
+/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
+/// with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn contact_meshes_bench() {
+    let mut s = pinned_plates(30);
+    s.world_state().unwrap();
+    solidcraft_profile::set_enabled(true);
+    let mark = solidcraft_profile::mark();
+    let t = std::time::Instant::now();
+    let (v, (contacts, checks)) = cost(&mut s, &json!({}));
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let rep = mark.report();
+    let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    println!(
+        "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
+        v["pairs_candidate"],
+        count("mesh"),
+        count("mesh_plan")
+    );
 }
