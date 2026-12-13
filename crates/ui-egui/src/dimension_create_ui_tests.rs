@@ -1685,20 +1685,20 @@ fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
 
 /// The side of a circle that was clicked counts for a body's round edge, and for a circle of
 /// another sketch, as it does for a circle of this sketch. The circle has radius 5 about (20, 15):
-/// 25 from the point and from the centre of the circle of radius 5 in this sketch, and 30 from
-/// the line.
+/// 20 from the free point, 25 from the centre of the circle of radius 5 in this sketch, and 30
+/// from the line.
 #[test]
 fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
     use solidcraft_engine::sketch::{ConstraintKind as K, measure_dimension};
     let of_body = [("solid.extrude", json!({"distance": 10})), ("sketch.create", json!({"plane": "XY", "offset": 10}))];
     let of_sketch = [("sketch.create", json!({"plane": "XY"}))];
-    let point = ("sketch.point", json!({"point": [0, 0], "id": "pt"}));
+    let point = ("sketch.point", json!({"point": [4, 3], "id": "pt"}));
     let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     let line = ("sketch.line", json!({"points": [[-10, -10], [-10, 30]], "infer": false}));
     for (then, z) in [(of_body.as_slice(), 10.0), (of_sketch.as_slice(), 0.0)] {
         for (from, clicks, want) in [
-            (&point, [[0., 0.], [16., 12.]], 20.0),
-            (&point, [[0., 0.], [24., 18.]], 30.0),
+            (&point, [[4., 3.], [16., 12.]], 15.0),
+            (&point, [[4., 3.], [24., 18.]], 25.0),
             (&circle, [[4., 3.], [16., 12.]], 15.0),
             (&circle, [[-4., -3.], [24., 18.]], 35.0),
             (&line, [[-10., 20.], [15., 15.]], 25.0),

@@ -604,7 +604,7 @@ fn a_reference_distance_whose_point_crossed_the_edge_drives_it_where_it_is() {
 }
 
 /// `far` names a body's circular edge as `entities` does. The rim has radius 5 about (20, 15), 25
-/// from the origin: 20 to its near edge and 30 to its far one, 25 to its rightmost point. The
+/// from a free point at (0, 0): 20 to its near edge and 30 to its far one, 25 to its rightmost point. The
 /// dimension drives the free point and adds one projection, and undo takes both away.
 #[test]
 fn far_names_a_bodys_round_edge_as_entities_does() {
@@ -614,7 +614,7 @@ fn far_names_a_bodys_round_edge_as_entities_does() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 10}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
-    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "pt"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "pt", "connect": false}));
     let before = s.doc.to_json();
     let rim = json!({"edge": [25, 15, 10]});
     for (far, ty, want) in [(json!([]), "auto", 20.0), (json!([rim]), "auto", 30.0), (json!([rim]), "horizontal", 25.0)] {
