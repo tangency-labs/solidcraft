@@ -4589,7 +4589,8 @@ fn a_unit_on_import_matches_importing_in_millimetres_then_scaling() {
 /// Points sends it) on a sketch with only a line, whose ends are no hole sites, was refused with
 /// "`points` must list 1…10000 sketch point ids", naming a list the caller never gave. The message
 /// says the sketch has nothing to drill at. An explicit empty list is still refused as before, and
-/// a sketch past the history marker (not built, so its points are not read) says so.
+/// a sketch past the history marker or suppressed (not built, so its points are not read) says
+/// which.
 #[test]
 fn a_hole_at_a_sketch_with_no_points_says_the_sketch_has_none() {
     let mut s = Session::default();
@@ -4612,8 +4613,14 @@ fn a_hole_at_a_sketch_with_no_points_says_the_sketch_has_none() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "timeline.rollback", json!({"position": 1}));
     let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
-    assert!(err.contains("past the history marker"), "{err}");
+    assert!(err.contains("the sketch is past the history marker"), "{err}");
     run(&mut s, "timeline.rollback", json!({}));
+    // A suppressed sketch is not built either, and is said to be suppressed, not past the marker.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": true}));
+    let err = s.execute("solid.hole", &hole).unwrap_err().to_string();
+    assert!(err.contains("the sketch is suppressed: unsuppress it"), "{err}");
+    assert!(!err.contains("history marker"), "{err}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Lines", "suppressed": false}));
     s.execute("solid.hole", &hole).unwrap();
 }
 

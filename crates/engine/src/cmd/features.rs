@@ -6927,9 +6927,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // With no points named, an empty list is the sketch's: it is not built yet, or has
             // nothing to drill at (#31568).
             if ids.is_empty() && p.get("points").is_none() {
-                // A sketch past the history marker is not built yet: its points are not read.
+                // A sketch not built (suppressed, or past the history marker) has no points read:
+                // it says which, and asks where neither is known.
                 if s.model.state().sketch(sketch).is_none() {
-                    return Err(bad(cmd, "the sketch is past the history marker: move the marker after it to drill at its points"));
+                    let at = s.doc.features.iter().position(|f| f.id == sketch);
+                    let why = if s.doc.feature(sketch).is_some_and(|f| f.suppressed) {
+                        "the sketch is suppressed: unsuppress it to drill at its points"
+                    } else if at.zip(s.doc.marker).is_some_and(|(at, marker)| at >= marker) {
+                        "the sketch is past the history marker: move the marker after it to drill at its points"
+                    } else {
+                        "the sketch's points are not known yet (is it past the history marker?)"
+                    };
+                    return Err(bad(cmd, why));
                 }
                 return Err(bad(
                     cmd,
