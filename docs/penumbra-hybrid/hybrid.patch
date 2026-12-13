@@ -1,0 +1,144 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -395,8 +395,9 @@
+ #[path="pipeline_reuse_private.rs"]
+ mod pipeline_reuse_private;
+ // Private standalone render qualification only. Do not register from the application.
+-const RT_TRI_LIMIT:u32=131_072;
++
+ const RT_BINDING:u32=15;
++pub static LAB:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+ static PRIVATE_RT_TOKEN:std::sync::OnceLock<wgpu::ExperimentalFeatures>=std::sync::OnceLock::new();
+ #[doc(hidden)]
+ pub fn install_private_rt_token(value:wgpu::ExperimentalFeatures)->bool {
+@@ -471,7 +472,7 @@
+         let token=PRIVATE_RT_TOKEN.get().copied();
+         if !tiled_final || selected.backend!=wgpu::Backend::Vulkan || selected.vendor!=0x1002 || selected.device!=0x7550
+            || token.is_none() || !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+-           || support.max_blas_geometry_count<1 || support.max_blas_primitive_count<RT_TRI_LIMIT
++           || support.max_blas_geometry_count<1 || support.max_blas_primitive_count<3
+            || support.max_tlas_instance_count<1 || support.max_acceleration_structures_per_shader_stage<1
+            || support.max_buffers_and_acceleration_structures_per_shader_stage<vector_count {
+             if private_rt_mode!=0 {eprintln!("private_rt_device fallback=unsupported-capability");}
+@@ -479,7 +480,7 @@
+         }
+         let (device, queue) = if private_rt_mode!=0 {
+           limits.max_blas_geometry_count=1;
+-          limits.max_blas_primitive_count=RT_TRI_LIMIT;
++          limits.max_blas_primitive_count=support.max_blas_primitive_count;
+           limits.max_tlas_instance_count=1;
+           limits.max_acceleration_structures_per_shader_stage=1;
+           limits.max_buffers_and_acceleration_structures_per_shader_stage=vector_count;
+@@ -740,7 +741,7 @@
+ // AS primitive IDs and the classic shadow-source exclusion are therefore identical.
+ fn private_rt_geometry(gpu:&Device,geo:&[u8])->Result<wgpu::Tlas> {
+     let count=geo.len()/TRIANGLE_BYTES as usize;
+-    if count==0 || count>RT_TRI_LIMIT as usize || geo.len()!=count*TRIANGLE_BYTES as usize {
++    if count==0 || count>gpu.device.limits().max_blas_primitive_count as usize/3 || geo.len()!=count*TRIANGLE_BYTES as usize {
+        return Err("unsupported RT triangle envelope".into());
+     }
+     let started=std::time::Instant::now();
+@@ -914,8 +915,11 @@
+             return Err("retained absorber program requires unmodified opaque material closures".into());
+         }
+         let pure_opaque=geometry.iter().all(|t|t.optics_or_coat[3]==0.0 && t.color[3]>=0.0);
+-        let rt_candidate=gpu.private_rt_mode!=0 && pure_opaque && !retained_crossing && !retained_absorber
+-            && !aging && caustic_data.is_none() && geometry.len()<=RT_TRI_LIMIT as usize;
++        let rt_candidate=LAB.load(std::sync::atomic::Ordering::SeqCst) && gpu.private_rt_mode!=0 && (!retained_absorber || retained_crossing)
++            && !aging && caustic_data.is_none() && geometry.len()<=gpu.device.limits().max_blas_primitive_count as usize/3
++            && (geometry.len() as u64)*36 <= gpu.device.limits().max_buffer_size
++            && std::env::var("RT_FREE").ok().and_then(|v|v.parse::<u64>().ok()).is_some_and(|v| v/2 >= geometry.len() as u64*256);
++        eprintln!("rt route={} opaque={} mixed={} replay={} n={}",rt_candidate,pure_opaque,retained_crossing,std::env::var("SOLIDCRAFT_PRIVATE_PAIR_REPLAY").unwrap_or_default(),geometry.len());
+         if gpu.private_rt_mode!=0 && !rt_candidate {
+             eprintln!("private_rt_scene fallback=optics-or-envelope triangles={}",geometry.len());
+         }
+@@ -1045,6 +1049,27 @@
+             const HOOK:&str="let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;";
+             if source.matches(HOOK).count()!=1{return Err("unmatched RT opaque shadow hook".into());}
+             let body=source.replacen(HOOK,"let h=private_rt_shadow(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);ray.state.w|=h.error;",1);
++            let body=if std::env::var("NEAREST").as_deref()==Ok("1") {
++                let mut src=body;
++                for fun in ["trace_filtered","fast_filtered"] {
++                    if fun=="trace_filtered" && src.contains("fn fast_filtered(") {continue;}
++                    let needle=format!("var h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);");
++                    if src.contains(&needle) {
++                        eprintln!("rt nearest hook {fun}");
++                        if fun=="fast_filtered" {
++                            src=src.replacen(&needle,r#"
++                            var h=Hit(FAR,MISS,1u);
++                            if ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {
++                                h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);
++                            }
++                            if h.error!=0u {h=fast_filtered(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}"#,1);
++                            continue;
++                        }
++                        src=src.replacen(&needle,&format!("var h=Hit(FAR,MISS,0u); if ray.medium.w==0.0 && !precise_departure && all(low==vec3(0.0)) {{h=rt_near(ray.o.xyz,ray.d.xyz,ray.state.y);}} else {{h.error=1u;}} if h.error!=0u {{h={fun}(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low,0.0,precise_departure);}}"),1);
++                    }
++                }
++                src
++            } else {body};
+             let rt=include_str!("private_rt_shadow.wgsl").replace("RT_SHADOW_MODE",&format!("{}u",gpu.private_rt_mode));
+             std::borrow::Cow::Owned(["enable wgpu_ray_query;\n",body.as_str(),"\n",rt.as_str()].concat())
+         } else {source};
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -24,7 +24,7 @@
+ mod textured;
+ use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
+ #[doc(hidden)]
+-pub use core::{LayoutCache, LayoutStats, install_private_rt_token};
++pub use core::{LayoutCache, LayoutStats, LAB, install_private_rt_token};
+ #[doc(hidden)]
+ pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
+ use solidcraft_geom::{MeshGeom, UnitVec3};
+--- a/crates/gpu/src/wavefront/private_rt_shadow.wgsl
++++ b/crates/gpu/src/wavefront/private_rt_shadow.wgsl
+@@ -1,6 +1,6 @@
+ @group(0) @binding(15) var private_rt_as:acceleration_structure;
+ fn private_rt_shadow(o:vec3<f32>,d:vec3<f32>,limit:f32,source:u32)->Hit {
+-    if camera.optical_meta.x>0u || limit<=EPS || !all(abs(o)<vec3<f32>(FAR)) || !all(abs(d)<vec3<f32>(FAR)) || dot(d,d)==0.0 {
++    if limit<=EPS || !all(abs(o)<vec3<f32>(FAR)) || !all(abs(d)<vec3<f32>(FAR)) || dot(d,d)==0.0 {
+         return trace(o,d,limit,true,0.0,source,vec3(0.0));
+     }
+     var q:ray_query;
+@@ -10,14 +10,38 @@
+         let i=v.primitive_index;
+         if v.kind==1u && i!=source && i<arrayLength(&triangles) && v.t>EPS && v.t<limit {
+             // Verified mode admits only blockers also accepted by the ordinary triangle routine.
+-            if RT_SHADOW_MODE==2u || triangle_hit(triangles[i],o,d,limit)<limit {
++            if triangles[i].glass.w<=0.0 && triangles[i].color.w>=0.0 && triangle_hit(triangles[i],o,d,limit)<limit {
+                 rayQueryConfirmIntersection(&q);
+             }
+         }
+     }
+     let v=rayQueryGetCommittedIntersection(&q);
+     if v.kind==1u {return Hit(v.t,v.primitive_index,0u);}
+-    if RT_SHADOW_MODE==2u {return Hit(limit,MISS,0u);}
++    if RT_SHADOW_MODE==2u && camera.optical_meta.x==0u {return Hit(limit,MISS,0u);}
+     return trace(o,d,limit,true,0.0,source,vec3(0.0));
+ }
+
++fn rt_near(o:vec3<f32>,d:vec3<f32>,source:u32)->Hit {
++    let retry=Hit(FAR,MISS,1u);
++    for(var slot=0u;slot<camera.optical_meta.x;slot++){
++        if camera.optical[slot].hi.w>=0.0 && glass_boundary(o,d,FAR,false,slot).index!=MISS {return retry;}
++    }
++    var q:ray_query;
++    rayQueryInitialize(&q,private_rt_as,RayDesc(2u,255u,0.0,FAR,o,d));
++    var h=Hit(FAR,MISS,0u);
++    while rayQueryProceed(&q) {
++        let v=rayQueryGetCandidateIntersection(&q);
++        let i=v.primitive_index;
++        if v.kind!=1u || i>=arrayLength(&triangles) {return retry;}
++        if i==source {continue;}
++        let t=triangles[i];
++        if max(t.c.w,max(t.nb.w,t.nc.w))>=2.0 || t.glass.w>0.0 || t.color.w<0.0 {return retry;}
++        let dist=triangle_hit(t,o,d,FAR);
++        if dist==FAR {return retry;}
++        if min(min(v.barycentrics.x,v.barycentrics.y),1.0-v.barycentrics.x-v.barycentrics.y)<0.0001 {return retry;}
++        if h.index!=MISS && abs(dist-h.distance)<0.00001*max(1.0,dist) {return retry;}
++        if dist<h.distance {h=Hit(dist,i,0u);}
++    }
++    if RT_SHADOW_MODE==1u && h.index==MISS {return retry;}
++    return h;
++}
