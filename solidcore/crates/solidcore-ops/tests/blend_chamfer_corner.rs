@@ -1868,8 +1868,11 @@ fn chamfers_in_a_notch_run_on_behind_its_apex_to_their_crossing() {
             );
             let removed = before - b.volume(1e-10).unwrap();
             let want = 5.0 * d * d + 625.0 * d.powi(3) / 504.0;
+            // the result is a polyhedron and its volume exact: what is left is the rounding
+            // of two volumes near 2620.8 (4.5e-13 a unit in the last place), 3.3e-13 at most
+            // here
             assert!(
-                (removed - want).abs() <= 1e-7,
+                (removed - want).abs() <= 1e-11,
                 "splines {splines}, {d}: {removed} vs {want}"
             );
             // the crease's two ends are vertices of the result
