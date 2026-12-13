@@ -28,7 +28,8 @@ use crate::viewport::Hit;
 
 pub(super) static SPEC: Spec = Spec {
     name: "relief",
-    serves: |app, d| super::on(app) && matches!(d.kind, Kind::ImageRelief { .. }),
+    // An image placed by a sketch line is moved by its sketch: there is nothing to drag.
+    serves: |app, d| super::on(app) && matches!(d.kind, Kind::ImageRelief { .. }) && d.inputs.get(1).is_none_or(|line| line.items.is_empty()),
     snap_commands: &[],
     move_tip: "Drag to move the image across the model.",
     many: false,

@@ -6115,6 +6115,7 @@ mod tests {
             body: "B".into(),
             face: Default::default(),
             facing: None,
+            along: None,
             image,
             width: "10".into(),
             angle: "0".into(),

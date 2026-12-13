@@ -6,6 +6,8 @@ use solidcraft_ui_intent::form::Quantity;
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     let editing = d.editing.is_some();
+    // An Image Relief's sketch line gives the image's place and width.
+    let by_line = matches!(d.kind, Kind::ImageRelief { .. }) && d.inputs.get(1).is_some_and(|line| !line.items.is_empty());
     Some(match &mut d.kind {
         Kind::ImageRelief {
             image,
@@ -50,7 +52,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             vec![
                 Field::value("image", "Image", file),
                 Field::action("image_choose", "ui.image_relief.choose", true, choose),
-                Field::positive("width", "Width", width, "").with_quantity(Quantity::Length),
+                Field::positive("width", "Width", width, "").with_quantity(Quantity::Length).enabled(!by_line),
                 Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
                 Field::expr("angle", "ui.angle", angle, "").with_quantity(Quantity::Angle),
                 Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]),
@@ -70,7 +72,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                     ],
                 ),
                 Field::section("image_adjust", "ui.image_relief.adjust", true, adjust),
-                Field::hint("image_relief_note", tr!("ui.image_relief.note")),
+                Field::hint("image_relief_note", if by_line { tr!("ui.image_relief.line_note") } else { tr!("ui.image_relief.note") }),
             ]
         }
         Kind::Dome { height, spherical, reverse } => vec![

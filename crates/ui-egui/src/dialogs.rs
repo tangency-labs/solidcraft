@@ -261,8 +261,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             reverse: bool = false => *reverse,
         } => json!({"height": height, "shape": if *spherical { "spherical" } else { "elliptical" }, "reverse": reverse});
         // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
-        // file picked in the dialog; an edit that picks none keeps the one saved in the feature.
-        ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false)],
+        // file picked in the dialog; an edit that picks none keeps the one saved in the feature. A
+        // sketch line picked as well places the image on the face, and gives its width.
+        ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false), ("ui.image_relief.line", selection::SKETCH_LINES, false)],
             FeatureKind::ImageRelief { width, angle, height, resolution, base, blur, black, white, threshold, mapping, engrave, invert, tile, .. }) {
             image: String = String::new() => String::new(),
             choose: bool = false => false,
@@ -1953,6 +1954,11 @@ impl Dialog {
             }
         };
         recall(app, &mut d);
+        if matches!(d.kind, Kind::ImageRelief { .. })
+            && let Some(line) = d.inputs.get_mut(1)
+        {
+            line.tip = Some("ui.image_relief.line_help");
+        }
         if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
             set_thin(&mut d.inputs, true);
         }
@@ -2352,13 +2358,15 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited. Nor is an Image Relief's sketch line, so another face click
+    /// moves the image. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index == 1 && matches!(self.kind, Kind::ImageRelief { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -2919,6 +2927,10 @@ impl Dialog {
         {
             let sel = Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() };
             return crate::dialogs_assembly::alignment_accepts(s, self, &sel).then_some(sel);
+        }
+        // An image is placed by a straight line: a click on another curve picks nothing.
+        if matches!(self.kind, Kind::ImageRelief { .. }) && matches!(h, Hit::SketchCurve { straight: false, .. }) {
+            return None;
         }
         // Only construction tools and Move/Copy's point inputs resolve wire-node references. In
         // particular, Hole must not silently freeze a wire node into a face position or accept an
@@ -8271,7 +8283,8 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() {
+    // An Image Relief's sketch line is optional: the picked point places the image without one.
+    if !input.items.is_empty() || (index == 1 && matches!(d.kind, Kind::ImageRelief { .. })) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -10480,6 +10493,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = json!({"body": body, "face": point});
             if d.editing.is_none() {
                 p["hide_body"] = json!(true);
+            }
+            match sels(d, 1) {
+                [] => {}
+                [Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }] => {
+                    p["sketch"] = json!(sketch);
+                    p["line"] = json!(id);
+                }
+                _ => return Err(tr!("ui.image_relief.line_pick").to_string()),
             }
             // The controls shown: a tiled image has no base offset, and the greys are spread
             // between two levels or cut at one.
@@ -13644,7 +13665,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ImageRelief { face, facing, .. } => {
+        FeatureKind::ImageRelief { face, facing, along, .. } => {
             let mut d = start("mesh.image_relief")?;
             // On a mesh body that has changed since, the centre is where the relief finds it now.
             let face = facing
@@ -13672,6 +13693,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     .or_else(|| face_sel_on(s, body, face.0))
                     .into_iter()
                     .collect();
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = along.iter().map(|l| Sel::ExternalSketchCurve { sketch: l.sketch.0, id: l.line.clone() }).collect();
             }
             d
         }

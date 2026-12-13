@@ -536,7 +536,8 @@ features are computed.
 ### image relief
 
 A grayscale picture raised from, or sunk into, a face of a solid or a mesh body, each point's
-height following how light the picture is there.
+height following how light the picture is there. A sketch line can place it, so it moves and
+scales with the sketch.
 
 - **In SolidCraft:** `mesh.image_relief` and its `face`, `path`, `image_from`, `width`, `angle`,
   `height`, `resolution`, `mapping` (`wrap`, `project`), `engrave`, `invert`, `tile`, `base`,

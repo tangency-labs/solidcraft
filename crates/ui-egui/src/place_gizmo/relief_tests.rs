@@ -110,3 +110,54 @@ fn an_image_changed_under_the_same_name_shows_at_once() {
     let (size, top) = seen(&h);
     assert!(size == (20.0, 40.0) && (top - 10.2).abs() < 1e-6, "{size:?} {top}");
 }
+
+/// With Sketch line active, a click on a straight line of a sketch takes it and one on a circle
+/// takes nothing; a face click before that leaves Face active. The line gives the image's
+/// width, so the Width field is off and the handles are gone, and the command gets the line. Made
+/// and edited, the dialog shows the line again, and clearing it brings the handles back.
+#[test]
+fn a_sketch_line_places_the_image_instead_of_the_handles() {
+    let mut h = plate();
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "Place", "project_edges": false})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[45, 30], [65, 30]], "ids": ["across"]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 35], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Place").unwrap().id;
+    let path = crate::scenario::image_file(&even(16, 8, 255));
+    h.app.start("mesh.image_relief");
+    h.frames(3);
+    if let Kind::ImageRelief { image, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *image = path;
+    }
+    let click = |h: &mut Harness, at: [f64; 3]| {
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        h.settle();
+    };
+    let line = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
+    click(&mut h, [12.0, 15.0, 10.0]);
+    assert!(centre(&h).dist(Vec3::new(12.0, 15.0, 10.0)) < 0.5, "a face click places the image: {:?}", centre(&h));
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the line is optional, so Face stays the input picked into");
+    assert!(h.at(&json!({"handle": "relief:position"})).is_ok());
+    h.app.dialog.as_mut().unwrap().active = 1;
+    click(&mut h, [25.0, 35.0, 10.0]);
+    assert_eq!(line(&h), [], "a circle places nothing");
+    click(&mut h, [55.0, 30.0, 10.0]);
+    let across = Sel::ExternalSketchCurve { sketch, id: "across".into() };
+    assert_eq!(line(&h), std::slice::from_ref(&across));
+    let shown = |h: &mut Harness| h.at(&json!({"handle": "relief:position"})).is_ok() || h.at(&json!({"handle": "relief:rotate"})).is_ok();
+    assert!(!shown(&mut h), "the sketch moves the image, not the handles");
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((&commands[0].1["sketch"], &commands[0].1["line"]), (&json!(sketch), &json!("across")));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "made");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.settle();
+    assert_eq!(line(&h), [across], "the edit shows the line");
+    assert!(!shown(&mut h));
+    h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    h.settle();
+    assert!(shown(&mut h), "without the line the handles are back");
+}

@@ -1863,17 +1863,122 @@ fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
     assert!(hidden.contains(&"Block".to_string()) && hidden.contains(&name), "{hidden:?}");
 }
 
+/// The middle of what stands above `above` on the body `name`, and half its width and height:
+/// `[x, y, half x, half y]`.
+fn raised_over(s: &Session, name: &str, above: f64) -> [f64; 4] {
+    let state = s.model.state();
+    let (p, _) = state.body(name).unwrap().body.triangle_mesh().unwrap();
+    let reach = |of: fn(&Vec3) -> f64| p.iter().filter(|p| p.z > above).map(of).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let ((x0, x1), (y0, y1)) = (reach(|p| p.x), reach(|p| p.y));
+    [(x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0]
+}
+
+/// An image placed by a sketch line goes with the plate it is drawn on: the line runs from a
+/// quarter to three quarters of the plate's side L at half of it, so a white image twice as wide as
+/// it is tall is centred on the plate and half as wide as it, at L = 40 and again at 60. The line's
+/// sketch lies under the plate, and the face is picked away from its middle. Angle turns the image
+/// on from the line, a saved design reopens with it, and taking the line away puts the image back
+/// where the face was picked, as wide as Width says.
+#[test]
+fn an_image_relief_placed_by_a_sketch_line_moves_and_scales_with_it() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": "L", "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Place", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["across"]}));
+    for (point, way, value) in [
+        ("across.start", "horizontal", "L/4"),
+        ("across.end", "horizontal", "3*L/4"),
+        ("across.start", "vertical", "L/2"),
+        ("across.end", "vertical", "L/2"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": way, "value": value}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let path = grey_png(40, 20, 255);
+    let placed = |angle: f64| json!({"face": [12, 12, 5], "width": 9, "resolution": 0.5, "angle": angle, "sketch": "Place", "line": "across"});
+    let mut params = placed(0.0);
+    params["path"] = json!(path);
+    let id = run(&mut s, "mesh.image_relief", params)["feature"].as_u64().unwrap();
+    // The raised part ends within a triangle or so of the image's edge.
+    let check = |s: &Session, want: [f64; 4]| {
+        let got = raised_over(s, "Plate Relief", 5.5);
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.6), "{got:?}, not {want:?}");
+    };
+    check(&s, [20.0, 20.0, 10.0, 5.0]);
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "60 mm"}));
+    check(&s, [30.0, 30.0, 15.0, 7.5]);
+    let reopened = Session::new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap());
+    check(&reopened, [30.0, 30.0, 15.0, 7.5]);
+    let redefine = |s: &mut Session, params: Value| {
+        run(s, "timeline.redefine", json!({"feature": id, "command": "mesh.image_relief", "params": params}));
+    };
+    redefine(&mut s, placed(90.0));
+    check(&s, [30.0, 30.0, 7.5, 15.0]);
+    redefine(&mut s, json!({"face": [12, 12, 5], "width": 10, "resolution": 0.5}));
+    check(&s, [12.0, 12.0, 5.0, 2.5]);
+    assert!(serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap().get("along").is_none(), "no line, nothing saved");
+}
+
+/// A line drawn in a component's own sketch places an image in that component after it is moved,
+/// and one in the root's sketch does where the line is in the world, also once the component moves.
+#[test]
+fn an_image_relief_finds_its_sketch_line_across_components() {
+    let mut s = Session::new(Document::default());
+    let draw = |s: &mut Session, name: &str, x: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name, "project_edges": false}));
+        run(s, "sketch.line", json!({"points": [[x - 5.0, 20], [x + 5.0, 20]], "ids": ["across"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    draw(&mut s, "Outside", 120.0);
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    draw(&mut s, "Inside", 10.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    let white = grey_png(10, 10, 255);
+    let place = |s: &mut Session, sketch: &str| {
+        let params = json!({"face": [130, 30, 10], "body": "Block", "path": white, "resolution": 0.5, "sketch": sketch, "line": "across"});
+        run(s, "mesh.image_relief", params)["created_bodies"][0].as_str().unwrap().to_owned()
+    };
+    let (inside, outside) = (place(&mut s, "Inside"), place(&mut s, "Outside"));
+    // In the component's own frame, 100 mm back from the world.
+    let near = |s: &Session, name: &str, x: f64| {
+        let got = raised_over(s, name, 10.5);
+        assert!((got[0] - x).abs() < 0.6 && (got[1] - 20.0).abs() < 0.6, "{name}: {got:?}, not at {x}");
+    };
+    near(&s, &inside, 10.0);
+    near(&s, &outside, 20.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-10, 0, 0]}));
+    near(&s, &inside, 10.0);
+    near(&s, &outside, 30.0);
+}
+
 /// What Image Relief refuses, leaving the design as it was: no image file, a file that is not a
-/// PNG or JPEG, levels out of order or range, a base offset under tiles, a face point on no body, a mapping it does not know, and a relief that would fold into a
-/// bore narrower than its height (naming the height that fits).
+/// PNG or JPEG, levels out of order or range, a base offset under tiles, a face point on no body, a
+/// mapping it does not know, a sketch without a line of it, a line it does not have, a curve that is
+/// not straight or a line away from the face, and a relief that would fold into a bore narrower than
+/// its height (naming the height that fits).
 #[test]
 fn an_image_relief_refuses_what_it_cannot_make() {
     let mut s = Session::new(Document::default());
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-10, -10, 0], "body_name": "Block"}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 22, "base": [0, 0, -1], "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Place", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [50, 0]], "ids": ["away"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    let round = s.model.state().sketches.last().and_then(|k| k.sketch.curves.last()).unwrap().id.clone();
     let white = grey_png(10, 10, 255);
     let features = s.doc.features.len();
+    for (line, why) in [("away", "not over the face"), (round.as_str(), "not a straight line"), ("none", "no line")] {
+        let bad = json!({"face": [0, 5, 20], "path": white, "sketch": "Place", "line": line});
+        let refused = s.execute("mesh.image_relief", &bad).unwrap_err().to_string();
+        assert!(refused.contains(why), "{line}: {refused}");
+    }
     for bad in [
+        json!({"face": [0, 5, 20], "path": white, "sketch": "Place"}),
+        json!({"face": [0, 5, 20], "path": white, "line": "away"}),
+        json!({"face": [0, 5, 20], "path": white, "sketch": "No Such Sketch", "line": "away"}),
         json!({"face": [0, 0, 20], "path": "/no/such/file.png"}),
         json!({"face": [0, 0, 20], "path": crate::tests::image_file(b"not a png")}),
         json!({"face": [50, 50, 50], "path": white}),

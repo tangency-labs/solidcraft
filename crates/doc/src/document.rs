@@ -1101,6 +1101,14 @@ pub enum AxisRef {
     Construction { feature: FeatureId },
 }
 
+/// A straight line of a sketch that places an image relief's image.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ReliefLine {
+    pub sketch: SketchId,
+    /// The line's id in the sketch.
+    pub line: String,
+}
+
 /// Persistent cylindrical Emboss selection, authored in the feature component frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct EmbossFace {
@@ -4255,6 +4263,11 @@ pub enum FeatureKind {
         /// picked: its centre is found again along it when the body changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         facing: Option<Dir>,
+        /// A sketch line the image is placed by instead of `face`'s point, `width` and where the
+        /// face's upright lies: its middle is the centre, its length the width, and the image's
+        /// width runs from its start to its end, `angle` further. `face` still says which face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<ReliefLine>,
         image: ReliefImage,
         #[walk(length = "Width")]
         width: Expr,

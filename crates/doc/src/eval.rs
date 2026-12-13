@@ -8398,8 +8398,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             // fold in here, each relative to the reading component, as `reads.paths` does.
             return mirror_placements_digest(doc, f, st, plane, placements, bodies) ^ datum_paths_digest(doc, f, &datums, components);
         }
-        FeatureKind::ImageRelief { body, .. } => {
+        FeatureKind::ImageRelief { body, along, .. } => {
             reads.placed_body(st, body);
+            if let Some(along) = along {
+                read_mapped_sketch(&mut reads, along.sketch.0);
+            }
             if let Some(st) = st {
                 let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
@@ -16739,6 +16742,29 @@ pub(crate) fn sketch_line_world(ss: &SolvedSketch, curve: &str) -> Result<(Vec3,
         }
         _ => Err(DocError::Invalid(format!("`{curve}` is not a line"))),
     }
+}
+
+/// The sketch line `along` an image relief `f` on `source` is placed by, in the frame the body's
+/// geometry is in, with `near` picked on the face.
+fn relief_line(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    source: &ModelBody,
+    along: &crate::ReliefLine,
+    near: Vec3,
+) -> Result<solidcraft_feature_image_relief::PlaceLine> {
+    let solved = require_sketch(doc, st, along.sketch.0, "sketch")?;
+    let ss = sketch_in_feature_frame(doc, solved, f.component)?;
+    let (from, d) = sketch_line_world(&ss, &along.line)?;
+    let (mut from, mut to, mut normal) = (from, from + d, ss.plane.normal());
+    if let Some(offset) = doc.model_body_offset(source) {
+        let back = crate::mat_inverse(offset).ok_or_else(|| DocError::Invalid("the body's placement is singular".into()))?;
+        let tip = crate::assembly::apply_point(&back, from + normal);
+        (from, to) = (crate::assembly::apply_point(&back, from), crate::assembly::apply_point(&back, to));
+        normal = tip - from;
+    }
+    Ok(solidcraft_feature_image_relief::PlaceLine { from, to, normal, near })
 }
 
 /// The model a revolve axis is found in: what construction geometry of component `comp` is built
@@ -32540,6 +32566,7 @@ fn eval_feature_kind(
             body,
             face,
             facing,
+            along,
             image,
             width,
             angle,
@@ -32594,10 +32621,20 @@ fn eval_feature_kind(
                 crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,
                 crate::ReliefMapping::Project => solidcraft_feature_image_relief::Mapping::Project,
             };
+            let facing = facing.map(|d| d.0).filter(|_| source.body.is_mesh());
+            let (anchor, width, angle) = match along {
+                None => (face.0, width, angle),
+                Some(along) => {
+                    let line = relief_line(doc, st, f, source, along, face.0)?;
+                    let (anchor, width, turn) = solidcraft_feature_image_relief::place_on_line(&source.body, index, &line, mapping, facing)
+                        .map_err(|e| DocError::Invalid(e.to_string()))?;
+                    (anchor, width, turn + angle)
+                }
+            };
             let relief = solidcraft_feature_image_relief::Relief {
                 face: index,
-                anchor: face.0,
-                facing: facing.map(|d| d.0).filter(|_| source.body.is_mesh()),
+                anchor,
+                facing,
                 width,
                 angle,
                 height,

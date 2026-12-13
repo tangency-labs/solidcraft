@@ -192,10 +192,21 @@ pub struct MeshImageReliefParams {
     /// An Image Relief feature (its name or id) whose image to take instead of a file.
     #[serde(default)]
     pub image_from: Option<super::types::IdOrName>,
-    /// The image's width on the face; its height follows the picture's shape. Default: 30 mm.
+    /// A sketch (its name or id) with a straight `line` the image is placed by, so it moves, turns
+    /// and scales with the sketch: the line's middle, taken along the sketch's normal onto the face,
+    /// is the image's centre, its length the width, and from its start to its end is the image's
+    /// left to right. `face` still says which face.
+    #[serde(default)]
+    pub sketch: Option<super::types::IdOrName>,
+    /// The id of the line in `sketch`.
+    #[serde(default)]
+    pub line: Option<String>,
+    /// The image's width on the face; its height follows the picture's shape. Not used with `line`.
+    /// Default: 30 mm.
     #[serde(default)]
     pub width: Option<LengthExpr>,
-    /// The image turned counter-clockwise, seen from outside the face. Default: 0.
+    /// The image turned counter-clockwise, seen from outside the face; with `line`, from the way the
+    /// line runs. Default: 0.
     #[serde(default)]
     pub angle: Option<super::types::AngleExpr>,
     /// How far white stands from black. Default: 1 mm.

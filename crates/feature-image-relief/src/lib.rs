@@ -29,9 +29,12 @@ pub use grey::{Grey, MAX_PIXELS, Smoothed, image_info};
 pub use map::Mapping;
 pub use tones::Tones;
 
+use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
 use cad_geom::relief::fold::{self, Way};
+use cad_geom::relief::image_map::DrawnLine;
 use cad_geom::relief::{align, image_map, thin};
+use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
@@ -513,6 +516,82 @@ pub fn image_frame(
     let map = FaceMap::new(body, face, anchor, angle, mapping)?;
     let (centre, normal, x) = map.frame().ok_or_else(|| ReliefError::Input("the image has no direction at its centre; move it".into()))?;
     Ok(ImageFrame { centre, normal, x })
+}
+
+/// A sketch line an image is placed by ([`place_on_line`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceLine {
+    /// Where the line starts: the image's left.
+    pub from: Vec3,
+    /// Where it ends: the image's right.
+    pub to: Vec3,
+    /// The normal of the line's sketch: the line's middle is taken along it onto the face.
+    pub normal: Vec3,
+    /// A point picked on the face: where the middle meets the face more than once (the two sides
+    /// of a cylinder), the place nearest this one is taken.
+    pub near: Vec3,
+}
+
+/// Where `line` puts an image on `face` of `body`, as [`Relief`] takes it: the centre, the width
+/// and the angle. The centre is the line's middle taken along its sketch's normal onto the face (on
+/// a mesh body, onto the side of it that faces as `facing` does), the width is the line's length,
+/// and the image's width runs the line's way, from its start to its end, as seen square to the face.
+///
+/// # Errors
+/// [`ReliefError::Input`] for a line of no length, one that points straight at the face, or one
+/// whose middle is not over it; [`ReliefError::Kernel`] for a face that does not evaluate.
+pub fn place_on_line(body: &Body, face: usize, line: &PlaceLine, mapping: Mapping, facing: Option<Vec3>) -> Result<(Vec3, f64, f64), ReliefError> {
+    let drawn = DrawnLine::new(line.from, line.to).ok_or_else(|| ReliefError::Input("the sketch line has no length".into()))?;
+    let unturned = if body.is_mesh() {
+        over_mesh(body, &drawn, line, mapping, facing)?
+    } else {
+        let middle = over_face(body, face, drawn.middle, line)?;
+        image_frame(body, face, middle, 0.0, mapping, drawn.length, None).map_err(not_over)?
+    };
+    let angle = drawn
+        .angle_from(unturned.normal, unturned.x)
+        .ok_or_else(|| ReliefError::Input("the sketch line points straight at the face; draw it along the face".into()))?;
+    Ok((unturned.centre, drawn.length, angle))
+}
+
+/// What a centre that is nowhere on the face means for a line's middle.
+fn not_over(e: ReliefError) -> ReliefError {
+    if matches!(e, ReliefError::Input(_)) { ReliefError::Input(NOT_OVER.into()) } else { e }
+}
+
+/// The unturned image's frame on the mesh body `body` where the middle of `drawn` meets it: along
+/// the normal of the line's sketch, on the side facing as `facing` does, or straight along `facing`
+/// for a sketch standing on that side.
+fn over_mesh(body: &Body, drawn: &DrawnLine, line: &PlaceLine, mapping: Mapping, facing: Option<Vec3>) -> Result<ImageFrame, ReliefError> {
+    let sketch = facing.map(|f| image_map::leaning(line.normal, f));
+    let reach = (body.size() * 1e-2).max(1e-3);
+    for way in [sketch, facing] {
+        let frame = match image_frame(body, 0, drawn.middle, 0.0, mapping, drawn.length, way) {
+            Ok(frame) => frame,
+            Err(ReliefError::Input(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        // The nearest point is given where the line along `way` misses the mesh: that is not over it.
+        let along = UnitVec3::new(way.unwrap_or(frame.normal)).map_or(frame.normal, Vec3::from);
+        if line_point_distance(drawn.middle, along, frame.centre) <= reach {
+            return Ok(frame);
+        }
+    }
+    Err(ReliefError::Input(NOT_OVER.into()))
+}
+
+/// Why a line's middle has no place on the face.
+const NOT_OVER: &str = "the middle of the sketch line is not over the face";
+
+/// `middle` taken along the normal of `line`'s sketch onto `face`, the place nearest the picked
+/// point; `middle` itself where the face is not met, for the face's own rule of what is near it.
+fn over_face(body: &Body, face: usize, middle: Vec3, line: &PlaceLine) -> Result<Vec3, ReliefError> {
+    let Some(n) = UnitVec3::new(line.normal).map(Vec3::from) else { return Ok(middle) };
+    // From outside the body, which lies within its size of the picked point.
+    let start = middle - n * (body.size() + middle.dist(line.near));
+    let hits = body.face_hits_by_ray([start.x, start.y, start.z], [n.x, n.y, n.z]).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let places = hits.iter().filter(|h| h.face == face).map(|h| Vec3::new(h.point[0], h.point[1], h.point[2]));
+    Ok(places.min_by(|a, b| a.dist(line.near).total_cmp(&b.dist(line.near))).unwrap_or(middle))
 }
 
 /// A relief as a mesh body (coincident points merged, a closed mesh wound outward).

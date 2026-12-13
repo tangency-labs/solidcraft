@@ -616,6 +616,57 @@ fn the_image_frame_turns_with_the_angle_seen_from_outside() {
     }
 }
 
+/// A sketch line puts the image's centre at its middle, makes it as wide as the line is long and
+/// turns it the line's way: on a box's top from a sketch lying on it or above it; on a cylinder
+/// from a sketch through its axis, on the side picked; on a mesh body as on the solid, also where
+/// the side was picked away from the line. Drawn the
+/// other way, the image is turned half round. A line with its middle off the face, one straight at
+/// the face and one of no length are refused.
+#[test]
+fn a_sketch_line_places_the_image() {
+    let pi = std::f64::consts::PI;
+    let block = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let (top, up) = (face_at(&block, v(1.0, 1.0, 10.0)), v(0.0, 0.0, 1.0));
+    let on = |body: &Body, face: usize, line: &PlaceLine, mapping: Mapping| place_on_line(body, face, line, mapping, None);
+    let near = |(c, w, a): (Vec3, f64, f64), centre: Vec3, width: f64, angle: f64| {
+        let turn = (a - angle).rem_euclid(2.0 * pi);
+        assert!(len3(c - centre) < 1e-9 && (w - width).abs() < 1e-9 && turn.min(2.0 * pi - turn) < 1e-6, "{c:?} {w} {a}");
+    };
+    for mapping in [Mapping::Wrap, Mapping::Project] {
+        for z in [10.0, 25.0, -3.0] {
+            let line = PlaceLine { from: v(4.0, 6.0, z), to: v(12.0, 6.0, z), normal: up, near: v(1.0, 1.0, 10.0) };
+            near(on(&block, top, &line, mapping).unwrap(), v(8.0, 6.0, 10.0), 8.0, 0.0);
+            near(on(&block, top, &PlaceLine { from: line.to, to: line.from, ..line }, mapping).unwrap(), v(8.0, 6.0, 10.0), 8.0, pi);
+            near(on(&block, top, &PlaceLine { to: v(4.0, 12.0, z), ..line }, mapping).unwrap(), v(4.0, 9.0, 10.0), 6.0, pi / 2.0);
+        }
+        // Round Z, a sketch on the XZ plane: the line's middle is on the axis, and either side of
+        // the wall is as near. The image's width runs along X seen from the front (facing −Y), and
+        // against it seen from behind.
+        let wall = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+        let side = face_at(&wall, v(0.0, -10.0, 10.0));
+        let line = PlaceLine { from: v(-4.0, 0.0, 8.0), to: v(4.0, 0.0, 8.0), normal: v(0.0, -1.0, 0.0), near: v(1.0, -9.9, 3.0) };
+        near(on(&wall, side, &line, mapping).unwrap(), v(0.0, -10.0, 8.0), 8.0, 0.0);
+        let behind = PlaceLine { near: v(1.0, 9.9, 3.0), ..line };
+        near(on(&wall, side, &behind, mapping).unwrap(), v(0.0, 10.0, 8.0), 8.0, pi);
+    }
+    let line = PlaceLine { from: v(4.0, 6.0, 10.0), to: v(12.0, 6.0, 10.0), normal: up, near: v(1.0, 1.0, 10.0) };
+    let mesh = as_mesh(&block);
+    for facing in [None, Some(up)] {
+        let placed = |line: &PlaceLine| place_on_line(&mesh, 0, line, Mapping::Wrap, facing);
+        near(placed(&line).unwrap(), v(8.0, 6.0, 10.0), 8.0, 0.0);
+        let off = placed(&PlaceLine { from: v(40.0, 6.0, 10.0), to: v(50.0, 6.0, 10.0), ..line }).unwrap_err().to_string();
+        assert!(off.contains("not over the face"), "{facing:?}: {off}");
+    }
+    let drum = as_mesh(&cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap());
+    let through = PlaceLine { from: v(-4.0, 0.0, 8.0), to: v(4.0, 0.0, 8.0), normal: v(0.0, 1.0, 0.0), near: v(5.0, -8.7, 3.0) };
+    let (centre, width, _) = place_on_line(&drum, 0, &through, Mapping::Wrap, Some(v(0.5, -0.87, 0.0))).unwrap();
+    assert!(centre.x.abs() < 1e-9 && (centre.y + 10.0).abs() < 0.2 && (centre.z - 8.0).abs() < 1e-9 && width == 8.0, "{centre:?} {width}");
+    let refused = |line: PlaceLine| on(&block, top, &line, Mapping::Wrap).unwrap_err().to_string();
+    assert!(refused(PlaceLine { from: v(40.0, 6.0, 10.0), to: v(50.0, 6.0, 10.0), ..line }).contains("not over the face"));
+    assert!(refused(PlaceLine { to: v(4.0, 6.0, 14.0), ..line }).contains("straight at the face"));
+    assert!(refused(PlaceLine { to: line.from, ..line }).contains("no length"));
+}
+
 fn len3(a: Vec3) -> f64 {
     a.len()
 }

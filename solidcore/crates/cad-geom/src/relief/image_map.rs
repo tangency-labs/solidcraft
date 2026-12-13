@@ -35,6 +35,53 @@ pub fn upright_angle(n: Vec3, x: Vec3, angle: f64) -> Option<f64> {
     Some(angle + det::atan2(n.dot(x.cross(want)), x.dot(want)))
 }
 
+/// Where a drawn line puts an image: its middle is the image's centre, its length the image's
+/// width, and from its start to its end is the way the width runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnLine {
+    /// The line's middle.
+    pub middle: Vec3,
+    /// Its length.
+    pub length: f64,
+    /// Its unit direction, from its start to its end.
+    pub direction: Vec3,
+}
+
+impl DrawnLine {
+    /// The line from `a` to `b`. `None` for one of no length or not finite.
+    #[must_use]
+    pub fn new(a: Vec3, b: Vec3) -> Option<DrawnLine> {
+        let (d, length) = (b - a, (b - a).len());
+        let direction = d.normalized().filter(|_| length.is_finite())?;
+        Some(DrawnLine {
+            middle: a + d * 0.5,
+            length,
+            direction,
+        })
+    }
+
+    /// The angle (radians, counter-clockwise about the unit normal `n`) from the direction `x`,
+    /// square to `n`, to the line as seen along `n`. `None` for a line that runs along `n`, within
+    /// a thousandth of a radian: seen so, it has no direction.
+    #[must_use]
+    pub fn angle_from(&self, n: Vec3, x: Vec3) -> Option<f64> {
+        let d = self.direction;
+        let (along, across) = (x.dot(d), n.dot(x.cross(d)));
+        (along * along + across * across > 1e-6).then(|| det::atan2(across, along))
+    }
+}
+
+/// The direction `normal` or its opposite, whichever leans the way `facing` does: the side of a
+/// sketch an image drawn in it is seen from.
+#[must_use]
+pub fn leaning(normal: Vec3, facing: Vec3) -> Vec3 {
+    if normal.dot(facing) < 0.0 {
+        normal * -1.0
+    } else {
+        normal
+    }
+}
+
 /// How a surface's parameters face against its outward normal `normal` at a point where its
 /// derivatives are `su` and `sv`: positive where `su × sv` points outward, negative where inward.
 #[must_use]
@@ -305,5 +352,26 @@ mod tests {
         assert!(((100.0 / (15.0 * fit)) - 7.0).abs() < 1e-9, "{fit}");
         assert_eq!(tiles_round(Some([3.0, 4.0]), 15.0, 7.5), 1.0);
         assert_eq!(tiles_round(None, 15.0, 7.5), 1.0);
+    }
+
+    /// A drawn line's middle, length and direction, and its angle on a face it is drawn over: the
+    /// part of it along the normal does not count, and one along the normal has no angle.
+    #[test]
+    fn a_drawn_line_places_an_image() {
+        let (n, x) = (v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+        let l = DrawnLine::new(v(2.0, 1.0, 5.0), v(2.0, 7.0, 5.0)).unwrap();
+        assert_eq!((l.middle, l.length), (v(2.0, 4.0, 5.0), 6.0));
+        let quarter = std::f64::consts::FRAC_PI_2;
+        assert!((l.angle_from(n, x).unwrap() - quarter).abs() < 1e-12);
+        // Seen from below, the same line is turned the other way.
+        assert!((l.angle_from(v(0.0, 0.0, -1.0), x).unwrap() + quarter).abs() < 1e-12);
+        let tilted = DrawnLine::new(v(0.0, 0.0, 0.0), v(3.0, 3.0, 4.0)).unwrap();
+        assert!((tilted.angle_from(n, x).unwrap() - quarter / 2.0).abs() < 1e-12);
+        let upright = DrawnLine::new(v(0.0, 0.0, 0.0), v(0.0, 0.0, 4.0)).unwrap();
+        assert_eq!(upright.angle_from(n, x), None);
+        assert_eq!(DrawnLine::new(n, n), None);
+        assert_eq!(leaning(n, v(3.0, 0.0, -1.0)), v(0.0, 0.0, -1.0));
+        assert_eq!(leaning(n, v(3.0, 0.0, 1.0)), n);
+        assert_eq!(DrawnLine::new(n, v(f64::INFINITY, 0.0, 0.0)), None);
     }
 }

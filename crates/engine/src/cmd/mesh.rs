@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&IMAGE_RELIEF_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
-        .params("face: [x,y,z] on a face of a solid or on a mesh body (an earlier relief's too: the image lies on its triangles round the point, as projected), the image's centre; or a face name from model.faces; path: a PNG or JPEG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); base?: length expr (default 0: moves the whole image first, its dark parts as well, out of the face or, below 0, into it; not with tile); blur?: length expr (default 0: the radius on the model the image is blurred by first); black?, white?: percent (default 0 and 100: the levels that count as black and white, those between spread evenly); threshold?: percent (instead of black and white: cuts the image in two there); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide a solid once its relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. On a solid, adds a copy of it as a mesh body, \"<body> Relief\", in its component, and keeps the solid; on a mesh body (a relief's own among them), changes that body, so reliefs on it stand in one body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles (on a mesh body, besides its own)"),
+        .params("face: [x,y,z] on a face of a solid or on a mesh body (an earlier relief's too: the image lies on its triangles round the point, as projected), the image's centre; or a face name from model.faces; path: a PNG or JPEG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; sketch?, line?: a sketch and the id of a straight line in it that place the image, so it moves, turns and scales with the sketch (its middle, taken along the sketch's normal onto the face, is the centre, its length the width, and its start to its end the image's left to right; face still says which face); width?: length expr (default 30 mm; the image's height follows its shape; not used with line); angle?: angle expr (default 0, counter-clockwise seen from outside; with line, from the way the line runs); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); base?: length expr (default 0: moves the whole image first, its dark parts as well, out of the face or, below 0, into it; not with tile); blur?: length expr (default 0: the radius on the model the image is blurred by first); black?, white?: percent (default 0 and 100: the levels that count as black and white, those between spread evenly); threshold?: percent (instead of black and white: cuts the image in two there); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide a solid once its relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. On a solid, adds a copy of it as a mesh body, \"<body> Relief\", in its component, and keeps the solid; on a mesh body (a relief's own among them), changes that body, so reliefs on it stand in one body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles (on a mesh body, besides its own)"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -560,6 +560,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
     let image = relief_image(s, p, cmd)?;
+    let along = relief_line(s, p, cmd)?;
     let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
         let e = expr(p, key).unwrap_or_else(|| default.into());
         check_expr(s, &e, Kind::Length, cmd, key)?;
@@ -607,6 +608,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         body: body.clone().into(),
         face: FacePick(face),
         facing,
+        along,
         image,
         width,
         angle,
@@ -639,6 +641,29 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     result.map(|out| picked.warn(out))
+}
+
+/// The sketch line an image relief is placed by, when one is given: `sketch` and `line` together.
+fn relief_line(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::ReliefLine>> {
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+    let (sketch, line) = match (given("sketch"), given("line")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(line)) => {
+            let line = line.as_str().ok_or_else(|| bad(cmd, "`line` must name a line of the sketch"))?;
+            (super::features::sketch_id(s, given("sketch"), cmd, "sketch")?, line)
+        }
+        _ => return Err(bad(cmd, "give `sketch` and `line` together")),
+    };
+    let state = s.model.state();
+    let solved = state.sketch(sketch).ok_or_else(|| bad(cmd, format!("no sketch {sketch}")))?;
+    let curve = solved.sketch.curve_index(line).and_then(|i| solved.sketch.curves.get(i));
+    match curve.map(|c| &c.kind) {
+        None => Err(bad(cmd, format!("no line `{line}` in sketch {sketch}"))),
+        Some(solidcraft_sketch::CurveKind::Line { .. }) => {
+            Ok(Some(solidcraft_doc::ReliefLine { sketch: solidcraft_doc::SketchId(sketch), line: line.into() }))
+        }
+        Some(_) => Err(bad(cmd, format!("`{line}` is not a straight line; pick a line of the sketch"))),
+    }
 }
 
 /// The image an image relief is given: the PNG or JPEG file at `path`, or the image of the Image Relief
