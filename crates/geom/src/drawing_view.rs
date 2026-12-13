@@ -10,7 +10,8 @@
 //!   side in third angle, from the side away from it in first ([`projected_basis`]); its frame
 //!   lines up with the parent's ([`ViewFrame::aligned`]).
 //! - A **[`Scale`]** is a ratio of two numbers from 0.000001 to 1000000, written `"1:2"` (paper :
-//!   model), from 1:100000 to 1000:1. [`Scale::fit`] picks the largest of the preset scales
+//!   model), from 1:100000 to 1000:1. It may also be typed as one number (`"3"` is 3:1) or a
+//!   fraction (`"1/4"` is 1:4). [`Scale::fit`] picks the largest of the preset scales
 //!   ([`PRESETS`]: ISO 5455's, with a few steps between 2:1 and 1:10) at which a view fits a space.
 //! - A **[`ViewFrame`]** places a view on paper: the point of the view's plane at `centre` lands at
 //!   `position_mm`, everything scaled by the scale. Its [`ViewFrame::paper_map`] moves the view's
@@ -278,13 +279,37 @@ fn decimal(text: &str) -> Option<f64> {
     plain.then(|| text.parse().ok()).flatten()
 }
 
+/// A plain decimal number ([`decimal`]) as an exact fraction over a power of ten (`2.5` is 25/10),
+/// or `None` when it isn't one or has more digits than a `u64` holds.
+fn decimal_fraction(text: &str) -> Option<(u64, u64)> {
+    decimal(text)?;
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().try_fold(0u64, |n, b| n.checked_mul(10)?.checked_add(u64::from(b - b'0')));
+    let below = 10u64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    Some((digits(whole)?.checked_mul(below)?.checked_add(digits(fraction)?)?, below))
+}
+
+fn greatest_common_divisor(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { greatest_common_divisor(b, a % b) }
+}
+
 impl FromStr for Scale {
     type Err = Invalid;
 
+    /// `paper:model` (`1:2`), a fraction read as paper/model (`1/4` is 1:4), or one number, paper
+    /// millimetres per model millimetre, read as the smallest whole numbers (`3` is 3:1, `0.1` is
+    /// 1:10, `2.5` is 5:2). Spaces round the numbers are ignored.
     fn from_str(text: &str) -> Result<Scale> {
-        let parts = text.split_once(':').and_then(|(p, m)| Some((decimal(p.trim())?, decimal(m.trim())?)));
-        let (paper, model) = parts.ok_or(Invalid("a scale is written paper:model, such as 1:2"))?;
-        Scale::new(paper, model)
+        let form = Invalid("a scale is written paper:model, such as 1:2, as one number (3 is 3:1, 0.1 is 1:10) or as a fraction (1/4)");
+        let text = text.trim();
+        if let Some((paper, model)) = text.split_once(':').or_else(|| text.split_once('/')) {
+            let (paper, model) = decimal(paper.trim()).zip(decimal(model.trim())).ok_or(form)?;
+            return Scale::new(paper, model);
+        }
+        let (over, under) = decimal_fraction(text).ok_or(form)?;
+        // Whole numbers below 2^53 are exact as f64; anything larger is past MAX_PART and refused.
+        let common = greatest_common_divisor(over, under).max(1);
+        Scale::new((over / common) as f64, (under / common) as f64)
     }
 }
 
