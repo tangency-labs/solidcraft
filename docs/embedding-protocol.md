@@ -533,6 +533,11 @@ Version 1's keys:
 
 - The host sends only what the user can see change in the guest. Keys a guest refuses stay the
   guest's own; the host may say so once in its settings window (FieldCraft: "Set in FieldCraft").
+- What belongs to the person rather than to one app is a preference, sent here once both apps have
+  it: an expertise level (how much guidance and how many tools are shown) is the example. Until the
+  host has one, a guest's own level (FieldCraft's workspace mode: Icons, Mixed, Agentic) is offered
+  through `settings`, so it is still chosen in the host's one settings window; once both have one,
+  it becomes the key `expertise` here and leaves `settings`.
 
 ### Settings
 
