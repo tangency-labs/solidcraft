@@ -3288,8 +3288,8 @@ impl Body {
         if m.iter().flatten().any(|x| !x.is_finite()) {
             return Err(KernelError::Invalid("non-finite transform".into()));
         }
-        let moved = self.smlib()?.transformed(m).map_err(|e| KernelError::smlib("SMLib transform", e))?;
-        let (lo, hi) = moved.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+        let moved = self.smlib()?.transformed(m).map_err(|e| crate::smlib_error("SMLib transform", e))?;
+        let (lo, hi) = moved.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
         Ok(Aabb3 { min: v3(lo), max: v3(hi) })
     }
 

@@ -81,7 +81,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
-    ("feature-arrange", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
@@ -189,7 +188,6 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "sketch"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
-    &["kernel", "feature-arrange"],
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],

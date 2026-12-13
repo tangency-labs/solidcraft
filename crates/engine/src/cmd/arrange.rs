@@ -1,9 +1,9 @@
 //! Arrange (`solid.arrange`, #12430): lay bodies out side by side on a rectangle of the XY plane,
 //! as for a build plate or a sheet to cut from. Each body keeps its height and is only turned
 //! about Z, unless it is laid down on a flat side first: the side picked for it, or with
-//! `lay_flat` the one it rests on best ([`solidcraft_feature_arrange::record::flat_sides`]). Its footprint is the outline
+//! `lay_flat` the one it rests on best ([`solidcraft_kernel::arrange::flat_sides`]). Its footprint is the outline
 //! it covers seen from above, worked out from its exact edges and silhouettes
-//! ([`solidcraft_feature_arrange::record::footprint`]); the footprints are packed by [`solidcraft_feature_arrange::record`],
+//! ([`solidcraft_kernel::arrange::footprint`]); the footprints are packed by the kernel ([`solidcraft_kernel::arrange::arrange_hurried`]),
 //! and each body that fits is moved there by a Move feature, all in one undo step. Bodies that
 //! don't fit stay where they are and are listed.
 //!
@@ -13,14 +13,14 @@
 //! touch, as Extrude takes areas ([`sheet_areas`]).
 
 use serde_json::{Value, json};
-use solidcraft_feature_arrange::record::{
-    ArrangeItem, ArrangeMethod, ArrangeOptions, COARSEN_BUDGET, FlatSide, Footprint, Hurry, IDENTITY, MAX_COPIES, MAX_IMPROVE, MAX_OBSTACLES,
-    MAX_ROTATIONS, Placement2, Shadow, Shape2, apart, arrange_hurried, axis_angle, coarsen, flat_face_at, flat_sides, footprint, footprint_of,
-    in_frame, margin_line, parallel, plane_frame, pointing_down, side_at, squared_up, turned_about,
-};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
+use solidcraft_kernel::arrange::{
+    ArrangeItem, ArrangeMethod, ArrangeOptions, COARSEN_BUDGET, FlatSide, Footprint, Hurry, IDENTITY, MAX_COPIES, MAX_IMPROVE, MAX_OBSTACLES,
+    MAX_ROTATIONS, Placement2, Shadow, Shape2, apart, arrange_hurried, axis_angle, coarsen, flat_face_at, flat_sides, footprint, footprint_of,
+    in_frame, margin_line, parallel, plane_frame, pointing_down, ready_for_footprints, side_at, squared_up, turned_about,
+};
 
 use solidcraft_doc::expr::Kind;
 
@@ -241,16 +241,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             let o = in_frame(rows, o);
             let at = Vec2::new(o.x, o.y);
             // Sheet after sheet along X.
-            let shapes = (0..sheets)
-                .map(|k| {
-                    let dx = (width + sheet_spacing) * k as f64;
-                    let outer = [(0.0, 0.0), (width, 0.0), (width, length), (0.0, length)]
-                        .iter()
-                        .map(|&(x, y)| Vec2::new(at.x + origin.x + x + dx, at.y + origin.y + y))
-                        .collect();
-                    Shape2 { outer, holes: Vec::new() }
-                })
-                .collect();
+            let shapes = solidcraft_kernel::arrange::sheet_row(at, origin, width, length, sheet_spacing, sheets);
             Sheets { shapes, z: o.z, error: 0.0, rows, owners: Vec::new() }
         }
         // A list of faces and areas, or one face as it was given before areas were.
@@ -260,7 +251,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The rectangles are all alike: what does not fit on one fits on none.
     let alike = !on_face;
     let to_local = |v: Vec3| in_frame(rows, v);
-    let to_world = |v: Vec3| rows[0] * v.x + rows[1] * v.y + rows[2] * v.z;
+    let to_world = |v: Vec3| solidcraft_kernel::arrange::out_of_frame(rows, v);
     let tilted = rows.iter().zip(IDENTITY).any(|(a, b)| (*a - b).len() > 1e-12);
     // The turn that takes the world into the sheet's frame (its columns: where X, Y and Z go).
     let into_sheet = IDENTITY.map(to_local);
@@ -299,7 +290,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // A body's outline from above, or none when it can't be found or takes too long.
     let give_up = || stop() || late(BUDGET.outlines);
     // Made ready once per body, for every way it is turned.
-    let shadow = |record: &Brep| Shadow::new(record, &give_up).ok();
+    let shadow = |record: &Brep| ready_for_footprints(record, &give_up).ok();
     // A piece's outline: all its bodies' together; none when one of them has none.
     let outline = |ready: &[Option<Shadow>], rotation: [Vec3; 3]| -> Result<Option<Footprint>> {
         let all: Option<Vec<&Shadow>> = ready.iter().map(Option::as_ref).collect();
@@ -373,7 +364,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                     error = error.max(f.error);
                     f.shape
                 }
-                None => turned_box(bounds.min, bounds.max, IDENTITY),
+                None => solidcraft_kernel::arrange::turned_box(bounds.min, bounds.max, IDENTITY),
             };
             obstacles.push((shape, bounds.min.z, bounds.max.z));
         }
@@ -390,7 +381,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {
                 boxed.push(n.to_string());
-                turned_box(bounds.min, bounds.max, rotation)
+                solidcraft_kernel::arrange::turned_box(bounds.min, bounds.max, rotation)
             }
         };
         items.push(ArrangeItem { shape, quantity, rotations_deg: turns.clone() });
@@ -408,13 +399,8 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // Where the sheets are, grown by what keeps parts apart: a body outside it is in no one's way.
-    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
-    for v in sheet_list.iter().flat_map(|sh| &sh.outer) {
-        lo = Vec2::new(lo.x.min(v.x), lo.y.min(v.y));
-        hi = Vec2::new(hi.x.max(v.x), hi.y.max(v.y));
-    }
-    let grow = spacing + margin + 1e-6;
-    let reach = (lo.x - grow, lo.y - grow, hi.x + grow, hi.y + grow);
+    let grown = solidcraft_kernel::arrange::grown_bounds(&sheet_list, spacing + margin + 1e-6);
+    let reach = (grown.min.x, grown.min.y, grown.max.x, grown.max.y);
     let over = |lo: Vec3, hi: Vec3| hi.x >= reach.0 && lo.x <= reach.2 && hi.y >= reach.1 && lo.y <= reach.3;
     // Bodies are in the way only where the parts will be, in height; one just below the sheet
     // (the table under it) is not.
@@ -507,7 +493,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // allows. Fewer corners, much less to try.
     let packed_shape = |s: &Shape2| coarsen(s, opts.spacing, COARSEN_BUDGET);
     // The fill counts the true outlines.
-    let true_area: Vec<f64> = items.iter().map(|it| shape_area(&it.shape)).collect();
+    let true_area: Vec<f64> = items.iter().map(|it| solidcraft_kernel::arrange::area(&it.shape)).collect();
     // Boxes in rows gain nothing from fewer corners.
     if method == ArrangeMethod::TrueShape {
         for it in &mut items {
@@ -517,7 +503,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     for o in &mut obstacles {
         o.0 = packed_shape(&o.0);
     }
-    let sheet_areas: Vec<f64> = sheet_list.iter().map(shape_area).collect();
+    let sheet_areas: Vec<f64> = sheet_list.iter().map(solidcraft_kernel::arrange::area).collect();
     // How far past the budget laying out again round a body that could not move may run.
     let grace = std::cell::Cell::new(0.0f64);
     let hurry = || {
@@ -534,10 +520,8 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Where a copy of item `i` placed at `pl` stands, as it was packed.
     let placed_shape = |i: usize, pl: &Placement2| -> Option<Shape2> {
-        let (sn, c) = pl.angle.sin_cos();
-        let at = |r: &[Vec2]| r.iter().map(|v| Vec2::new(c * v.x - sn * v.y + pl.shift.x, sn * v.x + c * v.y + pl.shift.y)).collect::<Vec<_>>();
         let it = items.get(i)?;
-        Some(Shape2 { outer: at(&it.shape.outer), holes: it.shape.holes.iter().map(|h| at(h)).collect() })
+        Some(solidcraft_kernel::arrange::placed(&it.shape, pl.angle, pl.shift))
     };
     // Lays out the copies `spots` does not hold yet of what is not standing, around the
     // obstacles and the copies already placed: per body, where each new copy goes (sheet,
@@ -605,7 +589,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                     // than the spacing was widened by.
                     let shape = match outline(record, IDENTITY)? {
                         Some(f) if f.error <= error => packed_shape(&f.shape),
-                        _ => turned_box(bb.min, bb.max, IDENTITY),
+                        _ => solidcraft_kernel::arrange::turned_box(bb.min, bb.max, IDENTITY),
                     };
                     new.push(shape);
                 }
@@ -661,11 +645,9 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         for (n, (sheet, pl)) in list.iter().enumerate().skip(1).chain(list.iter().enumerate().take(1)) {
             let copy = n > 0 || keep;
             // Laying down, then the layout's turn about Z: one turn about the origin.
-            let (c, sn) = (pl.angle.cos(), pl.angle.sin());
-            let spin = |v: Vec3| Vec3::new(c * v.x - sn * v.y, sn * v.x + c * v.y, v.z);
-            let r = down.map_or(IDENTITY, |d| d.rotation).map(spin);
+            let r = solidcraft_kernel::arrange::spun_about_z(down.map_or(IDENTITY, |d| d.rotation), pl.angle);
             // In the sheet's frame; in the world, into that frame, turned, and back.
-            let turn_in_sheet = |v: Vec3| r[0] * v.x + r[1] * v.y + r[2] * v.z;
+            let turn_in_sheet = |v: Vec3| solidcraft_kernel::arrange::out_of_frame(r, v);
             let (axis, turn) = axis_angle(IDENTITY.map(|e| to_world(turn_in_sheet(to_local(e)))));
             let dz = match down {
                 Some(d) => d.lift + sheet_z,
@@ -928,7 +910,8 @@ fn sheet_areas(s: &Session, list: &[Value], pieces: &[Piece], cmd: &str) -> Resu
             let Some((face, owner)) = found else { return Err(bad(cmd, sheet_face_trouble(&world, pieces, at))) };
             let rows = [face.e1, face.e2, face.normal];
             first_rows.get_or_insert(rows);
-            let lift = |r: &[Vec2]| r.iter().map(|p| face.e1 * p.x + face.e2 * p.y + face.normal * face.height).collect::<Vec<_>>();
+            let lift =
+                |r: &[Vec2]| r.iter().map(|p| solidcraft_kernel::arrange::out_of_frame(rows, Vec3::new(p.x, p.y, face.height))).collect::<Vec<_>>();
             let mut rings = vec![lift(&face.shape.outer)];
             rings.extend(face.shape.holes.iter().map(|h| lift(h)));
             picked.push((rings, rows));
@@ -1034,25 +1017,6 @@ fn sheet_face_trouble(world: &solidcraft_doc::ModelState, pieces: &[Piece], at: 
         }
     }
     "the sheet must be a flat face of a body".into()
-}
-
-/// The box from `lo` to `hi` turned by `r` (its columns: where X, Y and Z go), seen from above:
-/// the rectangle round its eight corners.
-fn turned_box(lo: Vec3, hi: Vec3, r: [Vec3; 3]) -> Shape2 {
-    let (mut a, mut b) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
-    for k in 0..8 {
-        let c = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
-        let t = r[0] * c.x + r[1] * c.y + r[2] * c.z;
-        a = Vec2::new(a.x.min(t.x), a.y.min(t.y));
-        b = Vec2::new(b.x.max(t.x), b.y.max(t.y));
-    }
-    Shape2 { outer: vec![a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)], holes: Vec::new() }
-}
-
-/// The area of a region, mm².
-fn shape_area(s: &Shape2) -> f64 {
-    let ring = |r: &[Vec2]| (0..r.len()).map(|k| r[k].x * r[(k + 1) % r.len()].y - r[(k + 1) % r.len()].x * r[k].y).sum::<f64>().abs() / 2.0;
-    ring(&s.outer) - s.holes.iter().map(|h| ring(h)).sum::<f64>()
 }
 
 /// How a body is laid on one of its flat sides.

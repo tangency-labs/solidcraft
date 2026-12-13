@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -289,7 +290,7 @@ fn parts_lie_on_a_tilted_face_in_its_plane() {
     let mut s = Session::default();
     block(&mut s, "Ramp", [200.0, 200.0, 10.0], [0.0, 0.0, 0.0]);
     run(&mut s, "solid.move", json!({"bodies": ["Ramp"], "axis": [1, 0, 0], "angle": "30 deg"}));
-    let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, sn) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     // The ramp's top, turned: its normal and a point in its middle.
     let n = [0.0, -sn, c];
     let top = [100.0, 100.0 * c - 10.0 * sn, 100.0 * sn + 10.0 * c];
@@ -340,7 +341,7 @@ fn hollow_parts_and_walls_on_a_floor_level_and_tilted() {
         run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "base": [400, 0, 0], "operation": "new", "body_name": "Cup"}));
         run(&mut s, "solid.cylinder", json!({"radius": 21, "height": 56, "base": [400, 0, 4], "operation": "cut", "targets": ["Cup"]}));
         block(&mut s, "Block", [40.0, 30.0, 10.0], [300.0, 100.0, 0.0]);
-        let (c, sn) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         if deg != 0.0 {
             run(&mut s, "solid.move", json!({"bodies": ["Floor"], "axis": [0, 1, 0], "angle": format!("{deg} deg")}));
         }
@@ -728,7 +729,7 @@ fn a_round_face_and_a_hexagon_face_hold_their_parts_inside() {
     for (i, n) in pucks.iter().enumerate() {
         run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 4, "center": [600.0 + 20.0 * i as f64, 0, 30], "body_name": n}));
     }
-    let apothem = 60.0 * (std::f64::consts::PI / 6.0).cos();
+    let apothem = 60.0 * (std::f64::consts::PI / 6.0).det_cos();
     for (plate, centre) in [("Disc", [0.0, 0.0]), ("Hex", [300.0, 0.0])] {
         let top = bounds(&s, plate).1[2];
         let sheet = [centre[0] + 5.0, centre[1] + 5.0, top];
@@ -738,12 +739,13 @@ fn a_round_face_and_a_hexagon_face_hold_their_parts_inside() {
             let (lo, hi) = bounds(&s, &n);
             let c = [(lo[0] + hi[0]) / 2.0 - centre[0], (lo[1] + hi[1]) / 2.0 - centre[1]];
             let inside = if plate == "Disc" {
-                60.0 - c[0].hypot(c[1])
+                60.0 - c[0].det_hypot(c[1])
             } else {
                 (0..6)
                     .map(|k| {
                         apothem
-                            - (c[0] * (f64::from(k) * std::f64::consts::FRAC_PI_3).cos() + c[1] * (f64::from(k) * std::f64::consts::FRAC_PI_3).sin())
+                            - (c[0] * (f64::from(k) * std::f64::consts::FRAC_PI_3).det_cos()
+                                + c[1] * (f64::from(k) * std::f64::consts::FRAC_PI_3).det_sin())
                     })
                     .fold(f64::INFINITY, f64::min)
             };
@@ -769,7 +771,7 @@ fn a_ring_laid_flat_can_be_arranged_again() {
 
 /// The point `r` from `c` at angle `a` (radians) from +X.
 fn gears_at(c: [f64; 2], r: f64, a: f64) -> [f64; 2] {
-    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+    [c[0] + r * a.det_cos(), c[1] + r * a.det_sin()]
 }
 
 /// A spur gear `t` thick standing on z = 0 at `c`: `teeth` (how many, the root circle's radius,
@@ -974,7 +976,7 @@ fn router_parts_lie_flat_on_a_tilted_board() {
     let (w, l) = (1000.0, 700.0);
     block(&mut s, "Board", [w, l, ROUTER_PLY], [0.0, 0.0, 0.0]);
     run(&mut s, "solid.move", json!({"bodies": ["Board"], "axis": [1, 0, 0], "angle": "25 deg"}));
-    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    let (c, sn) = (25f64.to_radians().det_cos(), 25f64.to_radians().det_sin());
     // The board's top, turned: its normal and a point in its middle.
     let n = [0.0, -sn, c];
     let top = [w / 2.0, l / 2.0 * c - ROUTER_PLY * sn, l / 2.0 * sn + ROUTER_PLY * c];
@@ -1137,7 +1139,7 @@ fn copies_of_a_body_in_a_moved_component_are_made_where_it_stands() {
 fn area_at(s: &Session, id: u64, at: [f64; 2]) -> usize {
     let st = s.world_state().unwrap_or_else(|e| panic!("{e}"));
     let ss = st.sketch(id).unwrap_or_else(|| panic!("no sketch {id}"));
-    let d = |i: usize| (ss.profiles[i].centroid.x - at[0]).hypot(ss.profiles[i].centroid.y - at[1]);
+    let d = |i: usize| (ss.profiles[i].centroid.x - at[0]).det_hypot(ss.profiles[i].centroid.y - at[1]);
     (0..ss.profiles.len()).min_by(|x, y| d(*x).total_cmp(&d(*y))).unwrap_or_else(|| panic!("no areas"))
 }
 

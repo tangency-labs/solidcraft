@@ -89,7 +89,8 @@ impl Family {
             | OpKind::ControlNets
             | OpKind::Datum
             | OpKind::Measure
-            | OpKind::MeshFit => None,
+            | OpKind::MeshFit
+            | OpKind::Arrange => None,
         }
     }
 

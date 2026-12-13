@@ -1760,7 +1760,7 @@ pub fn silhouettes_on(
 /// (seams left out) and the silhouettes of its curved faces, whole, whether they would be seen
 /// or not, as lines and conic arcs where the projection is exact and chords otherwise, with the
 /// largest distance (mm) of any chord from its exact curve. This is what an outline seen along
-/// the view (a shadow) is walked from ([`crate::arrange::footprint`]): it leaves out the
+/// the view (a shadow) is walked from (Arrange's footprints, `solidcore::arrange::footprint`): it leaves out the
 /// crossings, rays and coverage of [`hidden_lines`], which a shadow does not need.
 ///
 /// A freeform face swept along the view (an extruded spline side seen along its extrusion) has

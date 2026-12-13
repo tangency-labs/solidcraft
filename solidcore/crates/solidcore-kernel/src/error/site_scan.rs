@@ -910,6 +910,7 @@ fn crate_sources() -> &'static [(String, String)] {
         let threads = solidcore.join("../solidcore-threads");
         let local = solidcore.join("../solidcore-local");
         let meshfit = solidcore.join("../solidcore-meshfit");
+        let arrange = solidcore.join("../solidcore-arrange");
         let mut out = Vec::new();
         for (name, dir, least) in [
             ("solidcore", solidcore, 400),
@@ -922,6 +923,7 @@ fn crate_sources() -> &'static [(String, String)] {
             ("solidcore-threads", &*threads, 20),
             ("solidcore-local", &*local, 3),
             ("solidcore-meshfit", &*meshfit, 10),
+            ("solidcore-arrange", &*arrange, 5),
             ("solidcore-offset", &*offset, 18),
             ("solidcore-ops", &*ops, 20),
             ("solidcore-sweep", &*sweep, 20),

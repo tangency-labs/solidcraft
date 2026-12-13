@@ -5,11 +5,15 @@
 //! A turn is given by its columns: where X, Y and Z go. Moved from SolidCraft's Arrange command,
 //! which worked these out itself.
 
-use solidcore::math::Vec3;
-use solidcore::math::det;
+use crate::math::det;
+use crate::math::Vec3;
 
 /// No turn.
-pub const IDENTITY: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+pub const IDENTITY: [Vec3; 3] = [
+    Vec3::new(1.0, 0.0, 0.0),
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.0, 0.0, 1.0),
+];
 
 /// Below this length a direction has none.
 const SHORT: f64 = 1e-9;
@@ -72,7 +76,11 @@ pub fn pointing_down(n: Vec3) -> [Vec3; 3] {
     let axis = unit(n.cross(down)).unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let angle = det::acos(cos);
     // Rodrigues' formula.
-    let turn = |v: Vec3| v * det::cos(angle) + axis.cross(v) * det::sin(angle) + axis * (axis.dot(v) * (1.0 - det::cos(angle)));
+    let turn = |v: Vec3| {
+        v * det::cos(angle)
+            + axis.cross(v) * det::sin(angle)
+            + axis * (axis.dot(v) * (1.0 - det::cos(angle)))
+    };
     IDENTITY.map(turn)
 }
 
@@ -108,10 +116,10 @@ pub fn axis_angle(r: [Vec3; 3]) -> (Vec3, f64) {
     if angle < 1e-12 {
         return (Vec3::new(0.0, 0.0, 1.0), 0.0);
     }
-    if cos > -0.5
-        && let Some(axis) = unit(skew)
-    {
-        return (axis, angle);
+    if cos > -0.5 {
+        if let Some(axis) = unit(skew) {
+            return (axis, angle);
+        }
     }
     // Far round: the symmetric part less cos times I is (1 - cos) times the axis times itself;
     // its largest column, signed by the skew part where it says anything.
@@ -123,12 +131,48 @@ pub fn axis_angle(r: [Vec3; 3]) -> (Vec3, f64) {
         };
         Vec3::new(e(0), e(1), e(2))
     };
-    let k = (0..3).max_by(|a, b| sym(*a).length().total_cmp(&sym(*b).length())).unwrap_or(0);
+    let k = (0..3)
+        .max_by(|a, b| sym(*a).length().total_cmp(&sym(*b).length()))
+        .unwrap_or(0);
     let mut axis = unit(sym(k)).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     if axis.dot(skew) < 0.0 {
         axis *= -1.0;
     }
     (axis, angle)
+}
+
+/// `v` given in the frame `rows` (how far along each), back in space: the inverse of
+/// [`in_frame`].
+#[must_use]
+pub fn out_of_frame(rows: [Vec3; 3], v: Vec3) -> Vec3 {
+    let [a, b, c] = rows;
+    a * v.x + b * v.y + c * v.z
+}
+
+/// The turn `rotation` (its columns) followed by a turn of `angle` (radians) about Z.
+#[must_use]
+pub fn spun_about_z(rotation: [Vec3; 3], angle: f64) -> [Vec3; 3] {
+    let (sin, cos) = det::sin_cos(angle);
+    rotation.map(|v| Vec3::new(cos * v.x - sin * v.y, sin * v.x + cos * v.y, v.z))
+}
+
+/// The box from `lo` to `hi` turned by `r` (its columns), seen from above: the rectangle round
+/// its eight corners, as its low and high corners.
+#[must_use]
+pub fn turned_box(lo: Vec3, hi: Vec3, r: [Vec3; 3]) -> (crate::math::Vec2, crate::math::Vec2) {
+    let mut a = crate::math::Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut b = crate::math::Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for k in 0..8u8 {
+        let c = Vec3::new(
+            if k & 1 == 0 { lo.x } else { hi.x },
+            if k & 2 == 0 { lo.y } else { hi.y },
+            if k & 4 == 0 { lo.z } else { hi.z },
+        );
+        let t = out_of_frame(r, c);
+        a = crate::math::Vec2::new(a.x.min(t.x), a.y.min(t.y));
+        b = crate::math::Vec2::new(b.x.max(t.x), b.y.max(t.y));
+    }
+    (a, b)
 }
 
 #[cfg(test)]
@@ -141,7 +185,10 @@ mod tests {
 
     #[test]
     fn a_plane_frame_is_square_and_right_handed() {
-        let Some([e1, e2, n]) = plane_frame(Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 3.0, 0.0)) else { panic!("a plane") };
+        let Some([e1, e2, n]) = plane_frame(Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 3.0, 0.0))
+        else {
+            panic!("a plane")
+        };
         assert!(near(e1, Vec3::new(1.0, 0.0, 0.0)));
         assert!(near(e2, Vec3::new(0.0, 1.0, 0.0)));
         assert!(near(n, Vec3::new(0.0, 0.0, 1.0)));
@@ -160,7 +207,10 @@ mod tests {
         ] {
             let r = pointing_down(n);
             let [a, b, c] = r;
-            assert!(near(a * n.x + b * n.y + c * n.z, Vec3::new(0.0, 0.0, -1.0)), "{n:?}");
+            assert!(
+                near(a * n.x + b * n.y + c * n.z, Vec3::new(0.0, 0.0, -1.0)),
+                "{n:?}"
+            );
         }
     }
 
@@ -194,8 +244,15 @@ mod tests {
 
     #[test]
     fn in_frame_reads_along_each_row() {
-        let rows = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
-        assert!(near(in_frame(rows, Vec3::new(1.0, 2.0, 3.0)), Vec3::new(2.0, -1.0, 3.0)));
+        let rows = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        assert!(near(
+            in_frame(rows, Vec3::new(1.0, 2.0, 3.0)),
+            Vec3::new(2.0, -1.0, 3.0)
+        ));
         assert!(parallel(rows[2], Vec3::new(0.0, 0.0, -1.0), 1e-9));
         assert!(!parallel(rows[0], rows[2], 1e-9));
     }

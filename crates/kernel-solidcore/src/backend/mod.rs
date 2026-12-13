@@ -11,6 +11,7 @@ use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{Backend, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
+mod arrange;
 mod axes;
 mod checks;
 mod curves;

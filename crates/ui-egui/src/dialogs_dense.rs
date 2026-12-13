@@ -1790,7 +1790,7 @@ fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<Strin
 /// copies, and what the preview could not place. A hidden pick keeps what it holds.
 fn arrange_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     use crate::dialogs::{ARRANGE_BOTTOMS, ARRANGE_FACE, ARRANGE_PARTS, ARRANGE_PLANE, ARRANGE_TURNS};
-    use solidcraft_panel_layout::form::Quantity;
+    use solidcraft_ui_intent::form::Quantity;
     let mut enter = false;
     let shown = |d: &Dialog| match &d.kind {
         Kind::Arrange { on_face, lay_flat, .. } => (*on_face, !*lay_flat),
