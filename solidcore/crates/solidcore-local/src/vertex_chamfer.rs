@@ -21,8 +21,8 @@
 //! along Z.
 //!
 //! Every input is checked; nothing here panics. A corner that is not three straight edges, a
-//! distance that is not finite, not positive or not shorter than its edge, a pick that is not at
-//! its vertex, a vertex picked twice, and two corners whose cuts meet on the edge between them are
+//! distance that is not finite, not positive or longer than its edge, a pick that is not at its
+//! vertex, a vertex picked twice, and two corners whose cuts overlap on the edge between them are
 //! refused with the reason ([`Refusal`]).
 
 use crate::eval::vec::VecExt as _;
@@ -105,7 +105,7 @@ pub enum Refusal {
         /// The distance.
         value: f64,
     },
-    /// A distance reaches the end of its edge.
+    /// A distance is longer than its edge.
     TooLong {
         /// The vertex.
         at: Vec3,
@@ -119,7 +119,7 @@ pub enum Refusal {
         /// The vertex.
         at: Vec3,
     },
-    /// Two corners' cuts meet on the edge between them.
+    /// Two corners' cuts overlap on the edge between them.
     Overlap {
         /// The two vertices.
         at: [Vec3; 2],
@@ -209,6 +209,22 @@ fn side(a: Vec3, b: Vec3, c: Vec3, inside: Vec3) -> Option<(Vec3, f64)> {
     Some((n, n.dot(a)))
 }
 
+/// Floating-point rounding slack when comparing a distance against an edge's length `a.dist(b)`.
+/// Rotating or translating a body moves its vertices by a few ULPs of their coordinate magnitude,
+/// so an exact `d == length` can read a few ULPs above `far.dist(at)`. Capped at a tiny share of
+/// `length` so a genuinely shorter distance or a zero-length edge is never absorbed.
+fn length_round_tol(a: Vec3, b: Vec3, length: f64) -> f64 {
+    let coord =
+        a.x.abs()
+            .max(a.y.abs())
+            .max(a.z.abs())
+            .max(b.x.abs())
+            .max(b.y.abs())
+            .max(b.z.abs())
+            .max(length);
+    (64.0 * f64::EPSILON * coord).min(1e-7 * length)
+}
+
 /// One corner's cut, the distances already checked.
 fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
     let at = c.at;
@@ -228,14 +244,19 @@ fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
     let mut points = [at; 3];
     for (slot, (far, d)) in points.iter_mut().zip([(pa, d0), (pb, d1), (pk, d2)]) {
         let length = far.dist(at);
-        if d >= length {
+        let tol = length_round_tol(at, far, length);
+        if d > length + tol {
             return Err(Refusal::TooLong {
                 at,
                 distance: d,
                 length,
             });
         }
-        *slot = at + (far - at) * (d / length);
+        *slot = if d >= length - tol {
+            far
+        } else {
+            at + (far - at) * (d / length)
+        };
     }
     let [p0, p1, p2] = points;
     let det = (p0 - at).dot((p1 - at).cross(p2 - at));
@@ -279,7 +300,7 @@ fn cut(c: &Corner, reach: f64) -> Result<Cut, Refusal> {
 
 /// The cut of each corner of `corners`, in order. `reach` is how far a pick may lie from its
 /// vertex. Two corners on the two ends of one edge are refused where their distances along it
-/// reach each other (their sum is the edge's length or more).
+/// overlap (their sum exceeds the edge's length).
 ///
 /// # Errors
 /// The first [`Refusal`] met, corner by corner.
@@ -311,7 +332,8 @@ pub fn plan(corners: &[Corner], reach: f64) -> Result<Vec<Cut>, Refusal> {
                     continue;
                 };
                 let length = c.at.dist(theirs.at);
-                if mine + other >= length {
+                let tol = length_round_tol(c.at, theirs.at, length);
+                if mine + other > length + tol {
                     return Err(Refusal::Overlap {
                         at: [theirs.at, c.at],
                         distances: [other, mine],
