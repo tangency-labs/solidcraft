@@ -170,13 +170,6 @@ pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis
     solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
 }
 
-/// [`solidcraft_kernel_solidcore::mutual_trim`], marking the Split operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    let _ = which(OpKind::Split);
-    solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend)
-}
-
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec<Body>>> {
