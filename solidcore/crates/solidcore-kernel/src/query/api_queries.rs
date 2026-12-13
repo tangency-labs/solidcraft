@@ -946,11 +946,22 @@ pub fn material_points(k: &Kernel, brep: &mut Brep, max: usize) -> Result<Vec<Po
     if max == 0 {
         return Ok(Vec::new());
     }
-    let stride = faces.len().div_ceil(max).max(1);
+    // Every `stride`-th face, `stride` the least that leaves at most `max` of them: the length
+    // over `max`, rounded up (`max` is not zero here).
+    let extra = usize::from(faces.len().checked_rem(max).is_some_and(|rest| rest > 0));
+    let stride = faces
+        .len()
+        .checked_div(max)
+        .map_or(1, |whole| whole.saturating_add(extra))
+        .max(1);
     let tol = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
     let first = 0.01 * brep_bounding_box(k, brep, false)?.size().length();
     let mut probes = Vec::new();
-    for &f in faces.iter().step_by(stride) {
+    for (_, &f) in faces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.checked_rem(stride) == Some(0))
+    {
         k.check_cancelled(OP)?;
         let Some(p) = ignored(face_internal_point(k, brep, f))? else {
             continue;
