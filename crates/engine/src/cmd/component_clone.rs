@@ -1202,7 +1202,10 @@ fn build_to(
             .filter_map(|name| source.plastic_rule(name))
             .collect();
         let rule_expressions = rules.iter().flat_map(|rule| rule.fields().map(|(_, e, _)| e.clone()));
-        copy_user_parameters(&mut scratch, source, &feats, rule_expressions.collect(), &mut parameters)?;
+        // So do the planes of the images that come along.
+        let image_expressions =
+            source.canvases.iter().filter(|c| components.contains_key(&c.component)).flat_map(|c| solidcraft_doc::plane_expressions(&c.plane));
+        copy_user_parameters(&mut scratch, source, &feats, rule_expressions.chain(image_expressions).collect(), &mut parameters)?;
     }
     for (old, new) in &parameters {
         if let Some(comment) = source.param_comments.get(old) {
@@ -1493,19 +1496,23 @@ fn build_to(
             };
             let mut copy = image.clone();
             copy.component = new_component;
-            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, Some(&placements)).map_err(|e| bad(CMD, e.to_string()))?;
+            // Offsets typed in another design's units keep them.
+            if let Some((units, values)) = &other_units {
+                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
+                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
+                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "image plane")) };
+                copy.plane = plane;
+            }
+            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
+                .map_err(|e| bad(CMD, e.to_string()))?;
             if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&image.plane)) {
-                if bodies.contains_key(&original.target.body) {
-                    anchor.component =
-                        *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
-                    anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
-                }
+                anchor.component =
+                    *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
                 anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
             }
-            if let Some(follows) = &mut copy.anchor
-                && let Some(new) = features.get(&follows.sketch)
-            {
-                follows.sketch = *new;
+            if let Some(follows) = &mut copy.anchor {
+                follows.sketch = *features.get(&follows.sketch).ok_or_else(|| bad(CMD, "followed sketch is outside the copy"))?;
             }
             Ok(copy)
         })();
@@ -1556,7 +1563,7 @@ fn build_to(
     };
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
-    notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: its plane is outside the copy")));
+    notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
         if cloned_feature_ids.contains(&feature.id)
