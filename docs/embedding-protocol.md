@@ -21,7 +21,10 @@ Three rules shape the protocol:
 3. **Design data does not travel through this protocol.** Geometry and models stay in the apps' own
    files: the protocol names a file ([Design](#design)), never its contents. Live design updates use
    SolidCraft's control channel ([control protocol](control-protocol.md)).
-4. **The host decides what it shows of the guest.** The guest offers its surfaces and tool sets;
+4. **One app, as far as the user can tell.** Inside the host the guest looks and behaves like the
+   host: the host's theme, language, units and navigation, and its messages where the host shows
+   its own ([Shared look and preferences](#shared-look-and-preferences)).
+5. **The host decides what it shows of the guest.** The guest offers its surfaces and tool sets;
    the host places the ones it wants and keeps its own menu, workspace switcher and way back. The
    guest never takes the host's controls into its own interface.
 
@@ -85,6 +88,9 @@ Wayland: `wl_registry`, one version per interface.
 | `document` | 1 | no | `Save`, `Saved`, `Modified` |
 | `design` | 1 | no | `DesignOpened`, `DesignChanged`, `DesignClosed`, `DesignTaken`, `DesignRefused` |
 | `commands` | 1 | no | `Run`, `Ran` |
+| `look` | 1 | no | `Look`, `LookTaken` |
+| `preferences` | 1 | no | `Preferences`, `PreferencesTaken` |
+| `notices` | 1 | no | `Notice` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
 feature is the lower of the two. A feature only one side lists is off. When `core` is missing on
@@ -440,6 +446,108 @@ through the host, without a second connection, a second port or a second token.
   script can mix both apps' commands in order.
 - `Json` is any JSON value; in version 2's postcard encoding it travels as its JSON text.
 
+## Shared look and preferences
+
+Rule 4: inside the host the guest takes the host's look and the preferences both apps have, so the
+user sees one app. While embedded the host's values win; when the guest runs on its own again, its
+own come back. Three features: `look` (what things look like), `preferences` (how things behave and
+read), `notices` (where messages show).
+
+General rules for all three:
+
+- The host sends the whole current state once after `Welcome`, and again whenever any part of it
+  changes (the user changed a setting, the system switched to night). There are no deltas: each
+  message replaces the last.
+- The guest applies it for this session only. It never writes the host's values into its own saved
+  settings, and does not offer them in its own settings window while embedded: the guest's
+  settings for them show as set by the host (or are hidden), so there is one place to change them,
+  the host's.
+- The guest answers each with what it applied, so the host can tell the user what did not carry
+  over (an older guest, a language the guest does not have).
+- Settings only one app has (FieldCraft's solver threads, SolidCraft's sketch snapping) stay each
+  app's own and are not sent.
+
+### Look
+
+Feature `look`. Wayland: none; a compositor never themes its clients.
+
+```
+host   Look { serial: u32, theme: ThemeState }
+guest  LookTaken { serial: u32, applied: bool, reason: Option<String> }
+```
+
+`ThemeState` is the host's look as resolved, never a theme name the guest would have to resolve on
+its own (a guest may not have the host's theme files, or the user's edits to them):
+
+| Field | What |
+|---|---|
+| `tokens_version` | the version of the shared token contract (`solidcraft_theme::TOKENS_VERSION`) the tokens below follow |
+| `tokens` | every colour and size the interface draws with: the host's resolved `solidcraft_theme::Tokens`, after the theme file, the user's accent, panel opacity and surface brightness |
+| `dark` | whether the interface is dark |
+| `viewport_dark` | the 3D view's own light or dark, when the user set it apart from the interface (`None`: as `dark`) |
+| `view_background` | the 3D view's background (`ViewBackground`: top, middle, bottom) |
+| `color_vision` | the colour vision mode (`Off`, `Protan`, `Deutan`, `Tritan`) |
+| `font` | the interface font family, and its scale (1.0: the theme's sizes) |
+| `motion` | `Full` or `Reduced`: whether animations play |
+| `blur` | whether panels blur what is behind them |
+
+- The guest installs them as its own look (FieldCraft: `solidcraft_theme::set_custom` with the
+  tokens, `set_vision`, `set_viewport_background`, its font and motion settings), so every widget
+  of the shared kit and every colour of its own that derives from the tokens follows.
+- `tokens_version` differing from the guest's: the guest applies `dark`, `color_vision`,
+  `view_background`, `font` and `motion` only, keeps its own palette and answers
+  `applied: false` with the reason. Both apps take their theme crate from one commit while the
+  protocol is a prototype, so this does not happen between builds of one release.
+- `scale` (pixels per point) is not in `Look`: it belongs to where a surface is shown, and travels
+  with its size (`Welcome`, `Resize`, `PartPlaced`).
+
+### Preferences
+
+Feature `preferences`. Wayland: none.
+
+```
+host   Preferences { serial: u32, values: Vec<(String, Json)> }
+guest  PreferencesTaken { serial: u32, applied: Vec<String>, refused: Vec<(String, String)> }
+```
+
+A preference is a well-known key and its value; a guest applies the keys it knows and lists the rest
+in `refused` with why (unknown key, value it cannot take). New keys are added here, never renamed.
+Version 1's keys:
+
+| Key | Value | FieldCraft applies it as |
+|---|---|---|
+| `language` | a BCP 47 tag (`"en"`, `"de"`, `"ja"`) | its interface language, falling back to English as it does on its own |
+| `units.length` | `"mm"`, `"cm"`, `"m"`, `"in"`, `"ft"` | the length unit of its display system (an override on its preset) |
+| `units.angle` | `"deg"`, `"rad"` | the angle unit of its display system |
+| `units.decimals` | integer 0–10 | the decimals it shows lengths with |
+| `navigation.preset` | the host's navigation preset id, from the ids both apps share (`"fusion"`, `"right-drag-orbit"`, `"solidworks"`, `"creo"`, `"catia"`, `"nx"`, `"inventor"`, `"alias"`, `"maya"`, `"blender"`, `"tinkercad"`, `"freecad"`, `"hfss"`) | its `nav_preset`, so the same mouse buttons orbit, pan and zoom in both |
+| `navigation.zoom_reversed` | bool | its `reverse_zoom` |
+| `navigation.zoom_to_cursor` | bool | zooming toward the pointer |
+| `navigation.orbit_around_pick` | bool | orbiting about the point under the pointer |
+| `ribbon.labels` | `"labels"` or `"icons"` | its ribbon's labels |
+| `tooltips` | bool | whether hover help shows |
+| `space_mouse` | the host's 3D mouse settings (speed, axes, dominant axis) | the host owns the device; the guest takes its settings for what the host forwards |
+
+- The host sends only what the user can see change in the guest. Keys a guest refuses stay the
+  guest's own; the host may say so once in its settings window (FieldCraft: "Set in FieldCraft").
+
+### Notices
+
+Feature `notices`. Wayland: none.
+
+```
+guest  Notice { text: String, level: Level, action: Option<(String, String)> }
+```
+
+The guest's status messages and toasts show where the host shows its own (SolidCraft: its status
+line and notification stack), in the host's style, rather than in a status bar of the guest's.
+
+- `level` is `Info`, `Done`, `Warning` or `Error`. `text` is already in the language the guest was
+  given (`preferences`' `language`).
+- `action` is an optional button: its label and a command of the guest's (a method of its control
+  channel, as `commands` runs them); clicking it makes the host send that as `Run`.
+- A guest that sends notices draws no status bar or toasts of its own while embedded.
+
 ## Clipboard
 
 Feature `clipboard`. Wayland: `wl_data_device` (the selection only).
@@ -535,6 +643,8 @@ with these parts of version 2 already in:
     its view rather than testing it against its own depth;
   - `design`: all five messages, `bodies` included;
   - `commands`: `Run` and `Ran`.
+
+  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences` and `notices`.
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the
