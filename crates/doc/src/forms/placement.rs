@@ -2,7 +2,7 @@
 use crate::{DocError, Mat, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::services::form_affine as affine;
+use solidcraft_kernel::form_maths as affine;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

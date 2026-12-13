@@ -8,6 +8,8 @@
 pub mod assemble;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's Forms maths, each call refused or unanswered.
+pub mod form_services;
 /// The stub build's hidden lines: kernel-api's values, every drawing refused.
 pub mod hlr;
 /// The stub build's check of an import's parts (none runs) and its STEP reads (refused).
