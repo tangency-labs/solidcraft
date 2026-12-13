@@ -112,6 +112,122 @@ fn free_occurrences_asked_again_measures_no_distance_again() {
     assert_eq!(again, first);
 }
 
+/// When `exact_bounds` fails (such as under cancellation) on a body with an unmeshed face,
+/// `resolve_boxes` returns the outline-bounds fallback without keeping it in `PairCache`: the
+/// next call works the box out again, succeeds in `exact_bounds`, keeps the exact box, and a
+/// third call reuses it.
+#[test]
+fn fallback_box_after_failed_exact_bounds_is_worked_out_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", &json!({"radius": 5, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    let st = s.world_state().unwrap();
+    let solid = &st.bodies;
+    assert_eq!(solid.len(), 1);
+    assert!(solid[0].geometry_key().is_some());
+    let key = |i: usize| solid.get(i).and_then(|b| b.geometry_key());
+
+    // Call 1 under a stopped token: `exact_bounds()` fails and `complete_unmeshed_box` falls back
+    // to `outline_bounds()`, which must not be kept in `PairCache`.
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| solid[0].body.exact_bounds()).is_err(), "exact_bounds must fail under a stopped token");
+    BOXES_MADE.with(|c| c.set(0));
+    let (boxes_1, incomplete_1) = stop.within(|| {
+        super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
+            super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
+        })
+    });
+    assert_eq!(BOXES_MADE.with(Cell::get), 1);
+    assert_eq!(incomplete_1, vec![true]);
+    assert!(!boxes_1[0].is_empty());
+    assert!(s.clearance_cache.lock().unwrap().1.boxes.is_empty(), "outline fallback box must not be kept");
+
+    // Call 2 without stop: the box is worked out again, `exact_bounds()` succeeds, covers the
+    // full radius-5 sphere, and is kept in `PairCache`.
+    BOXES_MADE.with(|c| c.set(0));
+    let (boxes_2, incomplete_2) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
+        super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
+    });
+    assert_eq!(BOXES_MADE.with(Cell::get), 1, "next call must recompute after a failed exact_bounds");
+    assert_eq!(incomplete_2, vec![true]);
+    assert!(
+        boxes_2[0].min.x <= -5.0
+            && boxes_2[0].max.x >= 5.0
+            && boxes_2[0].min.y <= -5.0
+            && boxes_2[0].max.y >= 5.0
+            && boxes_2[0].min.z <= -5.0
+            && boxes_2[0].max.z >= 5.0,
+        "exact box must cover the sphere: {:?}",
+        boxes_2[0]
+    );
+    assert_eq!(s.clearance_cache.lock().unwrap().1.boxes.len(), 1);
+
+    // Call 3: now that the exact box is kept, no box is worked out again.
+    BOXES_MADE.with(|c| c.set(0));
+    let (boxes_3, incomplete_3) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
+        super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
+    });
+    assert_eq!(BOXES_MADE.with(Cell::get), 0, "exact box must be reused once kept");
+    assert_eq!(boxes_3, boxes_2);
+    assert_eq!(incomplete_3, vec![true]);
+}
+
+/// When a shape is missing (`shapes[i]` is `None`), `measure_nearest_pair` returns `Ok(None)` and
+/// `resolve_nearest` does not keep that `None` in `PairCache`: the next call with both shapes
+/// present measures the pair again, returns its exact distance, and caches it for later calls.
+#[test]
+fn missing_shape_nearest_distance_is_worked_out_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "operation": "new", "body_name": "B"}));
+    let st = s.world_state().unwrap();
+    let solid = &st.bodies;
+    assert_eq!(solid.len(), 2);
+    let tol = 1e-6_f64;
+    let distance_key = |i: usize, j: usize| Some((solid.get(i)?.geometry_key()?, solid.get(j)?.geometry_key()?, tol.to_bits()));
+    assert!(distance_key(0, 1).is_some());
+
+    let mesh_a = solid[0].mesh();
+    let mesh_b = solid[1].mesh();
+    let shape_b = solidcraft_kernel::DistanceShape::new(&solid[1].body, &mesh_b, solid[1].display_tol());
+
+    // Call 1 with body 0's shape missing: returns `Ok(None)` and must not cache it.
+    let missing_shapes: [Option<solidcraft_kernel::DistanceShape<'_>>; 2] = [None, Some(shape_b)];
+    NEAREST_MEASURED.with(|c| c.set(0));
+    let first = super::super::resolve_nearest(&[(0, 1)], &s.clearance_cache, distance_key, |pairs| {
+        Some(pairs.iter().map(|&(i, j)| super::super::measure_nearest_pair(&missing_shapes, i, j, tol)).collect())
+    });
+    assert_eq!(NEAREST_MEASURED.with(Cell::get), 1);
+    assert!(matches!(first.as_slice(), [Ok(None)]), "missing shape must yield Ok(None)");
+    assert!(s.clearance_cache.lock().unwrap().1.distances.is_empty(), "Ok(None) from a missing shape must not be kept");
+
+    // Call 2 with both shapes present: the pair is measured again and yields the exact 6 mm gap.
+    let shape_a = solidcraft_kernel::DistanceShape::new(&solid[0].body, &mesh_a, solid[0].display_tol());
+    let shape_b = solidcraft_kernel::DistanceShape::new(&solid[1].body, &mesh_b, solid[1].display_tol());
+    let present_shapes = [Some(shape_a), Some(shape_b)];
+    NEAREST_MEASURED.with(|c| c.set(0));
+    let second = super::super::resolve_nearest(&[(0, 1)], &s.clearance_cache, distance_key, |pairs| {
+        Some(pairs.iter().map(|&(i, j)| super::super::measure_nearest_pair(&present_shapes, i, j, tol)).collect())
+    });
+    assert_eq!(NEAREST_MEASURED.with(Cell::get), 1, "next call must measure the pair again");
+    match second.as_slice() {
+        [Ok(Some(d))] => assert!((*d - 6.0).abs() < 1e-6, "expected 6.0 mm, got {d}"),
+        other => panic!("expected Ok(Some(6.0)), got {other:?}"),
+    }
+    assert_eq!(s.clearance_cache.lock().unwrap().1.distances.len(), 1);
+
+    // Call 3: the measured distance is now kept and reused without re-measuring.
+    NEAREST_MEASURED.with(|c| c.set(0));
+    let third = super::super::resolve_nearest(&[(0, 1)], &s.clearance_cache, distance_key, |pairs| {
+        Some(pairs.iter().map(|&(i, j)| super::super::measure_nearest_pair(&present_shapes, i, j, tol)).collect())
+    });
+    assert_eq!(NEAREST_MEASURED.with(Cell::get), 0, "measured distance must be reused once kept");
+    match third.as_slice() {
+        [Ok(Some(d))] => assert!((*d - 6.0).abs() < 1e-6, "expected 6.0 mm, got {d}"),
+        other => panic!("expected Ok(Some(6.0)), got {other:?}"),
+    }
+}
+
 /// Pins of six sizes, each placed 25 times on a 12 mm grid on a grounded plate, all free: 151
 /// bodies.
 fn pin_grid() -> Session {
