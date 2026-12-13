@@ -1628,21 +1628,26 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// The Dimension tool measures a body's full circle wherever on it the click is: the point where
-/// the circle starts and ends is no corner of the body, so there the edge is picked, not a vertex.
+/// the circle starts and ends is no corner of the body, so there the circle is picked, not a
+/// vertex. A vertex another edge ends at stays one.
 pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<Hit>) -> Vec<Hit> {
     if tool.is_none_or(|t| t.cmd != "sketch.dimension") || !hits.iter().any(|h| matches!(h, Hit::Vertex { .. })) {
         return hits;
     }
     let st = crate::open_meshing::session_world(&app.session);
-    let starts: Vec<(String, cad_values::Vec3)> = hits
-        .iter()
-        .filter_map(|h| {
-            let Hit::Edge { body, index, .. } = h else { return None };
-            let circle = solidcraft_engine::kernel::edge_circle(&st.body(body)?.body, *index)?;
-            (circle.start.dist(circle.end) < 1e-9 * (1.0 + circle.radius)).then(|| (body.clone(), circle.start))
-        })
-        .collect();
-    hits.retain(|h| !matches!(h, Hit::Vertex { body, point } if starts.iter().any(|(b, at)| b == body && at.dist(*point) < 1e-6)));
+    for h in &mut hits {
+        let Hit::Vertex { body, point } = h else { continue };
+        let Some(b) = st.body(body) else { continue };
+        let mesh = b.mesh();
+        let mut ending = mesh.edges.iter().enumerate().filter(|(i, e)| {
+            mesh.edge_pickable(*i) && [e.first(), e.last()].into_iter().flatten().any(|p| p.dist(*point) < 1e-9 * (1.0 + point.len()))
+        });
+        let (Some((index, e)), None) = (ending.next(), ending.next()) else { continue };
+        let whole = solidcraft_engine::kernel::edge_circle(&b.body, index).is_some_and(|c| c.start.dist(c.end) < 1e-9 * (1.0 + c.radius));
+        if whole {
+            *h = Hit::Edge { body: body.clone(), index, mid: crate::viewport::polyline_mid(e), point: *point };
+        }
+    }
     hits
 }
 
