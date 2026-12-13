@@ -134,6 +134,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             PlasticRule { name: name.clone(), ..base }
         }
     };
+    let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     if let Some(m) = str_(p, "material") {
         rule.material = m.chars().take(128).collect();
     }
@@ -147,7 +148,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    rule.units = super::sheet::typed_rule_units(s, p, rule.fields(), &rule.units);
+    rule.units = super::sheet::typed_rule_units(s, p, rule.fields(), &before, &rule.units);
     let (vals, _) = s.doc.param_values();
     s.doc.plastic_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
     let changed = s.doc.plastic_rule(&name).as_ref() != Some(&rule);
@@ -914,6 +915,34 @@ mod tests {
         assert!(rel(cut, want) < 1e-6, "{cut} {want}");
         let (_, _, explicit) = grooved("0.1 in", "0.01 in");
         assert!(rel(cut, explicit) < 1e-9, "{cut} {explicit}");
+    }
+
+    /// The Plastic Rules dialog sends every field on OK. An OK that changes only the material
+    /// restates a 0.62 inch design's thickness `w - 0.15` as it was: it stays 4.93 mm.
+    #[test]
+    fn restating_an_old_rules_fields_while_changing_its_material_keeps_its_thickness() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+        run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "active": true}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for rule in saved["plastic"]["rules"].as_array_mut().unwrap() {
+            rule.as_object_mut().unwrap().remove("units");
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        let mut p = serde_json::Map::new();
+        p.insert("name".into(), json!("P"));
+        for (k, text, _) in old.doc.plastic_rule("P").unwrap().fields() {
+            if !text.is_empty() {
+                p.insert(k.into(), json!(text));
+            }
+        }
+        p.insert("material".into(), json!("Nylon 6"));
+        let reply = run(&mut old, "plastic.manage_rules", Value::Object(p));
+        let thickness = reply["rule"]["values"]["thickness"].as_f64().unwrap_or(f64::NAN);
+        assert!((thickness - 4.93).abs() < 1e-9, "{thickness} mm: {reply}");
+        let rule = old.doc.plastic_rule("P").unwrap();
+        assert_eq!((rule.material.as_str(), rule.units.as_str()), ("Nylon 6", ""));
     }
 
     /// When two bodies touch flush, `plastic.boss`, `plastic.snap_fit`, and `plastic.rest` with

@@ -676,6 +676,33 @@ fn an_inch_design_saved_before_rules_kept_their_unit_keeps_its_sheet_thickness()
     assert!(rel(volume(&mut old), 100.0 * 60.0 * (5.08 - 0.15)) < 1e-9, "{}", volume(&mut old));
 }
 
+/// The Sheet Metal Rules dialog sends every field on OK, typed or not. An OK that changes only the
+/// material restates `w - 0.15` as it was, so the 0.62 inch design's 4.93 mm sheet stays 4.93 mm.
+#[test]
+fn restating_an_old_rules_fields_while_changing_its_material_keeps_its_sheet_thickness() {
+    let mut s = Session::default();
+    inch_rule(&mut s);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for rule in saved["sheet"]["rules"].as_array_mut().unwrap() {
+        rule.as_object_mut().unwrap().remove("units");
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    base(&mut old, 100.0, 60.0);
+    assert!(rel(volume(&mut old), 100.0 * 60.0 * (5.08 - 0.15)) < 1e-9, "{}", volume(&mut old));
+    let mut p = serde_json::Map::new();
+    p.insert("name".into(), json!("R"));
+    for (k, text, _) in old.doc.sheet_rule(Some("R")).fields() {
+        if !text.is_empty() {
+            p.insert(k.into(), json!(text));
+        }
+    }
+    p.insert("material".into(), json!("Aluminium"));
+    run(&mut old, "sheet.manage_rules", Value::Object(p));
+    assert_eq!(old.doc.sheet_rule(Some("R")).material, "Aluminium");
+    assert!(old.doc.sheet_rule(Some("R")).units.is_empty(), "{:?}", old.doc.sheet_rule(Some("R")).units);
+    assert!(rel(volume(&mut old), 100.0 * 60.0 * (5.08 - 0.15)) < 1e-9, "{}", volume(&mut old));
+}
+
 /// Switching an inch design to millimetres keeps what its rule makes: `w - 0.15` stays a
 /// 0.05 in (1.27 mm) sheet, and the rule's text is not changed.
 #[test]

@@ -1662,11 +1662,14 @@ pub(crate) fn sheet_rule_name(v: &Value) -> std::result::Result<&str, &'static s
 
 /// The unit a sheet metal or plastic rule reads its bare numbers in after `p` types into it
 /// (#9015): the design's, once none of its length `fields` that `p` leaves as they were reads a
-/// bare number; else the unit they were typed in (`now`), so they keep what they make.
+/// bare number; else the unit they were typed in (`now`), so they keep what they make. A field is
+/// typed only when `p` gives it text other than the rule had (`before`, by field name): the rule
+/// dialogs send every field on OK, and restating a field is not typing it.
 pub(super) fn typed_rule_units<'a>(
     s: &Session,
     p: &Value,
     fields: impl IntoIterator<Item = (&'static str, &'a String, solidcraft_doc::expr::Kind)>,
+    before: &[(&'static str, String)],
     now: &str,
 ) -> String {
     use solidcraft_doc::expr::{Kind, Value as Quantity};
@@ -1678,8 +1681,10 @@ pub(super) fn typed_rule_units<'a>(
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
     };
-    let kept =
-        fields.into_iter().any(|(k, e, kind)| kind == Kind::Length && expr(p, k).is_none() && solidcraft_doc::expr::reads_bare_length(e, &look));
+    let typed = |k: &str| {
+        expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let kept = fields.into_iter().any(|(k, e, kind)| kind == Kind::Length && !typed(k) && solidcraft_doc::expr::reads_bare_length(e, &look));
     if kept { now.to_string() } else { s.doc.rule_units() }
 }
 
@@ -1713,6 +1718,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
+    let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     let picked = library_material(cmd, p, &mut rule)?;
     for (k, slot) in rule.fields_mut() {
         if let Some(e) = expr(p, k) {
@@ -1755,7 +1761,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
         let display = display.as_str().and_then(sheet::AngleDisplay::parse);
         rule.angle_display = display.ok_or_else(|| bad(cmd, "`angle_display` must be bend or included"))?.name().into();
     }
-    rule.units = typed_rule_units(s, p, rule.fields(), &rule.units);
+    rule.units = typed_rule_units(s, p, rule.fields(), &before, &rule.units);
     let (vals, _) = s.doc.param_values();
     let values = s.doc.rule_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
     let doc = s.doc_mut();
