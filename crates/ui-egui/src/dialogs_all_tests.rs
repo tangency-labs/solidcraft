@@ -808,10 +808,31 @@ fn check_form(command: &str, labels: &[&str]) {
 /// Draw the dialog's form three times, as the card does, with its header and footer.
 fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     let spec = solidcraft_engine::find_command(command).unwrap();
-    for _ in 0..3 {
+    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open, one
+    // pointer step a frame.
+    let mut clicking = (command == "solid.align").then_some(0);
+    for _ in 0..if clicking.is_some() { 6 } else { 3 } {
+        let at = scenario::rect_of("dialog:section:Options").map(|r| r.center());
         scenario::clear_handles();
+        let events = match (clicking, at) {
+            (Some(step @ 0..=2), Some(pos)) => {
+                clicking = Some(step + 1);
+                let button =
+                    |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![button(true)],
+                    _ => vec![button(false)],
+                }
+            }
+            _ => Vec::new(),
+        };
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
@@ -1697,6 +1718,58 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     d.inputs[0].items = picks;
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
+
+/// A cell grid, sweep or sheet made from every profile of its sketch (a command with no
+/// `profiles`) stays so through Edit Feature and an unchanged OK, as an extrude does: an area
+/// drawn in the sketch afterwards is used too, as it is when the feature was never edited.
+#[test]
+fn an_unchanged_edit_keeps_every_profile_of_a_cell_grid_sweep_and_sheet() {
+    use solidcraft_engine::doc::FeatureKind;
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let plate = vec![("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}))];
+    let path = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "Path"})),
+        ("sketch.line", json!({"points": [[0, 0], [0, 30]]})),
+        ("sketch.finish", json!({})),
+    ];
+    let grid = json!({"sketch": "Field", "shape": "square", "size": 10, "web": 2, "clip": "whole", "anchor": [6, 6, 0], "depth": 1.5});
+    let cases = [
+        (plate, "solid.cell_grid", grid),
+        (path, "solid.sweep", json!({"sketch": "Field", "path_sketch": "Path", "path": ["l1"]})),
+        (Vec::new(), "sheet.flange", json!({"sketch": "Field"})),
+    ];
+    for (setup, command, params) in cases {
+        let mut volumes = Vec::new();
+        for edit in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            for (id, p) in &setup {
+                h.app.run(id, p.clone()).unwrap();
+            }
+            let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            if edit {
+                h.app.edit_feature(id);
+                let d = h.app.dialog.take().expect("an editor");
+                crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+                let kind = &h.app.session.doc.feature(id).unwrap().kind;
+                let all = matches!(
+                    kind,
+                    FeatureKind::CellGrid { profiles: ProfileSel::All, .. }
+                        | FeatureKind::Sweep { profiles: ProfileSel::All, .. }
+                        | FeatureKind::SheetBase { profiles: ProfileSel::All, .. }
+                );
+                assert!(all, "{command}: {kind:?}");
+            }
+            h.app.run("sketch.edit", json!({"sketch": "Field"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [32, 0], "p1": [62, 62]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            volumes.push(volume(&mut h));
+        }
+        assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{command}: {volumes:?}");
+    }
+}
 /// The anchor takes a construction point as well as a vertex: the command gets its point; a
 /// pick that names no point in the model is refused.
 #[test]
@@ -1804,7 +1877,7 @@ fn cell_grid_edit_sends_a_re_picked_anchor_even_at_the_point_it_showed() {
 
 form_case!(replace_face, "solid.replace_face", []);
 form_case!(boundary_fill, "solid.boundary_fill", ["Cells", "Operation"]);
-form_case!(align, "solid.align", ["Object Type", "From Snap", "To Snap"]);
+form_case!(align, "solid.align", ["Object Type"]);
 
 /// Edit Feature opens Cell Grid with every stored value, and OK without a change makes the same
 /// feature again: the shape, the grid, the clip, the anchor and the targets.
@@ -1897,6 +1970,9 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
 
+    // Object Type is under Options, which start folded.
+    h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
+    h.frames(2);
     // Switching Object Type to Bodies and back restores the preselected occurrence.
     mirror_object_type(&mut h, "Bodies");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Bodies");
@@ -1974,6 +2050,11 @@ form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Ope
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
 form_case!(torus, "solid.torus", ["ui.major_radius", "ui.minor_radius", "Operation"]);
 form_case!(cone, "solid.cone", ["ui.diameter", "ui.top_diameter", "ui.height", "Operation"]);
+form_case!(
+    wedge,
+    "solid.wedge",
+    ["ui.length", "ui.width", "ui.height", "ui.wedge_top_x_min", "ui.wedge_top_x_max", "ui.wedge_top_z_min", "ui.wedge_top_z_max", "Operation"]
+);
 form_case!(coil, "solid.coil", ["ui.diameter", "ui.revolutions", "ui.pitch", "ui.section_size", "ui.direction", "Operation"]);
 form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
@@ -2388,6 +2469,120 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
+/// on the solid under the same point.
+#[test]
+fn surface_editor_keeps_the_surface_where_it_lies_on_a_solid() {
+    for (command, params) in [
+        ("surface.reverse_normal", json!({"faces": [[20, 15, 20]]})),
+        ("surface.offset", json!({"faces": [[20, 15, 20]], "distance": 1})),
+        ("surface.untrim", json!({"holes": [], "outer": true})),
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 0})).unwrap();
+        let copy = h.app.session.model.state().bodies.last().unwrap().name.clone();
+        let mut params = params;
+        if command == "surface.untrim" {
+            params["face"] = json!({"body": copy, "point": [20, 15, 20]});
+        } else {
+            params["body"] = json!(copy);
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1["params"].clone();
+        let body = sent.get("body").or_else(|| sent.pointer("/face/body")).and_then(Value::as_str);
+        assert_eq!(body, Some(copy.as_str()), "{command}: {sent}");
+    }
+}
+
+/// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
+/// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
+#[test]
+fn fillet_editor_keeps_a_setback_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    // Three edges meeting at the corner shown at (80, 0, 10), a G2 patch there set back 4 mm.
+    let fillet =
+        json!({"edges": [[65, 0, 10], [80, 10, 10], [80, 0, 5]], "radius": 2, "corner": "g2", "setbacks": [{"vertex": [80, 0, 10], "distance": 4}]});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    h.app.edit_feature(id);
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    let vertex = commands.iter().find_map(|(_, p)| p.pointer("/params/setbacks/0/vertex").or_else(|| p.pointer("/setbacks/0/vertex")).cloned());
+    let vertex: Option<Vec<f64>> = vertex.and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()));
+    assert!(
+        vertex.as_ref().is_some_and(|v| v.len() == 3 && (v[0] - 80.0).abs() < 1e-9 && v[1].abs() < 1e-9 && (v[2] - 10.0).abs() < 1e-9),
+        "{commands:?}"
+    );
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
+}
+
+/// Edit Feature of a fillet with a radius per edge keeps each edge's own radius on OK; a changed
+/// Radius field gives every edge that radius.
+#[test]
+fn fillet_editor_keeps_each_edges_radius() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let fillet = json!({"edges": [[20, 0, 20], [20, 30, 20]], "radius": 2, "edge_radii": [2, 5], "tangent_chain": false});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let params = |h: &Harness, radius: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Fillet { radius, .. }) = (radius, &mut d.kind) {
+            *radius = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    h.app.edit_feature(id);
+    assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
+    assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
+    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
+}
+
+/// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
+/// Margin field gives every side that margin.
+#[test]
+fn bounding_solid_editor_keeps_each_sides_margin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let margins = json!(["1", "2", "3", "4", "5", "6"]);
+    let made = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margins": margins})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    let params = |h: &Harness, typed: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Stock { margin }) = (typed, &mut d.kind) {
+            *margin = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    assert_eq!(params(&h, None)["margins"], margins);
+    assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let id = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margin": "1 + 1", "margins": margins})).unwrap();
+    h.app.edit_feature(id["feature"].as_u64().unwrap());
+    // The margins were saved with the design's unit.
+    assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
+}
+
 #[test]
 fn face_editor_refills_named_faces_after_sketch_resize() {
     for (command, params) in
@@ -2467,6 +2662,49 @@ fn dogbone_editor_reads_bare_lengths_in_the_design_unit() {
         let text = params[key].as_str().unwrap_or_default();
         let got = h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
         assert!(text.ends_with(" in") && (got - mm).abs() < 1e-9, "{key}: {text} is {got} mm");
+    }
+}
+
+/// Features made in a millimetre design keep their bare numbers, which are millimetres. After the
+/// design is switched to inches, Edit Feature and OK with nothing changed must keep every size:
+/// a perforation's holes, a stock's per-side margins and a tapped hole's thread depth were sent
+/// back as bare numbers and read as inches (3 mm holes became 3 in).
+#[test]
+fn an_unchanged_edit_after_switching_to_inches_keeps_saved_millimetres() {
+    let plate = [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ];
+    let block = [("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Block"}))];
+    let cases: [(&[(&str, Value)], &str, Value); 3] = [
+        (&plate, "sheet.perforate", json!({"diameter": 3, "pitch": 6, "margin": 4, "pattern": "square", "cut": "model"})),
+        (&block, "solid.bounding_solid", json!({"bodies": ["Block"], "margins": [1, 2, 3, 4, 5, 6]})),
+        (&block, "solid.hole", json!({"position": [30, 20, 20], "thread": "M6", "depth": 12, "thread_depth": 8})),
+    ];
+    for (setup, command, params) in cases {
+        let mut h = Harness::new();
+        for (id, p) in setup {
+            h.app.run(id, p.clone()).unwrap();
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let sizes = |h: &Harness| {
+            let doc = &h.app.session.doc;
+            let inputs = doc.feature(id).unwrap().kind.inputs();
+            inputs.into_iter().map(|(label, e, kind)| (label, doc.eval(&e, kind).unwrap())).collect::<Vec<_>>()
+        };
+        let volume = |h: &Harness| -> f64 {
+            let state = h.app.session.world_state().unwrap();
+            state.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
+        };
+        let (before, volume_before) = (sizes(&h), volume(&h));
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().expect("an editor");
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(sizes(&h), before, "{command}");
+        assert!((volume(&h) - volume_before).abs() < 1e-6, "{command}: {} became {}", volume_before, volume(&h));
     }
 }
 
@@ -2942,7 +3180,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
 
 #[test]
 fn picked_geometry_list_resolves_only_visible_labels() {
-    use solidcraft_panel_layout::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
     let h = Harness::new();
     let count = 50_000;
     let calls = std::cell::Cell::new(0);
@@ -2963,7 +3201,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, lit: None, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -3653,6 +3891,125 @@ fn coil_edits_keep_the_expressions_of_an_axis_origin() {
     assert_eq!(h.app.session.doc.eval_point(origin).unwrap(), Vec3::new(30.0, 0.0, 0.0));
 }
 
+/// Edit Coil never shows a saved axis as JSON (#29824). A line saved as a point and a direction
+/// (typed as a command, or a straight 3D sketch line picked in the window) and an edge whose body
+/// was deleted have no pick: the Axis row holds them and its tooltip says what they are, there is
+/// no Direction field for them, and OK on the untouched window keeps the coil's axis and body.
+#[test]
+fn coil_edit_describes_a_saved_line_or_a_lost_edge_in_words() {
+    fn shows_json(h: &Harness) -> Vec<String> {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().filter(|t| t.contains("{\"")).map(str::to_owned).collect()
+    }
+    fn measured(h: &mut Harness) -> Value {
+        h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"].clone()
+    }
+    /// Opens Edit Coil on `feature`, checks what the window shows and returns the Axis tooltip.
+    fn edit(h: &mut Harness, feature: u64, case: &str) -> String {
+        h.app.edit_feature(feature);
+        h.frames(4);
+        assert_eq!(shows_json(h), Vec::<String>::new(), "{case}: no JSON in the window");
+        assert!(scenario::handle_at("dialog:ui.direction").is_none(), "{case}: the Axis row holds the axis, no Direction field");
+        assert!(h.widget("Custom Axis").is_some(), "{case}: the Axis row names a custom axis");
+        let d = h.app.dialog.as_ref().unwrap();
+        let unresolved = unresolved_coil_axis(d, &h.app.session);
+        pick_text(d, &h.app.session, h.app.preferences.origin_plane_names, 1, &d.inputs[1], None, unresolved).help
+    }
+    /// The coil as saved and the design's measures, taken before the window opens.
+    fn saved(h: &mut Harness, feature: u64) -> (Value, Value) {
+        (serde_json::to_value(&h.app.session.doc.feature(feature).unwrap().kind).unwrap(), measured(h))
+    }
+    /// OK on the untouched window keeps the saved axis and the body.
+    fn ok_keeps(h: &mut Harness, feature: u64, case: &str, before: (Value, Value)) {
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        let after = saved(h, feature);
+        assert_eq!(after.0, before.0, "{case}: the coil is saved as it was");
+        assert_eq!(after.1, before.1, "{case}: the same body");
+    }
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    // The issue's model: a profile cut as a thread about a line through (0, 60, 0).
+    h.app.run("solid.cylinder", json!({"base":[0,60,0],"radius":10,"height":30,"body_name":"Shaft","name":"Shaft"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"origin":[0,60,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"Section"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[9,4],"p1":[10.5,5.5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let line = json!({"origin":[0,60,0],"dir":[0,0,1]});
+    let thread = h
+        .app
+        .run(
+            "solid.coil",
+            json!({"sketch":"Section","axis":line,"revolutions":3,"pitch":6,"operation":"cut","targets":["Shaft"],"body_name":"Spring","name":"Thread"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = saved(&mut h, thread);
+    let help = edit(&mut h, thread, "profile about a line");
+    assert_eq!(help, "Custom axis\nOrigin: (0 mm, 60 mm, 0 mm)\nDirection: (0, 0, 1)\nClick to select a replacement axis");
+    ok_keeps(&mut h, thread, "profile about a line", before);
+
+    // A coil of its own section about a line.
+    let primitive = h
+        .app
+        .run(
+            "solid.coil",
+            json!({"axis":{"origin":[100,0,0],"dir":[0,0,1]},"diameter":10,"pitch":8,"revolutions":2,"section_size":2,"body_name":"P2"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = saved(&mut h, primitive);
+    let help = edit(&mut h, primitive, "primitive about a line");
+    assert_eq!(help, "Custom axis\nOrigin: (100 mm, 0 mm, 0 mm)\nDirection: (0, 0, 1)\nClick to select a replacement axis");
+    ok_keeps(&mut h, primitive, "primitive about a line", before);
+
+    // A straight 3D sketch line picked in the Coil window is saved as a line.
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let wire = h.app.run("sketch.line3d", json!({"points":[[405,7,3],[405,7,13]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
+    d.active = 1;
+    d.pick(&h.app.session, Sel::SketchCurve { id: wire, sketch: Some(sketch) });
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["axis"]["origin"].is_array(), "{}", commands[0].1);
+    let wound = h.app.run(&commands[0].0, commands[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    let before = saved(&mut h, wound);
+    let help = edit(&mut h, wound, "3D sketch line");
+    assert!(help.starts_with("Custom axis\nOrigin: (405 mm, 7 mm, ") && help.contains("\nDirection: (0, 0, 1)\n"), "{help}");
+    ok_keeps(&mut h, wound, "3D sketch line", before);
+
+    // An edge of a box, then the box deleted: the edge is no longer found.
+    h.app.run("solid.box", json!({"base":[600,0,0],"length":10,"width":10,"height":10,"body_name":"Box","name":"BoxF"})).unwrap();
+    let state = h.app.session.model.state();
+    let body = state.body("Box").unwrap();
+    let names = solidcraft_engine::doc::naming::edge_names(body);
+    let (index, ends) = body
+        .mesh()
+        .edges
+        .iter()
+        .enumerate()
+        .find(|(i, p)| p.len() == 2 && (p[0].x - p[1].x).abs() < 1e-9 && (p[0].y - p[1].y).abs() < 1e-9 && !names[*i].is_empty())
+        .map(|(i, p)| (i, [p[0], p[1]]))
+        .unwrap();
+    let mid = (ends[0] + ends[1]) * 0.5;
+    let edge = json!({"type":"edge","at":[mid.x,mid.y,mid.z],"name":names[index]});
+    let about_edge = h.app.run("solid.coil", json!({"axis":edge,"diameter":40,"section_size":2,"pitch":8,"revolutions":2,"body_name":"P7"})).unwrap()
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("timeline.delete", json!({"feature":"BoxF"})).unwrap();
+    let help = edit(&mut h, about_edge, "edge of a deleted body");
+    let at = [mid.x, mid.y, mid.z].map(|v| crate::length_input::shown(&h.app.session.doc, v)).join(", ");
+    assert_eq!(help, format!("Custom axis\nThe edge or face at ({at})\nClick to select a replacement axis"));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["params"]["axis"], edge, "OK keeps the saved edge for a new pick to replace");
+}
+
 #[test]
 fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
     use solidcraft_engine::doc::naming;
@@ -3736,7 +4093,10 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
         h.app.dialog.as_mut().unwrap().active = 1;
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
         h.app.set_origin_shown(false);
-        assert!(!h.app.origin_visible(), "{command} respects a hidden origin");
+        // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
+        assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
+        assert_eq!(crate::viewport::origin_axes(&h.app).len(), 3, "{command}: every origin axis");
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "{command} keeps hidden origin planes hidden");
         h.app.set_origin_shown(true);
         assert!(h.app.origin_visible(), "{command} respects a shown origin");
     }
@@ -5133,6 +5493,55 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("components").is_none(), "{p}");
 }
 
+/// Editing a body pattern can switch it to a component: OK redefines the same feature, without
+/// the body copies' options (#22942).
+#[test]
+fn editing_a_body_pattern_into_a_pattern_of_components_keeps_the_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Block"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "join": true, "name": "Row"}))
+        .unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Row").map(|f| f.id).unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    d.inputs[0].accept = crate::selection::OCCURRENCES;
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![first] }];
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["components"], json!(["Peg"]), "{params}");
+    assert!(params.get("join").is_none(), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!(h.app.session.doc.is_component_pattern(id));
+}
+
+/// A body pattern spaced up to a reference, switched to Components, drops the reference pick: a
+/// pattern of components is spaced by distance, so the picker would change nothing (#22942).
+#[test]
+fn switching_an_edited_pattern_to_components_drops_its_reference_pick() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Peg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Row").map(|f| f.id).unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    set_pattern_reference(&mut d, 0, true);
+    let has_reference = |d: &Dialog| d.inputs.iter().any(|i| i.label == PATTERN_REFERENCE_LABELS[0]);
+    assert!(has_reference(&d), "the reference pick is there to start with");
+    d.set_pattern_object_type(&h.app.session, 2);
+    assert!(!has_reference(&d), "a pattern of components has no reference pick");
+    d.set_pattern_object_type(&h.app.session, 0);
+    assert!(!has_reference(&d), "and switching back does not bring it back half made");
+}
+
 #[test]
 fn pattern_labels_show_one_placement_number_for_each_opening_in_a_copy() {
     let mut h = Harness::new();
@@ -5612,7 +6021,7 @@ fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
 #[test]
 fn dome_body_drives_a_command_without_desktop_widgets() {
     use super::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field, Quantity, validate};
+    use solidcraft_ui_intent::form::{Element, Field, Quantity, validate};
 
     struct Host {
         face: Option<Sel>,
@@ -5764,4 +6173,21 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+#[test]
+fn editing_a_surface_offset_keeps_its_tolerance() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let id = app
+        .run("surface.offset", serde_json::json!({"faces": [[0, 0, 10]], "body": "Body1", "distance": "2 mm", "tolerance": "0.5 mm"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = for_feature(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    crate::test_support::run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }

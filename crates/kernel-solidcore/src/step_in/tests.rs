@@ -1035,6 +1035,272 @@ fn a_sphere_face_that_holds_its_frames_pole_reads_as_with_the_pole_outside() {
     }
 }
 
+/// Builds the files of [`a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_whole`]:
+/// a ball about `centre` whose sphere (axis +z, reference +x) is one face bounded by a
+/// `VERTEX_LOOP` at its north pole and one loop for each rim of a hole, with no seam edge, as
+/// OpenCASCADE writes a sphere whose holes all miss its seam.
+struct PoleLoopBall {
+    w: Entities,
+    centre: [f64; 3],
+    radius: f64,
+    /// The sphere face's bounds, the pole's vertex loop first.
+    bounds: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+impl PoleLoopBall {
+    fn new(centre: [f64; 3], radius: f64) -> Self {
+        let mut w = Entities::default();
+        let pole = w.vertex([centre[0], centre[1], centre[2] + radius]);
+        let l = w.add(format!("VERTEX_LOOP('',#{pole})"));
+        let bound = w.add(format!("FACE_BOUND('',#{l},.T.)"));
+        Self { w, centre, radius, bounds: vec![bound], faces: Vec::new() }
+    }
+    /// A closed circle of `r` about `o`, round `z` from `x`, on one vertex.
+    fn circle(&mut self, o: [f64; 3], z: [f64; 3], x: [f64; 3], r: f64) -> (usize, usize) {
+        let v = self.w.vertex([o[0] + r * x[0], o[1] + r * x[1], o[2] + r * x[2]]);
+        let a = self.w.axis(o, z, x);
+        let c = self.w.add(format!("CIRCLE('',#{a},{r:?})"));
+        (self.w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)")), v)
+    }
+    fn bound(&mut self, uses: &[(usize, bool)], forward: bool) -> usize {
+        let oes: Vec<String> =
+            uses.iter().map(|&(e, o)| format!("#{}", self.w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{}.)", if o { "T" } else { "F" })))).collect();
+        let l = self.w.add(format!("EDGE_LOOP('',({}))", oes.join(",")));
+        self.w.add(format!("FACE_BOUND('',#{l},.{}.)", if forward { "T" } else { "F" }))
+    }
+    /// A round hole of radius `r` along the unit `d` (`x` a unit direction square to it), from
+    /// the sphere at +`d` down to the sphere at −`d` (`floor` `None`), or to a flat floor at
+    /// `floor` along `d` from the centre. The rims are full circles on one vertex each and the
+    /// wall one cylinder face with one seam line, facing its axis.
+    fn bore(&mut self, d: [f64; 3], x: [f64; 3], r: f64, floor: Option<f64>) {
+        let h = (self.radius * self.radius - r * r).sqrt();
+        let low = floor.unwrap_or(-h);
+        let c = self.centre;
+        let at = |s: f64| [c[0] + s * d[0], c[1] + s * d[1], c[2] + s * d[2]];
+        let (top, v_top) = self.circle(at(h), d, x, r);
+        let (bottom, v_bottom) = self.circle(at(low), d, x, r);
+        let foot = at(low);
+        let from = self.w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", foot[0] + r * x[0], foot[1] + r * x[1], foot[2] + r * x[2]));
+        let along = self.w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+        let vector = self.w.add(format!("VECTOR('',#{along},1.)"));
+        let line = self.w.add(format!("LINE('',#{from},#{vector})"));
+        let seam = self.w.add(format!("EDGE_CURVE('',#{v_bottom},#{v_top},#{line},.T.)"));
+        // A hole's rim runs clockwise about the sphere's outward normal: against the circle at
+        // +d, and with it at −d.
+        let rim = self.bound(&[(top, false)], true);
+        self.bounds.push(rim);
+        let a = self.w.axis(at(low), d, x);
+        let cylinder = self.w.add(format!("CYLINDRICAL_SURFACE('',#{a},{r:?})"));
+        let wall = self.bound(&[(top, false), (seam, false), (bottom, true), (seam, true)], false);
+        let wall = self.w.add(format!("ADVANCED_FACE('',(#{wall}),#{cylinder},.F.)"));
+        self.faces.push(wall);
+        match floor {
+            None => {
+                let rim = self.bound(&[(bottom, true)], true);
+                self.bounds.push(rim);
+            }
+            Some(_) => {
+                let plane = self.w.add(format!("PLANE('',#{a})"));
+                let disc = self.bound(&[(bottom, true)], true);
+                let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+                self.faces.push(disc);
+            }
+        }
+    }
+    /// On a ball about the origin, a square pocket 2 `half` wide about the −y axis, from the sphere in to a flat floor at
+    /// y = −`floor`: its rim four arcs of the sphere's circles in the planes x = ±`half` and
+    /// z = ±`half`, its walls and floor planes. Each face's loop is put counter-clockwise about
+    /// the normal out of the solid (the rim's, on the sphere, about +y: clockwise about the
+    /// sphere's outward normal there).
+    fn square_pocket(&mut self, half: f64, floor: f64) {
+        let s = (self.radius * self.radius - 2.0 * half * half).sqrt();
+        let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]];
+        let points: Vec<[f64; 3]> =
+            corners.iter().map(|c| [half * c[0], -s, half * c[1]]).chain(corners.iter().map(|c| [half * c[0], -floor, half * c[1]])).collect();
+        let vertices: Vec<usize> = points.iter().map(|p| self.w.vertex(*p)).collect();
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |a: [f64; 3]| {
+            let l = dot(a, a).sqrt();
+            [a[0] / l, a[1] / l, a[2] / l]
+        };
+        // The edges, each between two corners: a rim arc runs the short way round its circle,
+        // whose centre is the sphere's centre dropped on the arc's plane.
+        let mut edges: Vec<(usize, usize, usize)> = Vec::new();
+        for k in 0..4 {
+            let (i, j) = (k, (k + 1) % 4);
+            let (p, q) = (points[i], points[j]);
+            let centre = if p[0] == q[0] { [p[0], 0.0, 0.0] } else { [0.0, 0.0, p[2]] };
+            let (rp, rq) = (sub(p, centre), sub(q, centre));
+            let a = self.w.axis(centre, unit(cross(rp, rq)), unit(rp));
+            let c = self.w.add(format!("CIRCLE('',#{a},{:?})", dot(rp, rp).sqrt()));
+            edges.push((i, j, self.w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[i], vertices[j]))));
+        }
+        for (i, j) in [(4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)] {
+            let (p, q) = (points[i], points[j]);
+            let d = unit(sub(q, p));
+            let from = self.w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]));
+            let along = self.w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+            let vector = self.w.add(format!("VECTOR('',#{along},1.)"));
+            let line = self.w.add(format!("LINE('',#{from},#{vector})"));
+            edges.push((i, j, self.w.add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[i], vertices[j]))));
+        }
+        // The corners' cycle run counter-clockwise about `normal`, as edge uses.
+        let cycle = |around: [usize; 4], normal: [f64; 3]| -> Vec<(usize, bool)> {
+            let turn = cross(sub(points[around[1]], points[around[0]]), sub(points[around[2]], points[around[1]]));
+            let mut around = around.to_vec();
+            if dot(turn, normal) < 0.0 {
+                around.reverse();
+            }
+            (0..4)
+                .map(|k| {
+                    let (a, b) = (around[k], around[(k + 1) % 4]);
+                    edges
+                        .iter()
+                        .find_map(|&(i, j, e)| {
+                            if (i, j) == (a, b) {
+                                Some((e, true))
+                            } else if (i, j) == (b, a) {
+                                Some((e, false))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect()
+        };
+        let rim = cycle([0, 1, 2, 3], [0.0, 1.0, 0.0]);
+        let rim = self.bound(&rim, true);
+        self.bounds.push(rim);
+        // The floor faces the opening, and each wall the pocket's axis.
+        let plane_face = |ball: &mut Self, around: [usize; 4], normal: [f64; 3], x: [f64; 3]| {
+            let uses = cycle(around, normal);
+            let b = ball.bound(&uses, true);
+            let a = ball.w.axis(points[around[0]], normal, x);
+            let plane = ball.w.add(format!("PLANE('',#{a})"));
+            let face = ball.w.add(format!("ADVANCED_FACE('',(#{b}),#{plane},.T.)"));
+            ball.faces.push(face);
+        };
+        plane_face(self, [4, 5, 6, 7], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        for k in 0..4 {
+            let j = (k + 1) % 4;
+            let middle = [0.5 * (points[k][0] + points[j][0]), 0.0, 0.5 * (points[k][2] + points[j][2])];
+            plane_face(self, [k, j, j + 4, k + 4], unit([-middle[0], 0.0, -middle[2]]), [0.0, 1.0, 0.0]);
+        }
+    }
+    /// The file: the sphere's face with its bounds, then the holes' faces, one closed solid.
+    fn file(mut self) -> String {
+        let a = self.w.axis(self.centre, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = self.w.add(format!("SPHERICAL_SURFACE('',#{a},{:?})", self.radius));
+        let bounds: Vec<String> = self.bounds.iter().map(|b| format!("#{b}")).collect();
+        let face = self.w.add(format!("ADVANCED_FACE('',({}),#{sphere},.T.)", bounds.join(",")));
+        let mut faces = vec![face];
+        faces.extend(&self.faces);
+        self.w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-7)")
+    }
+}
+
+/// #7075: a ball with holes that all miss its sphere's seam, as FreeCAD 26.3 (OpenCASCADE)
+/// writes it: the sphere one face bounded by a `VERTEX_LOOP` at the north pole and one loop for
+/// each hole's rim, with no seam edge. No loop goes round the axis, so the face got no seam, and
+/// one hole's rim was taken for its outer loop: the solid was refused ("a shell with
+/// contradictory edge orientations"), or, with one pocket whose rim is no full circle, came in
+/// as the patch inside the pocket (volume 70 for 4779). The face is the sphere less its holes,
+/// bounded outside by the sphere's own seam.
+///
+/// A hole of radius r right through a ball of radius R leaves 4/3·π·h³ with h = √(R² − r²) (the
+/// napkin ring), under the sphere's zone 4πRh and the wall 4πrh. A blind one, to a flat floor
+/// at a from the centre, takes the cylinder πr²(h − a) and the cap π(R − h)²(2R + h)/3 from the
+/// ball, and for the cap's 2πR(R − h) of sphere leaves the wall 2πr(h − a) and the floor πr².
+/// The square pocket (4 × 4, its floor 6 from the centre, its rim's corners at s = √(R² − 8)
+/// and its rim reaching R) takes between 16(s − 6) and 16(R − 6) from the ball; for a patch of
+/// sphere between 16 and 16·R/s (its 16 seen along the pocket, tilted at most as at a corner)
+/// it leaves walls between 16(s − 6) and 16(R − 6) and the floor's 16.
+#[test]
+fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let ball = (4.0 / 3.0 * PI * radius.det_powi(3), 4.0 * PI * radius * radius);
+    let through = (4.0 / 3.0 * PI * h.det_powi(3), 4.0 * PI * h * (radius + r));
+    let blind = |a: f64| {
+        let cap = radius - h;
+        (
+            ball.0 - PI * r * r * (h - a) - PI * cap * cap * (2.0 * radius + h) / 3.0,
+            ball.1 - 2.0 * PI * radius * cap + 2.0 * PI * r * (h - a) + PI * r * r,
+        )
+    };
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let tilted = unit([-0.2, 1.0, 0.3]);
+    let across = unit([tilted[1], -tilted[0], 0.0]);
+    let slanted = unit([-1.0, 0.3, 0.4]);
+    let beside = unit([slanted[1], -slanted[0], 0.0]);
+    // Each case: its holes as (direction, a direction square to it, the floor), what the file
+    // has, the faces it reads as, and its volume and area as (least, most).
+    type Bore = ([f64; 3], [f64; 3], Option<f64>);
+    let (origin, far) = ([0.0; 3], [3000.0, -2000.0, 1000.0]);
+    let exact = |(v, a): (f64, f64)| ((v * (1.0 - 1e-6), v * (1.0 + 1e-6)), (a * (1.0 - 1e-6), a * (1.0 + 1e-6)));
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let both = (blind(6.0).0 + blind(5.0).0 - ball.0, blind(6.0).1 + blind(5.0).1 - ball.1);
+    let cases: Vec<(&str, [f64; 3], Vec<Bore>, usize, _)> = vec![
+        // The issue's `equator_far.step`: both rims a quarter turn from the seam.
+        ("a hole through along +y", origin, vec![(y, z, None)], 2, exact(through)),
+        ("a hole through, tilted", origin, vec![(tilted, across, None)], 2, exact(through)),
+        ("a hole through, tilted, far from the origin", far, vec![(tilted, across, None)], 2, exact(through)),
+        ("a hole through along +x, far from the origin", far, vec![([1.0, 0.0, 0.0], z, None)], 2, exact(through)),
+        // Written the same way with the rims across the file's seam: the seam goes clear of them.
+        ("a hole through along +x", origin, vec![([1.0, 0.0, 0.0], z, None)], 2, exact(through)),
+        ("two blind holes", origin, vec![(y, z, Some(6.0)), (slanted, beside, Some(5.0))], 5, exact(both)),
+        // One round rim alone turns the sphere's axis into the hole, as before: the pole's
+        // vertex is then off the poles, and the loop goes round the axis.
+        ("one blind hole along +y", origin, vec![(y, z, Some(6.0))], 3, exact(blind(6.0))),
+        ("one blind hole along -z", origin, vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
+    ];
+    let mut failed = Vec::new();
+    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
+    {
+        Err(e) => failed.push(format!("{case}: {e}")),
+        Ok(imp) => {
+            let body = imp.bodies.first();
+            let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+            let m = body.and_then(|b| measure(&b.body).ok());
+            let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
+            // The sphere's face is given its seam where its bounds are the pole and patches, and
+            // nothing is left for a repair.
+            let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
+            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+            if !closed || !fits || noted != completed || !sound {
+                failed.push(format!(
+                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    m.map(|m| (m.faces, m.volume, m.area)),
+                    imp.warnings
+                ));
+            }
+        }
+    };
+    for (case, centre, bores, faces, bounds) in cases {
+        let mut file = PoleLoopBall::new(centre, radius);
+        for (d, x, floor) in bores {
+            file.bore(d, x, r, floor);
+        }
+        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+    }
+    let s = (radius * radius - 8.0).sqrt();
+    let mut file = PoleLoopBall::new(origin, radius);
+    file.square_pocket(2.0, 6.0);
+    let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
+    let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
+    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A 30 × 30 × 10 block with a Ø14 hole through it, its top edge rounded at 1 mm, as SolidCraft
 /// 0.30.1 wrote it after reading its own file (#17929): the round on a SURFACE_OF_REVOLUTION of
 /// a rational circle, which got no pcurves, so the block came in open. The round reads as a
@@ -1069,7 +1335,7 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 9);
     assert!(imp.warnings.iter().any(|w| w.ends_with("read at 1.739e-5 mm")), "{:?}", imp.warnings);
-    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
 }
 
@@ -1090,7 +1356,7 @@ fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_che
     let body = &imp.bodies[0];
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 6);
-    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
     let (r, h) = (17.65, 10.0);
     assert!(rel(measure(&body.body).unwrap().volume, 2.0 * PI * r * r * h) < 1e-6);
@@ -1098,7 +1364,7 @@ fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_che
     // the strip between them.
     let cut = cylinder(Vec3::new(-r, 0.0, 5.0), Vec3::Z, 1.5, 10.0).unwrap();
     let holed = boolean(&body.body, &cut, BoolOp::Cut).unwrap().unwrap();
-    assert_eq!(crate::validation::failing_check(&holed).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&holed).unwrap(), crate::validation::Checked::Passed);
     // Each half takes the overlap of the hole's disc with its cylinder's disc (radius r, centres
     // `d` apart: r below, r + 1e-3 above) over a height of 5.
     let overlap = |d: f64| {
@@ -1811,7 +2077,7 @@ fn a_spline_face_whose_control_net_steps_back_within_the_tolerance_imports_check
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
     let body = &imp.bodies[0].body;
     assert!(imp.bodies[0].closed);
-    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
     let m = measure(body).unwrap();
     assert!(rel(m.volume, 1000.0 / 6.0) < 1e-6, "volume {}", m.volume);
 }
@@ -1835,6 +2101,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}"));
     assert!(imp.warnings.contains(&issue.detail), "{:?}", imp.warnings);
     assert!(summary.starts_with(&format!("{} failed test", check.failures)), "{summary}");
+    assert!(summary.contains(" on edge"), "the summary names the edges: {summary}");
     // Each test the check failed is named once, with how many times it failed.
     for line in check.text.lines().filter(|l| l.contains("Test #")) {
         let name = &line[..line.find(" (").unwrap()];
@@ -1934,8 +2201,12 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
         assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the block's topology");
     }
     assert!((z_extent(part) - 10.0).abs() < 1e-9 && (z_extent(stretched) - 1000.0).abs() < 1e-6, "the second instance is the stretched one");
-    assert_eq!(crate::validation::failing_check(part).unwrap(), None, "the part as the file defines it passes the check");
-    let failure = crate::validation::failing_check(stretched).unwrap().expect("stretched, it fails the check");
+    assert_eq!(
+        crate::validation::failing_check(part).unwrap(),
+        crate::validation::Checked::Passed,
+        "the part as the file defines it passes the check"
+    );
+    let failure = crate::validation::failing_check(stretched).unwrap().into_failure().expect("stretched, it fails the check");
     let checked = |w: &[String]| -> Vec<String> {
         let mut c: Vec<String> = w.iter().filter(|w| w.contains("SMLib's check")).cloned().collect();
         c.sort();
@@ -1949,13 +2220,13 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
     let fails = lifted_bezier_block(2e-3);
     let rigid = step_import(&with_scaled_instance(&fails, (1.0, 1.0, 1.0))).unwrap();
     assert_eq!(rigid.bodies.len(), 2, "{:?}", rigid.warnings);
-    let own = crate::validation::failing_check(&rigid.bodies[0].body).unwrap().expect("the lifted block fails the check");
-    assert_eq!(crate::validation::failing_check(&rigid.bodies[1].body).unwrap().as_ref(), Some(&own), "moved, it fails the same tests");
+    let own = crate::validation::failing_check(&rigid.bodies[0].body).unwrap().into_failure().expect("the lifted block fails the check");
+    assert_eq!(crate::validation::failing_check(&rigid.bodies[1].body).unwrap().failure(), Some(&own), "moved, it fails the same tests");
     assert_eq!(checked(&rigid.warnings), [format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own} (×2)")]);
     let scaled = step_import(&with_scaled_instance(&fails, (10.0, 10.0, 10.0))).unwrap();
     assert_eq!(scaled.bodies.len(), 2, "{:?}", scaled.warnings);
     assert!((z_extent(&scaled.bodies[1].body) - 100.0).abs() < 1e-9);
-    let large = crate::validation::failing_check(&scaled.bodies[1].body).unwrap().expect("scaled, it still fails");
+    let large = crate::validation::failing_check(&scaled.bodies[1].body).unwrap().into_failure().expect("scaled, it still fails");
     let mut want = vec![format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own}"), format!("{label}{large}")];
     want.sort();
     assert_eq!(checked(&scaled.warnings), want);
@@ -2042,7 +2313,7 @@ fn heal_run(body: &Body, placements: &[M4], workers: usize) -> (Vec<ImportIssue>
 fn failed_as_read() -> crate::CheckFailure {
     crate::CheckFailure {
         failures: 1,
-        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), times: 1 }],
+        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
     }
 }
 
@@ -2353,6 +2624,65 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
 }
 
+/// A part the file declares a surface (a surface model of open shells, as PCB exports write
+/// silkscreen and soldermask: one open shell of one planar face) is open by definition: it comes
+/// in as a surface body with no open-body note. The note is for a shell the file calls closed
+/// whose faces do not close: the same face in a CLOSED_SHELL still gets it.
+#[test]
+fn a_declared_surface_model_is_no_open_body_defect() {
+    // One 10 x 10 mm square face at z = 0 (#45), the shell `#46` lists it.
+    let sheet = |shell: &str, rest: &str| {
+        let mut t = String::from(HEAD);
+        let corners = [(0, 0), (10, 0), (10, 10), (0, 10)];
+        for (i, (x, y)) in corners.iter().enumerate() {
+            t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=VERTEX_POINT('',#{});\n", 1 + i, 5 + i, 1 + i);
+        }
+        let mut oes = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            t += &format!(
+                "#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n",
+                10 + 2 * i,
+                (b.0 - a.0) / 10,
+                (b.1 - a.1) / 10,
+                11 + 2 * i,
+                10 + 2 * i
+            );
+            t += &format!("#{}=LINE('',#{},#{});\n", 20 + i, 1 + i, 11 + 2 * i);
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 25 + i, 5 + i, 5 + (i + 1) % 4, 20 + i);
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 30 + i, 25 + i);
+            oes.push(format!("#{}", 30 + i));
+        }
+        t += &format!("#35=EDGE_LOOP('',({}));\n#36=FACE_OUTER_BOUND('',#35,.T.);\n", oes.join(","));
+        t += "#40=DIRECTION('',(0.,0.,1.));\n#41=AXIS2_PLACEMENT_3D('',#1,#40,$);\n#42=PLANE('',#41);\n";
+        t += &format!("#45=ADVANCED_FACE('',(#36),#42,.T.);\n#46={shell}('',(#45));\n{rest}");
+        t += &context(60, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += TAIL;
+        t
+    };
+    let model = "#47=SHELL_BASED_SURFACE_MODEL('Silk',(#46));\n#50=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#47),#60);\n";
+    // (shell, what lists it, whether the file declares it a surface)
+    let cases = [
+        ("OPEN_SHELL", model, true),
+        // A shell no representation lists: a surface on its own.
+        ("OPEN_SHELL", "", true),
+        // The file calls the one-face shell closed: a shell that fails to close.
+        ("CLOSED_SHELL", model, false),
+    ];
+    for (shell, rest, surface) in cases {
+        let imp = step_import(&sheet(shell, rest)).unwrap_or_else(|e| panic!("{shell}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{shell}: {:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(!b.closed && b.refused.is_none() && b.body.is_surface() && b.body.face_count() == 1, "{shell}: {:?}", imp.warnings);
+        assert!(rel(measure(&b.body).unwrap().area, 100.0) < 1e-9, "{shell}");
+        let open: Vec<_> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::OpenBody).collect();
+        assert_eq!(open.len(), usize::from(!surface), "{shell} listed by {rest:?}: {:?}", imp.warnings);
+        if surface {
+            assert!(imp.warnings.is_empty(), "{shell} listed by {rest:?}: {:?}", imp.warnings);
+        }
+    }
+}
+
 /// A surface model whose shells are all OPEN_SHELLs, one of them closed all the same (a unit
 /// cube) beside a sheet of two faces, the first used against its plane (as SolidWorks 2011 wrote
 /// a vendor part): SMLib's export walks that face as its plane faces and numbers the edges and
@@ -2592,6 +2922,28 @@ fn assembly_placement_items_in_any_order() {
     }
 }
 
+/// HOOPS Exchange as Onshape runs it lists one identity placement in every representation, so
+/// the part's origin is listed in the assembly too and says nothing about the order. Written
+/// either way round, the part lands where the usual order puts it.
+#[test]
+fn assembly_placement_items_with_an_origin_both_representations_list() {
+    let usual = two_instance_assembly();
+    let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
+    let shared = usual.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+    assert_ne!(shared, usual);
+    for items in ["#84,#65", "#65,#84"] {
+        let t = shared.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
+        let imp = step_import(&t).unwrap();
+        assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
+        let got = imp.tree[0].children[1].transform;
+        for (a, b) in got.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-9, "{items}: {got:?} instead of {expected:?}");
+        }
+        let m = measure(&imp.bodies[1].body).unwrap();
+        assert!(m.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{items}: {:?}", m.bbox);
+    }
+}
+
 /// The cube part (in cm) placed `n` times in a millimetre assembly, each instance moved along X
 /// and turned about Z.
 fn instanced_assembly(n: u64) -> String {
@@ -2790,6 +3142,122 @@ fn item_weight_ranks_high_control_point_bspline_curves_and_handles_cycles() {
     assert_eq!(parallel::item_weight(&ex_cyclic, 1), 0);
 }
 
+/// A box with `edges` of its four top edges rounded: 6, 7, 8 or 10 faces.
+fn rounded_box(edges: usize) -> Body {
+    let base = box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(530.0, 20.0, 10.0)).unwrap();
+    let picks = [Vec3::new(515.0, 0.0, 10.0), Vec3::new(515.0, 20.0, 10.0), Vec3::new(500.0, 10.0, 10.0), Vec3::new(530.0, 10.0, 10.0)];
+    if edges == 0 { base } else { fillet(&base, &picks[..edges], 2.0).unwrap() }
+}
+
+/// The reading's planned items, checked to be distinct (no instances).
+fn distinct_plan(reading: &LiveReading) -> Vec<u64> {
+    let plan: Vec<u64> = reading.rd.plan.iter().map(|p| p.item).collect();
+    assert_eq!(plan.iter().collect::<std::collections::HashSet<_>>().len(), plan.len(), "one planned solid per item");
+    plan
+}
+
+/// What the first fill of a queue with `workers` workers must submit for `plan`, the reader's
+/// distinct planned items in file order: the `workers` heaviest (the earlier first among equal
+/// weights), then the file's own order up to the two-window limit (#25383).
+fn expected_first_fill(ex: &Exchange, plan: &[u64], workers: usize) -> std::collections::HashSet<u64> {
+    let weights: Vec<u64> = plan.iter().map(|&item| parallel::item_weight(ex, item)).collect();
+    let mut order: Vec<usize> = (0..plan.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+    let limit = 2 * MAX_WINDOW - 1;
+    let mut expected: std::collections::HashSet<u64> = order.iter().take(workers.min(limit - MAX_WINDOW / 2)).map(|&i| plan[i]).collect();
+    for &item in plan {
+        if expected.len() >= limit {
+            break;
+        }
+        expected.insert(item);
+    }
+    expected
+}
+
+/// The first fill weighs the assembly's distinct parts on several threads, and seeds exactly the
+/// parts the weights rank first (equal weights in file order), as weighing them one by one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
+    // Plain boxes, with rounded boxes of three weights past the two-window prefix, each weight
+    // written two or three times so the tie between equal weights decides which are seeded.
+    let mut bodies: Vec<Body> = (0..3 * MAX_WINDOW)
+        .map(|i| {
+            let at = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+        })
+        .collect();
+    let (four, two, one) = (rounded_box(4), rounded_box(2), rounded_box(1));
+    for (at, body) in [(140, &two), (150, &four), (155, &one), (160, &two), (170, &four), (175, &one), (180, &two), (190, &four)] {
+        bodies[at] = body.clone();
+    }
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "weighed seeds").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), bodies.len());
+    let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
+    assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
+    assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
+
+    for workers in [1, 2, 4, 5] {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        queue.fill(&reading.rd);
+        let expected = expected_first_fill(&ex, &plan, workers);
+        let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+        let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
+        assert_eq!(seeded, wanted, "{workers} workers");
+        assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
+    }
+    // Four workers: the three heaviest, then the earliest of the next weight.
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    queue.fill(&reading.rd);
+    let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+    assert_eq!(seeded_late, [140, 150, 170, 190]);
+
+    // The assembled import is the same with one worker as with several.
+    assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());
+}
+
+/// Time of the first fill of an assembly's queue, which weighs every distinct part before any
+/// worker gets a job, with the weights and the seeded parts as deterministic checks:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::first_fill_weighing_timing --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn first_fill_weighing_timing() {
+    let parts = 4000;
+    let rounded = rounded_box(4);
+    let bodies = vec![&rounded; parts];
+    let text = step_export(&bodies, "weighing timing").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), parts);
+    let start = std::time::Instant::now();
+    let weight_sum: u64 = plan.iter().map(|&item| parallel::item_weight(&ex, item)).sum();
+    let serial = start.elapsed();
+    let workers = parallel::workers();
+    let mut times = Vec::new();
+    let mut pending = 0;
+    let mut seeded_sum = 0u64;
+    for _ in 0..7 {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        let start = std::time::Instant::now();
+        queue.fill(&reading.rd);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        pending = queue.pending_len();
+        seeded_sum = plan.iter().copied().filter(|&item| queue.pending_contains(item)).sum();
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "ITEMWEIGHT_FIRST_FILL parts={parts} workers={workers} weight_sum={weight_sum} pending={pending} seeded_sum={seeded_sum} serial_weigh_ms={:.3} fill_min_ms={:.3} fill_median_ms={:.3}",
+        serial.as_secs_f64() * 1000.0,
+        times[0],
+        times[times.len() / 2]
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
@@ -2924,6 +3392,89 @@ fn bodies_know_their_product_and_instance() {
     assert_eq!(imp.tree[0].children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Plate", "Post", "Post"]);
 }
 
+/// Each placement in the tree keeps the name of the usage that places it (a board tool writes a
+/// footprint's reference designator there, `R1`), else the usage's id; a placeholder is no name:
+/// a label a writer makes from its own document's tree (`=>[0:1:1:9]`), and a bare number.
+#[test]
+fn occurrences_keep_their_usage_names_and_skip_placeholders() {
+    let usual = two_instance_assembly();
+    let usage = |k: u64| format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','Block:{k}'");
+    let with = |first: &str, second: &str| {
+        usual
+            .replace(&usage(0), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({first}"))
+            .replace(&usage(1), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({second}"))
+    };
+    for (first, second, expected) in [
+        // The names.
+        ("'1','R1'", "'2','C7'", [Some("R1"), Some("C7")]),
+        // A writer's label gives way to the id, an empty name too.
+        ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
+        // Neither says anything: no name.
+        ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+        // Generated usage IDs give way to the product name. An explicit placement name wins.
+        ("'NAUO1',' '", "'NAUO2','NAUO7'", [None, Some("NAUO7")]),
+        // Only a nonempty run of digits after NAUO is a generated serial.
+        ("'NAUO',''", "'NAUO2A',''", [Some("NAUO"), Some("NAUO2A")]),
+    ] {
+        let text = with(first, second);
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.occurrence, None, "a root is placed by no usage");
+        assert_eq!([root.children[0].occurrence.as_deref(), root.children[1].occurrence.as_deref()], expected, "{first} {second}");
+        assert_eq!([imp.bodies[0].instance.as_deref(), imp.bodies[1].instance.as_deref()], expected, "{first} {second}");
+    }
+    assert!(writer_label("=>[0:1:1:9]") && writer_label(" =>[12] "));
+    assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
+}
+
+/// A product named by a bare number (Onshape names every product `'0'` and writes the part's
+/// own name on its shape representation) takes its shape representation's name, written as a
+/// simple or a complex instance. A product's own name stays, another placeholder such as
+/// `(unnamed)` too, and so does a number when the representation has no name.
+#[test]
+fn a_placeholder_product_takes_its_shape_representations_name() {
+    let usual = two_instance_assembly();
+    let product_named = |name: &str| {
+        let t = usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{name}','{name}'"));
+        assert_ne!(t, usual);
+        t
+    };
+    let named_shape = |t: String| {
+        let named = t.replace("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',", "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('Hinge leaf',");
+        assert_ne!(named, t);
+        named
+    };
+    // The same representation as a complex instance: its name is in the REPRESENTATION record.
+    let complex_named_shape = |t: String| {
+        let complex = t.replace(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);",
+            "#60=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION('Hinge leaf',(#101,#65),#20)SHAPE_REPRESENTATION());",
+        );
+        assert_ne!(complex, t);
+        complex
+    };
+    for (text, expected) in [
+        (named_shape(product_named("0")), "Hinge leaf"),
+        (complex_named_shape(product_named("0")), "Hinge leaf"),
+        (named_shape(product_named("(unnamed)")), "(unnamed)"),
+        (named_shape(usual.clone()), "Block"),
+        (product_named("0"), "0"),
+        (product_named("31082"), "31082"),
+    ] {
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{expected}: {:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.name, "Assembly");
+        assert_eq!(root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [expected, expected]);
+        assert!(
+            imp.bodies.iter().all(|b| b.path == ["Assembly", expected]),
+            "{expected}: {:?}",
+            imp.bodies.iter().map(|b| &b.path).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
@@ -2959,6 +3510,24 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(!imp.bodies[0].body.same(&imp.bodies[1].body));
     // The two instances sit at their own placements, so the second conversion was not skipped.
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
+}
+
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
+    }
 }
 
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
@@ -3270,7 +3839,7 @@ fn torus_capped_cylinder(torus: &str, major: f64, minor: f64, tip: Tip) -> Strin
 fn assert_closed_measures(text: &str, volume: f64, area: f64, warnings: &[&str], fails_check: bool) {
     let imp = step_import(text).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    let check = crate::validation::failing_check(&imp.bodies[0].body).unwrap();
+    let check = crate::validation::failing_check(&imp.bodies[0].body).unwrap().into_failure();
     assert_eq!(check.is_some(), fails_check, "{check:?}");
     let mut warnings: Vec<String> = warnings.iter().map(|w| (*w).to_string()).collect();
     if let Some(check) = check {
@@ -4364,9 +4933,9 @@ fn extruded_ellipse_patch_crossing_profile_seam_stays_trimmed() {
             let text = text.replacen(&old, &surface, 1);
             let imported = step_import(&text).unwrap();
             // Against its loop (same_sense false) the face is turned over, and the import says so.
-            let open = "solid 'Strip': imported as an open body (the shell is not closed)";
+            // The strip is a surface model of an open shell: open by definition, with no note.
             let turned = "solid 'Strip': 1 faces turned over: their loops disagree with their same_sense";
-            let want: &[&str] = if sense { &[open] } else { &[turned, open] };
+            let want: &[&str] = if sense { &[] } else { &[turned] };
             assert_eq!(imported.warnings, want, "sense={sense}, outer={outer}, radius={radius}");
             assert_eq!(imported.bodies.len(), 1);
             let body = &imported.bodies[0].body;
@@ -5184,6 +5753,21 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .collect();
     assert_eq!(ranges, vec![(Some((0.0, 1.0)), 1.0)]);
     assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
+    let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// The seam vertex of a piece split off a closed spline wall across its knots' start (#22638).
+#[test]
+fn a_seam_vertex_on_a_fitted_edge_across_a_closed_spline_start_stays_on_its_piece() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tube_fitted_edge_seam_vertex.step")).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("not completed") || w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 7);
+    // The section's area by Green's theorem over its eight Bézier arcs, times the height 6.
+    assert!(rel(m.volume, 301.594_211_655_780_95) < 1e-6, "volume {}", m.volume);
     let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
 }
@@ -6297,6 +6881,180 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
     }
 }
 
+/// A body's physical material goes out as a STEP material property and comes back on the body it
+/// was written for (#25169), each of two bodies with its own; a body with no material writes the
+/// very bytes it wrote before materials were written, and comes back with none.
+#[test]
+fn a_bodys_material_goes_out_and_comes_back() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let plain = step_export(&[&block, &pin], "materials").unwrap();
+    assert!(!plain.contains("PROPERTY_DEFINITION") && !plain.contains("MASS_UNIT"), "{plain}");
+    assert_eq!(step_import(&plain).unwrap().bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>(), vec![None, None]);
+
+    let steel = crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 };
+    let brass = crate::PhysicalMaterial { name: "Brass".into(), density: 8.5 };
+    let block_steel = block.clone().with_material(Some(steel));
+    let pin_brass = pin.clone().with_material(Some(brass));
+    let text = step_export(&[&block_steel, &pin_brass], "materials").unwrap();
+    let imp = step_import(&text).unwrap();
+    // The material properties are the bodies' materials, not text properties of their parts.
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let got: Vec<(f64, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (measure(&b.body).unwrap().bbox.min.x.round(), b.material.clone())).collect();
+    let file = |name: &str, density: f64| Some(FileMaterial { name: Some(name.into()), density: Some(density) });
+    assert_eq!(got, vec![(0.0, file("Steel", 7.85)), (38.0, file("Brass", 8.5))]);
+    // Both with one material: it is the part's, and every body of the part has it.
+    let both =
+        step_export(&[&block_steel, &pin.with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }))], "materials").unwrap();
+    assert!(!both.contains("SHAPE_ASPECT"), "{both}");
+    assert!(step_import(&both).unwrap().bodies.iter().all(|b| b.material == file("Steel", 7.85)));
+}
+
+/// The material property of `of` as the CAx-IF practice writes it (`#base` to `#base + 7`): the
+/// name `name` and the density `kg_m3` in kilograms per cubic metre (the unit #34 that
+/// [`MATERIAL_UNITS`] writes), in the context #20.
+fn material_property(base: u64, of: &str, name: &str, kg_m3: &str) -> String {
+    let n = |k: u64| base + k;
+    format!(
+        "#{}=PROPERTY_DEFINITION('material property','material name',{of});\n#{}=DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}');\n\
+         #{}=REPRESENTATION('material name',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n\
+         #{}=PROPERTY_DEFINITION('material property','density',{of});\n\
+         #{}=MEASURE_REPRESENTATION_ITEM('density measure',POSITIVE_RATIO_MEASURE({kg_m3}),#34);\n\
+         #{}=REPRESENTATION('density',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n",
+        n(0),
+        n(1),
+        n(2),
+        n(1),
+        n(3),
+        n(0),
+        n(2),
+        n(4),
+        n(5),
+        n(6),
+        n(5),
+        n(7),
+        n(4),
+        n(6)
+    )
+}
+
+/// Kilograms per cubic metre (#34), and the contexts the products need (#8, #9).
+const MATERIAL_UNITS: &str = "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n\
+    #30=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT(.KILO.,.GRAM.));\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
+    #32=DERIVED_UNIT_ELEMENT(#30,1.);\n#33=DERIVED_UNIT_ELEMENT(#31,-3.);\n#34=DERIVED_UNIT((#32,#33));\n";
+
+/// The unit cube (#101) and its closed shell (#100) in millimetres (context #20), with
+/// [`MATERIAL_UNITS`] and `entities`.
+fn cube_with(entities: &str) -> Vec<(u64, Option<FileMaterial>)> {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += entities;
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    imp.bodies.iter().map(|b| (b.source_item, b.material.clone())).collect()
+}
+
+fn file_material(name: &str, density: f64) -> Option<FileMaterial> {
+    Some(FileMaterial { name: Some(name.into()), density: Some(density) })
+}
+
+/// A part's material reaches a solid its shape places by a mapped item (#25169 review): the
+/// part's shape #60 maps #63, which holds the cube.
+#[test]
+fn a_parts_material_reaches_a_solid_it_maps() {
+    let file = file_material;
+    let mapped = product(50, "Plate")
+        + "#60=SHAPE_REPRESENTATION('',(#61,#65),#20);\n#61=MAPPED_ITEM('',#62,#65);\n#62=REPRESENTATION_MAP(#65,#63);\n\
+           #63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#64=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+}
+
+/// Two parts whose shapes are the one representation of the cube, each with a material of its own
+/// (#25169 review): each part's body has its own part's material.
+#[test]
+fn parts_sharing_a_solid_each_give_it_their_own_material() {
+    let file = file_material;
+    let shared = product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);\n"
+        + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700.");
+    assert_eq!(cube_with(&shared), vec![(101, file("Steel", 7.85)), (101, file("Aluminium", 2.7))]);
+}
+
+/// A representation two parts both own keeps, where one of them maps it, that part's material,
+/// not the other part's for having the lower id (#25169 review, raised by CodeRabbit): the
+/// Aluminium part's shape #60 maps #63, which holds the cube and which a relationship links to
+/// #60, so that both parts own both. Every body of each part has its own part's material.
+#[test]
+fn a_mapped_representation_two_parts_own_keeps_the_mapping_parts_material() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += &(product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);
+#64=SHAPE_DEFINITION_REPRESENTATION(#54,#63);
+           #60=SHAPE_REPRESENTATION('',(#61,#65),#20);
+#61=MAPPED_ITEM('',#62,#65);
+#62=REPRESENTATION_MAP(#65,#63);
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);
+#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#63);
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);
+#66=CARTESIAN_POINT('',(0.,0.,0.));
+" + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700."));
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    let got: Vec<(String, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (b.path.last().cloned().unwrap_or_default(), b.material.clone())).collect();
+    assert!(got.iter().any(|(part, _)| part == "Aluminium part") && got.iter().any(|(part, _)| part == "Steel part"), "{got:?}");
+    for (part, material) in &got {
+        let want = if part == "Steel part" { file_material("Steel", 7.85) } else { file_material("Aluminium", 2.7) };
+        assert_eq!(material, &want, "{part}: {got:?}");
+    }
+}
+
+/// A surface model of the cube's closed shell beside a unit square sheet at z = 5: the shell comes
+/// in as a solid of its own (#100), the sheet as the model (#110), and both have the material of
+/// the part, or of a shape aspect of the model (#25169 review).
+#[test]
+fn a_surface_models_solid_piece_has_the_models_material() {
+    let file = file_material;
+    let mut model = String::new();
+    let corners = [(0, 0), (1, 0), (1, 1), (0, 1)];
+    for (i, (x, y)) in corners.iter().enumerate() {
+        model += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,5.));\n#{}=VERTEX_POINT('',#{});\n", 800 + i, 810 + i, 800 + i);
+    }
+    let mut oes = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        model += &format!("#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n", 820 + 2 * i, b.0 - a.0, b.1 - a.1, 821 + 2 * i, 820 + 2 * i);
+        model += &format!("#{}=LINE('',#{},#{});\n", 830 + i, 800 + i, 821 + 2 * i);
+        model += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 840 + i, 810 + i, 810 + (i + 1) % 4, 830 + i);
+        model += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 850 + i, 840 + i);
+        oes.push(format!("#{}", 850 + i));
+    }
+    model += &format!("#860=EDGE_LOOP('',({}));\n#861=FACE_OUTER_BOUND('',#860,.T.);\n", oes.join(","));
+    model += "#862=CARTESIAN_POINT('',(0.,0.,5.));\n#863=DIRECTION('',(0.,0.,1.));\n#864=AXIS2_PLACEMENT_3D('',#862,#863,$);\n#865=PLANE('',#864);\n";
+    model += "#866=ADVANCED_FACE('',(#861),#865,.T.);\n#130=OPEN_SHELL('',(#866));\n#110=SHELL_BASED_SURFACE_MODEL('Thigh',(#100,#130));\n";
+    model += &product(50, "Thigh");
+    model += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let of_part = model.clone() + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&of_part), vec![(100, file("Steel", 7.85)), (110, file("Steel", 7.85))]);
+    let aspect = "#40=SHAPE_ASPECT('Thigh','',#54,.F.);\n#41=PROPERTY_DEFINITION('','',#40);\n#42=SHAPE_REPRESENTATION('',(#110),#20);\n\
+                  #43=SHAPE_DEFINITION_REPRESENTATION(#41,#42);\n";
+    let of_aspect = model + aspect + &material_property(700, "#40", "Brass", "8500.");
+    assert_eq!(cube_with(&of_aspect), vec![(100, file("Brass", 8.5)), (110, file("Brass", 8.5))]);
+}
+
 /// A colour comes in with its name in the file: `COLOUR_RGB`'s own, or a pre-defined colour's,
 /// decoded and made safe as a design keeps names (no control characters, at most 128
 /// characters); an empty or blank name is none. A face's over-riding style names the face's
@@ -6966,12 +7724,12 @@ fn a_hair_step_file_imports_clean_and_a_real_gap_still_needs_repair() {
         let clean = step_import(&hair_step_step_file(3e-4, gap, accuracy)).unwrap();
         assert_eq!(clean.bodies.len(), 1);
         assert!(!needs(&clean) && !healed(&clean), "{gap} {accuracy}: {:?}", clean.warnings);
-        assert_eq!(crate::validation::failing_check(&clean.bodies[0].body).unwrap(), None, "{gap} {accuracy}");
+        assert_eq!(crate::validation::failing_check(&clean.bodies[0].body).unwrap(), crate::validation::Checked::Passed, "{gap} {accuracy}");
     }
     for (gap, accuracy) in [(2.6e-4, 1e-3), (4e-4, 1e-3), (4e-4, 5e-4), (6e-4, 1e-3)] {
         let imp = step_import(&hair_step_step_file(3e-4, gap, accuracy)).unwrap();
         assert!(needs(&imp) && !healed(&imp), "{gap} {accuracy}: {:?}", imp.warnings);
-        assert!(crate::validation::failing_check(&imp.bodies[0].body).unwrap().is_some());
+        assert!(crate::validation::failing_check(&imp.bodies[0].body).unwrap().failure().is_some());
     }
 }
 
@@ -7005,7 +7763,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     use super::parallel::{Healed, Part, heal};
     let body = hair_step_body(3e-4, 1e-3);
     let source = body.record().clone();
-    assert!(crate::validation::failing_check(&body).unwrap().is_some());
+    assert!(crate::validation::failing_check(&body).unwrap().failure().is_some());
     let faces = body.face_count();
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
@@ -7017,7 +7775,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     // each face says which face of the part as read it was, as its file face does
     assert_eq!(face_source.iter().map(|&f| origin[f]).collect::<Vec<_>>(), part.face_origin);
     assert!(!face_source.contains(&2), "the riser is gone");
-    assert_eq!(crate::validation::failing_check(&part.body).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&part.body).unwrap(), crate::validation::Checked::Passed);
     // the riser (the record's third face, file face 102) is the one face gone
     let mut kept = part.face_origin.clone();
     kept.sort_unstable();
@@ -7048,7 +7806,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
 
     // a part whose check passes is left as it is, with no note
     let clean = hair_step_body(3e-3, 1e-3);
-    assert_eq!(crate::validation::failing_check(&clean).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
     let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
     assert!(matches!(heal(&part, 7, None), Healed::NotKept));
 }
@@ -7058,14 +7816,14 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
 #[test]
 fn repair_heals_a_hair_step_that_fails_the_check() {
     let body = hair_step_body(3e-4, 1e-3);
-    assert!(crate::validation::failing_check(&body).unwrap().is_some());
+    assert!(crate::validation::failing_check(&body).unwrap().failure().is_some());
     let (out, report) = crate::repair(&body, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap();
     let healed = report.healed.as_ref().expect("the heal ran");
     assert_eq!((healed.squeezed_edges, healed.collapsed_faces), (2, 1), "{healed:?}");
     assert_eq!(healed.failed, [7, 0]);
     assert!(report.changed());
     assert_eq!(out.face_count(), 7);
-    assert_eq!(crate::validation::failing_check(&out).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&out).unwrap(), crate::validation::Checked::Passed);
     let (v0, v1) = (measure(&body).unwrap().volume, measure(&out).unwrap().volume);
     assert!((v1 - v0).abs() <= 601.0 * healed.largest_bound, "{v0} {v1}");
 }
@@ -7082,7 +7840,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
     let alone = step_import(&block).unwrap();
     assert_eq!(alone.bodies.len(), 1);
     let read = alone.bodies[0].body.record().clone();
-    assert_eq!(crate::validation::failing_check(&alone.bodies[0].body).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&alone.bodies[0].body).unwrap(), crate::validation::Checked::Passed);
     let z_extent = |b: &Body| {
         let m = measure(b).unwrap();
         m.bbox.max.z - m.bbox.min.z
@@ -7099,8 +7857,8 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         assert!(imp.warnings.iter().all(|w| !w.contains("healed")), "{:?}", imp.warnings);
         assert_eq!(rigid.record(), &read, "the rigid instance is the part as read");
         assert_eq!((rigid.face_count(), rigid.edge_count(), rigid.vertex_count()), (6, 13, 9));
-        assert_eq!(crate::validation::failing_check(rigid).unwrap(), None);
-        let failure = crate::validation::failing_check(stretched).unwrap().expect("stretched, it fails the check");
+        assert_eq!(crate::validation::failing_check(rigid).unwrap(), crate::validation::Checked::Passed);
+        let failure = crate::validation::failing_check(stretched).unwrap().into_failure().expect("stretched, it fails the check");
         let checked: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("SMLib's check")).collect();
         assert_eq!(checked, [&format!("{label}{failure}")]);
     }
@@ -7115,7 +7873,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         let (issues, heals) = heal_run(&part, &[stretch], workers);
         assert!(heals.is_none(), "the part's own check passes: nothing healed");
         let stretched = parallel::placed(&part, &stretch).unwrap();
-        let failure = crate::validation::failing_check(&stretched).unwrap().expect("the stretched body fails as placed");
+        let failure = crate::validation::failing_check(&stretched).unwrap().into_failure().expect("the stretched body fails as placed");
         let details: Vec<&str> = issues.iter().map(|i| i.detail.as_str()).collect();
         assert_eq!(
             details,
@@ -7133,7 +7891,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
     // `the_instance_a_part_is_read_at_never_decides_its_heal` is the case where the two differ.
     let hair = hair_step_body(3e-4, 1e-3);
     let stretched = crate::ops::transform_matrix(&hair, stretch).unwrap().without_history();
-    assert!(crate::validation::failing_check(&stretched).unwrap().is_some(), "stretched, the hair step fails as placed too");
+    assert!(crate::validation::failing_check(&stretched).unwrap().failure().is_some(), "stretched, the hair step fails as placed too");
     let (issues, heals) = heal_run(&hair, &[stretch], 2);
     let heals = heals.expect("healed");
     let healed = &heals.body(0).expect("the instance is healed").body;
@@ -7145,7 +7903,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         "{issues:?}"
     );
     // the healed hair step passes as placed at the stretch: the Repaired note is the one issue
-    assert!(recheck.is_none(), "the healed part passes as placed: {recheck:?}");
+    assert!(recheck.passed(), "the healed part passes as placed: {recheck:?}");
     assert_eq!(issues.len(), 1, "{issues:?}");
 }
 
@@ -7157,7 +7915,7 @@ fn a_stopped_heal_changes_nothing() {
     use super::parallel::{Healed, Part, heal};
     let hair = hair_step_body(3e-4, 1e-3);
     let source = hair.record().clone();
-    assert!(crate::validation::failing_check(&hair).unwrap().is_some());
+    assert!(crate::validation::failing_check(&hair).unwrap().failure().is_some());
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
@@ -7253,10 +8011,10 @@ fn the_heal_of_an_imported_part_reuses_the_imports_check_of_it() {
         return;
     }
     let part = hair_step_with_a_lifted_corner();
-    let own = crate::validation::failing_check(&part).unwrap().expect("the part fails the check");
+    let own = crate::validation::failing_check(&part).unwrap().into_failure().expect("the part fails the check");
     let kinds = |c: &crate::CheckFailure| c.tests.iter().map(|t| t.name.clone()).collect::<std::collections::BTreeSet<_>>();
     // what the hair step alone fails, which the heal removes (`repair_heals_a_hair_step_that_fails_the_check`)
-    let hair = crate::validation::failing_check(&hair_step_body(3e-4, 1e-3)).unwrap().expect("the hair step fails");
+    let hair = crate::validation::failing_check(&hair_step_body(3e-4, 1e-3)).unwrap().into_failure().expect("the hair step fails");
     let gaps: std::collections::BTreeSet<String> = kinds(&own).difference(&kinds(&hair)).cloned().collect();
     assert!(!gaps.is_empty() && gaps.iter().all(|k| k.contains("Gap")), "the lifted corner fails gap tests: {own}");
 
@@ -7297,13 +8055,13 @@ fn a_translated_part_is_healed_on_its_own_check_and_checked_again() {
     let to = translation([10.0, -20.0, 30.0]);
     let hair = hair_step_body(3e-4, 1e-3);
     let placed = |b: &Body| crate::ops::transform_matrix(b, to).unwrap().without_history();
-    assert!(crate::validation::failing_check(&placed(&hair)).unwrap().is_some(), "translated, it fails too");
+    assert!(crate::validation::failing_check(&placed(&hair)).unwrap().failure().is_some(), "translated, it fails too");
     for m in [to, IDENTITY] {
         let (issues, heals) = heal_run(&hair, &[m], 2);
         let heals = heals.expect("healed");
         let healed = &heals.body(0).expect("its one instance").body;
         assert_eq!(healed.face_count(), 7);
-        assert_eq!(crate::validation::failing_check(healed).unwrap(), None, "the healed part as placed passes");
+        assert_eq!(crate::validation::failing_check(healed).unwrap(), crate::validation::Checked::Passed, "the healed part as placed passes");
         assert_eq!(issues.len(), 1, "only the heal is noted: the check again passes: {issues:?}");
         assert!(issues[0].kind == IssueKind::Repaired && issues[0].detail.starts_with("solid 'Hair': healed SMLib's check failures"), "{issues:?}");
     }
@@ -7317,7 +8075,7 @@ fn a_translated_part_is_healed_on_its_own_check_and_checked_again() {
 #[test]
 fn the_instance_a_part_is_read_at_never_decides_its_heal() {
     let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
-    let verdict = |b: &Body| crate::validation::failing_check(b).unwrap().map(|f| f.failures);
+    let verdict = |b: &Body| crate::validation::failing_check(b).unwrap().into_failure().map(|f| f.failures);
     let placed = |b: &Body, m: M4| crate::ops::transform_matrix(b, m).unwrap().without_history();
     // (riser, far translation): the part passes and fails placed, then fails and passes placed.
     for (step, far) in [(5e-4, [0.0, 0.0, 1000.0]), (4.999999999e-4, [0.0, 1e4, 1e4])] {
@@ -7424,6 +8182,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             refused: None,
             hidden: k > 1,
             layer: None,
+            material: None,
         })
         .collect();
     heals.apply(&mut bodies);
@@ -7579,7 +8338,7 @@ fn with_the_heal_preference_off_a_failing_part_stays_as_read() {
 #[test]
 fn repair_without_heal_first_is_the_repair_before_the_heal() {
     let hair = hair_step_body(3e-4, 1e-3);
-    let failure = crate::validation::failing_check(&hair).unwrap().expect("the hair step fails the check");
+    let failure = crate::validation::failing_check(&hair).unwrap().into_failure().expect("the hair step fails the check");
     let off = crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: false });
     assert_eq!(off.err(), Some(KernelError::Repair(crate::RepairRefusal::CheckFails(failure))));
     let (out, report) = crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap();
@@ -8980,10 +9739,33 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         assert!(imp.bodies[0].closed, "shift {shift}");
         assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "shift {shift}: {:?}", imp.warnings);
         let body = &imp.bodies[0].body;
-        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "shift {shift}");
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "shift {shift}");
         let m = measure(body).unwrap();
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
+}
+
+#[test]
+fn a_failed_step_import_names_each_rejected_solid_despite_a_property_warning() {
+    let text = format!(
+        "{HEAD}#1=MANIFOLD_SOLID_BREP('First',#2);\n\
+         #2=CLOSED_SHELL('',());\n\
+         #3=PROPERTY_DEFINITION('finish','',#1);\n\
+         #4=PROPERTY_DEFINITION_REPRESENTATION(#3,#5);\n\
+         #5=REPRESENTATION('',(),$);\n\
+         #6=MANIFOLD_SOLID_BREP('Second',#7);\n\
+         #7=CLOSED_SHELL('',());\n\
+         #8=SHAPE_REPRESENTATION('',(#1,#6),$);\n{TAIL}"
+    );
+    let error = step_import_shared(&text).expect_err("both shells are empty").to_string();
+    assert!(error.contains("STEP import: no bodies"), "{error}");
+    assert!(error.contains("solid 'First': not imported: shell #2 has no faces"), "{error}");
+    assert!(error.contains("solid 'Second': not imported: shell #7 has no faces"), "{error}");
+
+    let selected = step_import_selection_shared(&text, Some(1)).expect_err("the second shell is empty").to_string();
+    assert!(selected.contains("body_index 1"), "{selected}");
+    assert!(selected.contains("solid 'Second': not imported: shell #7 has no faces"), "{selected}");
+    assert!(!selected.contains("solid 'First'"), "{selected}");
 }
 
 /// `body_index` selects one body occurrence: an index past the last is refused, a selection is
@@ -9667,6 +10449,419 @@ fn rational_bspline_revolution_halves_merge_as_one_surface() {
     }
 }
 
+/// A whole torus of major radius 30 and minor radius 8 stretched twice along its axis, as one
+/// closed rational B-spline face (9 × 9 net, u round the axis and v round the tube, both
+/// starting on the outer equator at angle 0) with its two seam edges, every point turned by
+/// `turn` (rows), as SolidCraft writes it.
+fn stretched_torus_file(turn: [[f64; 3]; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let square = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    let at = |p: [f64; 3]| turn.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+    let mut lines = Vec::<String>::new();
+    let mut ids = vec![vec![0usize; 9]; 9];
+    for (i, &(cx, cy, _)) in square.iter().enumerate().take(8) {
+        for (j, &(ax, az, _)) in square.iter().enumerate().take(8) {
+            let r = 30.0 + 8.0 * ax;
+            let q = at([r * cx, r * cy, 16.0 * az]);
+            lines.push(format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", q[0], q[1], q[2]));
+            ids[i][j] = lines.len();
+        }
+        ids[i][8] = ids[i][0];
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| square.iter().map(|&(_, _, wv)| format!("{:.16}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = square.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let knots = "(3,2,2,2,3),(0.,0.25,0.5,0.75,1.)";
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,2,2,3),(0.,0.25,0.5,0.75,1.),(0.,0.25,0.5,0.75,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let vertex = add(format!("VERTEX_POINT('',#{})", ids[0][0]));
+    let column: Vec<usize> = ids.iter().map(|row| row[0]).collect();
+    let curve = |row: &[usize]| {
+        format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.U.)B_SPLINE_CURVE_WITH_KNOTS({knots},.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            refs(row),
+            weights(1.0)
+        )
+    };
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let uv: Vec<usize> = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+        .iter()
+        .map(|p: &[f64; 2]| add(format!("CARTESIAN_POINT('',({:.1},{:.1}))", p[0], p[1])))
+        .collect();
+    let mut pcurve = |from: usize, to: usize| -> usize {
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{},#{}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)", uv[from], uv[to]));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    // the meridian at u = 0 and 1, and the outer equator at v = 0 and 1
+    let (m0, m1, e0, e1) = (pcurve(0, 1), pcurve(2, 3), pcurve(0, 2), pcurve(1, 3));
+    let meridian_curve = add(curve(&ids[0]));
+    let equator_curve = add(curve(&column));
+    let meridian_seam = add(format!("SEAM_CURVE('',#{meridian_curve},(#{m0},#{m1}),.CURVE_3D.)"));
+    let equator_seam = add(format!("SEAM_CURVE('',#{equator_curve},(#{e0},#{e1}),.CURVE_3D.)"));
+    let meridian = add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{meridian_seam},.T.)"));
+    let equator = add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{equator_seam},.T.)"));
+    let uses: Vec<String> = [(meridian, false), (equator, true), (meridian, true), (equator, false)]
+        .iter()
+        .map(|&(e, o)| format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{e},{})", if o { ".T." } else { ".F." }))))
+        .collect();
+    let edge_loop = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+    let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+    let face = add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+    let shell = add(format!("CLOSED_SHELL('',(#{face}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('torus',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('torus',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #27204: a whole torus stretched along its axis is a surface of revolution whose meridian is
+/// an ellipse (semi-axes 8 across and 16 along the axis, centre 30 from it), read as one. Turned
+/// so its seam is off the x axis, it reads back whole, its seams completed, with the volume and
+/// area it has: 2π·30 times the ellipse's area π·8·16, 7680π², and 2π·30 times its perimeter,
+/// here Ramanujan's second formula π(a + b)(1 + 3h / (10 + √(4 − 3h))) with h = ((16 − 8) / 24)²
+/// = 1/9, whose error at this h is under 1e-9 of it. Before, the revolution was started on a
+/// half-plane fixed by the axis alone, so its seam crossed the face. Where its completion then
+/// failed, the face kept its imported trims: the seam turned 0.001° about the axis still read
+/// right, but with the warning that its seams were not completed.
+#[test]
+fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
+    use std::f64::consts::PI;
+    let (a, b) = (8.0_f64, 16.0_f64);
+    let h = ((b - a) / (a + b)).det_powi(2);
+    let perimeter = PI * (a + b) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+    let (area, volume) = (2.0 * PI * 30.0 * perimeter, 7680.0 * PI * PI);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let cases = [
+        ("as built", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        // cos and sin of 0.001°
+        (
+            "seam turned 0.001°",
+            [
+                [0.999_999_999_847_691_3, -1.745_329_251_905_720_2e-5, 0.0],
+                [1.745_329_251_905_720_2e-5, 0.999_999_999_847_691_3, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+        ),
+        ("seam turned 53.13°", [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]]),
+        ("seam turned 45°", [[s2, -s2, 0.0], [s2, s2, 0.0], [0.0, 0.0, 1.0]]),
+        ("the issue's turn", [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]]),
+    ];
+    for (name, turn) in cases {
+        let imported = step_import(&stretched_torus_file(turn)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        assert!(!imported.warnings.iter().any(|w| w.contains("were not completed")), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-6, "{name}: area {} against {area}", m.area);
+    }
+}
+
+/// A ball of radius `r` stretched 1.25 times along z, turned by `turn` (rows) and moved by
+/// `shift`, as SolidCraft writes it: one closed rational B-spline face (9 × 5 net, u round
+/// the axis from the meridian through +x, v from the south pole to the north), one vertex at
+/// each pole and one seam edge between them along the u = 0 meridian.
+fn moved_ball_file(r: f64, turn: [[f64; 3]; 3], shift: [f64; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let round = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    let meridian = [(0.0, -1.0, 1.0), (1.0, -1.0, s2), (1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0)];
+    let at = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + shift[i];
+        }
+        q
+    };
+    let mut lines = Vec::<String>::new();
+    let mut point = |q: [f64; 3]| {
+        lines.push(format!("CARTESIAN_POINT('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]));
+        lines.len()
+    };
+    let south = point(at([0.0, 0.0, -1.25 * r]));
+    let north = point(at([0.0, 0.0, 1.25 * r]));
+    let mut ids = vec![vec![0usize; 5]; 9];
+    for (i, &(cx, cy, _)) in round.iter().enumerate().take(8) {
+        for (j, &(ax, az, _)) in meridian.iter().enumerate() {
+            ids[i][j] = match j {
+                0 => south,
+                4 => north,
+                _ => point(at([r * ax * cx, r * ax * cy, 1.25 * r * az])),
+            };
+        }
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| meridian.iter().map(|&(_, _, wv)| format!("{:.17}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = round.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let meridian_row = ids[0].clone();
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,0.25,0.5,0.75,1.),(0.,0.5,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let (v_south, v_north) = (add(format!("VERTEX_POINT('',#{south})")), add(format!("VERTEX_POINT('',#{north})")));
+    let curve = add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.U.)B_SPLINE_CURVE_WITH_KNOTS((3,2,3),(0.,0.5,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+        refs(&meridian_row),
+        weights(1.0)
+    ));
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let mut pcurve = |u: f64| -> usize {
+        let a = add(format!("CARTESIAN_POINT('',({u:.1},0.))"));
+        let b = add(format!("CARTESIAN_POINT('',({u:.1},1.))"));
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{a},#{b}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    let (p0, p1) = (pcurve(0.0), pcurve(1.0));
+    let seam = add(format!("SEAM_CURVE('',#{curve},(#{p0},#{p1}),.CURVE_3D.)"));
+    let edge = add(format!("EDGE_CURVE('',#{v_south},#{v_north},#{seam},.T.)"));
+    let back = add(format!("ORIENTED_EDGE('',*,*,#{edge},.F.)"));
+    let ahead = add(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+    let edge_loop = add(format!("EDGE_LOOP('',(#{back},#{ahead}))"));
+    let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+    let face = add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+    let shell = add(format!("CLOSED_SHELL('',(#{face}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('ball',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #27204: a ball of radius 10 stretched 1.25 times along z, turned and moved to
+/// (1e5, -2e5, 5e4), reads back whole with the volume and area it has, as it does unmoved: the
+/// prolate spheroid of semi-axes a = 10 and c = 12.5 has volume 4/3 π a² c = 5000π/3 and area
+/// 2π a² (1 + c / (a e) · asin e) with e = √(1 − a²/c²) = 0.6. Before, the revolution's frame was
+/// built 206 000 mm along the axis from the ball, its x axis leaned along the axis by about
+/// 1e-12, and the whole surface moved about 3e-7 mm towards the axis: both readings fell by
+/// about 5e-8 of themselves, and the poles opened into small circles that SMLib's pole check
+/// reported as close to singular.
+#[test]
+fn a_stretched_ball_moved_far_out_keeps_its_volume_and_area() {
+    use std::f64::consts::PI;
+    let (a, c) = (10.0_f64, 12.5_f64);
+    let e = (1.0 - (a / c).det_powi(2)).sqrt();
+    let volume = 4.0 / 3.0 * PI * a * a * c;
+    let area = 2.0 * PI * a * a * (1.0 + c / (a * e) * e.det_asin());
+    let turn = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
+    for (name, shift) in [("turned", [0.0; 3]), ("turned and moved far out", [1.0e5, -2.0e5, 5.0e4])] {
+        let imported = step_import(&moved_ball_file(a, turn, shift)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        assert!(!imported.warnings.iter().any(|w| w.contains("singular")), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-9, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-9, "{name}: area {} against {area}", m.area);
+    }
+}
+
+/// The top of a pin of radius 3 rounded by a fillet of radius 2, cut at the fillet's ends, turned
+/// by `turn` (rows) and moved by `shift`, as a CAD system writes such a fillet: the fillet a
+/// closed rational B-spline face (9 × 3 net, u round the axis from the meridian through +x, v up
+/// the quarter circle of radius 2 about (1, 0, 0) from (3, 0, 0) to (1, 0, 2)), a spindle torus
+/// of major radius 1 and minor radius 2; a plane disk of radius 3 below and one of radius 1 on
+/// top. Three faces, three edges (the two circles and the fillet's seam along the u = 0
+/// meridian) and two vertices, one on each circle at the seam.
+fn spindle_fillet_cap_file(turn: [[f64; 3]; 3], shift: [f64; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let round = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    // (distance from the axis, height, weight) of the quarter circle's control points.
+    let quarter = [(3.0, 0.0, 1.0), (3.0, 2.0, s2), (1.0, 2.0, 1.0)];
+    let at = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + shift[i];
+        }
+        q
+    };
+    let towards = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2];
+        }
+        q
+    };
+    let mut lines = Vec::<String>::new();
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let point = |q: [f64; 3]| format!("CARTESIAN_POINT('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]);
+    let direction = |q: [f64; 3]| format!("DIRECTION('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]);
+    let mut ids = vec![vec![0usize; 3]; 9];
+    for (i, &(cx, cy, _)) in round.iter().enumerate().take(8) {
+        for (j, &(r, z, _)) in quarter.iter().enumerate() {
+            ids[i][j] = add(point(at([r * cx, r * cy, z])));
+        }
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| quarter.iter().map(|&(_, _, wv)| format!("{:.17}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = round.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.F.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,3),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let (z_dir, x_dir) = (add(direction(towards([0.0, 0.0, 1.0]))), add(direction(towards([1.0, 0.0, 0.0]))));
+    let mut placement = |height: f64| -> usize {
+        let centre = add(point(at([0.0, 0.0, height])));
+        add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{z_dir},#{x_dir})"))
+    };
+    let (low, high) = (placement(0.0), placement(2.0));
+    let (bottom_circle, top_circle) = (add(format!("CIRCLE('',#{low},3.)")), add(format!("CIRCLE('',#{high},1.)")));
+    let (bottom_plane, top_plane) = (add(format!("PLANE('',#{low})")), add(format!("PLANE('',#{high})")));
+    let (v_low, v_high) = (add(format!("VERTEX_POINT('',#{})", ids[0][0])), add(format!("VERTEX_POINT('',#{})", ids[0][2])));
+    let bottom_edge = add(format!("EDGE_CURVE('',#{v_low},#{v_low},#{bottom_circle},.T.)"));
+    let top_edge = add(format!("EDGE_CURVE('',#{v_high},#{v_high},#{top_circle},.T.)"));
+    let meridian = add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.U.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+        refs(&ids[0]),
+        weights(1.0)
+    ));
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let mut pcurve = |u: f64| -> usize {
+        let a = add(format!("CARTESIAN_POINT('',({u:.1},0.))"));
+        let b = add(format!("CARTESIAN_POINT('',({u:.1},1.))"));
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{a},#{b}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    let (p0, p1) = (pcurve(0.0), pcurve(1.0));
+    let seam = add(format!("SEAM_CURVE('',#{meridian},(#{p0},#{p1}),.CURVE_3D.)"));
+    let seam_edge = add(format!("EDGE_CURVE('',#{v_low},#{v_high},#{seam},.T.)"));
+    // The fillet's loop runs round its parameter square: along the bottom circle, up the seam,
+    // back along the top circle and down the seam.
+    let fillet_loop = [(bottom_edge, true), (seam_edge, true), (top_edge, false), (seam_edge, false)]
+        .map(|(e, forward)| add(format!("ORIENTED_EDGE('',*,*,#{e},{})", if forward { ".T." } else { ".F." })));
+    let fillet_loop = add(format!("EDGE_LOOP('',({}))", refs(&fillet_loop)));
+    let fillet_bound = add(format!("FACE_OUTER_BOUND('',#{fillet_loop},.T.)"));
+    let fillet = add(format!("ADVANCED_FACE('',(#{fillet_bound}),#{surface},.T.)"));
+    let mut disk = |edge: usize, plane: usize, up: bool| -> usize {
+        let used = add(format!("ORIENTED_EDGE('',*,*,#{edge},{})", if up { ".T." } else { ".F." }));
+        let edge_loop = add(format!("EDGE_LOOP('',(#{used}))"));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+        add(format!("ADVANCED_FACE('',(#{bound}),#{plane},{})", if up { ".T." } else { ".F." }))
+    };
+    let (bottom, top) = (disk(bottom_edge, bottom_plane, false), disk(top_edge, top_plane, true));
+    let shell = add(format!("CLOSED_SHELL('',(#{fillet},#{bottom},#{top}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('cap',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('cap',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #30704: a spindle-torus fillet (major radius 1 < minor radius 2) written as a closed rational
+/// B-spline face, the kind the 80-hole plate's fillets are, reads back with the file's own
+/// topology, three faces, three edges and two vertices, in the body and in the kernel's record,
+/// however it is turned or wherever it sits, and with its volume and area. A spindle torus is
+/// read as a general revolution, not a torus; before, that revolution started on a half-plane
+/// fixed by the axis alone, so seam completion cut the fillet a second time where it crossed
+/// that half-plane (one more edge and vertex each, as on the plate's 80 fillets).
+///
+/// The solid is the quarter circle z = 2 sin t, ρ = 1 + 2 cos t (t from 0 to π/2) turned about
+/// the axis, between the planes z = 0 and z = 2. Its volume is π ∫ ρ² dz over z in [0, 2] with
+/// ρ = 1 + √(4 − z²): π ∫ (5 − z² + 2√(4 − z²)) dz = π (10 − 8/3) + 2π · π = 22π/3 + 2π², the
+/// last integral a quarter of the disk of radius 2. Its area is the fillet's ∫ 2πρ · 2 dt =
+/// 4π (π/2 + 2) = 2π² + 8π plus the disks' 9π and π: 2π² + 18π. Only the outer part of the
+/// spindle torus is used (t ≤ π/2 < 2π/3, where the tube crosses the axis), so no part of the
+/// solid is counted twice.
+#[test]
+fn a_spindle_torus_fillet_keeps_the_files_edges_and_vertices() {
+    use std::f64::consts::PI;
+    let (volume, area) = (22.0 * PI / 3.0 + 2.0 * PI * PI, 2.0 * PI * PI + 18.0 * PI);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let none = [0.0; 3];
+    let issue = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
+    let cases = [
+        ("as built", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], none),
+        ("seam turned 45°", [[s2, -s2, 0.0], [s2, s2, 0.0], [0.0, 0.0, 1.0]], none),
+        ("the issue's turn", issue, none),
+        ("the issue's turn, moved far out", issue, [1.0e5, -2.0e5, 5.0e4]),
+    ];
+    for (name, turn, shift) in cases {
+        let imported = step_import(&spindle_fillet_cap_file(turn, shift)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        let record = body.body.record();
+        let kernel = (record.faces.len(), record.edges.len(), record.vertices.len());
+        assert_eq!((m.faces, m.edges, m.vertices, kernel), (3, 3, 2, (3, 3, 2)), "{name}: {:?}", imported.warnings);
+        assert!(rel(m.volume, volume) < 1e-9, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-9, "{name}: area {} against {area}", m.area);
+    }
+}
+
 /// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
 /// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
 /// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero
@@ -10104,7 +11299,7 @@ fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
         let m = measure(body).unwrap();
         assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
         assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
-        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}");
         for (origin, normal, expected) in &splits {
             let parts =
                 crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
@@ -10119,7 +11314,7 @@ fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
     let wide = step_import(STEPPED_BLOCK_WIDE_LENS).unwrap();
     let body = &wide.bodies[0].body;
     assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
-    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
 }
 
 /// An import store held in memory, counting its reads and hits ([`super::store`]).
@@ -10224,6 +11419,21 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     // Bytes cut short, or of another format, are no import.
     assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// A kept import keeps the material the file states for each body (#25169), so a design opened
+/// from it gives its bodies their materials as after a fresh read; a body with none keeps none.
+#[test]
+fn a_kept_import_keeps_each_bodys_material() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))
+        .unwrap()
+        .with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }));
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let read = step_import(&step_export(&[&block, &pin], "kept materials").unwrap()).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let materials = |imp: &StepImport| imp.bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>();
+    assert_eq!(materials(&kept), vec![file_material("Steel", 7.85), None]);
+    assert_eq!(materials(&kept), materials(&read));
 }
 
 /// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
@@ -10517,7 +11727,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI3corrupt".to_vec();
+            *bytes = b"SCSTEPI4corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -10526,6 +11736,35 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     assert_eq!(import_fingerprint(&recovered), want_fp);
     assert_eq!(measure_bits(&recovered), want_measures);
     assert_eq!(recovered.warnings, want_warnings);
+}
+
+/// A program about to end keeps an import without measuring its bodies: the entry comes back the
+/// same, and the bodies are measured when asked for.
+#[test]
+fn an_import_kept_as_the_program_ends_leaves_its_bodies_to_be_measured_later() {
+    struct Ended;
+    impl crate::watch::Watch for Ended {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let blocks: Vec<crate::Body> =
+        (0..6).map(|i| box_solid(Vec3::new(30.0 * f64::from(i), 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0 + f64::from(i))).unwrap()).collect();
+    let text = step_export(&blocks.iter().collect::<Vec<_>>(), "ending").unwrap();
+    let want = step_import(&text).unwrap();
+    want.report.checks.wait();
+
+    let back = super::store::decode(&super::store::encode_until(&want, Arc::new(Ended)).unwrap()).unwrap();
+    assert_eq!(import_fingerprint(&back), import_fingerprint(&want));
+    assert!(back.bodies.iter().all(|b| !b.body.has_cached_mass()), "no body is measured as the program ends");
+    for (b, w) in back.bodies.iter().zip(&want.bodies) {
+        let (b, w) = (crate::measure_mass(&b.body).unwrap(), crate::measure_mass(&w.body).unwrap());
+        assert_eq!((b.volume.to_bits(), b.area.to_bits()), (w.volume.to_bits(), w.area.to_bits()));
+    }
+    // With time left, they are measured first.
+    let measured = super::store::decode(&super::store::encode(&want).unwrap()).unwrap();
+    assert!(measured.bodies.iter().all(|b| b.body.has_cached_mass()));
 }
 
 /// A unit cube whose product definition carries a part number, description, revision and
@@ -10887,4 +12126,401 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// Exact circular rims on a rational periodic wall exercise seam splitting with
+/// the circle's quarter-arc parameter, independently of the wall's parameter.
+fn rational_seam_end_tube_file() -> String {
+    let mut w = Entities::default();
+    let (r0, r1, h) = (4.0, 1.0, 14.0);
+    let angle = -1e-6_f64;
+    let section = |w: &mut Entities, r: f64, z: f64, a: f64| {
+        let half = [-r, 0.0, z];
+        let seam = [r * a.det_cos(), r * a.det_sin(), z];
+        let (vh, vs) = (w.vertex(half), w.vertex(seam));
+        let axis = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]);
+        let circle = w.add(format!("CIRCLE('',#{axis},{r:?})"));
+        let upper = w.add(format!("EDGE_CURVE('',#{vh},#{vs},#{circle},.T.)"));
+        let lower = w.add(format!("EDGE_CURVE('',#{vs},#{vh},#{circle},.T.)"));
+        (vh, vs, half, seam, upper, lower)
+    };
+    let (bh, bs, bp, bq, bu, bl) = section(&mut w, r0, 0.0, 0.0);
+    let (th, ts, tp, tq, tu, tl) = section(&mut w, r1, h, angle);
+    let line = |w: &mut Entities, a: P3, b: P3, va: usize, vb: usize| {
+        let points = [a, b];
+        let ids = points
+            .iter()
+            .map(|p| format!("#{}", w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]))))
+            .collect::<Vec<_>>()
+            .join(",");
+        let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,({ids}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
+    };
+    let half = line(&mut w, bp, tp, bh, th);
+    let seam = line(&mut w, bq, tq, bs, ts);
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., 1., q), (0., 1., 1.), (-1., 1., q), (-1., 0., 1.), (-1., -1., q), (0., -1., 1.), (1., -1., q), (1., 0., 1.)];
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (x, y, weight) in circle {
+        let a = w.add(format!("CARTESIAN_POINT('',({:?},{:?},0.))", r0 * x, r0 * y));
+        let b = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{h:?}))", r1 * x, r1 * y));
+        rows.push(format!("(#{a},#{b})"));
+        weights.push(format!("({weight:?},{weight:?})"));
+    }
+    let surface = w.add(format!("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",rows.join(","),weights.join(",")));
+    let lo = w.face(&[(bl, true), (half, true), (tl, false), (seam, false)], surface);
+    let hi = w.face(&[(bu, true), (seam, true), (tu, false), (half, false)], surface);
+    let ba = w.axis([0., 0., 0.], [0., 0., -1.], [1., 0., 0.]);
+    let bs = w.add(format!("PLANE('',#{ba})"));
+    let bottom = w.face(&[(bu, false), (bl, false)], bs);
+    let ta = w.axis([0., 0., h], [0., 0., 1.], [1., 0., 0.]);
+    let ts = w.add(format!("PLANE('',#{ta})"));
+    let top = w.face(&[(tl, true), (tu, true)], ts);
+    w.solid(&[lo, hi, bottom, top])
+}
+
+#[test]
+fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
+    let imported = step_import(&rational_seam_end_tube_file()).unwrap();
+    assert_eq!(imported.bodies.len(), 1, "{:?}", imported.warnings);
+    let body = &imported.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imported.warnings);
+    assert!(rel(measure(&body.body).unwrap().volume, 98.0 * std::f64::consts::PI) < 1e-6);
+    assert_face_domains_hold_their_trims(&body.body);
+    // A fitted trim may start a few ULPs after its edge's interval. Move a rim
+    // trim a small distance across the wall seam, so completion must cut its end.
+    // The quarter-circle map has speed below 2r, hence this UV displacement moves
+    // the rim by less than one fiftieth of its existing tolerance (r <= 4).
+    use solidcore_record::brep::{Curve2, Loop};
+    let mut record = body.body.record().clone();
+    // Recognition crops the cone's NURBS form to each half-face. Restore the
+    // full circle from this fixture, retaining each face's trimmed domain.
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., -1., q), (0., -1., 1.), (-1., -1., q), (-1., 0., 1.), (-1., 1., q), (0., 1., 1.), (1., 1., q), (1., 0., 1.)];
+    let full = solidcore_record::brep::Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        v_knots: vec![-14., -14., 0., 0.],
+        homogeneous: circle.into_iter().map(|(x, y, w)| vec![[x * w, y * w, 14. * w, w], [4. * x * w, 4. * y * w, 0., w]]).collect(),
+    };
+    for face in &mut record.faces {
+        if matches!(face.surface, solidcore_record::brep::Surface::Cone { .. }) {
+            face.nurbs = Some(full.clone());
+        }
+    }
+
+    let target = record
+        .faces
+        .iter()
+        .enumerate()
+        .find_map(|(fi, face)| {
+            if face.nurbs.is_none() && !matches!(face.surface, solidcore_record::brep::Surface::RationalSpline { .. }) {
+                return None;
+            }
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let dir = domain.period.iter().position(Option::is_some)?;
+            let seam = domain.range[dir].unwrap().1;
+            face.loops.iter().enumerate().find_map(|(li, l)| {
+                let Loop::Edges { edges } = l else { return None };
+                edges.iter().enumerate().find_map(|(ui, u)| {
+                    let points = match &u.pcurve {
+                        Curve2::Spline { points, .. } => points.clone(),
+                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|p| [p[0] / p[2], p[1] / p[2]]).collect(),
+                    };
+                    let (a, b) = (points.first()?, points.last()?);
+                    ((a[1 - dir] - b[1 - dir]).abs() < 1e-12 && (a[dir].max(b[dir]) - seam).abs() < 1e-12 && (a[dir] - b[dir]).abs() > 0.1)
+                        .then_some((fi, li, ui, u.edge, dir))
+                })
+            })
+        })
+        .expect("a circular rim ends at the periodic seam");
+    let (fi, li, ui, ei, dir) = target;
+    // Translate the edge and all its pcurves' parameters together, preserving
+    // their geometry, so the endpoint at issue is the ordinary double 2.
+    let edge = &mut record.edges[ei as usize];
+    let shift = 2.0 - edge.interval[0];
+    let curve = edge.nurbs.as_mut().expect("the circle's rational parameter form");
+    let knots = match curve {
+        solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => knots,
+        _ => panic!("a circular NURBS form"),
+    };
+    for k in knots {
+        *k += shift;
+    }
+    edge.interval.iter_mut().for_each(|t| *t += shift);
+    // The reported STEP's edge tolerance, defining this synthetic tolerant input.
+    edge.tolerance = 0.005;
+    for v in edge.vertices {
+        record.vertices[v as usize].tolerance = 0.005;
+    }
+    let delta = edge.tolerance / 400.0;
+    for face in &mut record.faces {
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges.iter_mut().filter(|u| u.edge == ei) {
+                let knots = match &mut u.pcurve {
+                    Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
+                };
+                for k in knots {
+                    *k += shift;
+                }
+            }
+        }
+    }
+    let Loop::Edges { edges } = &mut record.faces[fi].loops[li] else { panic!("rim loop") };
+    let knots = match &mut edges[ui].pcurve {
+        Curve2::Spline { knots, points } => {
+            for p in points {
+                p[dir] += delta;
+            }
+            knots
+        }
+        Curve2::RationalSpline { knots, homogeneous } => {
+            for p in homogeneous {
+                p[dir] += delta * p[2];
+            }
+            knots
+        }
+    };
+    let first = knots[0];
+    for k in knots.iter_mut().take_while(|k| **k == first) {
+        *k = f64::from_bits(2.0_f64.to_bits() + 4);
+    }
+    let (completed, note) = solidcore_ops::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert!(note.is_none(), "{note:?}");
+    let (record, _) = completed.expect("the crossing trim is completed");
+    let rebuilt = Body::from_record(record).unwrap();
+    assert!(rel(measure(&rebuilt).unwrap().volume, 98.0 * std::f64::consts::PI) < 1e-6);
+    assert_face_domains_hold_their_trims(&rebuilt);
+}
+
+/// A ruled face of a near-circular elliptic cylinder (radii 1 and 0.99, height 0.5), its
+/// rational spline surface closed along u with a knot half way round, the face lying across the
+/// u seam and its two elliptic arcs written without pcurves. The seam moved off the face goes to
+/// the middle of the gap, which came out a rounding off that knot: raised beside it, SMLib held
+/// the two as one knot repeated past degree + 1 and the face was refused ("knot multiplicity").
+/// The arcs run from -40 to 40 degrees of the ellipse, and from -45 to 45, where the face could
+/// not be made at all.
+#[test]
+fn a_face_across_a_seam_moved_beside_a_knot_is_kept() {
+    // The ends' x and y, and the exact area: 0.5 ∫ sqrt(sin²t + 0.99² cos²t) dt over the arc.
+    let cases = [
+        ("-0.09170093752437841,-0.9916495033150252", "-0.9916495033150252,-0.09170093752437858", 0.6921828811322728),
+        ("-0.004999999999999949,-0.9950000000000001", "-0.9950000000000001,-0.005000000000000171", 0.7789761165154028),
+    ];
+    for (p0, p1, want) in cases {
+        let imp = step_import(&elliptic_patch_across_the_seam(p0, p1)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("knot multiplicity") || w.contains("imported as surfaces")), "{:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let sheet = &imp.bodies[0];
+        assert!(!sheet.body.is_mesh() && sheet.refused.is_none(), "{:?}", imp.warnings);
+        assert_eq!(sheet.body.face_count(), 1, "{:?}", imp.warnings);
+        let area = measure(&sheet.body).unwrap().area;
+        assert!(rel(area, want) < 1e-6, "{area} vs {want}");
+    }
+}
+
+/// The STEP of [`a_face_across_a_seam_moved_beside_a_knot_is_kept`]: made-up round numbers, the
+/// ends of its arcs at `p0` and `p1` (x and y).
+fn elliptic_patch_across_the_seam(p0: &str, p1: &str) -> String {
+    format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('synthetic seam-crossing patch'),'2;1');
+FILE_NAME('knot-multiplicity','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));
+ENDSEC;
+DATA;
+#1 = DIRECTION('',(0,0,1));
+#2 = DIRECTION('',(1,0,0));
+#3 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,-0.0005));
+#4 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,0.5005));
+#5 = CARTESIAN_POINT('',(-1.4071424945612296,-0.007071067811865284,-0.0005));
+#6 = CARTESIAN_POINT('',(-1.4071424945612296,-0.007071067811865284,0.5005));
+#7 = CARTESIAN_POINT('',(-0.700035713374682,0.7000357133746822,-0.0005));
+#8 = CARTESIAN_POINT('',(-0.700035713374682,0.7000357133746822,0.5005));
+#9 = CARTESIAN_POINT('',(0.007071067811865728,1.4071424945612296,-0.0005));
+#10 = CARTESIAN_POINT('',(0.007071067811865728,1.4071424945612296,0.5005));
+#11 = CARTESIAN_POINT('',(0.7071067811865477,0.7071067811865475,-0.0005));
+#12 = CARTESIAN_POINT('',(0.7071067811865477,0.7071067811865475,0.5005));
+#13 = CARTESIAN_POINT('',(1.4071424945612296,0.007071067811865284,-0.0005));
+#14 = CARTESIAN_POINT('',(1.4071424945612296,0.007071067811865284,0.5005));
+#15 = CARTESIAN_POINT('',(0.700035713374682,-0.7000357133746822,-0.0005));
+#16 = CARTESIAN_POINT('',(0.700035713374682,-0.7000357133746822,0.5005));
+#17 = CARTESIAN_POINT('',(-0.007071067811865728,-1.4071424945612296,-0.0005));
+#18 = CARTESIAN_POINT('',(-0.007071067811865728,-1.4071424945612296,0.5005));
+#19 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,-0.0005));
+#20 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,0.5005));
+#21 = ( BOUNDED_SURFACE() B_SPLINE_SURFACE(2,1,((#3,#4),(#5,#6),(#7,#8),(#9,#10),(#11,#12),(#13,#14),(#15,#16),(#17,#18),(#19,#20)),.UNSPECIFIED.,.T.,.F.,.U.) B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,1.5707963267948966,3.141592653589793,4.71238898038469,6.283185307179586),(-0.0005,0.5005),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(((1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0))) REPRESENTATION_ITEM('') SURFACE() );
+#22 = CARTESIAN_POINT('',({p0},0));
+#23 = VERTEX_POINT('',#22);
+#24 = CARTESIAN_POINT('',({p1},0));
+#25 = VERTEX_POINT('',#24);
+#26 = CARTESIAN_POINT('',({p1},0.5));
+#27 = VERTEX_POINT('',#26);
+#28 = CARTESIAN_POINT('',({p0},0.5));
+#29 = VERTEX_POINT('',#28);
+#30 = CARTESIAN_POINT('',(0,0,0));
+#31 = DIRECTION('',(-0.7071067811865477,-0.7071067811865475,0.));
+#32 = AXIS2_PLACEMENT_3D('',#30,#1,#31);
+#33 = ELLIPSE('',#32,1.0,0.99);
+#34 = EDGE_CURVE('',#25,#23,#33,.T.);
+#35 = CARTESIAN_POINT('',({p1},0));
+#36 = DIRECTION('',(0,0,1));
+#37 = VECTOR('',#36,1.);
+#38 = LINE('',#35,#37);
+#39 = EDGE_CURVE('',#25,#27,#38,.T.);
+#40 = CARTESIAN_POINT('',(0,0,0.5));
+#41 = DIRECTION('',(-0.7071067811865477,-0.7071067811865475,0.));
+#42 = AXIS2_PLACEMENT_3D('',#40,#1,#41);
+#43 = ELLIPSE('',#42,1.0,0.99);
+#44 = EDGE_CURVE('',#27,#29,#43,.T.);
+#45 = CARTESIAN_POINT('',({p0},0));
+#46 = DIRECTION('',(0,0,1));
+#47 = VECTOR('',#46,1.);
+#48 = LINE('',#45,#47);
+#49 = EDGE_CURVE('',#23,#29,#48,.T.);
+#50 = ORIENTED_EDGE('',*,*,#34,.F.);
+#51 = ORIENTED_EDGE('',*,*,#39,.T.);
+#52 = ORIENTED_EDGE('',*,*,#44,.T.);
+#53 = ORIENTED_EDGE('',*,*,#49,.F.);
+#54 = EDGE_LOOP('',(#50,#51,#52,#53));
+#55 = FACE_OUTER_BOUND('',#54,.T.);
+#56 = ADVANCED_FACE('',(#55),#21,.T.);
+#57 = OPEN_SHELL('',(#56));
+#58 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#59 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#60 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+#61 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.00001),#58,'distance_accuracy_value','maximum model space distance');
+#62 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#61)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#58,#59,#60)) REPRESENTATION_CONTEXT('Context','3D') );
+#63 = SHELL_BASED_SURFACE_MODEL('',(#57));
+#64 = CARTESIAN_POINT('',(0,0,0));
+#65 = AXIS2_PLACEMENT_3D('',#64,#1,#2);
+#66 = ADVANCED_BREP_SHAPE_REPRESENTATION('synthetic',(#63,#65),#62);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    )
+}
+
+/// The read's one walk over the entities also counts the solid and tessellated items its
+/// progress reports against, as many as the file holds.
+#[test]
+fn index_counts_the_solid_items_in_its_walk() {
+    let text = tessellated_assembly(TETRAHEDRON);
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let solid = |e: &Entity| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e);
+    let expected = ex.entities.values().filter(|&e| solid(e)).count();
+    let meshes = ex.entities.values().filter(|&e| tessellated::is_item(e)).count();
+    assert!(meshes > 0 && expected > meshes, "{expected} items, {meshes} tessellated");
+    let mut rd = Reader::new(ex.clone(), 1);
+    rd.index();
+    assert_eq!(rd.solid_items, expected);
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
+    assert_eq!(reading.rd.solid_items, expected);
+}
+
+/// The walk goes in id order whatever order the file writes its entities in: of two styles on
+/// one item, the lower id's colour is the item's.
+#[test]
+fn index_walks_the_entities_in_id_order() {
+    let style = |id: u64, rgb: &str| {
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+        format!(
+            "#{id}=STYLED_ITEM('',(#{a}),#5);\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n#{c}=SURFACE_SIDE_STYLE('',(#{d}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n#{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('',{rgb});\n"
+        )
+    };
+    let text = format!("{HEAD}{}{}#5=CARTESIAN_POINT('',(0.,0.,0.));\n{TAIL}", style(90, "0.,1.,0."), style(70, "1.,0.,0."));
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let mut rd = Reader::new(ex, 1);
+    rd.index();
+    assert_eq!(rd.styled_items.len(), 2);
+    assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
+}
+
+/// Time of a STEP file's structure read less its parse (the index walk and what follows it), on
+/// a public part whose geometry is repeated as unlisted copies (about 18 000 entities a copy).
+/// Run by hand, without other builds running:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::benchmark_structure_read --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_structure_read() {
+    const GEOMETRY: [&str; 13] = [
+        "CARTESIAN_POINT",
+        "DIRECTION",
+        "VECTOR",
+        "LINE",
+        "CIRCLE",
+        "AXIS2_PLACEMENT_3D",
+        "PLANE",
+        "CYLINDRICAL_SURFACE",
+        "CONICAL_SURFACE",
+        "VERTEX_POINT",
+        "EDGE_CURVE",
+        "ORIENTED_EDGE",
+        "EDGE_LOOP",
+    ];
+    const FACES: [&str; 3] = ["FACE_OUTER_BOUND", "FACE_BOUND", "ADVANCED_FACE"];
+    let copies = solidcraft_geom::env::var("STEP_BENCH_COPIES").map(|s| s.parse::<u64>().unwrap().clamp(1, 200)).unwrap_or(50);
+    let part = include_str!("../../../../tests/step-conformance/grooved_shaft.step");
+    let (head, rest) = part.split_once("DATA;").unwrap();
+    let (data, tail) = rest.split_once("ENDSEC;").unwrap();
+    let lines: Vec<(u64, &str, &str)> = data
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            let (id, body) = l.strip_prefix('#')?.split_once('=')?;
+            Some((id.trim().parse().ok()?, body.split('(').next()?.trim(), l))
+        })
+        .collect();
+    let top = lines.iter().map(|(id, _, _)| *id).max().unwrap();
+    let copied: Vec<&(u64, &str, &str)> = lines.iter().filter(|(_, name, _)| GEOMETRY.contains(name) || FACES.contains(name)).collect();
+    let ids: HashSet<u64> = copied.iter().map(|(id, _, _)| *id).collect();
+    let mut text = format!("{head}DATA;\n");
+    for &(_, _, l) in &lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    for copy in 1..=copies {
+        for &&(_, _, l) in &copied {
+            let mut rest = l;
+            while let Some(at) = rest.find('#') {
+                text.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let (number, after) = rest.split_at(digits);
+                match number.parse::<u64>() {
+                    Ok(id) if ids.contains(&id) => text.push_str(&(id + copy * top).to_string()),
+                    _ => text.push_str(number),
+                }
+                rest = after;
+            }
+            text.push_str(rest);
+            text.push('\n');
+        }
+    }
+    text.push_str("ENDSEC;");
+    text.push_str(tail);
+    let entities = lines.len() as u64 + copies * copied.len() as u64;
+    const { assert!(solidcraft_profile::COMPILED) };
+    solidcraft_profile::set_enabled(true);
+    let total =
+        |report: &solidcraft_profile::Report, name: &str| report.rows.iter().find(|r| r.name == name).map_or(0.0, |r| r.total.as_secs_f64() * 1e3);
+    let mut best = f64::INFINITY;
+    for run in 0..5 {
+        let mark = solidcraft_profile::mark();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
+        let report = mark.report();
+        assert!(!reading.tree.is_empty());
+        drop(reading);
+        let structure = total(&report, "step.read_structure") - total(&report, "step.parse");
+        best = best.min(structure);
+        println!(
+            "STEP_BENCH structure_read entities={entities} bytes={} run={run} structure_less_parse_ms={structure:.1} index_ms={:.1}",
+            text.len(),
+            total(&report, "step.index")
+        );
+    }
+    solidcraft_profile::set_enabled(false);
+    println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }

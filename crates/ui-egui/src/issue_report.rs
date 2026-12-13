@@ -463,12 +463,38 @@ fn home_text() -> Option<String> {
     (home.chars().count() > 1).then_some(home)
 }
 
+/// `text` with the home folder `home` shown as `~`. Windows paths ignore case and scripts often
+/// write them with forward slashes (`C:/Users/name`), so the match ignores ASCII case and treats
+/// `/` and `\` alike, as the crash report does. A match followed by a letter or digit is another
+/// folder (`C:\Users\sam` in `C:\Users\samuel`) and is kept.
+fn hide_home(text: &str, home: &str) -> String {
+    // Both changes keep every byte's position, so indices found in `seen` fit `text`.
+    let fold = |s: &str| s.to_ascii_lowercase().replace('\\', "/");
+    let (seen, wanted) = (fold(text), fold(home.trim_end_matches(['/', '\\'])));
+    if wanted.chars().count() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in seen.match_indices(&wanted) {
+        let end = at + wanted.len();
+        if seen.get(end..).and_then(|rest| rest.chars().next()).is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        out.push_str(text.get(copied..at).unwrap_or_default());
+        out.push('~');
+        copied = end;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
 /// Untrusted text (messages, feature errors) as one quoted line: the home folder shown as `~`,
 /// cut to `MAX_ENTRY_CHARS` characters.
 fn report_text(text: &str, home: Option<&str>) -> String {
     let mut text = limited(text, MAX_ENTRY_CHARS * 8);
     if let Some(home) = home.filter(|h| h.chars().count() > 1) {
-        text = text.replace(home, "~");
+        text = hide_home(&text, home);
     }
     if text.chars().count() > MAX_ENTRY_CHARS {
         text = format!("{}…", text.chars().take(MAX_ENTRY_CHARS).collect::<String>());
@@ -1869,6 +1895,17 @@ mod tests {
     fn issue_report_messages_and_feature_errors_hide_the_home_folder_and_stay_bounded() {
         assert_eq!(report_text("Could not write /home/sample/Designs/part.step", Some("/home/sample")), "\"Could not write ~/Designs/part.step\"");
         assert_eq!(report_text("/home/sample", Some("/")), "\"/home/sample\"", "a bare root is never replaced");
+        // A Windows home folder written with forward slashes or in another case (script and agent
+        // parameters, errors that quote them) is hidden too; a longer folder name is not cut.
+        let home = Some(r"C:\Users\Sample");
+        for written in [r"C:\Users\Sample", "C:/Users/Sample", r"c:\users\sample", "C:/USERS/SAMPLE"] {
+            assert_eq!(report_text(&format!("Could not write {written}/part.step"), home), "\"Could not write ~/part.step\"", "{written}");
+        }
+        assert_eq!(report_text("Could not write C:/Users/Sample/part.step", Some(r"C:\Users\Sample\")), "\"Could not write ~/part.step\"");
+        assert_eq!(report_text("C:/Users/Sampler/part.step", home), "\"C:/Users/Sampler/part.step\"");
+        assert_eq!(report_text("Folder C:/Users/Sample.", home), "\"Folder ~.\"");
+        let step = ticket::step("solid.box", Some(&json!({"note": "C:/Users/Sample/x"})), Some("C:/users/sample/x is locked"), home);
+        assert!(!step.to_string().to_lowercase().contains("sample"), "the home folder leaks: {step}");
         let mut app = app();
         if let Some(home) = home_text() {
             app.messages.push(&format!("Export failed: {home}/Designs/part.step is read-only"), true, crate::now_ms());
