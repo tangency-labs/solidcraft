@@ -409,12 +409,14 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         && size.bytes().all(|c| c.is_ascii_digit())
         && limit.bytes().all(|c| c.is_ascii_digit())
     {
+        // The framing, size/limit clause and guidance share one catalog message so a
+        // right-to-left locale converts the whole warning to display order once.
         let guidance = save_limit_guidance(locale, after);
-        return Some(format!("{}{}", tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit), guidance));
+        return Some(tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit, guidance = &guidance).to_string());
     }
     if let Some(rest) = text.strip_prefix("Design saved. Reopening it requires a higher file-size limit for its unpacked contents.") {
         let guidance = save_limit_guidance(locale, rest);
-        return Some(format!("{}{}", tr!(locale, "diagnostic.save_limit_unpacked"), guidance));
+        return Some(tr!(locale, "diagnostic.save_limit_unpacked", guidance = &guidance).to_string());
     }
     None
 }
@@ -1159,6 +1161,19 @@ mod tests {
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
+        // Right-to-left catalogs hand out display order, where the first clause in reading
+        // order sits on the right. The size/limit reason must be read before the "raise the
+        // limit" guidance, so in the string egui draws the guidance anchor (`max-file-size`)
+        // must be left of the size (`12`). The bidi pass keeps the ASCII run intact but may
+        // move its surrounding punctuation, so match the run without its leading dashes.
+        // Joining two display-order clauses used to put the guidance on the right, i.e. first
+        // in reading order.
+        for language in ["ar", "he"] {
+            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
+            let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
+            assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");
+        }
         // Unknown cache refusals keep their detail verbatim rather than being masked.
         let other =
             "Model cache not saved: a body could not be stored exactly: native body encoding failed; opening this design will rebuild its model.";
