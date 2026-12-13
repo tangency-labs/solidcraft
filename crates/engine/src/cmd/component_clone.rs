@@ -1290,6 +1290,13 @@ fn build_to(
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
         }
+        // The copy asks for its own bodies' names: asking for its source's, it took them from the
+        // source wherever a configuration suppresses the source and not the copy.
+        for name in f.requested_body_names.iter_mut().chain(&mut f.requested_kept_names) {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)
