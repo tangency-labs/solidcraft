@@ -106,6 +106,7 @@
 use crate::blend::blend_corner::on_face::{bezier_pieces, pieces_rounding, Hom};
 use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
+use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::axis2_placement::axes_are_orthonormal;
@@ -2920,44 +2921,71 @@ fn snap_trace_point<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     let mut snapped = si.point(next)?.clone();
     snapped.user_doubles = target_point.user_doubles;
     snapped.user_pointer.clone_from(&target_point.user_pointer);
-    let at_station = uvs == surfaces.map(|s| snapped.uv_pos(s));
+    let uv_tol = si.trace_uv_tolerances();
+    let at_station = surfaces.into_iter().all(|s| {
+        snapped.uv_pos(s).distance(*at(&uvs, s)) <= *at(&uv_tol, s)
+            && snapped.crv_pos().distance(target_point.srf_pos(s)) <= si.this_approx_tol_3d
+    });
     if !at_station {
         let from = si.point(prev)?;
-        let station = (
+        let (station_pos, station_deriv, station_param) = (
             snapped.crv_pos(),
             snapped.crv_deriv(),
             snapped.curve_parameter,
         );
+        // A target on or over a knot line belongs to that station or to the departing span.
+        if surfaces.into_iter().any(|s| {
+            at(&si.trace_knot_lines, s).as_ref().is_some_and(|lines| {
+                let prev_uv = from.uv_pos(s);
+                let station_uv = snapped.uv_pos(s);
+                let target_uv = *at(&uvs, s);
+                lines.crossed_lines(prev_uv, station_uv, true).any(|line| {
+                    let a = line.offset(prev_uv);
+                    let b = line.offset(target_uv);
+                    line.offset(station_uv) == 0.0
+                        && !((a < 0.0 && b < 0.0) || (a > 0.0 && b > 0.0))
+                })
+            })
+        }) {
+            return Ok(false);
+        }
         let side = |a, b| if a < b { Side::Right } else { Side::Left };
         let sides = surfaces.map(|s| {
             let a = from.uv_pos(s);
             let b = at(&uvs, s);
             (side(a.x, b.x), side(a.y, b.y))
         });
-        if ignored(si.compute_point_values_on(k, uvs, &mut snapped, Some(from), None, sides))?
-            .is_none()
-        {
-            return Ok(false);
-        }
+        si.compute_point_values_on(k, uvs, &mut snapped, Some(from), None, sides)?;
         // A target after the station belongs to the departing span.
         let delta = snapped.crv_pos() - from.crv_pos();
         snapped.curve_parameter = from.curve_parameter + delta.length();
         let gap = snapped
             .srf_pos(SrfIndex::First)
             .distance(snapped.srf_pos(SrfIndex::Second));
-        if !(gap <= si.this_approx_tol_3d
-            && delta.dot(from.crv_deriv()) > 0.0
-            && (snapped.crv_pos() - station.0).dot(station.1) < 0.0
-            && snapped.curve_parameter < station.2)
+        if !(delta.dot(from.crv_deriv()) > 0.0
+            && (snapped.crv_pos() - station_pos).dot(station_deriv) < 0.0
+            && from.curve_parameter < snapped.curve_parameter
+            && snapped.curve_parameter < station_param)
         {
             return Ok(false);
         }
+        if !gap.is_finite() || gap > si.this_approx_tol_3d {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::ApproachNotCertified { points: 0 },
+            ));
+        }
+        check_snapped_span_domains(si, from, &snapped, uv_tol)?;
         let original = std::mem::replace(si.point_mut(next)?, snapped.clone());
         let accuracy = si.test_span_accuracy(k, prev, next);
         *si.point_mut(next)? = original;
-        let Some(accuracy) = ignored(accuracy)?.filter(|a| a.found_good_point) else {
-            return Ok(false);
-        };
+        let accuracy = accuracy?;
+        if !accuracy.found_good_point {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::ApproachNotCertified { points: 0 },
+            ));
+        }
         snapped.deviation = snapped
             .deviation
             .max(accuracy.deviation_found.unwrap_or_default());
@@ -2969,6 +2997,38 @@ fn snap_trace_point<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         target_point.curve_parameter = parameter;
     }
     Ok(true)
+}
+
+/// Check the extrema of each UV Hermite span before the sampled accuracy test can clamp them.
+fn check_snapped_span_domains(
+    si: &SurfaceIntersector<'_>,
+    from: &TsectPnt,
+    to: &TsectPnt,
+    uv_tol: [f64; 2],
+) -> Result<()> {
+    let step = to.curve_parameter - from.curve_parameter;
+    for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
+        let uv_span = HermiteCurve::from_2d(
+            from.uv_pos(s),
+            from.uv_deriv(s) * step,
+            to.uv_pos(s),
+            to.uv_deriv(s) * step,
+            2,
+        );
+        let mut bounds = Extent3d::new();
+        uv_span.calculate_bounding_box(Some(&mut bounds), None, None)?;
+        let lo = Point2::new(bounds.min_at(0), bounds.min_at(1));
+        let hi = Point2::new(bounds.max_at(0), bounds.max_at(1));
+        let domain = at(&si.uv_domains, s);
+        let tolerance = *at(&uv_tol, s);
+        if !domain.contains_point(lo, tolerance) || !domain.contains_point(hi, tolerance) {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::PointOutsideDomain { surface: i },
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Not upstream (#17218): the through point's uv on each surface, moved by whole periods

@@ -499,6 +499,12 @@ impl SurfaceIntersector<'_> {
         Ok(())
     }
 
+    pub(super) fn trace_uv_tolerances(&self) -> [f64; 2] {
+        self.uv_domains
+            .each_ref()
+            .map(|domain| EFF_ZERO * (1.0 + domain.max_dimension()))
+    }
+
     /// `SER(SM_ERR)` unless the UV points of `next` are in both domains (enlarged by
     /// `uv_tol`).
     fn check_in_domains(&self, next: TsectId, uv_tol: [f64; 2]) -> Result<()> {
@@ -1413,11 +1419,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     start: TsectId,
     curves_3d: &[Curve],
 ) -> Result<()> {
-    // scale tolerances by UV domain size
-    let uv_tol = [
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[0].max_dimension()),
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[1].max_dimension()),
-    ];
+    let uv_tol = v.intersector().trace_uv_tolerances();
 
     // when there are no points on the curve: pick a walking direction from the
     // start point
