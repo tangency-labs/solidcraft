@@ -3158,6 +3158,25 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         // the menu's Show/Hide name them, not only the design-state names.
         bodies.extend(crate::browser::bodies_of_component(app, c));
     }
+    // A picked feature row stands for the bodies it made, as its eye does (#5099): V on an
+    // Extrude or Fillet row used to do nothing. Sketches and construction items have their own.
+    let made: Vec<u64> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Feature { id } => Some(*id),
+            _ => None,
+        })
+        .filter(|id| app.session.doc.feature(*id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()))
+        .collect();
+    if !made.is_empty() {
+        for name in app.session.feature_bodies(&made, None) {
+            if !bodies.contains(&name) {
+                bodies.push(name);
+            }
+        }
+    }
     // A picked profile, curve or point stands for its sketch, as a picked face stands for its body (#13026).
     let mut sketches: Vec<u64> = app
         .session
