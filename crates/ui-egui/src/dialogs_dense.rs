@@ -1902,7 +1902,7 @@ pub(crate) fn arrange_notes(reply: &serde_json::Value) -> Vec<String> {
         out.push(solidcraft_ui_text::format("arrange.boxed", &[("names", &boxed.join(", "))]));
     }
     if reply.get("hurried").and_then(Value::as_bool) == Some(true) {
-        out.push(solidcraft_ui_text::tr("arrange.hurried").to_string());
+        out.push(tr!("arrange.hurried").to_string());
     }
     out
 }
