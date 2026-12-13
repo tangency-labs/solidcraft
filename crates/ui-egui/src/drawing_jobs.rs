@@ -114,6 +114,7 @@ mod tests {
                 breaks: None,
                 label: None,
                 rotation: 0.0,
+                name: String::new(),
             })]);
         }
         h.app.session.doc_mut().put_drawing(Arc::new(d));

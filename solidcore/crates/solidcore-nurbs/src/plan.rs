@@ -30,25 +30,26 @@
     clippy::many_single_char_names
 )]
 
-use crate::math::det;
-use super::vec::VecExt as _;
-use crate::math::Vec3;
+use cad_geom::det;
+use vec::VecExt as _;
+use cad_values::Vec3;
 
-pub use super::spline::MAX_SPLINE_DEGREE;
+pub use crate::MAX_SPLINE_DEGREE;
 /// The knot span search and the basis on a span, shared with the applications: `solidcore-nurbs`.
-pub use solidcore_nurbs::{basis_ders, span_of};
-use solidcore_nurbs::{basis_ders_into, basis_funs};
+pub use crate::{basis_ders, span_of};
+use crate::{basis_ders_into, basis_funs};
 
 /// B-spline basis functions, shared with the applications: `solidcore-nurbs`, which belongs to no kernel.
-pub use solidcore_nurbs::basis;
+pub use crate::basis;
 pub mod partials;
 pub mod uv;
 
 mod differential;
 mod normal;
+pub mod vec;
 pub use differential::{CurveJet, SurfaceJet};
 
-pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, W};
+pub use crate::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, W};
 
 /// A rational B-spline curve: homogeneous control points `[x·w, y·w, z·w, w]`. Outside its
 /// domain it continues as the polynomial of the end span (a line extends for ever).
@@ -557,7 +558,7 @@ pub fn nurbs_derivs<C>(
 
 #[cfg(test)]
 mod tests {
-    use crate::math::det;
+    use cad_geom::det;
 use super::*;
 
     fn close(a: Vec3, b: Vec3, tol: f64) -> bool {
