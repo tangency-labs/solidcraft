@@ -19458,6 +19458,60 @@ fn two_distance_fillet_of_an_acute_straight_edge_takes_unequal_setbacks() {
     }
 }
 
+/// #31223 review (CodeRabbit): in an acute wedge with unequal setbacks one offset is negative,
+/// and the room check of the conic must still find the far boundary of the other face. The prism
+/// is the triangle (0, 0), (30, 0), 0.5 (0.6, 0.8) (a wedge of 53.1° with a 0.5 mm face), extruded
+/// 10 along z, filleted on its edge at the origin with setbacks 2 / 1: the 1 or 2 mm setback on
+/// the 0.5 mm face puts that rail past the face's far edge, whichever face the first distance
+/// runs along. For 2 along the long face and 1 along the short one the offset from the long face
+/// is (1 - 2 cos w) / sin w = -0.25 mm, and the conic's room check, which took the other face's
+/// side to be positive at that boundary, found no limit there: the fillet went on and failed later
+/// as a bare `NoRoom`. Both orders are now refused by the room check itself, as a rail leaving its
+/// face, and the body is left as it was.
+#[test]
+fn two_distance_fillet_of_an_acute_edge_with_a_short_face_is_refused_either_way() {
+    all_fixes();
+    let (long, short, length) = (30.0, 0.5, 10.0);
+    let (u1, u2) = ([1.0, 0.0], [0.6, 0.8]);
+    let p = [
+        [0.0, 0.0],
+        [long * u1[0], long * u1[1]],
+        [short * u2[0], short * u2[1]],
+    ];
+    let profile: Vec<Curve> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    for distances in [[2.0, 1.0], [1.0, 2.0]] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            length,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let edge = edge_at(&body, [0.0, 0.0, 0.5 * length]);
+        let got = fillet_two_distances(&body, &[edge], distances, false);
+        eprintln!("acute edge with a short face {distances:?}: {got:?}");
+        match got {
+            Err(Error::BlendFailed {
+                class: solidcore::error::ErrorKind::RailLeavesFace,
+                ..
+            }) => {}
+            other => panic!("{distances:?}: not the room check's refusal: {other:?}"),
+        }
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+}
+
 /// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
 /// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
 /// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.

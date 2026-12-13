@@ -440,6 +440,12 @@ fn ball_touching(
         ratio.get(lk).copied().unwrap_or(1.0),
         ratio.get(lj).copied().unwrap_or(1.0),
     );
+    // A negative ratio is a conic's offset past its face (an acute wedge with unequal
+    // setbacks, #31223): the centre lies on the far side of that face from the other one,
+    // so the side of it that `h` must start on is the other, and `h` is turned over. Each
+    // offset's length is its ratio's size; with both positive nothing changes, bit for bit.
+    let side_j = if ratio_j < 0.0 { -1.0 } else { 1.0 };
+    let (ratio_k, ratio_j) = (ratio_k.abs(), ratio_j.abs());
     // Not the fork's (solidcore#3553): a ball of radius rho touching this face at q and the
     // other face has its contacts at most rho (ratio_k + ratio_j) apart, so q's foot on the
     // other face (its drop there, as `h` makes it at rho = 0) is no further from q than that.
@@ -461,7 +467,7 @@ fn ball_touching(
         return Ok(None); // as `h` at rho = 0 finds it
     }
     let (f, _) = st.toward(k, solver, lj, foot.result_uv)?;
-    let reach = max * (ratio_k.abs() + ratio_j.abs());
+    let reach = max * (ratio_k + ratio_j);
     if q.distance(f) > 2.0 * reach + solver.base().approx_tol_3d {
         return Ok(None);
     }
@@ -495,7 +501,7 @@ fn ball_touching(
         }
         st.guess = Some(foot.result_uv);
         let (f, nj) = st.toward(k, solver, lj, foot.result_uv)?;
-        let value = (c - f).dot(nj) - rho * ratio_j;
+        let value = side_j * ((c - f).dot(nj) - rho * ratio_j);
         st.foot_at = f;
         Ok(Some(value))
     };
@@ -830,7 +836,14 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
         kind = FitKind::Scale; // both offsets scaled together
-        ratio = off;
+                               // a conic's offsets signed in its wedge: one past its face is negative (#31223)
+        ratio = match &base.chamfer {
+            Some(chamfer) => match chamfer.offsets() {
+                Ok([a, b]) => [off[0].copysign(a), off[1].copysign(b)],
+                Err(_) => off,
+            },
+            None => off,
+        };
         max = 2.0; // the factor, twice the blend's own (1), as for a ball
     } else {
         return Ok(None);
