@@ -16,8 +16,9 @@ use crate::{Error, Result};
 /// What the host asked for since the last call to [`Guest::wait`].
 #[derive(Debug)]
 pub enum GuestEvent {
-    /// The panel changed size; the texture pool has already been replaced.
-    Resized,
+    /// The panel changed size, or the part of it the host leaves uncovered (`clear`, in the
+    /// panel's points; `None`: all of it); the texture pool has already been replaced.
+    Resized { clear: Option<[f32; 4]> },
     Input {
         events: Vec<egui::Event>,
         focused: bool,
@@ -283,7 +284,7 @@ impl Guest {
         let max = self.device.limits().max_texture_dimension_2d;
         while let Some(message) = next {
             match message {
-                Some(HostToGuest::Resize { width, height, pixels_per_point }) => {
+                Some(HostToGuest::Resize { width, height, pixels_per_point, clear }) => {
                     if self.panel.resize(width, height, pixels_per_point, max)
                         && let Err(e) = self.new_pool(Surface::Panel, false)
                     {
@@ -292,7 +293,7 @@ impl Guest {
                         events.push(GuestEvent::Close);
                         break;
                     }
-                    events.push(GuestEvent::Resized);
+                    events.push(GuestEvent::Resized { clear });
                 }
                 Some(HostToGuest::PartPlaced { role, width, height, pixels_per_point }) => {
                     let surface = Surface::Part(role);

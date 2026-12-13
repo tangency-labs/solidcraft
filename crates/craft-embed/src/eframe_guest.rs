@@ -197,7 +197,10 @@ pub(crate) fn pace(
         for event in guest.wait(timeout) {
             match event {
                 GuestEvent::Close => closing = true,
-                GuestEvent::Resized => changed = true,
+                GuestEvent::Resized { clear } => {
+                    crate::surfaces::give_clear(&offscreen.ctx, clear);
+                    changed = true;
+                }
                 GuestEvent::Input { events, focused, surface } => {
                     offscreen.push_input_on(surface, events, focused);
                     changed = true;

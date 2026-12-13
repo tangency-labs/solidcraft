@@ -211,7 +211,7 @@ host   DrawNext { time_ms: u32 }
 Wayland: `xdg_surface.configure` and `ack_configure`.
 
 ```
-host   Resize { serial: u32, size: Size, scale: f32 }
+host   Resize { serial: u32, size: Size, scale: f32, clear: Option<Rect> }
 host   Shown { shown: bool }
 ```
 
@@ -221,6 +221,14 @@ host   Shown { shown: bool }
 - The guest answers with a `FrameReady` whose `size_for` is that serial and whose `size` is the
   new size. Until then the host shows the last frame at its own size, unstretched, with the
   background filling the rest of the panel.
+- `clear` is the part of the panel the host's own controls leave uncovered, in the panel's points;
+  the whole panel when `None`. A host whose controls float over its view (SolidCraft's ribbon
+  cards) gives the guest the whole area its own view takes and lays the same controls over the
+  panel, so the guest's view has the size and centre the host's has and the same camera draws the
+  same picture in both. The guest's view fills the panel; everything the guest draws over its view
+  (its cards, bars, compass and legend) keeps inside `clear`. The host sends `Resize` again when
+  only `clear` changes (a ribbon folded or unfolded). Wayland: `xdg_toplevel` has no such hint;
+  Android's window insets and CSS's `env(safe-area-inset-*)` are the same idea.
 - `Shown { shown: false }` means the panel is hidden (another tab is in front, the window is
   minimized). The guest keeps its state and draws nothing until `Shown { shown: true }`.
 
@@ -782,10 +790,12 @@ with these parts of version 2 already in:
     and `Shown` for the panel; the layer has no depth texture yet, so the host lays it in front of
     its view rather than testing it against its own depth;
   - `design`: all five messages, `bodies` included;
-  - `commands`: `Run` and `Ran`.
+  - `commands`: `Run` and `Ran`;
+  - `view`: `View` and `ViewChanged`, every field;
+  - `Resize` with `clear` (no serial yet).
 
   Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`,
-  `notices`, `roles` and `view` (the take-over viewport keeps its own camera, style and no grid).
+  `notices` and `roles`.
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the

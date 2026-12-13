@@ -99,6 +99,8 @@ pub struct Host {
     released_rx: mpsc::Receiver<(Surface, (u32, u32))>,
     adapter: AdapterId,
     config: HostConfig,
+    /// The part of the panel the host's controls leave uncovered, last sent ([`Host::set_clear`]).
+    clear: Option<[f32; 4]>,
     panel: View,
     /// The parts placed on their own (feature `surfaces`), with the size they were placed at.
     parts: Vec<(Role, (u32, u32, f32), View)>,
@@ -171,6 +173,7 @@ impl Host {
             released_rx,
             adapter: AdapterId::of(adapter),
             config,
+            clear: None,
             panel: View::default(),
             parts: Vec::new(),
             offered: Vec::new(),
@@ -419,7 +422,23 @@ impl Host {
         self.config.width = width;
         self.config.height = height;
         self.config.pixels_per_point = pixels_per_point;
-        self.send_quietly(&HostToGuest::Resize { width, height, pixels_per_point });
+        self.send_resize();
+    }
+
+    /// Tell the guest which part of its panel the host's own controls leave uncovered,
+    /// `[x, y, width, height]` in the panel's points (`None`: all of it); see `Resize`. Cheap to
+    /// call every frame: it only sends when something changed.
+    pub fn set_clear(&mut self, clear: Option<[f32; 4]>) {
+        if clear == self.clear {
+            return;
+        }
+        self.clear = clear;
+        self.send_resize();
+    }
+
+    fn send_resize(&mut self) {
+        let HostConfig { width, height, pixels_per_point, .. } = self.config;
+        self.send_quietly(&HostToGuest::Resize { width, height, pixels_per_point, clear: self.clear });
     }
 
     /// The size last given to the guest, in physical pixels.

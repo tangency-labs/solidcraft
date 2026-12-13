@@ -38,6 +38,26 @@ pub(crate) fn give_camera(ctx: &egui::Context, camera: crate::protocol::Camera) 
     ctx.data_mut(|data| data.insert_temp(camera_id(), HostCamera(Some(camera))));
 }
 
+#[derive(Clone, Default)]
+struct PanelClear(Option<egui::Rect>);
+
+fn clear_id() -> egui::Id {
+    egui::Id::unique("craft_embed::surfaces::clear")
+}
+
+/// The part of the panel the host's own controls leave uncovered, in the panel's points (`Resize`'s
+/// `clear`): the app's view fills the whole panel and what it draws over the view keeps inside
+/// this. `None` while the host covers none of it.
+pub fn clear(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data(|data| data.get_temp::<PanelClear>(clear_id())).and_then(|clear| clear.0)
+}
+
+/// The runner: the host said which part of the panel it leaves uncovered.
+pub(crate) fn give_clear(ctx: &egui::Context, clear: Option<[f32; 4]>) {
+    let rect = clear.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0).map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    ctx.data_mut(|data| data.insert_temp(clear_id(), PanelClear(rect)));
+}
+
 /// The parts the host shows on their own in this pass, with their sizes in points.
 #[derive(Clone, Default)]
 struct Placed(Vec<(Role, egui::Vec2)>);
