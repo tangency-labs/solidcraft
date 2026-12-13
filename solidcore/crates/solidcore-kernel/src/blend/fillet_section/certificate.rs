@@ -8362,4 +8362,21 @@ mod tests {
             }
         }
     }
+
+    /// A centred Taylor model whose order passes the coefficient scratch keeps its top
+    /// term: order 9, the middle's coefficients zero, the top 1 and delta 1, so
+    /// coefficient 0 is `t^9`, which is 1 at `t = 1`.
+    #[test]
+    fn a_centred_model_past_its_scratch_keeps_its_top_term() {
+        let mid = [Ivl::from(0.0); 9];
+        let r = centred_tm_n::<10, 3>(&mid, Ivl::from(1.0), 9, 1.0);
+        for t in [-1.0, 1.0] {
+            let e = r.at(0).at(t);
+            let want = if t > 0.0 { 1.0 } else { -1.0 };
+            assert!(
+                e.lo <= want && want <= e.hi,
+                "coefficient 0 at t {t}: {e:?} misses {want}"
+            );
+        }
+    }
 }
