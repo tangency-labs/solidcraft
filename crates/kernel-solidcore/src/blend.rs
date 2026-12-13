@@ -261,7 +261,11 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
     match fillet_carrying(body, edges, radius, turn) {
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
+            if crate::watch::cancelled() {
+                return Err(crate::watch::cancelled_error("fillet"));
+            }
             or_refused(e, || lone_rounds_in_turn(body, edges, radius, turn))
         }
         out => out,
@@ -273,14 +277,21 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
         Ok((b, gone)) => Ok((closed(body, b)?, gone)),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
             [pick] => {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
                 or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
                     .map(|b| (b, Vec::new()))
             }
             _ if loop_may_carry(&e) => {
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
                 or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
                     .map(|b| (b, Vec::new()))
             }
@@ -288,6 +299,11 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
         },
         Err(e) => Err(e),
     }
+}
+
+/// Whether the caller's watch or stop token asked this thread's work to stop.
+fn cancelled() -> bool {
+    crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// Several picks SMLib refuses to round together, where some of them round a straight concave
@@ -301,9 +317,18 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
 /// corner, so in turn they are the rounds SMLib would make together. The result has the history
 /// of the steps composed over `body`, and the picks a step said were removed whole. `Ok(None)`
 /// where no pick is such an edge, where a step fails, or where a step's edge is no longer whole
-/// where it was (an earlier round reached it): the caller keeps SMLib's refusal.
+/// where it was (an earlier round reached it): the caller keeps SMLib's refusal. A cancellation
+/// from the watch or stop token is returned as an error instead.
 fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
-    let Ok((picked, middles)) = crate::blend_smlib::picked_middles(body, edges) else { return Ok(None) };
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    let (picked, middles) = match crate::blend_smlib::picked_middles(body, edges) {
+        Ok(picked) => picked,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+        Err(_) => return Ok(None),
+    };
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
     let rec = Faces::of(body)?;
@@ -312,13 +337,22 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         (Some(a), Some(b)) => e != f && !a.iter().any(|v| b.contains(v)),
         _ => false,
     };
-    let lone: Vec<usize> = picked
-        .iter()
-        .enumerate()
-        .filter(|&(i, &e)| picked.iter().enumerate().all(|(j, &f)| j == i || apart(e, f)))
-        .filter(|&(_, &e)| solidcore_ops::carried_faces_ordered(ops, order, e, radius).is_ok_and(|found| !found.is_empty()))
-        .map(|(i, _)| i)
-        .collect();
+    let mut lone = Vec::new();
+    for (i, &e) in picked.iter().enumerate() {
+        if !picked.iter().enumerate().all(|(j, &f)| j == i || apart(e, f)) {
+            continue;
+        }
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
+        match crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, radius)) {
+            Ok(found) if !found.is_empty() => lone.push(i),
+            Ok(_) => {}
+            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) if cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => {}
+        }
+    }
     if lone.is_empty() {
         return Ok(None);
     }
@@ -336,6 +370,9 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     let mut history: Option<crate::history::History> = None;
     let mut gone = Vec::new();
     for (k, (at, stands_for)) in steps.iter().enumerate() {
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
         // a lone edge is picked by its middle, which an earlier round must have left on it
         if let [mid] = at.as_slice()
             && k > 0
@@ -343,7 +380,17 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         {
             return Ok(None);
         }
-        let Ok((next, step_gone)) = fillet_carrying(&out, at, radius, turn) else { return Ok(None) };
+        let (next, step_gone) = match fillet_carrying(&out, at, radius, turn) {
+            Ok(step) => step,
+            Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
+                return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
+            }
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => return Ok(None),
+        };
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
         for (p, &i) in at.iter().zip(stands_for) {
             if step_gone.contains(p)
                 && let Some(&pick) = edges.get(i)
@@ -368,6 +415,7 @@ fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) ->
     let code = crate::failure::code_for(&e);
     match instead()? {
         Some(built) => Ok(built),
+        None if cancelled() => Err(crate::watch::cancelled_error("blend")),
         None => Err(crate::failure::remember(e, code)),
     }
 }

@@ -51,3 +51,54 @@ fn rounds_picked_with_a_corner_over_a_hole_build_as_each_alone() {
         assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "{n}: added {added}, expected {expected}");
     }
 }
+
+/// Cancelling the watch or stop token during a lone-rounds retry propagates a cancellation error
+/// instead of returning SMLib's original geometry refusal (with its failure code), while an
+/// ordinary retry failure still returns the original refusal.
+#[test]
+fn cancelled_retry_returns_cancelled_not_original_refusal() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelAt {
+        polls: AtomicUsize,
+        limit: usize,
+    }
+    impl crate::watch::Watch for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.polls.fetch_add(1, Ordering::Relaxed) >= self.limit
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = plate_with_hole_by_a_corner();
+    let r = 16.0;
+    let picks = [Vec3::new(40.0, 5.0, 25.0), Vec3::new(170.0, 5.0, 25.0)];
+
+    // Count watch polls across a full retry so we can cancel mid-retry and during the final step.
+    let counter = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit: usize::MAX });
+    crate::watch::watching(counter.clone(), || fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect("uncancelled retry builds");
+    let total = counter.polls.load(Ordering::Relaxed);
+    assert!(total >= 2, "expected watch polls during retry, got {total}");
+
+    for limit in [0, total / 2, total - 1] {
+        crate::failure::clear();
+        let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
+        let err =
+            crate::watch::watching(watch, || fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect_err("cancelled retry must return an error");
+        assert!(err.to_string().contains("cancelled"), "limit={limit}: {err}");
+        assert!(crate::failure::code_for(&err).is_none(), "limit={limit}: unexpected failure code {:?}", crate::failure::code_for(&err));
+    }
+
+    // A stopped SMLib stop token also surfaces cancellation rather than a geometry refusal.
+    crate::failure::clear();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let err = stop.within(|| fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect_err("stopped call must fail");
+    assert!(err.to_string().contains("cancelled"), "stop: {err}");
+    assert!(crate::failure::code_for(&err).is_none(), "stop: unexpected failure code {:?}", crate::failure::code_for(&err));
+
+    // Ordinary failure without cancellation still keeps SMLib's refusal (80 mm exceeds the 75 mm window height).
+    let err = fillet_removing(&body, &picks, 80.0, FilletTurn::Mitre).expect_err("oversized fillet must fail");
+    assert!(!err.to_string().contains("cancelled"), "ordinary refusal should not look cancelled: {err}");
+}
