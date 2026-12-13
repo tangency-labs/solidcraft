@@ -3694,7 +3694,7 @@ fn taper_handle(
             deg = deg.round().clamp(lo.ceil().min(0.0), hi.floor().max(0.0));
         }
         let txt = format!("{deg:.1}");
-        *value = format!("{} deg", txt.trim_end_matches('0').trim_end_matches('.'));
+        *value = format!("{}°", txt.trim_end_matches('0').trim_end_matches('.'));
     }
     r.is_pointer_button_down_on() || r.dragged()
 }

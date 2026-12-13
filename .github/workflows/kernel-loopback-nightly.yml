@@ -1,0 +1,118 @@
+# The naming corpus on the loopback kernel, nightly (docs/design/kernel-layer.md §12 step 12, §8
+# "One comparison table"): every design built on solidcore and again with SOLIDCRAFT_KERNEL=loopback,
+# which takes each body through the kernel interface (record -> the kernel's own form -> record,
+# history by tag and read), compared design by design (`NAMING_CORPUS_KERNEL`,
+# apps/solidcraft-cli/tests/naming_corpus.rs). A design that is not identical fails the job, so a
+# change that breaks the kernel seam for a kernel other than solidcore shows up the next morning
+# instead of when someone next measures by hand.
+#
+# The job judges the comparison, and the loopback's own unit tests (the router's and the
+# adapter's tests of a registered kernel's path), which no pull request job builds. The corpus
+# test itself also fails on a design that does not load on solidcore (tests/KNOWN_FAILING_TESTS
+# lists the ones known); that is CI's nightly to report, and such a design compares identical here
+# when it fails the same way on both kernels.
+#
+# Schedule and Run workflow only, never on pull requests or the merge queue: it builds a second
+# CLI (with the `kernel-loopback` feature) and runs the whole corpus twice, which pull requests
+# do not pay for. The report, with the counts and every design that differs, is the job summary
+# and the `kernel-loopback-report` artifact.
+name: Kernel loopback nightly
+
+on:
+  schedule:
+    # 04:23 EST, after CI's own nightly (06:17 UTC) and SolidCore's (03:41 UTC) have started.
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-loopback-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  corpus:
+    name: Naming corpus, solidcore against the loopback
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 120
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /home/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 10G
+      NAMING_CORPUS_KERNEL: loopback
+      NAMING_CORPUS_KERNEL_REPORT: ${{ github.workspace }}/kernel-loopback-report.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.99.1
+      # CI's test build cache, read-only: only main's CI commits it.
+      - name: Mount the compiler cache
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-sccache-archive
+          path: /home/runner/.cache/sccache
+          commit: "false"
+      - name: Set up compiler cache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        continue-on-error: true
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      - name: Build the corpus test with the loopback kernel
+        run: cargo test --locked --profile ci -p solidcraft-cli --features kernel-loopback --test naming_corpus --no-run
+      # Its pass or fail is CI's nightly verdict on the corpus; this job's is the next step's.
+      - name: Run the corpus on solidcore and on the loopback
+        continue-on-error: true
+        run: |
+          cargo test --locked --profile ci -p solidcraft-cli --features kernel-loopback --test naming_corpus -- \
+            --exact corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone --nocapture
+      - name: Every design identical on the loopback
+        if: ${{ !cancelled() }}
+        run: |
+          # The report's first line: "naming corpus on loopback against solidcore, N designs: N identical".
+          line=$(head -n 1 "$NAMING_CORPUS_KERNEL_REPORT" 2>/dev/null || true)
+          echo "$line"
+          re=', ([0-9]+) designs: ([0-9]+) identical$'
+          if ! [[ $line =~ $re ]] || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]; then
+            echo "::error::The naming corpus is not identical on the loopback kernel (or no report was written); see the job summary."
+            exit 1
+          fi
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Naming corpus: solidcore against the loopback"
+            echo
+            if [ -s "$NAMING_CORPUS_KERNEL_REPORT" ]; then
+              echo '```'
+              head -c 60000 "$NAMING_CORPUS_KERNEL_REPORT"
+              echo '```'
+            else
+              echo "No report: the corpus did not get as far as comparing (see the run step's log)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The tests of a registered kernel's path with the loopback registered as one (the router's
+      # and the adapter's, `#[cfg(feature = "backend-loopback")]`): no pull request job builds that
+      # feature, so they run here. They run after the corpus and fail the job on their own.
+      - name: The loopback's unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --profile ci -p solidcraft-kernel --features backend-loopback --lib
+          cargo test --locked --profile ci -p solidcraft-kernel-solidcore --features backend-loopback --lib loopback
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: kernel-loopback-report
+          path: kernel-loopback-report.txt
+          retention-days: 14
+          if-no-files-found: ignore

@@ -125,6 +125,8 @@ mod dimension_create_ui_tests;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
 pub mod documents;
+#[cfg(test)]
+mod documents_close_tests;
 pub mod drag_extrude;
 pub mod drag_snap;
 pub mod easyprint_ui;
@@ -287,6 +289,7 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod file_kind_start;
 mod file_load;
 mod file_picker;
 pub(crate) mod frame_watch;
@@ -3712,8 +3715,9 @@ impl SolveApp {
         // a refusal is answered on the tab the user started from, as a disabled command above
         // already is (#10540).
         // Measure only reads the model, so it opens where the user is, the Sketch tab in a sketch
-        // included, and leaves the ribbon there (#25368).
-        if id != "inspect.measure" {
+        // included, and leaves the ribbon there (#25368). So do Save Mesh and the Send to commands,
+        // which write the bodies out and change nothing in the design (#31430).
+        if id != "inspect.measure" && !dialogs_save_mesh::opens(id) {
             self.command_tab_before_start = Some(self.ui.tab.clone());
             workspace::select_command_tab(self, id);
         }
@@ -6751,7 +6755,7 @@ impl SolveApp {
                         o.remove("allow_open_design");
                         o.remove("param_check");
                     }
-                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params, req.chat_turn.as_ref()) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),
                     })
