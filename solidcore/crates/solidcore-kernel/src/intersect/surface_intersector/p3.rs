@@ -3367,6 +3367,58 @@ mod tests {
         assert_eq!(p.crv_pos(), Vec3::ZERO);
     }
 
+    /// The intersection is the straight line x = y, z = 0. Its first surface parameter
+    /// changes speed at v = 1/2, where y = 1/4. The arriving Hermite span must end at that
+    /// line so it uses the tangent from the arriving side at both ends.
+    #[test]
+    fn a_crossing_step_lands_on_a_smooth_surface_knot() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        let net = [0.0, 1.0].map(|x| {
+            [0.0, 0.25, 1.0]
+                .map(|y| CPoint::new(x, y, 0.0, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .expect("surface"),
+        );
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let cutter = plane([0.0, 0.0, -0.5], [diagonal, diagonal, 0.0], [0.0, 0.0, 1.0]);
+        let mut si = intersector(&k, &surface, &cutter);
+        si.this_approx_tol_3d = 1e-5;
+        let mut start = TsectPnt::new();
+        si.compute_point_values(
+            &k,
+            [Point2::new(0.2, 0.4), Point2::new(0.2 / diagonal, 0.5)],
+            &mut start,
+            None,
+            None,
+        )
+        .expect("start");
+        assert!(start.crv_deriv().x > 0.0);
+        let prev = si.alloc_point(start);
+        let next = si.alloc_point(TsectPnt::new());
+        let step = si.compute_next_point(&k, prev, 0.15, next).expect("step");
+        assert!(step.found_good_point, "{step:?}");
+        let end = si.point(next).expect("arrival point");
+        assert_eq!(end.uv_pos(SrfIndex::First).y, 0.5);
+        assert!(end.crv_pos().distance(Vec3::new(0.25, 0.25, 0.0)) < 1e-12);
+        let arriving = end.uv_deriv(SrfIndex::First);
+        assert!((arriving.y - 2.0 * arriving.x).abs() < 1e-12);
+    }
+
     #[test]
     fn next_point_from_a_tangent_point_type_is_not_refined() {
         let k = &Kernel::default();
