@@ -511,6 +511,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The points of face `face`'s surface (its id in [`HeldBody::topology`]) nearest each of
+    /// `points`, in order: on the surface as it runs over the face's parameter box, not held to
+    /// the face's trims, each searched from the middle of that box; `None` for a point the kernel
+    /// finds no nearest for. What checking a reopened face against its saved shape at points
+    /// spread over it asks. `None`: the router reads the record's.
+    fn face_surface_points(&self, _face: u64, _points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
+        None
+    }
+
     /// Where vertex `vertex` (its id in [`HeldBody::topology`]) is. `None`: the router reads the
     /// record's.
     fn vertex_point(&self, _vertex: u64) -> Option<Result<[f64; 3], BackendError>> {

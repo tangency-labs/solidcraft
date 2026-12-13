@@ -807,6 +807,25 @@ impl Body {
     }
 }
 
+impl Body {
+    /// The points of face `face`'s surface nearest each of `points`, in order, as the kernel
+    /// holding the body answers ([`solidcraft_kernel_api::HeldBody::face_surface_points`]).
+    ///
+    /// # Errors
+    /// A face past the body's, and where its kernel gives no topology or no answer (an error, or
+    /// an answer of the wrong length): the stub reads no record.
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>> {
+        const WHAT: &str = "a face's surface points";
+        let Some(id) = self.numbered().and_then(|(_, n)| n.face_id(face)) else { return refused(WHAT) };
+        match self.held.face_surface_points(id, points) {
+            Some(Ok(given)) if given.len() == points.len() => Ok(given),
+            Some(Ok(given)) => Err(KernelError::Failed(format!("{WHAT}: {} gives {} for {} points", self.held.backend(), given.len(), points.len()))),
+            Some(Err(e)) => Err(KernelError::Failed(format!("{WHAT}: {e}"))),
+            None => refused(WHAT),
+        }
+    }
+}
+
 /// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
 /// kernel that holds the body gives it; `None` past the faces or where its kernel gives none.
 #[must_use]
