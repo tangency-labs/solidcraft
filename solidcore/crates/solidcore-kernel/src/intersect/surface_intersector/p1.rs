@@ -133,6 +133,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
+use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
@@ -643,6 +644,10 @@ pub struct SpanAccuracy {
 pub struct SurfaceIntersector<'s> {
     /// `m_cpSurface`.
     surfaces: [&'s Surface; 2],
+    /// Interior C0 lines of the B-spline patches, in the trace domains.
+    pub(super) trace_knot_lines: [KnotLines; 2],
+    /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
+    pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
     /// `m_vUVDomain`: the domain of each surface.
     pub uv_domains: [Extent2d; 2],
     /// `m_bClosedU`.
@@ -936,8 +941,18 @@ impl<'s> SurfaceIntersector<'s> {
             }
         };
 
+        let trace_lines = |surface: &Surface, domain: &Extent2d| match surface.kind() {
+            SurfaceKind::BSpline(_) if !from_fillet_intersector => KnotLines::of(surface, domain),
+            _ => Ok(KnotLines::none()),
+        };
+        let trace_knot_lines = [
+            trace_lines(surface1, &surf1_uv_domain)?,
+            trace_lines(surface2, &surf2_uv_domain)?,
+        ];
         Ok(Self {
             surfaces: [surface1, surface2],
+            trace_knot_lines,
+            knot_departure: None,
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],
             closed_v: [closed_v0, closed_v1],

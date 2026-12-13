@@ -1760,6 +1760,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
         }
 
+        after_corner = false;
         // snap to a through or end point passed, then add the point
         if !done {
             let before_test = match tested_bits {
@@ -1774,6 +1775,10 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
+            if !done && v.intersector_mut().append_knot_departure(next)? {
+                step_size = 0.0;
+                after_corner = true;
+            }
 
             // (not upstream, #26784) a trace whose window walks many times as far as it gets,
             // in a speck of what the trace has covered, goes back and forth and no longer
@@ -1804,7 +1809,6 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4i. count the points
         point_count += 1;
-        after_corner = false;
         if point_count == MAX_TRACE_POINTS {
             // the tolerance is too small or a surface is poorly defined
             return Err(SolidError::intersect(
