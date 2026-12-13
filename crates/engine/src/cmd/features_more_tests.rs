@@ -7355,7 +7355,10 @@ fn reopen(json: &str) -> Session {
 }
 
 /// Box C flipped by a bare point onto the plane, saved by a build before this change: its Align
-/// stores no ways, and the format lacks this change.
+/// stores no ways, and the format is 90, the one that holds this change
+/// (`format/v90/align-flip-against-plane-or-frame.rs`), with an empty list of the changes it has,
+/// so that change runs as it opens. Not the current number with `pending_names()` less this
+/// change: another pending change moves the current number past 90, and the change never ran.
 fn legacy_flipped_point_onto_a_plane() -> Session {
     let mut s = box_and_tilted_plane("0 deg");
     run(&mut s, "solid.align", json!({"bodies": ["C"], "from": [55, 5, 20], "to_plane": "Tilt", "flip": true}));
@@ -7364,8 +7367,8 @@ fn legacy_flipped_point_onto_a_plane() -> Session {
     for k in ["from_normal", "to_normal", "flip_moves_only"] {
         align.as_object_mut().unwrap().remove(k);
     }
-    let main: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|n| n != "align-flip-against-plane-or-frame").collect();
-    saved["format_pending"] = json!(main);
+    saved["format"] = json!(solidcraft_doc::format::format_string(90));
+    saved["format_pending"] = json!([]);
     reopen(&saved.to_string())
 }
 
