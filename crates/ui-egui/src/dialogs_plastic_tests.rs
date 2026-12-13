@@ -292,6 +292,36 @@ fn snap_fit_base_height_and_new_body_dialog() {
     assert!(matches!(&e.kind, Kind::Plastic(Pl::SnapFit { base_height, new_body, .. }) if base_height == "2 mm" && *new_body));
 }
 
+/// Edit Feature keeps a snap fit's catch direction when it is none of the four the dialog lists
+/// (a command or a script may give any direction across the face). OK sent the first listed one
+/// instead, so the catch turned from (1, 1, 0) to +X.
+#[test]
+fn editing_a_snap_fit_keeps_a_catch_direction_the_dialog_does_not_list() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 40, "width": 40, "height": 4})),
+        (
+            "plastic.snap_fit",
+            json!({"position": [20, 20, 4], "hook": [1, 1, 0], "length": 8, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2}),
+        ),
+    ]);
+    let id = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let hook: Vec<f64> = c[0].1["params"]["hook"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(hook.len() == 3 && (hook[0] - h).abs() < 1e-9 && (hook[1] - h).abs() < 1e-9 && hook[2].abs() < 1e-9, "{hook:?}");
+    run_all(&mut app, c);
+    let FeatureKind::SnapFit { hook, .. } = &app.session.doc.feature(id).unwrap().kind else { panic!("no snap fit") };
+    assert!(hook.0.dist(Vec3::new(h, h, 0.0)) < 1e-9, "{:?}", hook.0);
+    // A listed direction picked in the dialog still replaces it.
+    let mut e = edit_dialog(&app, id, None).unwrap();
+    if let Kind::Plastic(Pl::SnapFit { hook, .. }) = &mut e.kind {
+        *hook = 2;
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["hook"], json!([0.0, 1.0, 0.0]));
+}
+
 /// `shown_expr` adds the unit only to a bare number of a length or an angle.
 #[test]
 fn shown_expr_adds_units_to_bare_numbers() {
