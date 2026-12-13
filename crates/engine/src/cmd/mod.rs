@@ -302,7 +302,11 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -349,6 +353,8 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
 #[cfg(test)]
+mod save_refresh_tests;
+#[cfg(test)]
 mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
@@ -388,6 +394,7 @@ pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::collapse_reason;
+pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::is_snap;
