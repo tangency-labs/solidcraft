@@ -24193,3 +24193,121 @@ fn issue_31631_round_foot_of_one_overlapping_boss() {
         failures.join("\n")
     );
 }
+
+/// Regression test for #31040: rounding every non-smooth edge of a half lofted tube
+/// must succeed and match the rotated reference solid whether or not the kept half
+/// holds the loft's seam.
+#[test]
+fn issue_31040_round_half_lofted_tube_holding_loft_seam() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{loft, Curve};
+    use solidcore_ops::tangent::edges_smooth_ordered;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    let build_half_tube = |seam: f64| {
+        let tube = |less: f64| {
+            let sections: Vec<Vec<Curve>> =
+                [(-10.0, 26.5), (-44.0, 27.4), (-78.0, 25.2), (-106.0, 23.0)]
+                    .iter()
+                    .map(|&(z, r)| {
+                        vec![Curve::Arc {
+                            center: [0.0, 0.0, z],
+                            axis: [0.0, 0.0, 1.0],
+                            reference: [det::cos(seam), det::sin(seam), 0.0],
+                            radius: r - less,
+                            start: 0.0,
+                            end: TAU,
+                        }]
+                    })
+                    .collect();
+            loft(&sections, 3, true).expect("tube loft must build")
+        };
+        let ring = boolean(tube(0.0), tube(2.5), BooleanOp::Subtract)
+            .expect("ring boolean must succeed")
+            .expect("ring must be non-empty");
+        let cut = make_box([3.2, -45.0, -123.0], [90.0, 90.0, 130.0]).expect("cut box must build");
+        let half = boolean(ring, cut, BooleanOp::Intersect)
+            .expect("half-tube intersect must succeed")
+            .expect("half-tube must be non-empty");
+        let order = half.own_order();
+        let every: Vec<usize> = (0..order.edges.len()).collect();
+        let smooth = edges_smooth_ordered(&half, &order, &every, 0.01).unwrap();
+        let edges: Vec<usize> = every
+            .into_iter()
+            .filter(|&e| smooth[e] == Some(false))
+            .collect();
+        (half, edges)
+    };
+
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+        let (ref_half, ref_edges) = build_half_tube(FRAC_PI_2);
+        let ref_base_vol = ref_half.volume(1e-9).unwrap();
+        let (seam_half, seam_edges) = build_half_tube(0.0);
+        let seam_base_vol = seam_half.volume(1e-9).unwrap();
+        assert!(
+            (seam_base_vol - ref_base_vol).abs() < 1e-2,
+            "all_on={all_on}: half tubes must have equal volume ({seam_base_vol} vs {ref_base_vol})"
+        );
+
+        let mut prev_seam_vol: Option<f64> = None;
+        for r in [0.5, 0.8] {
+            let ref_body = ref_half.copy().unwrap();
+            let ref_order = ref_body.own_order();
+            blend_ordered(
+                &ref_body,
+                &ref_order,
+                Blend::Round,
+                &ref_edges,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("seam=90deg r={r} all_on={all_on} must succeed: {e:?}"));
+            let ref_removed = ref_base_vol - ref_body.volume(1e-9).unwrap();
+
+            let seam_body = seam_half.copy().unwrap();
+            let seam_order = seam_body.own_order();
+            let res = blend_ordered(
+                &seam_body,
+                &seam_order,
+                Blend::Round,
+                &seam_edges,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "seam=0deg r={r} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = seam_body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "seam=0deg r={r} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let seam_vol = seam_body.volume(1e-9).unwrap();
+            let seam_removed = seam_base_vol - seam_vol;
+            assert!(
+                (seam_removed - ref_removed).abs() <= 0.01 * ref_removed.max(1e-6),
+                "seam=0deg r={r} all_on={all_on}: removed volume {seam_removed:.6} differs from seam=90deg reference {ref_removed:.6}"
+            );
+            if let Some(prev) = prev_seam_vol {
+                assert!(
+                    seam_vol < prev,
+                    "seam=0deg r={r} all_on={all_on}: volume {seam_vol:.6} must decrease from {prev:.6}"
+                );
+            }
+            prev_seam_vol = Some(seam_vol);
+        }
+    }
+    all_fixes();
+}
