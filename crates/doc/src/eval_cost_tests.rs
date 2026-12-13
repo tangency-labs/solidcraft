@@ -17196,6 +17196,72 @@ fn a_walk_writes_the_body_offsets_once_however_many_sketches_read_placements() {
     assert_eq!((once, per_feature), (1, ids.len()));
 }
 
+/// A placed part of `blocks` bodies, each body offset, and `sketches` sketches of the part
+/// projecting a sketch of the design: each sketch's placement digest reads every body offset.
+fn projected_with_offsets(blocks: usize, sketches: usize) -> (Document, Model) {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    let mut doc = Document::new("adopt offsets");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    place(&mut doc, part, rigid(Vec3::new(30.0, -5.0, 2.0), Vec3::ZERO, Vec3::Z, 0.3));
+    blocks_with_cuts(&mut doc, part, blocks, 0);
+    let source = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("Source")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for (k, b) in model.state().bodies.iter().enumerate() {
+        doc.body_offsets.insert(b.name.clone(), rigid(Vec3::new(k as f64, 1.0, 0.0), Vec3::ZERO, Vec3::Z, 0.01 * k as f64));
+    }
+    let curve = doc.sketch(source).unwrap().curves[0].id.clone();
+    let link = LinkSource::SketchCurve { sketch: source, curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &model.state(), &Plane::XY, LinkKind::Project, &link).unwrap();
+    for _ in 0..sketches {
+        let mut sk = Sketch::new();
+        sk.add_link(LinkKind::Project, link.clone(), &resolved.geom).unwrap();
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.feature_mut(id).unwrap().component = part;
+    }
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    (doc, model)
+}
+
+/// The body offsets written adopting the saved model of [`projected_with_offsets`], the
+/// adoption's time and the time writing the offsets that many times takes on its own, in
+/// milliseconds.
+fn adopt_offsets_written(blocks: usize, sketches: usize) -> (usize, f64, f64) {
+    let (doc, model) = projected_with_offsets(blocks, sketches);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let start = std::time::Instant::now();
+    let written = offsets_written(|| {
+        Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    });
+    let adopt_ms = start.elapsed().as_secs_f64() * 1e3;
+    let start = std::time::Instant::now();
+    for _ in 0..written {
+        std::hint::black_box(serde_json::to_string(&doc.body_offsets).unwrap_or_default());
+    }
+    (written, adopt_ms, start.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Adopting a saved model keys each result with the walk's one copy of the body offsets written
+/// out: a key writing them for each sketch that read placements cost the offsets times those
+/// sketches, as an evaluation did before (#28850).
+#[test]
+fn adopting_a_saved_model_writes_the_body_offsets_once_however_many_sketches_read_placements() {
+    let (few, many) = (adopt_offsets_written(6, 2).0, adopt_offsets_written(6, 12).0);
+    assert!(few >= 1, "no sketch read the body offsets");
+    assert_eq!(few, many, "the offsets were written {few} times for 2 sketches, {many} for 12");
+}
+
+/// `cargo test -p solidcraft-doc --lib adopt_cost_ -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn adopt_cost_offsets() {
+    for (blocks, sketches) in [(100, 100), (300, 300)] {
+        let (written, adopt_ms, write_ms) = adopt_offsets_written(blocks, sketches);
+        println!("ADOPT_COST_OFFSETS blocks={blocks} sketches={sketches} offsets_written={written} adopt_ms={adopt_ms:.2} write_ms={write_ms:.2}");
+    }
+}
+
 /// #29636: an Import feature's warning names every refused solid first and never cuts one off;
 /// the other warnings follow, three of them and how many more.
 #[test]

@@ -2148,6 +2148,7 @@ impl Model {
                         &import_digests,
                         &constructions,
                         &component_digests,
+                        &feature_components,
                     );
                     pass1_component_keys.insert(f.id, reached);
                 }
@@ -2255,6 +2256,7 @@ impl Model {
                             &model.import_digests,
                             &constructions,
                             &component_digests,
+                            &feature_components,
                         );
                         model.component_keys.insert(f.id, reached);
                     }
@@ -2462,8 +2464,24 @@ fn cache_adopted_result(
     import_digests: &ImportDigests,
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
+    feature_components: &super::FeatureComponents,
 ) -> u64 {
-    let key = EvalKey::new(eval_doc, vals, f, r.fingerprint, ctx, shared, before, import_digests, constructions, component_digests);
+    // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
+    // again for every feature that read a body, so adopting a large design cost its features
+    // squared.
+    let key = EvalKey::with_components(
+        eval_doc,
+        vals,
+        f,
+        r.fingerprint,
+        ctx,
+        shared,
+        before,
+        import_digests,
+        constructions,
+        component_digests,
+        feature_components,
+    );
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
