@@ -1229,31 +1229,30 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    curve_pieces(nurb, edge::interval(b, e)?, Vec3::ZERO)
+    curve_pieces(nurb, edge::interval(b, e)?, None)
 }
 
 fn curve_pieces(
     nurb: &NlCurve,
     interval: crate::geom::extent1d::Extent1d,
-    about: Vec3,
+    about: Option<Vec3>,
 ) -> Result<Option<Vec<Piece>>> {
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
     let knots = nurb.knots();
-    if knots
-        .first()
-        .zip(knots.last())
-        .is_some_and(|(first, last)| !(last - first).is_finite())
+    if about.is_some()
+        && knots
+            .first()
+            .zip(knots.last())
+            .is_some_and(|(first, last)| !(last - first).is_finite())
     {
         return Ok(None);
     }
     // Translate the homogeneous source before the first knot insertion. Each
     // coordinate takes one rounding of the local value, even far from the origin.
     let mut local;
-    let nurb = if about == Vec3::ZERO {
-        nurb
-    } else {
+    let nurb = if let Some(about) = about {
         local = nurb.clone();
         for c in local.cpts_mut() {
             let w = if c.w == NOW { 1.0 } else { c.w };
@@ -1268,25 +1267,32 @@ fn curve_pieces(
             }
         }
         &local
+    } else {
+        nurb
     };
     let control = |c: &CPoint| [c.x, c.y, c.z, if c.w == NOW { 1.0 } else { c.w }];
     let mut size = 0.0_f64;
     for x in nurb.cpts().iter().flat_map(control) {
-        if !x.is_finite() {
+        if about.is_some() && !x.is_finite() {
             return Ok(None);
         }
         size = size.max(x.abs());
     }
 
     let segments = create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))?;
-    // Extraction carries points between spans, through at most 1 + ... + (p - 1)
-    // insertion levels (the same chain as in implicit::off_surface_bound).
-    // The two de Casteljau trims add at most 2p levels. Each convex blend's ratio,
-    // complement and arithmetic cost gamma_8. Two more roundings cover the fused
-    // translation and bounding the intermediate scale from the source scale.
     let degree = nurb.degree();
-    let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
-    let err = round_up(certified::gamma(8 * levels + 2) * size);
+    let err = if about.is_some() {
+        // Extraction carries points between spans, through at most 1 + ... + (p - 1)
+        // insertion levels (the same chain as in implicit::off_surface_bound).
+        // Two de Casteljau trims add at most 2p levels. Each convex blend takes
+        // gamma_8. The fused translation and the intermediate scale add two roundings.
+        let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
+        round_up(certified::gamma(8 * levels + 2) * size)
+    } else {
+        #[allow(clippy::cast_precision_loss)] // a degree
+        let extraction = (degree + 2) as f64 * certified::gamma(4) * size;
+        extraction + 2.0 * certified::gamma(3) * size
+    };
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
     for seg in segments {
@@ -1298,8 +1304,16 @@ fn curve_pieces(
             continue;
         }
         let cp: Vec<[f64; 4]> = seg.cpts().iter().map(control).collect();
-        let (_, right) = split_at(&cp, (a - k0) / (k1 - k0));
-        let (cp, _) = split_at(&right, (c - a) / (k1 - a));
+        let start = (a - k0) / (k1 - k0);
+        let (_, right) = split_at(&cp, start);
+        let cp = if about.is_some() {
+            split_at(&right, (c - a) / (k1 - a)).0
+        } else if start < 1.0 {
+            let end = (c - k0) / (k1 - k0);
+            split_at(&right, (end - start) / (1.0 - start)).0
+        } else {
+            right
+        };
         pieces.push(Piece { cp, err, depth: 0 });
     }
     Ok(Some(pieces))
@@ -3135,7 +3149,7 @@ fn kept_rail_corner(
             if !implicit::curve_lies_on(&rail, support)? {
                 continue;
             }
-            let Some(pieces) = curve_pieces(nurb, interval, p)? else {
+            let Some(pieces) = curve_pieces(nurb, interval, Some(p))? else {
                 continue;
             };
             for piece in pieces {
@@ -4780,7 +4794,7 @@ mod tests {
                 vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
             )
             .unwrap();
-            let pieces = curve_pieces(&curve, interval, Vec3::new(1.0, 0.0, height))
+            let pieces = curve_pieces(&curve, interval, Some(Vec3::new(1.0, 0.0, height)))
                 .unwrap()
                 .unwrap();
             assert_eq!(pieces.len(), 2);
