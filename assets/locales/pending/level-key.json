@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "nav.level_key.help": "اضغط هذا المفتاح أثناء سحب التدوير الحر ليبقى العرض مستويًا: الحركة الجانبية تدير النموذج حول المحور العلوي للعالم، ولا يلتف العرض. الحركة لأعلى ولأسفل تستمر فوق القمة كما في التدوير الحر. يزول أي لفّ كان في العرض مع حركة المؤشر. عند ترك المفتاح يعود السحب تدويرًا حرًا. المفتاح الذي يحتاجه تعيين الفأرة للتدوير أصلًا لا يؤثر هنا، ولا يمكن أن يكون نفس مفتاح «تدوير حر أثناء الضغط» أو «لفّ العرض أثناء الضغط».",
+    "nav.level_key.label": "إبقاء العرض مستويًا أثناء الضغط"
+  },
+  "de": {
+    "nav.level_key.help": "Halten Sie diese Taste während eines freien Drehens gedrückt, bleibt die Ansicht waagerecht: Eine Seitwärtsbewegung dreht das Modell um die Hochachse der Welt, und die Ansicht rollt nicht. Auf- und Abbewegungen gehen weiter über den Pol, wie beim freien Drehen. Eine Rollung der Ansicht verschwindet, während sich der Zeiger bewegt. Lassen Sie die Taste los, ist das Ziehen wieder ein freies Drehen. Eine Taste, die die Mausbelegung für das Drehen schon braucht, bewirkt hier nichts, und es kann nicht dieselbe Taste wie beim freien Drehen oder Rollen sein.",
+    "nav.level_key.label": "Waagerecht halten mit gehaltener Taste"
+  },
+  "en": {
+    "nav.level_key.help": "Hold this key during a Free orbit drag and the view stays level: sideways motion turns the model about the world's up axis, and the view does not roll. Up and down motion still goes on over the top, as Free orbit does. A roll the view had goes as the pointer moves. Let go of the key and the drag is a Free orbit again. A key the mouse mapping already needs for the orbit does nothing, and it can't be the same key as Free orbit while holding or Roll while holding.",
+    "nav.level_key.label": "Keep level while holding"
+  },
+  "he": {
+    "nav.level_key.help": "החזיקו מקש זה במהלך גרירת סיבוב חופשי והמבט נשאר ישר: תנועה הצידה מסובבת את הדגם סביב הציר העליון של העולם, והמבט אינו מתגלגל. תנועה למעלה ולמטה עדיין ממשיכה מעבר לקודקוד, כמו בסיבוב חופשי. גלגול שהיה במבט נעלם כשהסמן זז. שחררו את המקש והגרירה חוזרת להיות סיבוב חופשי. מקש שמיפוי העכבר כבר דורש לסיבוב אינו משפיע כאן, והוא לא יכול להיות אותו מקש כמו \"סיבוב חופשי בעת לחיצה\" או \"גלגול המבט בעת לחיצה\".",
+    "nav.level_key.label": "שמירת המבט ישר בעת לחיצה"
+  },
+  "ja": {
+    "nav.level_key.help": "自由回転のドラッグ中にこのキーを押していると、ビューは水平に保たれます。横の動きでモデルはワールドの上方向の軸を中心に回り、ビューはロールしません。上下の動きは自由回転と同じく頂点を越えて続きます。ビューにあったロールはポインターの動きに合わせて解消されます。キーを離すと、ドラッグは自由回転に戻ります。マウス割り当てが回転にすでに使っているキーはここでは何もせず、「キーを押している間は自由回転」や「キーを押している間はロール」と同じキーにはできません。",
+    "nav.level_key.label": "キーを押している間は水平を保つ"
+  },
+  "ko": {
+    "nav.level_key.help": "자유 회전 드래그 중에 이 키를 누르고 있으면 뷰가 수평으로 유지됩니다. 옆으로 움직이면 모델이 월드의 위쪽 축을 중심으로 돌고, 뷰는 롤하지 않습니다. 위아래 움직임은 자유 회전처럼 꼭대기를 넘어 계속됩니다. 뷰에 있던 롤은 포인터가 움직이면서 사라집니다. 키를 놓으면 드래그는 다시 자유 회전이 됩니다. 마우스 매핑이 이미 회전에 쓰는 키는 여기서 아무 효과가 없으며, \"키를 누르는 동안 자유 회전\" 또는 \"키를 누르는 동안 롤\"과 같은 키로 지정할 수 없습니다.",
+    "nav.level_key.label": "키를 누르는 동안 수평 유지"
+  },
+  "vi": {
+    "nav.level_key.help": "Giữ phím này trong khi kéo xoay tự do thì khung nhìn luôn cân bằng: chuyển động sang ngang xoay mô hình quanh trục hướng lên của thế giới, và khung nhìn không bị lăn. Chuyển động lên và xuống vẫn đi qua đỉnh như xoay tự do. Độ lăn mà khung nhìn đang có sẽ mất dần khi con trỏ di chuyển. Thả phím ra thì thao tác kéo lại là xoay tự do. Phím mà cách gán chuột đã dùng cho thao tác xoay sẽ không có tác dụng, và không thể trùng với phím của \"Xoay tự do khi giữ phím\" hoặc \"Lăn khung nhìn khi giữ phím\".",
+    "nav.level_key.label": "Giữ cân bằng khi giữ phím"
+  },
+  "zh": {
+    "nav.level_key.help": "在自由旋转拖动时按住此键，视图保持水平：左右移动使模型绕世界的向上轴旋转，视图不会滚转。上下移动仍会像自由旋转一样越过顶部。视图原有的滚转会随指针移动而消除。松开此键后，拖动又恢复为自由旋转。鼠标映射已用于旋转的键在此无效，且不能与“按住按键时自由旋转”或“按住按键时滚转视图”使用同一个键。",
+    "nav.level_key.label": "按住按键时保持水平"
+  }
+}

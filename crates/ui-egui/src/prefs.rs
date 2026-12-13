@@ -1795,6 +1795,11 @@ impl FreeOrbitKey {
         Self::parse(&app.preferences.roll_key).unwrap_or(FreeOrbitKey::Off)
     }
 
+    /// The Keep level key (`level_key`, #29141), from the same keys (no key for an unknown one).
+    pub fn level_of(app: &SolveApp) -> FreeOrbitKey {
+        Self::parse(&app.preferences.level_key).unwrap_or(FreeOrbitKey::Off)
+    }
+
     pub fn parse(id: &str) -> Option<FreeOrbitKey> {
         Self::ALL.iter().find(|(_, i)| *i == id).map(|(k, _)| *k)
     }
@@ -5347,6 +5352,11 @@ fn prepare_preferences(
     // Roll key does nothing (`decide_orbit_roll`), and Preferences greys the clash out.
     if FreeOrbitKey::parse(&new.roll_key).is_none() {
         return Err("`roll_key` must be none, alt or ctrl".into());
+    }
+    // Likewise the same key as `free_orbit_key` or `roll_key` is allowed: that one wins and the
+    // Keep level key does nothing (`decide_orbit_level`).
+    if FreeOrbitKey::parse(&new.level_key).is_none() {
+        return Err("`level_key` must be none, alt or ctrl".into());
     }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());

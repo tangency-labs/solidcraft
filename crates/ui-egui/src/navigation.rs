@@ -1582,6 +1582,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             };
         decide_orbit_flip(app, button, mods);
         decide_orbit_roll(app, button, mods);
+        decide_orbit_level(app, button, mods);
         if app.viewport.orbit_roll == Some(true) {
             // A dial: the cursor isn't wrapped, which would jump it across the centre.
             let now = ui.input(|i| i.pointer.latest_pos());
@@ -1599,6 +1600,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             app.viewport.orbit_flip = None;
             app.viewport.orbit_roll = None;
         }
+        app.viewport.orbit_level = false;
         if app.viewport.axis_drag.is_none() {
             app.viewport.orbit_free = None;
         }
@@ -1630,6 +1632,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         app.viewport.orbit_from = None;
         app.viewport.orbit_flip = None;
         app.viewport.orbit_roll = None;
+        app.viewport.orbit_level = false;
         app.viewport.cursor_wrap = None;
     }
     if app.viewport.spin {
@@ -2252,6 +2255,21 @@ fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64
 
 /// How far (points) the pointer goes in an upright orbit while an upside-down view stands upright.
 const UNROLL_TRAVEL: f64 = 240.0;
+
+/// Take `cam`'s roll `travel` points of pointer motion nearer a level horizon, at the upright
+/// orbit's rate ([`UNROLL_TRAVEL`]): the short way round to the nearest half turn (upright, or
+/// upside down past the top), never past it, and exactly level once there (#29141).
+fn unroll_to_horizon(cam: &mut Camera, travel: f64) {
+    use std::f64::consts::{PI, TAU};
+    if !cam.roll.is_finite() {
+        cam.roll = 0.0;
+        return;
+    }
+    let level = (cam.roll / PI).round() * PI;
+    let off = (cam.roll - level + PI).rem_euclid(TAU) - PI;
+    let step = if travel.is_finite() { (travel.max(0.0) * PI / UNROLL_TRAVEL).min(off.abs()) } else { 0.0 };
+    cam.roll = if step >= off.abs() { level } else { level + off - off.signum() * step };
+}
 
 /// The point to mark while an orbit turns about `pivot`: only when Orbit around names one the user
 /// cannot see (the origin, the model point under the cursor, the middle of the selection; the
@@ -2988,6 +3006,18 @@ fn decide_orbit_roll(app: &mut SolveApp, button: Option<crate::prefs::NavButton>
     app.viewport.orbit_roll = Some(roll);
 }
 
+/// Decides, at every frame of a mouse orbit drag, whether the `level_key` is held now (#29141):
+/// while it is, a free orbit keeps the horizon level ([`orbit_camera_styled`]); let go, the drag
+/// is a free orbit again. Unlike the free-orbit and Roll keys this follows the key at each moment,
+/// whatever `nav_drag_keeps_mode` says. A key the binding needs for the orbit does nothing, and so
+/// does a Keep level key that is also the free-orbit or the Roll key.
+fn decide_orbit_level(app: &mut SolveApp, button: Option<crate::prefs::NavButton>, mods: egui::Modifiers) {
+    use crate::prefs::FreeOrbitKey;
+    let key = FreeOrbitKey::level_of(app);
+    let taken = key == FreeOrbitKey::of(app) || key == FreeOrbitKey::roll_of(app);
+    app.viewport.orbit_level = !taken && spare_orbit_key(app, key, button, mods);
+}
+
 /// Pointer travel (points) from the roll's centre inside which a roll drag turns nothing: so close,
 /// a step of a few points would swing the view through a large angle.
 const ROLL_DEAD_ZONE: f64 = 12.0;
@@ -3063,6 +3093,17 @@ fn orbit_camera(app: &mut SolveApp, dx: f64, dy: f64) {
 fn orbit_camera_styled(app: &mut SolveApp, dx: f64, dy: f64, free_style: bool) {
     if !free_style {
         app.cam.orbit(dx, dy);
+    } else if app.viewport.orbit_level {
+        // Keep level while holding (#29141): the upright free orbit, sideways about the world's up
+        // axis and on over the top, and a roll the view has goes as the pointer moves, at the
+        // upright orbit's rate. Level is upright or, past the top, upside down: the horizon stays
+        // level either way, and the drag can go on over the top.
+        if app.preferences.upright_orbit_unrolls {
+            app.cam.orbit_unlimited_through_roll(dx, dy);
+        } else {
+            app.cam.orbit_unlimited(dx, dy);
+        }
+        unroll_to_horizon(&mut app.cam, dx.det_hypot(dy));
     } else if app.preferences.free_orbit_upright && app.preferences.upright_orbit_unrolls {
         // The same preference as the upright orbit's: the pointer is read through the view's
         // roll, so a view rolled on its side still follows it. Free orbit keeps the roll.
@@ -4565,6 +4606,169 @@ mod tests {
             assert_eq!(reply["ok"], true, "{key} {value}: {reply}");
         }
         assert_eq!((h.app.preferences.free_orbit_key.as_str(), h.app.preferences.roll_key.as_str()), ("alt", "none"));
+    }
+
+    /// One right-button orbit drag of 24 steps of `step` points from `start`, for the Keep level key
+    /// tests: `held(i)` is the keys held at step `i`. Returns the camera after each step.
+    fn orbit_steps(
+        h: &mut crate::scenario::Harness,
+        start: solidcraft_viewport::Camera,
+        step: egui::Vec2,
+        held: impl Fn(usize) -> egui::Modifiers,
+    ) -> Vec<solidcraft_viewport::Camera> {
+        use egui::{Event, PointerButton};
+        // Fusion orbits on the right button with no key, so Alt and Ctrl are both spare.
+        h.app.preferences.nav = "fusion".into();
+        h.app.home.open = false;
+        h.frames(2);
+        h.app.cam = start;
+        let at = h.app.viewport.rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+        let press = |pressed, pos, modifiers| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers };
+        h.frame_with(vec![Event::ModifiersChanged(held(0)), Event::PointerMoved(at)]);
+        h.frame_with(vec![press(true, at, held(0))]);
+        let mut cams = Vec::new();
+        for i in 1..=24 {
+            h.frame_with(vec![Event::ModifiersChanged(held(i)), Event::PointerMoved(at + step * i as f32)]);
+            cams.push(h.app.cam);
+        }
+        h.frame_with(vec![press(false, at + step * 24.0, held(24))]);
+        h.frame_with(vec![Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        h.frames(2);
+        cams
+    }
+
+    /// How far the screen's right leaves the world's level plane: zero while the horizon is level.
+    fn tilt_of_horizon(cam: &solidcraft_viewport::Camera) -> f64 {
+        cam.basis().0.dot(cam.up_dir()).abs()
+    }
+
+    /// #29141: with Free orbit, holding the Keep level key during a drag keeps the horizon level:
+    /// a roll the view had goes as the pointer moves and never comes back, sideways motion turns
+    /// about the world's up axis, and up and down go on over the top. Without the key, or with no
+    /// key chosen, the same drag tumbles the horizon as Free orbit does.
+    #[test]
+    fn the_level_key_keeps_the_horizon_level_in_a_free_orbit_drag() {
+        use egui::{Modifiers, vec2};
+        assert_eq!(crate::prefs::Prefs::default().level_key, "none");
+        let rolled = solidcraft_viewport::Camera { yaw: 0.3, pitch: 0.4, roll: 0.5, ..Default::default() };
+        let diagonal = vec2(12.0, 9.0);
+        for (key, mods) in [("alt", Modifiers::ALT), ("ctrl", Modifiers::CTRL)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.free_orbit = true;
+            h.app.preferences.level_key = key.into();
+            let cams = orbit_steps(&mut h, rolled, diagonal, |_| mods);
+            // The roll left, from the nearest level (upright or upside down).
+            let off = |cam: &solidcraft_viewport::Camera| {
+                let half = std::f64::consts::PI;
+                (cam.roll - (cam.roll / half).round() * half).abs()
+            };
+            let mut last = off(&rolled);
+            for (i, cam) in cams.iter().enumerate() {
+                assert!(off(cam) <= last + 1e-9, "{key} step {i}: the roll only goes: {} after {last}", off(cam));
+                last = off(cam);
+            }
+            assert!(tilt_of_horizon(&h.app.cam) < 1e-9, "{key}: level by the end of the drag: {:?}", h.app.cam);
+            assert!(!same_view(&rolled, &h.app.cam), "{key}: the drag turned the view");
+            assert!(!h.app.viewport.orbit_level, "{key}: nothing is left set after the drag");
+
+            // From a level view, straight down past the top: the tilt goes on over the pole and the
+            // horizon is level at every step.
+            let level = solidcraft_viewport::Camera { yaw: 0.0, pitch: 1.4, ..Default::default() };
+            let cams = orbit_steps(&mut h, level, vec2(0.0, 5.0), |_| mods);
+            for (i, cam) in cams.iter().enumerate() {
+                assert!(tilt_of_horizon(cam) < 1e-9, "{key} step {i}: level over the top: {cam:?}");
+            }
+            assert!(h.app.cam.basis().1.dot(h.app.cam.up_dir()) < 0.0, "{key}: the view went on over the top: {:?}", h.app.cam);
+        }
+        // Without the key held, or with no key chosen, the same drag leaves the horizon tilted.
+        for (key, mods) in [("alt", Modifiers::NONE), ("none", Modifiers::ALT)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.free_orbit = true;
+            h.app.preferences.level_key = key.into();
+            orbit_steps(&mut h, rolled, diagonal, |_| mods);
+            assert!(tilt_of_horizon(&h.app.cam) > 1e-3, "{key} with {mods:?}: a free orbit, not level");
+        }
+        // The turntable orbit (Free orbit off) is not changed by the key.
+        let mut plain = crate::scenario::Harness::new();
+        orbit_steps(&mut plain, rolled, diagonal, |_| Modifiers::NONE);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.level_key = "alt".into();
+        orbit_steps(&mut h, rolled, diagonal, |_| Modifiers::ALT);
+        assert!(same_view(&plain.app.cam, &h.app.cam), "the turntable orbit is as before");
+        assert!((plain.app.cam.roll - h.app.cam.roll).abs() < 1e-12, "and keeps its roll as before");
+    }
+
+    /// #29141: the Keep level key works while it is held. Let go in the middle of the drag, the drag
+    /// is a free orbit again, so sideways motion of a pitched view tilts the horizon once more.
+    #[test]
+    fn letting_go_of_the_level_key_mid_drag_goes_back_to_free_orbit() {
+        use egui::{Modifiers, vec2};
+        let start = solidcraft_viewport::Camera { yaw: 0.3, pitch: 0.6, ..Default::default() };
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.free_orbit = true;
+        h.app.preferences.level_key = "alt".into();
+        let cams = orbit_steps(&mut h, start, vec2(10.0, 0.0), |i| if i <= 12 { Modifiers::ALT } else { Modifiers::NONE });
+        for (i, cam) in cams.iter().take(12).enumerate() {
+            assert!(tilt_of_horizon(cam) < 1e-9, "step {i}: level while the key is held");
+        }
+        assert!(tilt_of_horizon(&h.app.cam) > 1e-3, "let go, a free orbit tilts the horizon: {:?}", h.app.cam);
+    }
+
+    #[test]
+    fn the_level_key_does_nothing_where_the_binding_needs_it_or_another_key_has_it() {
+        use crate::prefs::NavButton;
+        use egui::Modifiers;
+        let level = |nav: &str, key: &str, free_key: &str, roll_key: &str, button: Option<NavButton>, mods: Modifiers| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.nav = nav.into();
+            h.app.preferences.level_key = key.into();
+            h.app.preferences.free_orbit_key = free_key.into();
+            h.app.preferences.roll_key = roll_key.into();
+            super::decide_orbit_level(&mut h.app, button, mods);
+            h.app.viewport.orbit_level
+        };
+        assert!(level("fusion", "alt", "none", "none", Some(NavButton::Right), Modifiers::ALT));
+        assert!(level("fusion", "ctrl", "alt", "none", Some(NavButton::Right), Modifiers::CTRL));
+        assert!(!level("fusion", "alt", "none", "none", Some(NavButton::Right), Modifiers::NONE));
+        // Alt+left is the Maya orbit itself, and Ctrl+middle pans in Solidworks.
+        assert!(!level("maya", "alt", "none", "none", None, Modifiers::ALT));
+        assert!(!level("solidworks", "ctrl", "none", "none", Some(NavButton::Middle), Modifiers::CTRL));
+        // One key can't do two jobs: the free-orbit and Roll keys keep theirs.
+        assert!(!level("fusion", "alt", "alt", "none", Some(NavButton::Right), Modifiers::ALT));
+        assert!(!level("fusion", "alt", "none", "alt", Some(NavButton::Right), Modifiers::ALT));
+    }
+
+    #[test]
+    fn a_bad_level_key_is_refused_and_a_good_one_is_kept() {
+        let mut h = crate::scenario::Harness::new();
+        for bad in ["shift", "meta", ""] {
+            let reply = h.call("ui.prefs", serde_json::json!({"level_key": bad}));
+            assert_eq!(reply["ok"], false, "{bad}: {reply}");
+        }
+        assert_eq!(h.app.preferences.level_key, "none");
+        for good in ["alt", "ctrl", "none"] {
+            let reply = h.call("ui.prefs", serde_json::json!({"level_key": good}));
+            assert_eq!(reply["ok"], true, "{good}: {reply}");
+            assert_eq!(h.app.preferences.level_key, good);
+        }
+    }
+
+    /// Hostile rolls and travels never leave a roll that is not a number, and never overshoot level.
+    #[test]
+    fn unroll_to_horizon_takes_hostile_input_and_never_overshoots() {
+        use std::f64::consts::PI;
+        for roll in [f64::NAN, f64::INFINITY, -f64::INFINITY, 0.0, 0.3, -0.3, PI - 0.2, -PI + 0.2, 7.0, -40.0] {
+            for travel in [f64::NAN, f64::INFINITY, -5.0, 0.0, 1.0, 1e6] {
+                let mut cam = solidcraft_viewport::Camera { roll, ..Default::default() };
+                super::unroll_to_horizon(&mut cam, travel);
+                assert!(cam.roll.is_finite(), "{roll} {travel}: {}", cam.roll);
+                if roll.is_finite() {
+                    let level = (roll / PI).round() * PI;
+                    let (before, after) = ((roll - level).abs(), (cam.roll - level).abs());
+                    assert!(after <= before + 1e-12, "{roll} {travel}: from {before} to {after}");
+                }
+            }
+        }
     }
 
     #[test]
