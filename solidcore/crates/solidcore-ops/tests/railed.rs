@@ -287,3 +287,31 @@ fn a_polyline_rail_is_a_degree_one_nurbs_and_guides_a_loft() {
     assert!(body.volume(1e-10).unwrap() > 0.0);
     assert!(polyline_rail(&[[0.0, 0.0, 0.0]]).is_err());
 }
+
+/// One rail through the middle of both lines, bowing to y = -5 between them: each station moves
+/// with the rail, so the sheet is the line, 20 long, times the parabola's length
+/// `10 (sqrt(5) / 2 + asinh(2) / 4)`.
+#[test]
+fn a_rail_through_the_sections_middles_moves_them_along_it() {
+    let sections = [0.0, 10.0].map(|z| RailSection {
+        origin: [0.0, 0.0, z],
+        normal: [0.0, 0.0, 1.0],
+        curves: vec![line([-10.0, 0.0, z], [10.0, 0.0, z])],
+    });
+    let rail = Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, -10.0, 5.0, 1.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ],
+    };
+    let body = loft_rails(&sections, &[rail], &RailLoft::new(1e-6)).unwrap();
+    let area = body.area(1e-10).unwrap();
+    let want = 200.0 * (5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0);
+    assert!((area - want).abs() <= 1e-5 * want, "{area} against {want}");
+    // Through the middle of one section only is still refused.
+    let leaving = line([0.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
+    assert!(loft_rails(&sections, &[leaving], &RailLoft::new(1e-6)).is_err());
+}
