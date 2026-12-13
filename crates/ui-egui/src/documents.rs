@@ -3050,7 +3050,15 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
     let reply = |value: Result<Value, serde_json::Error>| value.map_err(|e| format!("{id}: {e}"));
     if id == "document.list" {
         let DocumentListParams {} = read_params(id, p)?;
-        let documents: Vec<OpenDocument> = open_sessions(app)
+        // An Assistant turn working in a background tab acts on that tab's design, not on the
+        // shown one.
+        let active = crate::agent_chat::dispatching_turn(app)
+            .and_then(|turn| crate::agent_chat::turn_target_tab(app, &turn))
+            .and_then(|tab| app.docs.tab_index(tab))
+            .unwrap_or(app.docs.active);
+        let sessions = open_sessions(app);
+        let active_document_id = sessions.get(active).map_or_else(|| app.session.document_id.clone(), |s| s.document_id.clone());
+        let documents: Vec<OpenDocument> = sessions
             .into_iter()
             .enumerate()
             .map(|(i, s)| OpenDocument {
@@ -3058,12 +3066,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
                 name: tab_name(app, s),
                 // A caller kept to some folders is not told where a design outside them lives.
                 path: s.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok()),
-                active: i == app.docs.active,
+                active: i == active,
                 dirty: s.is_dirty(),
             })
             .collect();
         return reply(serde_json::to_value(DocumentListResult {
-            active_document_id: app.session.document_id.clone(),
+            shown_document_id: Some(app.session.document_id.clone()).filter(|shown| *shown != active_document_id),
+            active_document_id,
             documents,
             // The File / Start page hides every design tab (#24254).
             start_page: app.home.open,

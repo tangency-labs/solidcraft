@@ -1760,9 +1760,9 @@ impl SolveApp {
                 dirty: s.is_dirty(),
             })
             .collect();
-        let active_document_id = self.session.document_id.clone();
+        let shown_document_id = self.session.document_id.clone();
         let open_paths = crate::documents::open_sessions(self).into_iter().filter_map(|s| s.path.clone()).collect();
-        (open_documents, active_document_id, open_paths)
+        (open_documents, shown_document_id, open_paths)
     }
 
     fn finish_background_effects(
@@ -1798,7 +1798,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
-        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
         let view_fov = self.view_fov();
@@ -1824,7 +1824,7 @@ impl SolveApp {
                 custom_titlebar,
                 persist_design_present,
                 open_documents,
-                active_document_id,
+                shown_document_id,
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
@@ -2034,7 +2034,7 @@ impl SolveApp {
                 reserved_reasons.insert(slot.tab, reason);
             }
         }
-        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
         let view_fov = self.view_fov();
@@ -2063,7 +2063,7 @@ impl SolveApp {
                 custom_titlebar,
                 persist_design_present,
                 open_documents,
-                active_document_id,
+                shown_document_id,
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
@@ -2151,7 +2151,7 @@ impl SolveApp {
         if req.refuse_cancelled_chat() {
             return;
         }
-        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
         let view_fov = self.view_fov();
@@ -2193,7 +2193,7 @@ impl SolveApp {
                 custom_titlebar,
                 persist_design_present,
                 open_documents,
-                active_document_id,
+                shown_document_id,
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
