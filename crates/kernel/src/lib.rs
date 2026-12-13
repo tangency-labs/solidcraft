@@ -48,6 +48,10 @@ pub use stub::assemble;
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's exact face and edge reads, under the names the solidcore build re-exports from
+/// its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
