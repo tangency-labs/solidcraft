@@ -18,7 +18,9 @@ use crate::{Error, Result};
 pub enum GuestEvent {
     /// The panel changed size, or the part of it the host leaves uncovered (`clear`, in the
     /// panel's points; `None`: all of it); the texture pool has already been replaced.
-    Resized { clear: Option<[f32; 4]> },
+    Resized {
+        clear: Option<[f32; 4]>,
+    },
     Input {
         events: Vec<egui::Event>,
         focused: bool,
@@ -31,14 +33,20 @@ pub enum GuestEvent {
     /// The host asked us to close, or it is gone. Either way: save recovery state and exit.
     Close,
     /// The user saved in the host: save too, and answer with [`Guest::saved`] (feature `document`).
-    Save { serial: u32 },
+    Save {
+        serial: u32,
+    },
     /// The host now shows part `role` on its own, or changed its size; its textures are ready
     /// (feature `surfaces`).
     PartPlaced(Role),
     /// The host no longer shows part `role` on its own: draw it inside the panel again.
     PartRemoved(Role),
     /// Run command `command` with `params` and answer with [`Guest::ran`] (feature `commands`).
-    Run { serial: u32, command: String, params: serde_json::Value },
+    Run {
+        serial: u32,
+        command: String,
+        params: serde_json::Value,
+    },
     /// The host named its design as the geometry, or closed it; answer with [`Guest::design_answer`]
     /// (feature `design`).
     Design(crate::design::DesignRequest),
@@ -73,6 +81,9 @@ struct Pool {
     width: u32,
     height: u32,
     pixels_per_point: f32,
+    /// A placed part's room, where its popups may go (`PartPlaced`); on a part's popups, where
+    /// they are now. In the part's points.
+    room: Option<[f32; 4]>,
 }
 
 impl Pool {
@@ -89,6 +100,7 @@ impl Pool {
             width: width.max(1),
             height: height.max(1),
             pixels_per_point,
+            room: None,
         }
     }
 
@@ -233,14 +245,14 @@ impl Guest {
     fn pool(&self, surface: Surface) -> Option<&Pool> {
         match surface {
             Surface::Panel => Some(&self.panel),
-            Surface::Part(_) => self.parts.iter().find(|pool| pool.surface == surface),
+            Surface::Part(_) | Surface::Popups(_) => self.parts.iter().find(|pool| pool.surface == surface),
         }
     }
 
     fn pool_mut(&mut self, surface: Surface) -> Option<&mut Pool> {
         match surface {
             Surface::Panel => Some(&mut self.panel),
-            Surface::Part(_) => self.parts.iter_mut().find(|pool| pool.surface == surface),
+            Surface::Part(_) | Surface::Popups(_) => self.parts.iter_mut().find(|pool| pool.surface == surface),
         }
     }
 
@@ -295,12 +307,17 @@ impl Guest {
                     }
                     events.push(GuestEvent::Resized { clear });
                 }
-                Some(HostToGuest::PartPlaced { role, width, height, pixels_per_point }) => {
+                Some(HostToGuest::PartPlaced { role, width, height, pixels_per_point, room }) => {
                     let surface = Surface::Part(role);
                     let replace = match self.pool_mut(surface) {
-                        Some(pool) => pool.resize(width, height, pixels_per_point, max),
+                        Some(pool) => {
+                            pool.room = room;
+                            pool.resize(width, height, pixels_per_point, max)
+                        }
                         None => {
-                            self.parts.push(Pool::new(surface, width.clamp(1, max), height.clamp(1, max), pixels_per_point));
+                            let mut pool = Pool::new(surface, width.clamp(1, max), height.clamp(1, max), pixels_per_point);
+                            pool.room = room;
+                            self.parts.push(pool);
                             true
                         }
                     };
@@ -313,7 +330,7 @@ impl Guest {
                     events.push(GuestEvent::PartPlaced(role));
                 }
                 Some(HostToGuest::PartRemoved { role }) => {
-                    self.parts.retain(|pool| pool.surface != Surface::Part(role));
+                    self.parts.retain(|pool| pool.surface != Surface::Part(role) && pool.surface != Surface::Popups(role));
                     events.push(GuestEvent::PartRemoved(role));
                 }
                 Some(HostToGuest::FrameRelease { surface, generation, index }) => {
@@ -372,9 +389,46 @@ impl Guest {
             .iter()
             .filter_map(|pool| match pool.surface {
                 Surface::Part(role) => Some(role),
-                Surface::Panel => None,
+                Surface::Panel | Surface::Popups(_) => None,
             })
             .collect()
+    }
+
+    /// Where placed part `role`'s popups may go, in its points (`PartPlaced`'s `room`, feature
+    /// `popups`): the part alone when the host gave none.
+    pub fn room_of(&self, role: Role) -> Option<[f32; 4]> {
+        let pool = self.pool(Surface::Part(role))?;
+        let part = [0.0, 0.0, pool.width as f32 / pool.pixels_per_point, pool.height as f32 / pool.pixels_per_point];
+        Some(pool.room.unwrap_or(part))
+    }
+
+    /// Part `role`'s popups now cover `rect` (in its points; `None`: none is open): tell the host
+    /// when that changed, and have textures of that size ready on `Surface::Popups(role)`.
+    pub fn show_popups(&mut self, role: Role, rect: Option<[f32; 4]>) -> Result<()> {
+        let surface = Surface::Popups(role);
+        let shown = self.pool(surface).and_then(|pool| pool.room);
+        if let Some([_, _, w, h]) = rect {
+            let max = self.device.limits().max_texture_dimension_2d;
+            let pixels_per_point = self.pool(Surface::Part(role)).map_or(1.0, |pool| pool.pixels_per_point);
+            let (width, height) = ((w * pixels_per_point).ceil().max(1.0) as u32, (h * pixels_per_point).ceil().max(1.0) as u32);
+            let replace = match self.pool_mut(surface) {
+                Some(pool) => pool.resize(width, height, pixels_per_point, max),
+                None => {
+                    self.parts.push(Pool::new(surface, width.clamp(1, max), height.clamp(1, max), pixels_per_point));
+                    true
+                }
+            };
+            if replace {
+                self.new_pool(surface, false)?;
+            }
+        }
+        if rect != shown {
+            if let Some(pool) = self.pool_mut(surface) {
+                pool.room = rect;
+            }
+            self.send(&GuestToHost::PopupsShown { role, rect })?;
+        }
+        Ok(())
     }
 
     /// `surface`'s size in physical pixels and its pixels per point, if it is shown.
@@ -469,8 +523,11 @@ impl Guest {
     /// drawn into the new textures.
     pub fn trim_textures(&mut self) -> Result<bool> {
         let now = Instant::now();
-        let due: Vec<Surface> =
-            std::iter::once(&self.panel).chain(&self.parts).filter(|pool| pool.trim_due().is_some_and(|at| now >= at)).map(|pool| pool.surface).collect();
+        let due: Vec<Surface> = std::iter::once(&self.panel)
+            .chain(&self.parts)
+            .filter(|pool| pool.trim_due().is_some_and(|at| now >= at))
+            .map(|pool| pool.surface)
+            .collect();
         for surface in &due {
             if let Some(pool) = self.pool_mut(*surface) {
                 pool.resized_at = None;

@@ -185,7 +185,8 @@ guest  RequestFrame
 host   DrawNext { time_ms: u32 }
 ```
 
-`Surface` is `Panel`, `Popup(u32)` or, with `surfaces`, `Part(Role)`.
+`Surface` is `Panel`, with `surfaces` `Part(Role)`, and with `popups` `Popups(Role)`, a placed
+part's open menus and tooltips.
 
 - `FrameReady` is one atomic change: from the host's next drawn frame on, the surface shows this
   texture. `size` is the part of the texture the frame fills, from its top-left corner; it is never
@@ -284,23 +285,31 @@ guest  CaretMoved { surface: Surface, rect: Option<Rect> }
 Feature `popups`. Wayland: `xdg_popup` and `xdg_positioner`.
 
 ```
-guest  PopupOpened { id: u32, anchor: Rect, size: Size, side: Side }
-guest  PopupMoved { id: u32, anchor: Rect, size: Size, side: Side }
-guest  PopupClosed { id: u32 }
-host   PopupPlaced { id: u32, rect: Rect }
-host   PopupDismissed { id: u32 }
+host   PartPlaced { role: Role, size: Size, scale: f32, room: Option<Rect> }
+guest  PopupsShown { role: Role, rect: Option<Rect> }
 ```
 
-Menus, combo boxes and tooltips can reach past the panel. Without this feature they are cut at the
-panel's edge.
+Menus, combo boxes and tooltips can reach past the surface that opens them: a ribbon's menu drops
+below the ribbon card, over the host's view. Without this feature they are cut at the surface's
+edge.
 
-- `anchor` is the rectangle in the panel the popup belongs to (the menu button), `side` where the
-  guest wants it (`Below`, `Above`, `Right`, `Left`).
-- The host places the popup over its own window, flipped or shifted to stay on screen, and says
-  where in `PopupPlaced` (in panel points; it may lie outside the panel). The guest draws the
-  popup's frames to `Surface::Popup(id)` at that size.
-- A click outside every guest surface sends `PopupDismissed` for the open popups. The guest closes
-  them and sends `PopupClosed`.
+- `room` is where the part's popups may go, in the part's points from its top-left corner: the
+  host's window around the part. The guest lays the part's whole interface out in it, so its menus
+  open and flip as they would in its own window, and draws the part itself at the part's rectangle
+  as before.
+- What the part puts on its popup layers (egui's Foreground and Tooltip layers) the guest also draws
+  to `Surface::Popups(role)`, a surface of its own sized to them, and says where in `PopupsShown`
+  (in the part's points; `None` when none is open), before the frame that draws them there.
+- The host shows that surface over everything else in its window, at the part's corner plus
+  `rect`, and sends the pointer over it to the part, in the part's points. While a part has a popup
+  open, every click goes to the part as well, so a click elsewhere closes the popup as it would in
+  the guest's own window.
+- The guest places its popups itself, inside the room the host gave; the host does not move them.
+  Wayland's compositor places an `xdg_popup` from the client's positioner; here the room is known
+  before the popup opens, so the guest's own layout (which already keeps a menu inside its screen)
+  does the same in one step and the popup is never drawn twice.
+- Version 1 gives the room to placed parts. The panel's popups stay inside the panel: the panel
+  takes the host's whole view area, so they have room there already.
 
 ## Surfaces
 
@@ -792,7 +801,8 @@ with these parts of version 2 already in:
   - `design`: all five messages, `bodies` included;
   - `commands`: `Run` and `Ran`;
   - `view`: `View` and `ViewChanged`, every field;
-  - `Resize` with `clear` (no serial yet).
+  - `Resize` with `clear` (no serial yet);
+  - `popups` for placed parts: `room` in `PartPlaced`, `PopupsShown` and `Surface::Popups`.
 
   Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`,
   `notices` and `roles`.

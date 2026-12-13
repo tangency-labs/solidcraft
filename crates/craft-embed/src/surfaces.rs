@@ -54,7 +54,9 @@ pub fn clear(ctx: &egui::Context) -> Option<egui::Rect> {
 
 /// The runner: the host said which part of the panel it leaves uncovered.
 pub(crate) fn give_clear(ctx: &egui::Context, clear: Option<[f32; 4]>) {
-    let rect = clear.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0).map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+    let rect = clear
+        .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0)
+        .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
     ctx.data_mut(|data| data.insert_temp(clear_id(), PanelClear(rect)));
 }
 
@@ -68,30 +70,50 @@ fn placed_id() -> egui::Id {
 
 /// The size in points the host shows part `role` at, while it shows it on its own.
 pub fn placed(ctx: &egui::Context, role: Role) -> Option<egui::Vec2> {
-    ctx.data(|data| data.get_temp::<Placed>(placed_id())).and_then(|placed| placed.0.iter().find(|(placed, _)| *placed == role).map(|(_, size)| *size))
+    ctx.data(|data| data.get_temp::<Placed>(placed_id()))
+        .and_then(|placed| placed.0.iter().find(|(placed, _)| *placed == role).map(|(_, size)| *size))
 }
 
 /// Draw part `role` with `add_contents` when the host shows it on its own, and return true: the app
 /// then leaves the part out of its window. Returns false, drawing nothing, when the host does not.
+///
+/// `add_contents` gets a `Ui` of the part's size. The part's pass is laid out in the room the host
+/// gave it (feature `popups`), so a menu or tooltip the part opens has the host's window to go to;
+/// the runner draws those on their own ([`crate::protocol::Surface::Popups`]).
 pub fn show(ctx: &egui::Context, role: Role, mut add_contents: impl FnMut(&mut egui::Ui)) -> bool {
-    if placed(ctx, role).is_none() {
+    let Some(size) = placed(ctx, role) else {
         return false;
-    }
+    };
     // The runner embeds every other viewport (a pop-out window) in the panel; this one goes to
     // `render`.
     let embedded = ctx.embed_viewports();
     ctx.set_embed_viewports(false);
-    ctx.show_viewport_immediate(viewport_id(role), egui::ViewportBuilder::default(), |ui, _| add_contents(ui));
+    ctx.show_viewport_immediate(viewport_id(role), egui::ViewportBuilder::default(), |ui, _| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut part = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        part.set_clip_rect(rect);
+        add_contents(&mut part);
+    });
     ctx.set_embed_viewports(embedded);
     true
 }
 
+/// What one part's pass gave: `role` is `None` for a viewport with no part, run so egui gets its
+/// answer and never drawn.
+pub(crate) struct PartOutput {
+    pub(crate) role: Option<Role>,
+    pub(crate) output: egui::FullOutput,
+    /// Where the part's open menus and tooltips are, in its points: what it painted on the
+    /// Foreground and Tooltip layers. `None`: none is open.
+    pub(crate) popups: Option<egui::Rect>,
+}
+
 /// One pass of the app: the input of each placed part, taken by its viewport's pass, and what each
-/// part's pass gave (`None`: a viewport with no part, run so egui gets its answer, never drawn).
+/// part's pass gave.
 #[derive(Default)]
 struct Pass {
     inputs: Vec<(Role, egui::RawInput)>,
-    outputs: Vec<(Option<Role>, egui::FullOutput)>,
+    outputs: Vec<PartOutput>,
 }
 
 thread_local! {
@@ -103,15 +125,17 @@ pub(crate) fn install() {
     egui::Context::set_immediate_viewport_renderer(render);
 }
 
-/// Before the app's pass: the parts the host shows on their own and each one's input.
-pub(crate) fn begin_pass(ctx: &egui::Context, parts: Vec<(Role, egui::RawInput)>) {
-    let placed = parts.iter().map(|(role, input)| (*role, input.screen_rect.map_or(egui::Vec2::ZERO, |rect| rect.size()))).collect();
+/// Before the app's pass: the parts the host shows on their own, each with its size in points and
+/// its input (whose screen is the part's room).
+pub(crate) fn begin_pass(ctx: &egui::Context, parts: Vec<(Role, egui::Vec2, egui::RawInput)>) {
+    let placed = parts.iter().map(|(role, size, _)| (*role, *size)).collect();
     ctx.data_mut(|data| data.insert_temp(placed_id(), Placed(placed)));
-    PASS.with(|pass| *pass.borrow_mut() = Pass { inputs: parts, outputs: Vec::new() });
+    let inputs = parts.into_iter().map(|(role, _, input)| (role, input)).collect();
+    PASS.with(|pass| *pass.borrow_mut() = Pass { inputs, outputs: Vec::new() });
 }
 
 /// After the app's pass: what each part's pass gave, to draw into its textures.
-pub(crate) fn end_pass(ctx: &egui::Context) -> Vec<(Option<Role>, egui::FullOutput)> {
+pub(crate) fn end_pass(ctx: &egui::Context) -> Vec<PartOutput> {
     ctx.data_mut(|data| data.remove::<Placed>(placed_id()));
     PASS.with(|pass| std::mem::take(&mut *pass.borrow_mut()).outputs)
 }
@@ -136,9 +160,29 @@ fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
     input.viewports.entry(ids.this).or_default();
     // Viewports the part itself opens are embedded in it.
     ctx.set_embed_viewports(true);
-    let output = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+    let mut popups = None;
+    let output = ctx.run_ui(input, |ui| {
+        viewport_ui_cb(ui);
+        popups = popups_rect(ui.ctx());
+    });
     ctx.set_embed_viewports(false);
-    PASS.with(|pass| pass.borrow_mut().outputs.push((role, output)));
+    PASS.with(|pass| pass.borrow_mut().outputs.push(PartOutput { role, output, popups }));
+}
+
+/// What the viewport being run has painted this pass on the Foreground and Tooltip layers (its
+/// menus, popups and tooltips), seen: `None` when nothing.
+fn popups_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
+    ctx.graphics(|graphics| {
+        layers
+            .iter()
+            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
+            .filter_map(|layer| graphics.get(*layer))
+            .flat_map(|list| list.all_entries())
+            .map(|clipped| clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect))
+            .filter(|rect| rect.is_positive() && rect.is_finite())
+            .reduce(|a, b| a.union(b))
+    })
 }
 
 #[cfg(test)]
@@ -157,7 +201,7 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
-        begin_pass(&ctx, vec![(Role::Ribbon, part)]);
+        begin_pass(&ctx, vec![(Role::Ribbon, size, part)]);
         let mut seen = None;
         let mut shown = false;
         let mut root = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -170,8 +214,9 @@ mod tests {
         assert!(shown);
         assert_eq!(seen, Some(viewport_id(Role::Ribbon)));
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, Some(Role::Ribbon));
-        assert!(!parts[0].1.shapes.is_empty(), "the part drew its label");
+        assert_eq!(parts[0].role, Some(Role::Ribbon));
+        assert!(!parts[0].output.shapes.is_empty(), "the part drew its label");
+        assert_eq!(parts[0].popups, None, "it opened no menu");
         assert!(placed(&ctx, Role::Ribbon).is_none(), "placement lasts one pass");
 
         begin_pass(&ctx, Vec::new());
@@ -181,7 +226,7 @@ mod tests {
         assert!(end_pass(&ctx).is_empty());
 
         // This egui's texture lists must be applied before they drop.
-        for output in [&mut root, &mut other].into_iter().chain(parts.iter_mut().map(|(_, output)| output)) {
+        for output in [&mut root, &mut other].into_iter().chain(parts.iter_mut().map(|part| &mut part.output)) {
             output.textures_delta.set.clear();
             output.textures_delta.free.clear();
         }
