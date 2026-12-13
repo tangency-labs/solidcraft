@@ -18,7 +18,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import").noundo().doc_only()
         .contract(&TypedContract::<crate::schema::workshop::LibraryInstallParams>::new())
         .output(output_schema_for::<crate::schema::workshop::LibraryInstallResult>),
-    CommandSpec::new("workshop.list", "List Workshop Items", crate::checked!("workshop.list", list))
+    CommandSpec::new("workshop.list", "List Parts Libraries", crate::checked!("workshop.list", list))
         .icon("list")
         .noundo()
         .read_only()
@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "kind?: plugin|model|part; tier?: official|community|unverified; query?: words (each must match the name, summary, owner, author, slug or id); limit?: 1..500 (default 100) → state: empty|loading|ready|failed, error?, sequence, issued_at, expires_at, total, items: [{id, kind, owner, slug, name, summary, tier, author, licence, version (null: needs a newer SolidCraft), needs_app?, permissions, size, warning?, page_url}]: the Workshop's signed index as the app last checked it; run workshop.refresh first when state is empty. Installs nothing",
         ),
-    CommandSpec::new("workshop.refresh", "Refresh Workshop", crate::checked!("workshop.refresh", refresh))
+    CommandSpec::new("workshop.refresh", "Refresh Parts Libraries", crate::checked!("workshop.refresh", refresh))
         .icon("update")
         .noundo()
         .doc_only()
