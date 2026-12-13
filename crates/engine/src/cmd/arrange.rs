@@ -660,7 +660,10 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             let label = if copy { format!("Arrange {name} copy {}", n + usize::from(keep)) } else { format!("Arrange {name}") };
             let t = to_world(Vec3::new(pl.shift.x, pl.shift.y, dz));
             let turned = turn.abs() > 1e-12;
-            let mut q = json!({"translate": [t.x, t.y, t.z], "name": label});
+            // Lengths with their unit: a bare number is read in the document's units (inches in an
+            // inch design), and the layout is in mm.
+            let mm = |v: Vec3| json!([format!("{} mm", v.x), format!("{} mm", v.y), format!("{} mm", v.z)]);
+            let mut q = json!({"translate": mm(t), "name": label});
             if turned {
                 q["axis"] = json!([axis.x, axis.y, axis.z]);
                 q["angle"] = json!(format!("{} deg", turn.to_degrees()));
@@ -697,7 +700,7 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                     let at = solidcraft_doc::apply_point(frame, Vec3::new(0.0, 0.0, 0.0));
                     let moved = if turned { turned_about(axis, turn, at) } else { at };
                     let (a, tl) = (solidcraft_doc::apply_vector(&back, axis), solidcraft_doc::apply_vector(&back, moved + t - at));
-                    q["translate"] = json!([tl.x, tl.y, tl.z]);
+                    q["translate"] = mm(tl);
                     if turned {
                         q["axis"] = json!([a.x, a.y, a.z]);
                     }

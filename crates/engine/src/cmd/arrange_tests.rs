@@ -377,6 +377,33 @@ fn a_rectangle_on_a_plane_starts_at_its_origin() {
 }
 
 #[test]
+fn an_inch_design_is_laid_out_as_an_mm_one() {
+    // The same parts and the same layout, given in mm, land in the same places whatever the
+    // document's units: the moves Arrange makes carry their unit.
+    let laid = |units: &str| {
+        let mut s = Session::default();
+        block(&mut s, "A", [20.0, 10.0, 5.0], [3.0, 40.0, 7.0]);
+        ell(&mut s, "B", [-25.0, 5.0, 2.0]);
+        let before = [bounds(&s, "A"), bounds(&s, "B")];
+        run(&mut s, "document.units", json!({"units": units}));
+        assert_eq!([bounds(&s, "A"), bounds(&s, "B")], before, "{units}: the parts moved with the units");
+        let r = run(&mut s, "solid.arrange", json!({"bodies": ["A", "B"], "width": "60 mm", "length": "40 mm", "spacing": "1 mm"}));
+        assert!(names(&r["unplaced"]).is_empty(), "{units}: {r}");
+        [bounds(&s, "A"), bounds(&s, "B")]
+    };
+    let (mm, inch) = (laid("mm"), laid("in"));
+    for ((lo, hi), (ilo, ihi)) in mm.iter().zip(&inch) {
+        for k in 0..3 {
+            assert!((lo[k] - ilo[k]).abs() < 1e-6 && (hi[k] - ihi[k]).abs() < 1e-6, "mm {mm:?} in {inch:?}");
+        }
+    }
+    // On the 60 x 40 mm sheet at the origin, standing on it: both moved.
+    for (lo, hi) in mm {
+        assert!(lo[0] > -1e-2 && lo[1] > -1e-2 && hi[0] < 60.0 + 1e-2 && hi[1] < 40.0 + 1e-2 && lo[2].abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+}
+
+#[test]
 fn avoid_off_lays_out_as_if_the_sheet_were_empty() {
     let mut s = Session::default();
     block(&mut s, "Fixture", [50.0, 50.0, 10.0], [0.0, 0.0, 0.0]);
