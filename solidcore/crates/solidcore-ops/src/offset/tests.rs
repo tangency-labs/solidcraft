@@ -3938,6 +3938,61 @@ fn transform_face_translates_a_bore_without_resizing_it() {
 }
 
 #[test]
+fn transform_face_retrims_two_tangent_step_rounds() {
+    all_fixes();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [30.0, 10.0, 10.0]).unwrap(),
+        make_box([15.0, 10.0, 0.0], [15.0, 10.0, 10.0]).unwrap(),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    for point in [[15.0, 10.0, 5.0], [15.0, 20.0, 5.0]] {
+        blend(
+            &b,
+            Blend::Round,
+            &[edge_at(&b, point)],
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    let o = order(&b);
+    let diagonal = 5.0 * det::sin(PI / 4.0);
+    let convex = through(&b, &o, [20.0 - diagonal, 15.0 + diagonal, 5.0]);
+    assert!(transform_face(
+        &b,
+        &o,
+        convex,
+        [-1.0, 0.0, 0.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        0.0,
+    )
+    .unwrap());
+
+    // The seven-sided profile keeps both arcs, with one shared ruling and two end caps.
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    b.check_solid().unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+
+    // The R5 circles about (10,15) and (19,15) cross at x = 14.5. The cut on the
+    // kept concave round has y < 15, with (y - 15)^2 = 25 - 4.5^2.
+    let y = 15.0 - det::sqrt(4.75);
+    for z in [0.0, 10.0] {
+        assert!(record.vertices.iter().any(|v| {
+            let [vx, vy, vz] = v.point;
+            (vx - 14.5).abs() <= PART_SCALE_FLOOR_MM
+                && (vy - y).abs() <= PART_SCALE_FLOOR_MM
+                && (vz - z).abs() <= PART_SCALE_FLOOR_MM
+        }));
+    }
+}
+
+#[test]
 fn transform_face_on_an_invariant_plane_preserves_topology_and_origins() {
     use crate::history::{recorded, Change, FaceOrigin, Made};
     all_fixes();
