@@ -2057,7 +2057,7 @@ mod site_tests {
         assert!(within_ulps(10.000000000000004, 10.000000000000002, 1));
         assert!(!within_ulps(10.000000000000004, 10.0, 1));
         assert!(within_ulps(10.000000000000004, 10.0, 2));
-        // across a power of two the bits stay consecutive: 10 - 1 ulp at 9.999999999999998
+        // one ulp below 10, in the same binade [8, 16)
         assert!(within_ulps(10.0, 9.999999999999998, 1));
         // multi_feature_extrusion's domain bound is a 1e-5 move, never a rounding one
         assert!(!within_ulps(-1.0000000000000016e-5, 0.0, 16));
