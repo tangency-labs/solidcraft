@@ -407,3 +407,33 @@ pub enum HostToGuest {
     },
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{GuestToHost, HostToGuest};
+
+    /// The protocol's document, whose wire examples follow the `wire-examples` marker.
+    const DOCUMENT: &str = include_str!("../../../docs/embedding-protocol.md");
+
+    /// Every line of the document's session on the wire is a message its sender sends, exactly as
+    /// it sends it: read and written again, it comes out the same.
+    #[test]
+    fn the_examples_in_the_document_are_messages() {
+        let after = DOCUMENT.split_once("<!-- wire-examples -->").expect("the document's wire examples").1;
+        let block = after.split_once("```\n").and_then(|(_, rest)| rest.split_once("```")).expect("the block after the marker").0;
+        let mut count = 0;
+        for line in block.lines() {
+            let (sender, json) = line.split_once(' ').expect("a sender and a message");
+            let json = json.trim_start();
+            let written: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let again = match sender {
+                "guest" => serde_json::to_value(serde_json::from_str::<GuestToHost>(json).unwrap_or_else(|e| panic!("{line}: {e}"))),
+                "host" => serde_json::to_value(serde_json::from_str::<HostToGuest>(json).unwrap_or_else(|e| panic!("{line}: {e}"))),
+                other => panic!("{line}: `{other}` sends nothing"),
+            }
+            .expect("a message writes");
+            assert_eq!(again, written, "{line}");
+            count += 1;
+        }
+        assert!(count > 10, "the session has {count} messages");
+    }
+}
