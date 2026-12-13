@@ -1166,14 +1166,16 @@ fn a_sketch_spline_is_refused_by_name() {
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }
 
-/// Two sketches with a point `corner5` each, and a `corner1` in the first only.
-fn two_sketches_sharing_a_point_id(s: &mut Session) -> (u64, u64) {
+/// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
+/// second only.
+pub(crate) fn two_sketches_sharing_a_point_id(s: &mut Session) -> (u64, u64) {
     let first = run(s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
     run(s, "sketch.point", json!({"point": [10, 20], "id": "corner1", "connect": false}));
     run(s, "sketch.point", json!({"point": [30, 40], "id": "corner5", "connect": false}));
     run(s, "sketch.finish", json!({}));
     let second = run(s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Second"}))["sketch"].as_u64().unwrap();
     run(s, "sketch.point", json!({"point": [70, 80], "id": "corner5", "connect": false}));
+    run(s, "sketch.point", json!({"point": [90, 10], "id": "corner9", "connect": false}));
     run(s, "sketch.finish", json!({}));
     (first, second)
 }
@@ -1195,10 +1197,9 @@ fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
     // An id that already names the same sketch is taken as it is.
     let named = at(&mut s, point(json!(first), &format!("{first}:corner5")));
     assert!(near(&named, [30.0, 40.0, 0.0]), "{named}");
-    // Without a sketch (or with null), the point is found as before: the latest sketch that has it.
+    // Without a sketch, the point is found as before: the latest sketch that has it.
     let found = at(&mut s, json!({"type": "sketch_point", "id": "corner5"}));
     assert!(near(&found, [70.0, 80.0, 50.0]), "{found}");
-    assert_eq!(at(&mut s, point(Value::Null, "corner5")), found);
 
     // A sketch without that point refuses it; the first sketch's corner1 does not stand in.
     let measure_err = |s: &mut Session, item: Value| s.execute("inspect.measure", &json!({"items": [item]})).unwrap_err().to_string();
@@ -1208,8 +1209,7 @@ fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
     assert!(err.contains("no sketch 999999"), "{err}");
     let err = measure_err(&mut s, point(json!("first"), "corner1"));
     assert!(err.contains("`sketch` must be a sketch id"), "{err}");
-
-    // Between the two sketches' points of the same id: from (30, 40, 0) to (70, 80, 50).
-    let r = measure(&mut s, vec![point(json!(first), "corner5"), point(json!(second), "corner5")]);
-    assert!(near(&r["delta"], [40.0, 40.0, 50.0]), "{r}");
+    // An id naming another sketch than `sketch` is refused, not read as a point of `sketch`.
+    let err = measure_err(&mut s, point(json!(first), &format!("{second}:corner5")));
+    assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
 }

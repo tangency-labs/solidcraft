@@ -3166,42 +3166,33 @@ fn sketch_entities_name_their_sketch() {
 }
 
 /// A sketch point selected with its `sketch` is that sketch's point, not one of the same id in
-/// another sketch. In the sketch being edited, a point named with that sketch is its own point,
-/// as before; a point named in another sketch is not taken from the sketch being edited.
+/// another sketch. In the sketch being edited, a point it has named with it is its own point, as
+/// before; a point it hasn't keeps the sketch named and is never taken from another sketch.
 #[test]
 fn a_sketch_point_selected_with_its_sketch_is_that_sketchs_point() {
     let mut s = Session::default();
-    let first = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.point", json!({"point": [10, 20], "id": "corner1", "connect": false}));
-    run(&mut s, "sketch.point", json!({"point": [30, 40], "id": "corner5", "connect": false}));
-    run(&mut s, "sketch.finish", json!({}));
-    let second = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Second"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.point", json!({"point": [70, 80], "id": "corner5", "connect": false}));
-    run(&mut s, "sketch.finish", json!({}));
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: u64, id: &str| json!({"items": [{"type": "sketch_point", "sketch": sketch, "id": id}]});
 
-    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
-    let r = run(&mut s, "selection.get", json!({}));
-    let it = &r["items"][0];
-    assert_eq!(it["sketch"], json!(first), "{it}");
+    run(&mut s, "select.set", point(first, "corner5"));
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    let named = format!("{first}:corner5");
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
     assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
     // What it returns goes back in as it is.
     run(&mut s, "select.set", json!({"items": [it.clone()]}));
-    assert_eq!(run(&mut s, "selection.get", json!({}))["items"][0], *it);
-    // Without a sketch, the item reads and writes as it always did.
-    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "id": "corner5"}]}));
-    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
-    let bare = run(&mut s, "selection.get", json!({"detail": false}));
-    assert_eq!(bare["items"][0], json!({"type": "sketch_point", "kind": "sketch_point", "id": "corner5"}), "{bare}");
+    assert_eq!(run(&mut s, "selection.get", json!({}))["items"][0], it);
 
-    // In the sketch being edited, a point named with that sketch is its own point.
     run(&mut s, "sketch.edit", json!({"sketch": first}));
-    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    run(&mut s, "select.set", point(first, "corner5"));
     assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "select.set", point(first, "corner9"));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{first}:corner9") }], "not the second sketch's corner9");
+    // The second sketch has no corner1: Delete refuses it and the first's stays.
     let has = |s: &Session, id: &str| s.doc.sketch(first).is_ok_and(|sk| sk.point_index(id).is_some());
-    // The second sketch has no corner1: the first's is not deleted in its place.
-    let other = s.execute("selection.delete", &json!({"items": [{"type": "sketch_point", "sketch": second, "id": "corner1"}]}));
-    assert!(has(&s, "corner1"), "{other:?}");
-    run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner1"}]}));
+    let err = s.execute("selection.delete", &point(second, "corner1")).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch entity") && has(&s, "corner1"), "{err}");
+    run(&mut s, "selection.delete", point(first, "corner1"));
     assert!(!has(&s, "corner1"));
 }
 

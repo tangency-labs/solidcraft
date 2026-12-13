@@ -465,13 +465,23 @@ impl Sel {
         id.split_once(':').and_then(|(sketch, point)| Some((sketch.parse::<u64>().ok()?, point)))
     }
 
-    /// A sketch point named as one of the sketch being edited (`<sketch id>:<point id>`) as the
-    /// commands that edit that sketch name it: by the point's own id.
+    /// A point of the sketch being edited named with that sketch (`<sketch id>:<point id>`), as
+    /// the commands that edit the sketch name its points: by the point's own id. Only a point the
+    /// sketch has: any other keeps the sketch it names, so no other sketch's point stands in.
     pub(crate) fn in_edited_sketch(self, s: &Session) -> Sel {
-        let edited = s.active_sketch.or_else(|| s.active_sheet_sketch.as_ref().map(|entry| entry.sketch));
+        let has = |sketch: u64, point: &str| {
+            let edited = if s.active_sketch == Some(sketch) {
+                s.doc.sketch(sketch).ok()
+            } else {
+                s.active_sheet_sketch.as_ref().filter(|entry| entry.sketch == sketch).and_then(|entry| {
+                    s.doc.drawings.iter().find(|drawing| drawing.id == entry.drawing)?.sheet_sketch(sketch).map(|record| &record.sketch)
+                })
+            };
+            edited.is_some_and(|sk| sk.point_index(point).is_some())
+        };
         match self {
             Sel::SketchPoint { id } => {
-                let own = Sel::point_sketch(&id).filter(|(sketch, _)| Some(*sketch) == edited).map(|(_, point)| point.to_string());
+                let own = Sel::point_sketch(&id).filter(|(sketch, point)| has(*sketch, *point)).map(|(_, point)| point.to_string());
                 Sel::SketchPoint { id: own.unwrap_or(id) }
             }
             other => other,
@@ -482,8 +492,8 @@ impl Sel {
 /// A sketch point read with the sketch it is in (`{"type": "sketch_point", "sketch": 62, "id":
 /// "corner1"}`) is that sketch's point: `sketch` goes into its id as `<sketch id>:<point id>`,
 /// which every reader of a sketch point takes as a point of that sketch, so a point of the same
-/// id in another sketch is never taken for it. Without `sketch` (or with `null`) an item reads as
-/// it always did.
+/// id in another sketch is never taken for it. An id that already names its sketch is kept, one
+/// that names another is refused. Without `sketch` (or with `null`) an item reads as it always did.
 impl<'de> Deserialize<'de> for Sel {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::Error as _;
@@ -493,10 +503,12 @@ impl<'de> Deserialize<'de> for Sel {
                 None | Some(Value::Null) => None,
                 Some(k) => Some(k.as_u64().ok_or_else(|| D::Error::custom("`sketch` must be a sketch id"))?),
             };
-            if let (Some(sketch), Some(Value::String(id))) = (sketch, v.get_mut("id"))
-                && Sel::point_sketch(id).map(|(k, _)| k) != Some(sketch)
-            {
-                *id = format!("{sketch}:{id}");
+            if let (Some(sketch), Some(Value::String(id))) = (sketch, v.get_mut("id")) {
+                match Sel::point_sketch(id) {
+                    Some((named, _)) if named == sketch => {}
+                    Some(_) => return Err(D::Error::custom(format!("`sketch` {sketch} and id `{id}` name different sketches"))),
+                    None => *id = format!("{sketch}:{id}"),
+                }
             }
         }
         Sel::deserialize(v).map_err(D::Error::custom)
