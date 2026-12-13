@@ -2099,6 +2099,8 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
     let stored = store::find(pinned.as_ref(), body_index, heal);
+    // The pinned copy is for the keys alone: let go of it before the file is read.
+    drop(pinned);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2106,7 +2108,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, stored)?.finish_shared()
+    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2224,7 +2226,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     {
         return settled(imp);
     }
-    LiveReading::with_selection_mode(text, workers, workers <= 1, None, stored)?.finish()
+    LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, stored)?.finish()
 }
 
 /// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
@@ -2233,7 +2235,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let workers = parallel::workers();
-    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)?;
+    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, None)?;
     reading.rd.check_parts = false;
     reading.finish()
 }
@@ -2261,7 +2263,9 @@ struct LiveReading {
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
     body_index: Option<usize>,
-    key: ImportKey,
+    /// The key [`Self::finish_shared`] remembers the import under; none for a read that is not
+    /// cached ([`step_import`]).
+    key: Option<ImportKey>,
     small: bool,
     /// One solid per step (no worker threads to share a batch between).
     single: bool,
@@ -2279,7 +2283,7 @@ impl StepReading {
 
     #[cfg(test)]
     fn with_workers(text: &str, workers: usize) -> Result<LiveReading> {
-        LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)
+        LiveReading::with_selection_mode(text, workers, workers <= 1, None, Some(text_key(pinned_text(text).as_ref(), None)), None)
     }
 
     /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
@@ -2294,6 +2298,8 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
         let stored = store::find(pinned.as_ref(), body_index, heal);
+        // The pinned copy is for the keys alone: let go of it before the file is read.
+        drop(pinned);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
@@ -2302,7 +2308,9 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
         let workers = parallel::workers();
-        Ok(StepReading { state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, stored)?)) })
+        Ok(StepReading {
+            state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, Some(key), stored)?)),
+        })
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the
@@ -2353,10 +2361,10 @@ impl LiveReading {
         workers: usize,
         single: bool,
         body_index: Option<usize>,
+        key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
@@ -2623,7 +2631,9 @@ impl LiveReading {
     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
-        remember(key, heal, &imp, small);
+        if let Some(key) = key {
+            remember(key, heal, &imp, small);
+        }
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }
