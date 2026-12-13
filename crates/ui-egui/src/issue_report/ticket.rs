@@ -92,6 +92,13 @@ impl TicketDraft {
         false
     }
 
+    /// Whether Send waits for the ticked kernel case: while it is built, and while it waits for
+    /// the report's own design to be current again (its note says so), so a ticked case never
+    /// goes missing from the report. Unticking the box lets Send go without it.
+    pub fn kernel_case_holds_send(&self, tab: u64) -> bool {
+        self.kernel_case_building() || self.kernel_case_elsewhere(tab)
+    }
+
     /// Brings the kernel case in step with its box: a ticked box starts building it (once), an
     /// unticked one stops a build, and a finished build is taken into the evidence. A case that
     /// cannot be built unticks the box. Never waits.
@@ -1068,15 +1075,16 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     let on_form = matches!(current, Phase::Form);
     // Once sent (or sending), the form makes way for how it goes: Send is gone until it closes.
     let ok = if on_form { tr!("report.send") } else { "" };
-    // A ticked kernel case still being built holds Send, so the report never goes without it.
-    let building = ticket.kernel_case_building();
+    // A ticked kernel case not yet built (building, or waiting for its own design's tab) holds
+    // Send, so the report never goes without it.
+    let held = ticket.kernel_case_holds_send(app.docs.current_tab());
     let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         .placed(egui::Align2::CENTER_TOP, egui::pos2(screen.center().x, screen.top() + t.space_16))
         .fields()
         .keep_open_on_escape()
         .actions(ok, tr!("report.close"), None)
-        .show(ctx, on_form && app.tickets.sending.is_none() && !building, |ui| {
+        .show(ctx, on_form && app.tickets.sending.is_none() && !held, |ui| {
             if !on_form {
                 after_send(app, ui, ticket.id, current);
                 return;
@@ -1145,7 +1153,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     if ticket.evidence.design.is_some() {
         app.preferences.report_include_design = ticket.ticks.design;
     }
-    if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_building() {
+    if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
         // Never refused for a missing title: one is made from the description.
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);

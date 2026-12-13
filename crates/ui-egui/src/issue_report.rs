@@ -3648,8 +3648,6 @@ mod tests {
         assert!(failing.get("code").is_none(), "{failing}");
     }
 
-    /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
-    /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
     /// The kernel case is the design the report was opened on: with another design's tab shown,
     /// ticking the box builds nothing (the same failing fillet there would trace that design's
     /// geometry) and the report sends no case; back on the report's tab, it builds.
@@ -3681,12 +3679,14 @@ mod tests {
         let mut other = Session::default();
         failing_wall(&mut other);
         crate::documents::open_tab(&mut app, other).unwrap();
-        assert_ne!(app.docs.current_tab(), reported);
+        let other_tab = app.docs.current_tab();
+        assert_ne!(other_tab, reported);
         let ctx = egui::Context::default();
         t.ticks.kernel_case = true;
         t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle), "nothing built from another design");
         assert!(t.kernel_case_elsewhere(app.docs.current_tab()) && !t.kernel_case_building());
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "Send waits while the ticked case waits for its design");
         let sent = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
         assert!(sent.files.iter().all(|f| f.kind != "kernel_case"), "no case sent");
         assert!(!sent.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
@@ -3695,6 +3695,14 @@ mod tests {
         assert!(crate::documents::select_tab(&mut app, reported));
         t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
         assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+        assert!(t.kernel_case_holds_send(app.docs.current_tab()), "and while it is built");
+
+        // unticked, Send goes without the case, from any tab
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, app.docs.current_tab(), &ctx);
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
+        assert!(crate::documents::select_tab(&mut app, other_tab));
+        assert!(!t.kernel_case_holds_send(app.docs.current_tab()));
     }
 
     /// A kernel case being built stops when its box is unticked, and a report about no failed
@@ -3730,6 +3738,8 @@ mod tests {
         assert!(!matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
     }
 
+    /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
+    /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
     /// its entry and records go as two private `kernel_case` files, consented to, named in the
     /// repro; an agent's ask never ticks it.
     #[test]
