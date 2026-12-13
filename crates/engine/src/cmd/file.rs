@@ -5828,7 +5828,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         solidcraft_io::sdf_robot(&jointed, &jointed.painted(&st), &options, &robot)?
     } else {
         let world = solidcraft_doc::world_state(&s.doc, &st)?;
-        solidcraft_io::sdf_model(&s.doc, &s.doc.painted(&world), &options)?
+        solidcraft_io::sdf_model(&s.doc, &st, &s.doc.painted(&world), &options)?
     };
     warnings.extend(pkg.warnings);
     let dir = folder.to_string_lossy().to_string();
