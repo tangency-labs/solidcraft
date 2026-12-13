@@ -375,8 +375,10 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
+            // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
+            // would be made and kept with the copy just to read its box.
             let st = s.model.state();
-            let size = st.bodies.iter().map(|b| b.mesh().bounds().diagonal()).fold(0.0_f64, f64::max);
+            let size = st.bodies.iter().map(|b| b.mesh_bounds().diagonal()).fold(0.0_f64, f64::max);
             if size > 0.0 { size / 10.0 } else { 10.0 }
         }
     };
@@ -588,7 +590,7 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
             if !measurable(b) {
                 return 0;
             }
-            let faces = solidcraft_kernel::query::Query::of(&b.body).record().faces.len();
+            let faces = b.body.face_count();
             match method {
                 crate::ThicknessMethod::Ray => {
                     let pts = if edge_margin > 0.0 { b.mesh().positions.len().max(MAX_BALL_SUBDIV_VERTS) } else { b.mesh().positions.len() };
@@ -1128,7 +1130,7 @@ fn measure_thickness(
     let mut spent = [0usize; 3];
     if skipped.is_none() {
         let q = solidcraft_kernel::query::Query::of(&b.body);
-        let faces = q.record().faces.len().max(1);
+        let faces = b.body.face_count().max(1);
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
         let mut order = measuring_order(&face);

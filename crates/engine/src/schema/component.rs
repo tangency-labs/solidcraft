@@ -2168,6 +2168,10 @@ pub struct MoveResult {
     /// With `reverted`: the joint that holds it and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
+    /// degrees, and how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
