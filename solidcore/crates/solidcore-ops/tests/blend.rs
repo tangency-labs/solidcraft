@@ -5435,6 +5435,99 @@ fn a_round_too_small_to_change_the_part_is_refused() {
     assert!(volume(&b) < before);
 }
 
+/// #31046: a plate with a D-shaped hole (a circle of radius 3.03 cut flat at x = 2.25) whose rim
+/// edges are rounded 0.06. Where the arc's round meets the flat's, the short edge between them
+/// turns its faces by acos(2.25 / 3.03), 42 degrees, at its top and fades to tangent where both
+/// rounds run into the plate's face. Rounds of 0.01 to 0.05 of it stand thousandths off the
+/// crease at the top, far past its tolerance, and build; they were refused as too small, by the
+/// turn at the station nearest the fading end (4.3 degrees).
+#[test]
+fn a_small_round_of_a_crease_that_fades_to_tangent_builds() {
+    use solidcore_ops::boolean::{boolean, union_all};
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // The arc of radius `r` about the z axis from `a0` to `a1` in z = 0, as a rational
+    // quadratic B-spline of `n` equal pieces.
+    let arc = |r: f64, a0: f64, a1: f64, n: usize| {
+        let d = (a1 - a0) / n as f64;
+        let w = det::cos(d / 2.0);
+        let mut points = vec![[r * det::cos(a0), r * det::sin(a0), 0.0, 1.0]];
+        let mut knots = vec![0.0; 3];
+        for i in 0..n {
+            let (m, e) = (a0 + d * (i as f64 + 0.5), a0 + d * (i as f64 + 1.0));
+            points.push([r / w * det::cos(m), r / w * det::sin(m), 0.0, w]);
+            points.push([r * det::cos(e), r * det::sin(e), 0.0, 1.0]);
+            if i + 1 < n {
+                let k = (i + 1) as f64 / n as f64;
+                knots.extend([k, k]);
+            }
+        }
+        knots.extend([1.0; 3]);
+        Curve::Nurbs {
+            degree: 2,
+            points,
+            knots,
+        }
+    };
+    let edges_where = |b: &Body, keep: &dyn Fn(&[[f64; 3]]) -> bool| -> Vec<usize> {
+        let order = b.own_order();
+        (0..b.counts().unwrap()[1])
+            .filter(|&e| keep(&b.edge_points(&order, e, 5).unwrap()))
+            .collect()
+    };
+    let (r, flat) = (3.03_f64, 2.25_f64);
+    let t0 = det::acos(flat / r);
+    let h = r * det::sin(t0);
+    let d = vec![
+        arc(r, t0, 2.0 * PI - t0, 4),
+        Curve::Line {
+            start: [flat, -h, 0.0],
+            end: [flat, h, 0.0],
+        },
+    ];
+    let prism =
+        |dir: f64| extrude(&d, [0.0, 0.0, dir], 3.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let hole = union_all(vec![prism(1.0), prism(-1.0)]).unwrap();
+    let plate = make_box([-5.0, -5.0, -1.5], [10.0, 10.0, 3.0]).unwrap();
+    let body = boolean(plate, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let rims = edges_where(&body, &|q| {
+        q.iter()
+            .all(|p| (p[2].abs() - 1.5).abs() < 1e-9 && p[0].hypot(p[1]) < 4.0)
+    });
+    assert_eq!(rims.len(), 4);
+    let mitre_first = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Round,
+        &rims,
+        &[0.06],
+        &[],
+        Corners::Filled,
+        mitre_first,
+    )
+    .unwrap();
+    let before = volume(&body);
+    // the short edge at the top corner, from (2.25, -2.03, 1.44) to (2.31, -2.05, 1.5)
+    let short = edges_where(&body, &|q| {
+        q.iter()
+            .all(|p| p[0] > 2.24 && p[0] < 2.32 && p[1] < -2.0 && p[1] > -2.1 && p[2] > 1.43)
+            && (q[4][2] - q[0][2]).abs() > 0.02
+    });
+    assert_eq!(short.len(), 1);
+    for size in [0.01, 0.03, 0.05] {
+        let b = body.copy().unwrap();
+        blend(&b, Blend::Round, &short, &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("a round of {size} builds: {e:?}"));
+        let added = volume(&b) - before;
+        assert!(added > 0.0 && added < 1e-5, "{size}: {added}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size}");
+    }
+}
+
 /// #3351: on a square edge of a body of tolerance 1e-5, a round narrower across its faces
 /// than eight tolerances (its chord, r*sqrt(2), below 8e-5) is refused as too small, naming
 /// the smallest that builds, 8e-5/sqrt(2) and one part in a million: 2e-5 lies within
@@ -22985,6 +23078,158 @@ fn issue_31120_equal_radius_fillet_on_corner_sphere_cut() {
             }
         }
     }
+}
+
+/// #31041: chamfering or rounding the 2-arc bottom loop of a smooth 3-section loft through
+/// overlapping two-circle sections must succeed at every size across both concave corners,
+/// covering direct mitres, sub-2x-tolerance bevel-gap patches, and wider bevel-gap patches.
+#[test]
+fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::sweep::{loft, Curve};
+
+    let outline = |s: f64, z: f64| {
+        let x = 112.25 / 8.0; // where the two circles cross, x = 14.03125 s
+        let y = (20.5_f64 * 20.5 - x * x).sqrt();
+        let (big, small) = (y.atan2(x), y.atan2(x - 4.0));
+        let arc = |cx: f64, r: f64, start: f64, end: f64| Curve::Arc {
+            center: [cx * s, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r * s,
+            start,
+            end,
+        };
+        vec![
+            arc(0.0, 20.5, big, std::f64::consts::TAU - big),
+            arc(4.0, 18.0, -small, small),
+        ]
+    };
+    let band = || {
+        loft(
+            &[outline(0.985, 0.0), outline(1.0, 3.2), outline(0.975, 7.0)],
+            3,
+            true,
+        )
+        .expect("smooth two-circle loft must build")
+    };
+
+    // Analytic bottom-loop perimeter at z = 0 (s = 0.985):
+    // L = 20.5 * s * (2*pi - 2*big) + 18.0 * s * (2*small).
+    let s0 = 0.985;
+    let x0 = 112.25 / 8.0;
+    let y0 = (20.5_f64 * 20.5 - x0 * x0).sqrt();
+    let (big, small) = (y0.atan2(x0), y0.atan2(x0 - 4.0));
+    let perimeter = 20.5 * s0 * (std::f64::consts::TAU - 2.0 * big) + 18.0 * s0 * (2.0 * small);
+
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+        let base_vol = band().volume(1e-9).unwrap();
+        let mut prev_vol: Option<f64> = None;
+        for d in [
+            0.01, 0.02, 0.03, 0.05, 0.08, 0.09, 0.1, 0.12, 0.15, 0.17, 0.18, 0.2, 0.25, 0.35,
+        ] {
+            let body = band();
+            let order = body.own_order();
+            let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            let bottom: Vec<usize> = (0..order.edges.len())
+                .filter(|&e| !samples[e].is_empty() && samples[e].iter().all(|p| p[2].abs() < 1e-9))
+                .collect();
+            assert_eq!(bottom.len(), 2, "expected 2 bottom arc edges");
+            let res = blend_ordered(
+                &body,
+                &order,
+                Blend::Chamfer,
+                &bottom,
+                &[d],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "chamfer d={d} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "chamfer d={d} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let vol = body.volume(1e-9).unwrap();
+            let removed = base_vol - vol;
+            // Leading-order equal-chamfer removed volume is 0.5 * d^2 * sin(alpha) * L,
+            // with wall-to-base dihedral alpha ~ 102 deg (sin(alpha) ~ 0.98).
+            let approx_removed = 0.5 * d * d * perimeter;
+            assert!(
+                removed > 0.85 * approx_removed && removed < 1.15 * approx_removed,
+                "chamfer d={d} all_on={all_on}: removed volume {removed:.6} outside [0.85, 1.15] * {approx_removed:.6}"
+            );
+            if let Some(prev) = prev_vol {
+                assert!(
+                    vol < prev,
+                    "chamfer d={d} all_on={all_on}: volume {vol:.6} should decrease from {prev:.6}"
+                );
+            }
+            prev_vol = Some(vol);
+        }
+
+        // Rounding the same bottom loop must also succeed cleanly across all regimes.
+        let mut prev_round_vol: Option<f64> = None;
+        for r in [0.05, 0.1, 0.2, 0.35] {
+            let body = band();
+            let order = body.own_order();
+            let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            let bottom: Vec<usize> = (0..order.edges.len())
+                .filter(|&e| !samples[e].is_empty() && samples[e].iter().all(|p| p[2].abs() < 1e-9))
+                .collect();
+            assert_eq!(bottom.len(), 2, "expected 2 bottom arc edges");
+            let res = blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &bottom,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "round r={r} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "round r={r} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let vol = body.volume(1e-9).unwrap();
+            let removed = base_vol - vol;
+            // Leading-order round removed volume on a dihedral angle alpha = pi/2 + beta
+            // (with outward wall flare beta ~ 11 deg at z = 0) is
+            // r^2 * (cot(alpha / 2) - (pi - alpha) / 2) * L.
+            let alpha = std::f64::consts::FRAC_PI_2 + 0.192_f64.atan();
+            let half_alpha = 0.5 * alpha;
+            let approx_removed = r * r * (1.0 / half_alpha.tan() - 0.5 * (PI - alpha)) * perimeter;
+            assert!(
+                removed > 0.80 * approx_removed && removed < 1.20 * approx_removed,
+                "round r={r} all_on={all_on}: removed volume {removed:.6} outside [0.80, 1.20] * {approx_removed:.6}"
+            );
+            if let Some(prev) = prev_round_vol {
+                assert!(
+                    vol < prev,
+                    "round r={r} all_on={all_on}: volume {vol:.6} should decrease from {prev:.6}"
+                );
+            }
+            prev_round_vol = Some(vol);
+        }
+    }
+    all_fixes();
 }
 
 /// #31044: rounding the lips of a one-turn helical slot cut into a cylinder must succeed
