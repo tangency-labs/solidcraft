@@ -83,3 +83,13 @@ fn bottom_opening_on_a_top_filleted_box_builds_a_valid_shell() {
     let inner = 56.0 * 36.0 * 28.0 - (176.0 * k + 4.0 / 3.0);
     assert!((volume - (outer - inner)).abs() < 1e-6, "shell volume {volume}");
 }
+
+// Refs #3105: Shell on a box must accept two opposite removed faces.
+#[test]
+fn box_shell_opens_two_opposite_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 50}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 20, 25], [30, 20, 25]], "thickness": 2, "tangent_chain": true}));
+    // The cavity runs through x, leaving a 2 mm wall on each y and z side.
+    check(&s, 30.0 * (40.0 * 50.0 - 36.0 * 46.0));
+}
