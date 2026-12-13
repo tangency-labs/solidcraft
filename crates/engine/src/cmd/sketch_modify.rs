@@ -3304,7 +3304,8 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     let construction = named(at.iter().copied().filter(|i| !counted.contains(i)).collect());
     let mut left_out = String::new();
     if !linked.is_empty() {
-        left_out += &format!("; {linked} is projected from the model and not counted (use Break Link first)");
+        let be = if linked.contains(", ") { "are" } else { "is" };
+        left_out += &format!("; {linked} {be} projected from the model and not counted (use Break Link first)");
     }
     if !construction.is_empty() {
         left_out += &format!("; construction {construction} not counted when more than two curves meet here");
