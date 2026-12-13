@@ -597,8 +597,25 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     for id in ["inspect.section", "note.add"] {
         assert!(crate::browser::needs_capture(&h.app, id), "{id} edits the design and asks");
     }
-    // Saving, exporting and opening add no undo step, but write the moved pose out or leave it: they ask.
-    for id in ["file.save", "file.save_as", "file.export", "doc.open"] {
+    // Other commands that add no undo step ask as before: they write the shown model out, or end
+    // a mode that moved parts.
+    for id in [
+        "file.save",
+        "file.save_as",
+        "file.export",
+        "doc.open",
+        "assemble.finish",
+        "assemble.cancel",
+        "component.edit_in_place",
+        "component.finish_edit",
+        "drawing.save_file",
+        "sheet.export_dxf",
+        "frame.export_cope_dxf",
+        "motion.export",
+        "render.start",
+        "library.export",
+    ] {
+        assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
         assert!(crate::browser::needs_capture(&h.app, id), "{id} asks");
     }
     h.app.start("inspect.measure");

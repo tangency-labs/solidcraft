@@ -4990,17 +4990,19 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
 ///
-/// A command that cannot edit the design never asks (#31977): one its specification declares
-/// read-only, or one that adds no undo step (Measure, Zebra, the reports and the view commands).
-/// Where a moved component sits makes no difference to them, and the list below need not name
-/// each. The file and document commands add no undo step either, but they write the design out
-/// or leave it, moved pose and all, so they ask as [`SAVE`] and Save As do.
+/// A command that only reads the design never asks (#31977); where a moved component sits makes
+/// no difference to it. That is one its specification declares read-only (Measure, Inspect
+/// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
+/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
+/// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
-    let edits = solidcraft_engine_app::find_command(what).is_none_or(|spec| {
-        (spec.undoable && spec.effect != solidcraft_engine::plugin::Effect::Read) || spec.id.starts_with("file.") || spec.id.starts_with("doc.")
+    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+        spec.effect == solidcraft_engine::plugin::Effect::Read
+            || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
     app.session.has_uncaptured_positions()
-        && edits
+        && !reads
         && !matches!(
             what,
             "component.capture_position"
