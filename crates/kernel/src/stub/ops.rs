@@ -573,11 +573,12 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 /// `Ok(None)` when no radius fits. One radius for all (as `fillet_max`) when the groups,
 /// each reduced to fit, are too large together, or there are too many to search (each search is
 /// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
-/// large is the error.
+/// large is the error. `hint`: the largest radius the refusal of `radius` for all the edges named,
+/// tried first when they are searched together.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
+pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     refused("fillet max each")
 }
 
@@ -1247,14 +1248,13 @@ pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
     refused("patch region")
 }
 
-/// The three faces of a surface body rounded between two surfaces, each as its own surface body:
-/// the face at `a`, the face at `b` and the round (the face the body's history says the fillet
-/// made from an edge), in that order. Their histories are over `[body]`. A point nearer the round
-/// than to its own face, or two points on one face, are refused.
+/// The faces of a surface body rounded between two surfaces along one seam or more, as surface
+/// bodies: the face at `a`, then the rounds, rounds that share an edge together as one body, in
+/// the order of the seam edges they were made from. Their histories are over `[body]`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<[Body; 3]> {
+pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
     refused("rounded parts")
 }
 
@@ -2022,4 +2022,48 @@ pub fn fitted_nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f6
 /// Always, in the stub build.
 pub fn nurbs_region_sheet_with_planar_support<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
     refused("nurbs region sheet with planar support")
+}
+
+/// What an extrude To Next found ([`extrude_to_next`]), over the stub's body.
+pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
+
+/// A solid extrude To Next: the straight prism `prism`, run along `along` past every body, cut
+/// where each part of it first meets the material of `bodies`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
+    refused("the extrude To Next")
+}
+
+/// A chamfer of a turned part's end: the revolved section cut from the body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_end(_body: &Body, _end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+    refused("an end chamfer")
+}
+
+/// The edges a blend picks at `pts`, in groups whose rounds may meet; `None` (counted) in the
+/// stub build, as for a body that is not a B-rep.
+#[must_use]
+pub fn blend_edge_groups(_body: &Body, _pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
+    unanswered("blend_edge_groups", None)
+}
+
+/// A point on each half of `plane` either side of the axis through `origin` along `axis`: where
+/// a revolve To the plane can end.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_planes_about(_origin: Vec3, _axis: Vec3, _plane: &Plane) -> Result<[Vec3; 2]> {
+    refused("the half planes about an axis")
+}
+
+/// Whether two surface bodies sewn into `sewn` were sewn along whole edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
+    refused("whether a seam is sewn along whole edges")
 }

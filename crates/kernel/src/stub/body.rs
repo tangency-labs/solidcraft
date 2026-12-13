@@ -15,7 +15,8 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, Planar
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
-    BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
+    BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
+    UsePcurve,
 };
 pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
@@ -51,6 +52,8 @@ pub struct Body {
     paint: Option<Arc<Paint>>,
     /// The lines its faces were split along on purpose (Split Face).
     splits: Option<Arc<Vec<Vec<Vec3>>>>,
+    /// The physical material a STEP export is to state for it, as the solidcore build keeps it.
+    material: Option<Arc<PhysicalMaterial>>,
 }
 
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
@@ -131,7 +134,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None, material: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -415,6 +418,29 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// [`Body::mesh`] at `t`, given a plan made of this body at `t`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh_with_plan(&self, _t: &MeshTolerance, _plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        refused("a mesh of the body from its plan")
+    }
+
+    /// Whether an edge of the body may lie within `reach` of `p`: `false` only where a bound
+    /// proves none does. The stub proves no bound, so always `true`, as the solidcore build
+    /// answers for a body another kernel holds.
+    #[must_use]
+    pub fn edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
+    /// to compare, so `false` (counted), the answer for a shape that was changed.
+    #[must_use]
+    pub fn is_moved_from(&self, _source: &Body, _m: &[[f64; 4]; 4]) -> bool {
+        unanswered("Body::is_moved_from", false)
     }
 
     /// A mesh of the body with display paths `guides` laid along its triangles' sides.
@@ -776,6 +802,20 @@ impl Body {
     #[must_use]
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        self
+    }
+
+    /// The physical material a STEP export states for the body, if it is to state one.
+    #[must_use]
+    pub fn material(&self) -> Option<&PhysicalMaterial> {
+        self.material.as_deref()
+    }
+
+    /// The same body with the physical material a STEP export is to state for it (`None`: none),
+    /// as the solidcore build keeps it.
+    #[must_use]
+    pub fn with_material(mut self, m: Option<PhysicalMaterial>) -> Body {
+        self.material = m.map(Arc::new);
         self
     }
 

@@ -6218,6 +6218,7 @@ dependencies = [
  "serde",
  "solidcore-failure",
  "solidcore-nurbs",
+ "solidcore-weld-values",
  "spade",
  "thiserror 2.0.21",
 ]

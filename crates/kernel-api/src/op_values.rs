@@ -1565,3 +1565,47 @@ pub enum StraightBy {
     /// that one is outside a band.
     Bands,
 }
+
+/// How far a free-form boundary may be replaced by lines and arcs where a caller needs lines and
+/// arcs only (sheet metal's flat patterns, mm).
+pub const PLANAR_FIT_TOL: f64 = 1e-3;
+
+/// What an extrude To Next found (the kernel's `extrude_to_next`), over its body `B`. Bodies are
+/// named by their position in the bodies given.
+#[derive(Clone, Debug)]
+pub enum ToNextEnd<B> {
+    /// Every part of the profile ends at the first face it meets: the kept solid, the bodies its
+    /// ends lie on, and whether it started inside their material (and ends where it leaves it).
+    Stopped {
+        /// The kept solid; its history is over `[prism, bodies…]`.
+        body: Box<B>,
+        /// The bodies the ends lie on, least first.
+        hit: Vec<usize>,
+        /// The profile started inside the bodies' material.
+        inside: bool,
+    },
+    /// Part of the profile meets no body: `near` lies on the far end of that part.
+    Missed {
+        /// A point on the far end of the part that meets nothing.
+        near: Vec3,
+    },
+    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which
+    /// faces away from the start somewhere.
+    RunsOnPast {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Whether face `face` of body `body` faces the start all over is not proved.
+    Unproved {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+    /// No solid body lies in the prism's way.
+    NoBody,
+}

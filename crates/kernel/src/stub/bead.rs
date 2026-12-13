@@ -4,7 +4,7 @@
 //! adapter's `angle_between` has no caller and no stub twin: the name is solidcore's vector maths
 //! (`cargo xtask maths-copies`).
 
-pub use solidcraft_kernel_api::bead_values::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
+pub use solidcraft_kernel_api::bead_values::{BeadFace, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
 
 use super::body::{Body, refused};
 use crate::Result;
@@ -47,7 +47,7 @@ pub fn angle(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<f
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn weld(_body: &Body, _runs: &[Run], _sagitta: f64, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
+pub fn weld(_body: &Body, _runs: &[Run], _face: BeadFace, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
     refused(WHAT)
 }
 
@@ -55,7 +55,7 @@ pub fn weld(_body: &Body, _runs: &[Run], _sagitta: f64, _spans: &[[f64; 2]], _en
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn weld_among(_parts: &[&Body], _joints: &[Placed], _sagitta: f64, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
+pub fn weld_among(_parts: &[&Body], _joints: &[Placed], _face: BeadFace, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
     refused(WHAT)
 }
 

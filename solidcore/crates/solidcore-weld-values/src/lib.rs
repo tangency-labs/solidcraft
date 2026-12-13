@@ -123,3 +123,33 @@ pub struct MeetRead {
     /// along several stretches (an opening in a plate under a web), or along several edges.
     pub joints: usize,
 }
+
+/// A bead's face between the feet: one arc over the whole chord, or two that meet on the
+/// chord's middle point, each over its own half-chord at its own sagitta (`> 0` convex, `< 0`
+/// concave, 0 a straight half). The halves need not be tangent where they meet; a kink there is
+/// allowed. The first half runs from foot 1, the second to foot 2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BeadFace {
+    /// One arc at this sagitta over the chord (solidcore's `BeadDefinition::sagitta`).
+    Arc(f64),
+    /// Two arcs at these sagittas over the half-chords, foot 1's first.
+    Halves([f64; 2]),
+}
+
+impl BeadFace {
+    /// Every sagitta the face has (an arc's twice).
+    #[must_use]
+    pub fn sagittas(self) -> [f64; 2] {
+        match self {
+            Self::Arc(s) => [s, s],
+            Self::Halves(s) => s,
+        }
+    }
+}
+
+impl From<f64> for BeadFace {
+    /// One arc at the sagitta (what a bead's lone `sagitta` has always been).
+    fn from(sagitta: f64) -> Self {
+        Self::Arc(sagitta)
+    }
+}

@@ -165,9 +165,9 @@ pub use solidcraft_kernel_api::op_values::{
     EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
     Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
     MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom,
-    OpenStretch, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners,
-    RuledMode, RunArc, RunningOn, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, Taper,
-    ToleranceHeal, UntrimHoles,
+    OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled,
+    RuledCorners, RuledMode, RunArc, RunningOn, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind,
+    Taper, ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -178,6 +178,8 @@ pub use solidcraft_kernel_api::watch;
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
+/// What a body's check found, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{Checked, NotChecked};
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{FileMaterial, ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};

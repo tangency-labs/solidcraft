@@ -16,8 +16,8 @@ use crate::{BoolOp, KernelError, Result};
 const MAX_PLANAR_SEGMENTS: usize = 8192;
 
 /// How far a free-form boundary may be replaced by lines and arcs where a caller needs lines and
-/// arcs only (sheet metal's flat patterns, mm). The booleans here keep free-form curves exact.
-pub const PLANAR_FIT_TOL: f64 = 1e-3;
+/// arcs only: kernel-api's value. The booleans here keep free-form curves exact.
+pub use solidcraft_kernel_api::op_values::PLANAR_FIT_TOL;
 
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it

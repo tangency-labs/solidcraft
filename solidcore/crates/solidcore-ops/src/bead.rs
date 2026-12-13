@@ -22,15 +22,16 @@ use solidcore::blend::weld_bead::{
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
-/// A bead's face: one arc at a sagitta, or two halves meeting at the chord's middle, each at
-/// its own sagitta ([`weld_body`], [`weld_among`], [`legs_and_throat`]): the kernel's.
-pub use solidcore::surface::procedural_blend::bead::BeadFace;
 use solidcore::surface::procedural_blend::bead::{
-    half_fit_at_throats, legs_for_throat, planar_half_bound, throat_of, BeadDefinition, BeadSpan,
+    half_fit_at_throats, legs_for_throat, planar_half_bound, throat_of, BeadDefinition,
+    BeadFaceExt, BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::topology::FaceId;
 use solidcore::{Brep, Kernel, Point3, SolidError};
+/// A bead's face: one arc at a sagitta, or two halves meeting at the chord's middle, each at
+/// its own sagitta ([`weld_body`], [`weld_among`], [`legs_and_throat`]): the kernel's.
+pub use solidcore_weld_values::BeadFace;
 /// A bead's plain values (`solidcore-weld-values`), named here as before.
 pub use solidcore_weld_values::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
 
