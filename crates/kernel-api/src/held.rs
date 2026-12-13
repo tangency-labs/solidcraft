@@ -581,6 +581,23 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where the line through `through` along `direction` meets face `face` (its [`HeldTopology`]
+    /// id), on the exact trimmed face, never its display triangles: the meeting nearest `through`,
+    /// on either side of it. `Ok(None)` when the line misses the face or runs along it. What a
+    /// place on a face following the face along its own axis asks (a hole's point on a face an
+    /// edit moved). `None`: the router meets the record's.
+    fn face_line_hit(&self, _face: u64, _through: [f64; 3], _direction: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// Face `face`'s level (its [`HeldTopology`] id) along `direction`, measured from `origin`,
+    /// with the face's own tolerance, when it is a plane square to `direction`; `Ok(None)` when it
+    /// is not. What an extrude ended at a picked face (To Object) asks. `None`: the router reads
+    /// the record's.
+    fn face_square_level(&self, _face: u64, _direction: [f64; 3], _origin: [f64; 3]) -> Option<Result<Option<crate::SquareFaceLevel>, BackendError>> {
+        None
+    }
+
     /// The kernel's own full validity check of the body: what the router asks of a body a
     /// feature keeps (the check at the end of a feature). `faces`: the faces to check, by
     /// [`HeldTopology`] id (`None`: the whole body; a kernel may check the whole body anyway).
