@@ -864,6 +864,60 @@ mod tests {
         assert!(bad.held_record_reads().is_some_and(|(made, _)| made));
     }
 
+    /// A held body's face normals and the sides of a plane that enter its material come from its
+    /// kernel (no solidcore form behind it, unlike the loopback): solidcore's answers on the same
+    /// shape, with no record made.
+    #[test]
+    fn a_held_bodys_face_normals_and_material_sides_are_its_kernels_with_no_record() {
+        #[derive(Debug)]
+        struct Sided(Body);
+        impl HeldBody for Sided {
+            fn backend(&self) -> BackendId {
+                BackendId("sided")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.0.record())))
+            }
+            fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+                let face = usize::try_from(face).ok()?;
+                Some(self.0.face_normal_at(face, Vec3::from(point)).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
+            }
+            fn material_sides_at(&self, point: [f64; 3], normal: [f64; 3]) -> Option<Result<crate::MaterialSides, BackendError>> {
+                Some(self.0.material_sides_at(Vec3::from(point), Vec3::from(normal)).map_err(BackendError::from))
+            }
+        }
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = Body::held(Arc::new(Sided(drilled.clone())));
+        let points = [Vec3::new(0.0, 15.0, 15.0), Vec3::new(8.0, 5.0, 15.0), Vec3::new(5.0, 15.0, 30.0), Vec3::new(50.0, 50.0, 50.0)];
+        let mut normals = 0;
+        for f in 0..drilled.face_count() + 1 {
+            for p in points {
+                let want = drilled.face_normal_at(f, p).map_err(|e| e.to_string());
+                normals += usize::from(want.as_ref().is_ok_and(Option::is_some));
+                assert_eq!(held.face_normal_at(f, p).map_err(|e| e.to_string()), want, "face {f} at {p:?}");
+            }
+        }
+        assert!(normals >= 3, "normals found on the faces ({normals})");
+        let mut sides = Vec::new();
+        for p in points {
+            for n in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)] {
+                let want = drilled.material_sides_at(p, n).unwrap();
+                sides.push((want.negative, want.positive));
+                assert_eq!(held.material_sides_at(p, n).unwrap(), want, "{p:?} along {n:?}");
+            }
+        }
+        assert!(sides.iter().any(|s| s.0 != s.1), "a face has material on one side: {sides:?}");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", record_reads().sites);
+    }
+
     /// A held body's kernel that answers a batch of points with one class too few is not
     /// trusted: callers pair classes with points by position, so the record answers instead.
     #[test]
