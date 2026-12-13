@@ -42,6 +42,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::blend::fillet_exact::{ball_zone_state, CollapsedBallZone};
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
@@ -63,7 +64,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep};
+use crate::topology::{edge, Brep, EdgeId};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
 
@@ -829,6 +830,36 @@ pub(crate) fn ball_section_at(
     seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
     ball_section_solved(k, target, solver, edge_curve, t, guess, seam, true, None)
+}
+
+/// [`ball_zone_state`] for the solver's ball (of `radius`, `None`: its own), its faces read
+/// where the ball touches them (solidcraft #23594). Read first at the edge's points, as
+/// before; only where that finds an offset collapsing (the zone open or closed) are the
+/// ball's sections solved ([`ball_contacts_along_edge`]) and the faces read again at their
+/// contacts. A face is as wide as the ball where the ball touches it, not on the strip
+/// beside the edge the round takes away; reading at the contacts can only lift what the
+/// edge's points found, so a zone they leave unclassified stays so without the solves.
+///
+/// [`ball_zone_state`]: crate::blend::fillet_exact::ball_zone_state
+///
+/// # Errors
+/// Those of [`ball_zone_state`] and the section solves.
+pub(crate) fn ball_zone(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    radius: Option<f64>,
+    joined: &[EdgeId],
+) -> Result<CollapsedBallZone> {
+    let at_edge = ball_zone_state(ops_of(solver), k, target, radius, joined, &[])?;
+    if at_edge == CollapsedBallZone::Unclassified {
+        return Ok(at_edge);
+    }
+    let contacts = ball_contacts_along_edge(k, target, solver, radius)?;
+    if contacts.is_empty() {
+        return Ok(at_edge);
+    }
+    ball_zone_state(ops_of(solver), k, target, radius, joined, &contacts)
 }
 
 /// Not the fork's (solidcraft #23594): the ball's contacts with its two faces (each face's

@@ -5579,15 +5579,11 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(None);
         }
-        // (solidcraft #23594) a face of no natural quadric is read where the ball touches it
-        let contacts = ball_regular::ball_contacts_along_edge(k, self.target, current, radius)?;
-        crate::blend::fillet_exact::ball_zone_open_at_an_end(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            radius,
-            &joined,
-            &contacts,
+        Ok(
+            match ball_regular::ball_zone(k, self.target, current, radius, &joined)? {
+                crate::blend::fillet_exact::CollapsedBallZone::Open(open) => Some(open),
+                _ => None,
+            },
         )
     }
 
@@ -5609,15 +5605,10 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(false);
         }
-        let contacts = ball_regular::ball_contacts_along_edge(k, self.target, current, None)?;
-        Ok(crate::blend::fillet_exact::ball_zone_state(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            None,
-            &joined,
-            &contacts,
-        )? == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall)
+        Ok(
+            ball_regular::ball_zone(k, self.target, current, None, &joined)?
+                == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall,
+        )
     }
 
     fn creation_is_tight_corner_bridge(&self, solver: FilletObject) -> Result<bool> {
