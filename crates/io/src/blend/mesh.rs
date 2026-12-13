@@ -259,7 +259,7 @@ fn axis_angle(axis: &[f64], angle: f64) -> Result<Matrix> {
     if !axis.is_finite() {
         return Err(bad("non-finite rotation axis"));
     }
-    let Some(axis) = solidcraft_kernel::services::form_curves::segment_direction(axis) else { return Ok(identity()) };
+    let Some(axis) = solidcraft_kernel::form_maths::segment_direction(axis) else { return Ok(identity()) };
     let (sin, cos) = (angle * 0.5).det_sin_cos();
     quaternion(&[cos, axis.x * sin, axis.y * sin, axis.z * sin])
 }
@@ -414,10 +414,9 @@ pub(super) fn read(f: &File<'_>) -> Result<Import> {
             let source_cage = cage(object, f.view(f.block(object.ptr("data")?)?, "Mesh")?, &mut shape_budget)?;
             let (mut cage, levels) = modifiers(object, source_cage)?;
             let matrix = to_affine(m);
-            let reverse = solidcraft_kernel::services::mesh_edit::reverses_winding(&matrix, 1e-18).ok_or_else(|| bad("singular object transform"))?;
+            let reverse = solidcraft_kernel::mesh_edit::reverses_winding(&matrix, 1e-18).ok_or_else(|| bad("singular object transform"))?;
             for point in &mut cage.points {
-                *point =
-                    solidcraft_kernel::services::mesh_edit::placed_point(&matrix, *point, unit).ok_or_else(|| bad("non-finite object transform"))?;
+                *point = solidcraft_kernel::mesh_edit::placed_point(&matrix, *point, unit).ok_or_else(|| bad("non-finite object transform"))?;
             }
             if reverse {
                 for face in &mut cage.faces {
