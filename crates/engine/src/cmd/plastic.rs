@@ -148,7 +148,13 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    rule.units = super::sheet::typed_rule_units(s, p, rule.fields(), &before, &rule.units);
+    let (units, written) = super::sheet::typed_rule_units(s, p, rule.fields(), &before, &rule.units).map_err(|why| bad(cmd, why))?;
+    rule.units = units;
+    for (k, e) in written {
+        if let Some(slot) = rule.field_mut(k) {
+            *slot = e;
+        }
+    }
     let (vals, _) = s.doc.param_values();
     s.doc.plastic_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
     let changed = s.doc.plastic_rule(&name).as_ref() != Some(&rule);
@@ -943,6 +949,24 @@ mod tests {
         assert!((thickness - 4.93).abs() < 1e-9, "{thickness} mm: {reply}");
         let rule = old.doc.plastic_rule("P").unwrap();
         assert_eq!((rule.material.as_str(), rule.units.as_str()), ("Nylon 6", ""));
+    }
+
+    /// What is typed into a rule reads in the design's unit, even when the rule was typed in
+    /// another one: the thickness `w - 0.15` keeps its inches, now written, and a clearance of
+    /// `w - 4` typed in millimetres is 1.08 mm.
+    #[test]
+    fn what_is_typed_into_a_rule_after_a_units_switch_reads_in_the_new_unit() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+        run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "active": true}));
+        run(&mut s, "document.units", json!({"units": "mm"}));
+        let reply = run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "clearance": "w - 4"}));
+        let values = &reply["rule"]["values"];
+        let (thickness, clearance) = (values["thickness"].as_f64().unwrap_or(f64::NAN), values["clearance"].as_f64().unwrap_or(f64::NAN));
+        assert!((thickness - 1.27).abs() < 1e-9 && (clearance - 1.08).abs() < 1e-9, "{reply}");
+        let rule = s.doc.plastic_rule("P").unwrap();
+        assert_eq!((rule.thickness.as_str(), rule.units.as_str()), ("w - 0.15 in", ""));
     }
 
     /// When two bodies touch flush, `plastic.boss`, `plastic.snap_fit`, and `plastic.rest` with
