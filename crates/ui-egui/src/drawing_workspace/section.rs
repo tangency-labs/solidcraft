@@ -4,7 +4,9 @@
 //! third click, on one side of the line, says where the section goes. The arrows then look away from
 //! that side in third angle and towards it in first, so the drawing's own placement puts the
 //! section there, lined up with its parent (`drawing.view.section` with `line_mm`, one undo step).
-//! Esc, like every tool's, puts the tool away; nothing is made until the last click.
+//! With Half chosen in the panel, the second click is where the line turns and the third where it
+//! ends, held square to its first part; a half line turns away from its arrows, so the turn gives
+//! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 
 use egui::Stroke;
 use serde_json::json;
@@ -41,6 +43,8 @@ pub(crate) struct Draft {
     /// The view chosen before the tool started, from its right-click menu: the first click starts
     /// that view's line wherever it is.
     pub(crate) parent: Option<u64>,
+    /// Half chosen in the panel: the second click is the line's turn and the third its end.
+    pub(crate) half: bool,
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -83,32 +87,53 @@ fn arrows_for(a: Vec2, b: Vec2, point: Vec2, projection: Projection) -> &'static
     }
 }
 
-/// The `drawing.view.section` parameters for a full section of `parent` along `a`-`b` on the sheet.
-pub(crate) fn params(parent: u64, a: Vec2, b: Vec2, arrows: &str) -> serde_json::Value {
-    json!({"parent": ids::encode(parent), "line_mm": {"kind": "full", "points": [[a.x, a.y], [b.x, b.y]], "arrows": arrows}})
+/// A half line's end for the pointer at `point`: held square to its first part `a`-`b` at the turn `b`.
+/// That is a three-point rectangle's far corner from `b` (the sketch tool's rule); a pointer on the
+/// first part gives the turn itself, a last part of no length.
+fn square_end(a: Vec2, b: Vec2, point: Vec2) -> Vec2 {
+    solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [point.x, point.y], false)
+        .map_or(b, |corners| Vec2::new(corners[2][0], corners[2][1]))
 }
 
-/// Draws the line `a`-`b` in the preview colour, with its arrows on `arrows`' side when given.
-fn preview(painter: &egui::Painter, at: OnScreen, a: Vec2, b: Vec2, arrows: Option<&str>) {
+/// A half line's arrows, walked from `a`: on the side it doesn't turn to at `b` (the line's own rule,
+/// so that it keeps three quarters). A left turn (an exact positive cross product) puts them right.
+fn arrows_from_turn(a: Vec2, b: Vec2, c: Vec2) -> &'static str {
+    let (first, second) = (b - a, c - b);
+    if cad_geom::exact::diff_products_sign(first.x, second.y, first.y, second.x) == Some(1) { "right" } else { "left" }
+}
+
+/// The `drawing.view.section` parameters for a section of `parent` of `kind` (`"full"` or `"half"`)
+/// through `points` on the sheet.
+pub(crate) fn params(parent: u64, kind: &str, points: &[Vec2], arrows: &str) -> serde_json::Value {
+    let points: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+    json!({"parent": ids::encode(parent), "line_mm": {"kind": kind, "points": points, "arrows": arrows}})
+}
+
+/// Draws the line through `points` in the preview colour, with arrows at its ends on `arrows`' side
+/// when given.
+fn preview(painter: &egui::Painter, at: OnScreen, kind: SectionKind, points: &[Vec2], arrows: Option<&str>) {
     let stroke = Stroke::new(1.5, Tokens::get().accent);
-    painter.line_segment([at.screen(a), at.screen(b)], stroke);
+    for pair in points.windows(2) {
+        painter.line_segment([at.screen(pair[0]), at.screen(pair[1])], stroke);
+    }
     let Some(arrows) = arrows else { return };
     // The arrows' way as the command reads `line_mm`: the cutting line's own rule, so the preview
     // points where the section will look. A line too short to be one has no arrows yet.
     let side = if arrows == "left" { ArrowSide::Left } else { ArrowSide::Right };
-    let Ok(line) = CuttingLine::new(SectionKind::Full, vec![a, b], side) else { return };
+    let Ok(line) = CuttingLine::new(kind, points.to_vec(), side) else { return };
     let towards = line.first_way().1 * ARROW_MM;
-    for end in [a, b] {
-        let from = at.screen(end);
-        painter.arrow(from, at.screen(end + towards) - from, stroke);
+    for end in [points.first(), points.last()].into_iter().flatten() {
+        let from = at.screen(*end);
+        painter.arrow(from, at.screen(*end + towards) - from, stroke);
     }
 }
 
 /// Starts the tool again when `sheet` isn't the one its clicks were on: clicks on one sheet never
 /// join clicks on another. The sheet page calls it every frame the tool is in hand.
 pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
-    if app.drawing_workspace.section.unwrap_or_default().sheet != Some(sheet) {
-        app.drawing_workspace.section = Some(Draft { sheet: Some(sheet), ..Draft::default() });
+    let draft = app.drawing_workspace.section.unwrap_or_default();
+    if draft.sheet != Some(sheet) {
+        app.drawing_workspace.section = Some(Draft { sheet: Some(sheet), half: draft.half, ..Draft::default() });
     }
 }
 
@@ -127,17 +152,25 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         }
         (Some((_, a)), None) => {
             let b = end_at(a, point, painter.ctx().input(|i| i.modifiers.shift));
-            preview(painter, at, a, b, None);
+            preview(painter, at, SectionKind::Full, &[a, b], None);
             if clicked && a.dist(b) >= LEAST_MM {
                 draft.end = Some(b);
             }
         }
         (Some((parent, a)), Some(b)) => {
-            let projection = app.session.drawing("drawing.inspect").map_or(Projection::Third, |d| d.projection);
-            let arrows = arrows_for(a, b, point, projection);
-            preview(painter, at, a, b, Some(arrows));
-            if clicked {
-                match app.run("drawing.view.section", params(parent, a, b, arrows)) {
+            let (kind, points, arrows) = if draft.half {
+                let c = square_end(a, b, point);
+                (SectionKind::Half, vec![a, b, c], arrows_from_turn(a, b, c))
+            } else {
+                let projection = app.session.drawing("drawing.inspect").map_or(Projection::Third, |d| d.projection);
+                (SectionKind::Full, vec![a, b], arrows_for(a, b, point, projection))
+            };
+            // A half line's last part of no length isn't ended, as its first part isn't.
+            let long_enough = points.windows(2).all(|pair| pair[0].dist(pair[1]) >= LEAST_MM);
+            preview(painter, at, kind, &points, long_enough.then_some(arrows));
+            if clicked && long_enough {
+                let kind_name = if draft.half { "half" } else { "full" };
+                match app.run("drawing.view.section", params(parent, kind_name, &points, arrows)) {
                     Ok(_) => {
                         app.drawing_workspace.section = None;
                         super::close_panel(app);
@@ -147,7 +180,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     // only be refused again. The status names the tool, as the command's own does.
                     Err(error) => {
                         app.set_status(crate::friendly_error("drawing.view.section", &error), true);
-                        draft = Draft { sheet: draft.sheet, parent: draft.parent, ..Draft::default() };
+                        draft = Draft { sheet: draft.sheet, parent: draft.parent, half: draft.half, ..Draft::default() };
                     }
                 }
             }
@@ -158,20 +191,24 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 
 /// The right panel: what the next click does. True when it closes.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
-    let draft = app.drawing_workspace.section.unwrap_or_default();
+    let mut draft = app.drawing_workspace.section.unwrap_or_default();
     let cancel = super::inset(ui, |ui| {
-        let step = match (draft.start, draft.end) {
-            (None, _) => "ui.drawing_section.step_start",
-            (Some(_), None) => "ui.drawing_section.step_end",
-            (Some(_), Some(_)) => "ui.drawing_section.step_side",
+        let mut kind = usize::from(draft.half);
+        let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
+        ui_kit::choice_row(ui, tr!("ui.drawing_section.kind"), "drawing:section:kind", &mut kind, &labels);
+        draft.half = kind == 1;
+        let step = match (draft.start, draft.end, draft.half) {
+            (None, _, _) => "ui.drawing_section.step_start",
+            (Some(_), None, false) => "ui.drawing_section.step_end",
+            (Some(_), None, true) => "ui.drawing_section.step_turn",
+            (Some(_), Some(_), false) => "ui.drawing_section.step_side",
+            (Some(_), Some(_), true) => "ui.drawing_section.step_half_end",
         };
         ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
         ui.separator();
         ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
     });
-    if cancel {
-        app.drawing_workspace.section = None;
-    }
+    app.drawing_workspace.section = if cancel { None } else { Some(draft) };
     cancel
 }
 
@@ -282,6 +319,43 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
     }
 
+    /// With Half chosen, three clicks make a half section (#13046): from left of the front view to
+    /// its middle, then up. The third click is held square to the first part, and the line's turn
+    /// gives the arrows (away from the turn, below the line), so the section goes above in third
+    /// angle, in one undo step. Choosing Half keeps it when the sheet starts the tool again.
+    #[test]
+    fn three_clicks_with_half_chosen_make_a_half_section() {
+        let (mut h, sheet, front, objects) = front_view();
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        follow_sheet(&mut h.app, sheet);
+        h.app.drawing_workspace.section = h.app.drawing_workspace.section.map(|d| Draft { half: true, ..d });
+        follow_sheet(&mut h.app, sheet + 1);
+        follow_sheet(&mut h.app, sheet);
+        assert!(h.app.drawing_workspace.section.is_some_and(|d| d.half), "kept when the tool starts again");
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        let at = OnScreen::for_test();
+        let undo = h.app.session.undo.len();
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 150.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(156.0, 200.0), true);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        let lines: Vec<_> = d
+            .views
+            .iter()
+            .filter_map(|v| match &v.kind {
+                ViewKind::Section { parent, line } if *parent == front => Some((v.id, line.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "one section of the front view");
+        let (id, line) = &lines[0];
+        assert_eq!((line.kind(), line.arrows()), (SectionKind::Half, ArrowSide::Right));
+        let &[a, b, c] = line.points() else { panic!("three points: {line:?}") };
+        assert!((b - a).dot(c - b).abs() < 1e-9, "square at the corner: {line:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+        assert!(d.view_centre(*id).unwrap().y > 150.0, "above the front view");
+    }
+
     /// The line starts only on or near a view; a second click on the first point ends nothing; and
     /// a line begun on one sheet starts again on another.
     #[test]
@@ -312,7 +386,7 @@ mod tests {
         assert_eq!(end_at(a, Vec2::new(2.0, 10.0), true), Vec2::new(0.0, 10.0));
         assert_eq!(end_at(a, Vec2::new(2.0, 10.0), false), Vec2::new(2.0, 10.0));
         assert_eq!(
-            params(7, a, b, "left"),
+            params(7, "full", &[a, b], "left"),
             json!({"parent": ids::encode(7), "line_mm": {"kind": "full", "points": [[0.0, 0.0], [10.0, 0.0]], "arrows": "left"}})
         );
     }

@@ -383,7 +383,7 @@ impl ModelBody {
         }))
     }
 
-    /// What an offset section draws of this body. Intersect the exact body with the prism of
+    /// What a half or offset section draws of this body. Intersect the exact body with the prism of
     /// the cutting line's kept region ([`Self::section_line`]), enclosing the body in the parent
     /// plane's depth direction. A step no longer than the body's own tolerance is closed first
     /// ([`Self::section_note`] says so); no valid line is refused for its steps.

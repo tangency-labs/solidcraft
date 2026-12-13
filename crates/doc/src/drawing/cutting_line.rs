@@ -100,6 +100,12 @@ fn sin_cos(a: Vec2, b: Vec2) -> (f64, f64) {
 
 impl SectionKind {
     pub const ALL: [SectionKind; 4] = [SectionKind::Full, SectionKind::Half, SectionKind::Offset, SectionKind::Aligned];
+
+    /// Whether a line of this kind cuts by the region it keeps ([`CuttingLine::kept`]) rather than by
+    /// one plane: a half line's turn and an offset line's steps are part of its cut.
+    pub fn cuts_by_region(self) -> bool {
+        matches!(self, SectionKind::Half | SectionKind::Offset)
+    }
 }
 
 impl ArrowSide {

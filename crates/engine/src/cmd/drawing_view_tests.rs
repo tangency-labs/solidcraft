@@ -4433,7 +4433,7 @@ fn section_of(
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
 /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
-/// a section view not drawn yet (shaded, or a half section), it has no layout and isn't dragged.
+/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -4490,16 +4490,16 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // On an undrawn section view (shaded, or a half section), it has no layout and isn't dragged.
-    let half = section_of(
+    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
+    let aligned = section_of(
         &mut s,
         front,
-        solidcraft_doc::drawing::cutting_line::SectionKind::Half,
+        solidcraft_doc::drawing::cutting_line::SectionKind::Aligned,
         &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]],
         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
-    for undrawn in [cut, half] {
+    for undrawn in [cut, aligned] {
         s.edit_drawing(EDIT, |d| {
             let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
             Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
@@ -4643,19 +4643,19 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
 
-/// Only a full section's lines are drawn yet: a half section, and a shaded full section, say so,
-/// and their sheet draws its other views.
+/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
+/// draws its other views.
 #[test]
 fn other_sections_and_shaded_ones_wait() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
     let (mut s, [front, ..]) = three_views();
-    let half = section_of(&mut s, front, SectionKind::Half, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
+    let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
     let full = with_section(&mut s, front);
     edit_view(&mut s, full, json!({"visual_style": "shaded"}));
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
-    assert_eq!(state(half)["reason"], json!("not supported yet: a half section"), "{scene}");
+    assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
     assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
 }
@@ -6223,25 +6223,20 @@ fn a_bad_cutting_line_is_refused() {
     }
 }
 
-/// Section kinds that can't be cut yet (`half`, `offset` and `aligned`) and a section of a shaded
+/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
 /// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
 /// failed view on the sheet that stops `drawing.export` (#19879).
 #[test]
 fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let mut s = block_drawing();
     let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
-    for (kind, points, expected) in [
-        ("half", json!([[-10.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "not supported yet: a half section"),
-        ("aligned", json!([[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]]), "not supported yet: an aligned section"),
-    ] {
-        let params = json!({
-            "parent": ids::encode(front),
-            "line": {"kind": kind, "points": points, "arrows": "right"},
-            "place": {"at": [300.0, 60.0]},
-        });
-        let why = create_refused(&mut s, SECTION, params);
-        assert!(why.contains(SECTION) && why.contains(expected), "{kind}: {why}");
-    }
+    let params = json!({
+        "parent": ids::encode(front),
+        "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
+        "place": {"at": [300.0, 60.0]},
+    });
+    let why = create_refused(&mut s, SECTION, params);
+    assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
@@ -6336,9 +6331,9 @@ fn a_section_views_new_line_is_checked_as_a_new_one_is() {
     let expected = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-40.0, 10.0), Vec2::new(50.0, 10.0)], ArrowSide::Right).unwrap();
     assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected.clone() });
     let steps = s.undo.len();
-    let half = cutting("half", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "right");
-    let refused = edit_refused(&mut s, cut, json!({"line": half}));
-    assert!(refused.contains("not supported yet: a half section") && refused.contains(EDIT), "{refused}");
+    let aligned = cutting("aligned", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "right");
+    let refused = edit_refused(&mut s, cut, json!({"line": aligned}));
+    assert!(refused.contains("not supported yet: an aligned section") && refused.contains(EDIT), "{refused}");
     assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected }, "the line stays");
     assert_eq!(s.undo.len(), steps, "a refused line is no step");
     let standing = cutting("full", json!([[50.0, -10.0], [50.0, 30.0]]), "right");

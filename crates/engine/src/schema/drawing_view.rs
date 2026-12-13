@@ -1482,7 +1482,7 @@ impl JsonSchema for SectionKindParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| serde_json::to_value(k).ok()).collect();
         json_schema!({
-            "description": "full: one straight cut (the only kind supported so far); half, offset and aligned are refused as not supported yet.",
+            "description": "full: one straight cut; half: a cut to the middle that turns away from its arrows; offset: a stepped cut; aligned is refused as not supported yet.",
             "type": "string",
             "enum": names
         })
