@@ -1,0 +1,1 @@
+blend: a round's trim curve that ends where a corner patch's side collapses to one point starts from the patch's exact limits there, also where the patch's normal turns along that side, not from values extrapolated beside it (#28775, #28776)
