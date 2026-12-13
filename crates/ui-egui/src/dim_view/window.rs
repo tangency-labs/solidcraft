@@ -484,7 +484,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     None
                 } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                     if !ui.input(|i| i.pointer.primary_clicked()) {
-                        super::CONSUMED_OUTSIDE_PRESS.set(true);
+                        super::CONSUMED_OUTSIDE_PRESS.set(Some(ui.ctx().viewport_id()));
                     }
                     Some(true)
                 } else if left && !r.has_focus() {

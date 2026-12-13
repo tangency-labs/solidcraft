@@ -894,7 +894,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Each row is kept on its own, never their union: the union would also cover the rows
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
-            [dim_controls, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            dim_controls.filter(|r| r.is_positive()),
+            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {

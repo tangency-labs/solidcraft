@@ -574,6 +574,143 @@ fn drag_value(h: &mut Harness, name: &str) -> ([f64; 2], [f64; 2]) {
     (from, h.at(&json!({ "dimension": name })).unwrap())
 }
 
+/// #29997 review: a value drag captured over several frames, whose release opens a frame in
+/// which the view has also been panned and a second value is pressed, dragged and released,
+/// ends at its own release, and the second value moves with its own drag. The pan moves both
+/// values on screen; on the old code the early ending was skipped for a moved view, the batched
+/// gestures waited for the captured drag, and the second drag was lost: d2 stayed put.
+#[test]
+fn a_second_value_drag_batched_after_a_captured_one_moves_after_a_pan() {
+    // dimension_tool_beside_d1's scene, with the second line dimensioned too (d2)
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.dimension", json!({"entities":[second],"value":12,"text_at":[6,-18]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let a0 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b0 = h.at(&json!({"dimension": "d2"})).unwrap();
+    // the screen shift of a 5 mm pan along x, from two sketch points 5 mm apart (top view)
+    let s0 = screen(&mut h, [0.0, 0.0]);
+    let s5 = screen(&mut h, [5.0, 0.0]);
+    let shift = s0 - s5;
+    assert!(shift.x.abs() > 2.0 && shift.y.abs() < 0.5, "a pan along x moves the sketch sideways: {shift:?}");
+    let p = |at: [f64; 2], dx: f32, dy: f32| egui::pos2(at[0] as f32 + dx, at[1] as f32 + dy);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0, 0.0))]);
+    h.frame_with(vec![primary(p(a0, 0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0, -6.0 * k as f32))]);
+    }
+    assert!(crate::dim_view::dragging(), "d1's drag is under way");
+    // the pan, then one frame: d1's release where the pointer stood, and d2's whole drag
+    h.app.cam.target.x += 5.0;
+    let a_release = p(a0, 0.0, -24.0);
+    let b_from = p(b0, shift.x, shift.y);
+    let b_to = b_from + egui::vec2(40.0, 0.0);
+    h.frame_with(vec![
+        primary(a_release, false),
+        egui::Event::PointerMoved(b_from),
+        primary(b_from, true),
+        egui::Event::PointerMoved(b_to),
+        primary(b_to, false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let a1 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b1 = h.at(&json!({"dimension": "d2"})).unwrap();
+    // released where the pointer stood at d1's last step: d1 keeps its place in the sketch, so
+    // on screen it moves with the pan
+    let a_kept = a_release + shift;
+    assert!(
+        (a1[0] - f64::from(a_kept.x)).abs() < 3.0 && (a1[1] - f64::from(a_kept.y)).abs() < 3.0,
+        "d1 ends at its release, panned: {a1:?}, released at {a_release:?}, panned by {shift:?}"
+    );
+    assert!(
+        (b1[0] - f64::from(b_to.x)).abs() < 3.0 && (b1[1] - f64::from(b_to.y)).abs() < 3.0,
+        "d2 moved with its own drag: {b1:?}, from {b_from:?} to {b_to:?}"
+    );
+}
+
+/// #29997 review: two whole value drags batched in one frame, with no press held when it
+/// began (press d1, move 40, release, press d2, move 40, release), move both values, as the same
+/// drags in separate frames do. On the old code only the frame's last press was matched to a
+/// release: d2 moved and d1 stayed put.
+#[test]
+fn two_whole_value_drags_in_one_frame_move_both_values() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.dimension", json!({"entities":[second],"value":12,"text_at":[6,-18]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let a0 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b0 = h.at(&json!({"dimension": "d2"})).unwrap();
+    let p = |at: [f64; 2], dx: f32| egui::pos2(at[0] as f32 + dx, at[1] as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(a0, 0.0))]);
+    h.frame_with(vec![
+        primary(p(a0, 0.0), true),
+        egui::Event::PointerMoved(p(a0, 40.0)),
+        primary(p(a0, 40.0), false),
+        egui::Event::PointerMoved(p(b0, 0.0)),
+        primary(p(b0, 0.0), true),
+        egui::Event::PointerMoved(p(b0, 40.0)),
+        primary(p(b0, 40.0), false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let a1 = h.at(&json!({"dimension": "d1"})).unwrap();
+    let b1 = h.at(&json!({"dimension": "d2"})).unwrap();
+    assert!((a1[0] - a0[0] - 40.0).abs() < 3.0 && (a1[1] - a0[1]).abs() < 3.0, "d1 moved with its drag: {a0:?} -> {a1:?}");
+    assert!((b1[0] - b0[0] - 40.0).abs() < 3.0 && (b1[1] - b0[1]).abs() < 3.0, "d2 moved with its drag: {b0:?} -> {b1:?}");
+}
+
+/// #29997 review: a value pressed, held a frame, then in one frame moved 40 to the right,
+/// released, pressed again where it now is and moved 40 more, ends 80 to the right, as when a
+/// frame is drawn between the two drags. On the old code the second press was matched against
+/// where the value had been before the first move, missed it, and the value stopped at 40.
+#[test]
+fn a_value_dragged_again_in_the_frame_it_was_dropped_moves_again() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64| egui::pos2((from[0] + dx) as f32, from[1] as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0))]);
+    h.frame_with(vec![primary(p(0.0), true)]);
+    h.frame_with(vec![]);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(p(40.0)),
+        primary(p(40.0), false),
+        primary(p(40.0), true),
+        egui::Event::PointerMoved(p(80.0)),
+        primary(p(80.0), false),
+    ]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 80.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "both drags moved the value: {from:?} -> {to:?}");
+}
+
 /// #29994: with the Dimension tool on and no new dimension under way, a drag on an existing
 /// dimension's value moves it, as with no tool active: one undo step, the tool stays on, and the
 /// release neither opens the value nor starts a dimension where it was let go (#2448's moved

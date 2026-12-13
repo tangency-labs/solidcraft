@@ -146,12 +146,12 @@ pub(super) fn choose(
         // the fallback tier (#29997 review).
         let inside = match frame {
             DimFrame::Linear { .. } => spot == Vec2::new(0.0, 0.0),
-            DimFrame::ArcLength { radius, .. } => spot.x * spot.x + spot.y * spot.y < radius * radius,
+            DimFrame::ArcLength { radius, .. } => label_place::within_radius(spot, *radius),
             _ => false,
         };
         // The pointer's side is the user's choice: the other side only when a row or two
         // further out on it is no better.
-        let other_side = linear && !inside && (spot.y < 0.0) != (pointer.y < 0.0);
+        let other_side = linear && !inside && !label_place::same_side_of_line(spot, pointer);
         let cost = cost + 0.5 * rank as f64 + if other_side { OTHER_SIDE } else { 0.0 };
         let tier = if inside { &mut best_inside } else { &mut best };
         if tier.is_none_or(|(b, _)| cost < b) {

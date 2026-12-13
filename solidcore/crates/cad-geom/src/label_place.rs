@@ -124,6 +124,20 @@ pub fn arrowhead_sides(tip: Vec2, back: Vec2, length: f64, half_width: f64) -> [
     [[tip, tip + shaft + across], [tip, tip + shaft - across]]
 }
 
+/// Whether `spot`, taken from a circle's centre, lies strictly inside the circle of `radius`:
+/// a value inside an arc length's arc is in its fallback tier.
+#[must_use]
+pub fn within_radius(spot: Vec2, radius: f64) -> bool {
+    spot.dot(spot) < radius * radius
+}
+
+/// Whether `a` and `b`, in a linear dimension's frame (its line along x through the origin),
+/// lie on the same side of the line: a point on the line counts as above it.
+#[must_use]
+pub fn same_side_of_line(a: Vec2, b: Vec2) -> bool {
+    (a.y < 0.0) == (b.y < 0.0)
+}
+
 /// Whether `at` lies on `end`'s side of `centre`: ahead of the line through `centre` square to
 /// the direction from `centre` to `end` (as a half-axis's value sits by the end it measures to).
 #[must_use]
@@ -288,6 +302,26 @@ mod tests {
             !segment_meets_box(v(11.0, -1.0), v(20.0, 9.0), min, max),
             "beside it"
         );
+    }
+
+    /// The arc-length fallback tier and the pointer's side of a linear dimension's line, the
+    /// tests Automatic placement makes on its candidates (#29997).
+    #[test]
+    fn inside_a_radius_and_the_side_of_a_line() {
+        assert!(within_radius(v(3.0, 4.0), 5.5));
+        assert!(
+            !within_radius(v(3.0, 4.0), 5.0),
+            "on the circle is not inside"
+        );
+        assert!(!within_radius(v(-6.0, 0.0), 5.0));
+        assert!(same_side_of_line(v(10.0, 2.0), v(-40.0, 25.0)));
+        assert!(same_side_of_line(v(10.0, -2.0), v(3.0, -0.5)));
+        assert!(!same_side_of_line(v(10.0, 2.0), v(10.0, -2.0)));
+        assert!(
+            same_side_of_line(v(0.0, 0.0), v(5.0, 1.0)),
+            "on the line counts as above"
+        );
+        assert!(!same_side_of_line(v(0.0, 0.0), v(5.0, -1.0)));
     }
 
     #[test]

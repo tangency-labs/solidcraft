@@ -5797,12 +5797,17 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
     let navigator = axis_rect(app, resp.rect);
     // So does the navigation bar, whose widgets are on the canvas's own layer.
     let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ui.ctx(), resp.rect).rect } else { Rect::NOTHING };
+    // And the View Angles readout under the navigator, which ordinary input leaves to itself
+    // too (#6032); only the press's own place counts, so a drag may still cross it (#29997
+    // review).
+    let readout = crate::view_angles::readout_rect(ui.ctx(), resp.rect).filter(|_| app.preferences.show_view_angles);
     at.is_some_and(|p| {
         resp.rect.contains(p)
             && ui.ctx().layer_id_at(p) == Some(resp.layer_id)
             && !crate::shell::covered(app, p)
             && !(navigator.is_positive() && navigator.contains(p))
             && !(navigation.is_positive() && navigation.contains(p))
+            && !readout.is_some_and(|r| r.contains(p))
     })
 }
 
@@ -12332,7 +12337,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // also holds another press released in it: the captured drag ends here at its own release,
     // so the batched gestures below take the later press as a drag of its own, rather than
     // leaving it unhandled while the first is still captured (#29997 review). A view that moved
-    // under the drag is left to the captured path below, which rebases first.
+    // under the drag is rebased first, from the last step's screen point seen in the new view,
+    // as the captured path below does for a lift: the pointer's own way is the later press's.
     let finished_captured = matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
         && crate::dim_view::value_drag_owned_by(ui.ctx().viewport_id())
         && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile)
@@ -12342,8 +12348,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && primary_first_event_is_release(ui)
         && pressed_in_frame
         && primary_release_ends_press(ui)
-        && !crate::dim_view::drag_view_differs(app.cam)
         && primary_first_released_at(ui).and_then(|p| active_sketch_point(app, &proj, p)).is_some_and(|q| {
+            if crate::dim_view::drag_view_moved(app.cam)
+                && let Some(from) = crate::dim_view::drag_screen().and_then(|s| active_sketch_point(app, &proj, s))
+            {
+                crate::dim_view::rebase_drag(from);
+            }
             crate::dim_view::drag_to(app, q);
             crate::dim_view::drag_end();
             app.viewport.tool_click = false;
@@ -13609,7 +13619,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
-        crate::dim_view::clear_consumed_outside_press();
+        crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());
     }
     crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);

@@ -351,10 +351,11 @@ pub fn cancel() {
     name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
-    CONSUMED_OUTSIDE_PRESS.set(false);
+    CONSUMED_OUTSIDE_PRESS.set(None);
     MENU_OVER_PLACEMENT.set(false);
     PAD_AT.set(None);
     PALETTE_ORIENTATION_RECTS.with(|r| r.borrow_mut().clear());
+    PALETTE_ORIENTATION_ROW.with(|r| r.set(None));
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
     // A value drag under way ends with the tool: the press must not go on moving the value
@@ -363,7 +364,10 @@ pub fn cancel() {
 }
 
 std::thread_local! {
-    static CONSUMED_OUTSIDE_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The window whose press accepted the open value editor (`accept_outside_click`): that
+    /// press is the editor's until Primary is up in that window. Another window's idle frame
+    /// does not retire it (#29997 review).
+    static CONSUMED_OUTSIDE_PRESS: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
     /// The view's right-click menu is open over the value box of a dimension being placed on a
     /// circle or arc (decided as the box is drawn, before it takes its edit out of `EDIT`): the
     /// box stays open under the menu, and the menu has the pointer and Esc (#26649).
@@ -371,17 +375,20 @@ std::thread_local! {
 }
 
 pub(crate) fn consumed_outside_press() -> bool {
-    CONSUMED_OUTSIDE_PRESS.get()
+    CONSUMED_OUTSIDE_PRESS.get().is_some()
 }
 
-pub(crate) fn clear_consumed_outside_press() {
-    CONSUMED_OUTSIDE_PRESS.set(false);
+/// Primary is up in `viewport` with no new press: the accepting press made there has ended.
+pub(crate) fn clear_consumed_outside_press(viewport: egui::ViewportId) {
+    if CONSUMED_OUTSIDE_PRESS.get() == Some(viewport) {
+        CONSUMED_OUTSIDE_PRESS.set(None);
+    }
 }
 
 /// Accept the open dimension editor on a left-click outside in the viewport (`e.live.is_none()`).
 /// Returns true if the click was consumed by accepting (or releasing a press that accepted).
 pub fn accept_outside_click(app: &mut SolveApp) -> bool {
-    if CONSUMED_OUTSIDE_PRESS.replace(false) {
+    if CONSUMED_OUTSIDE_PRESS.take().is_some() {
         return true;
     }
     // The name prompt answers with its own buttons and keys: a click in the view does nothing.
@@ -457,20 +464,22 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         // click in another sector, handled before the preview is laid out again, has the same
         // key, and the opposite sector of two lines can have the same kind (two right angles),
         // so the previous sector's spot would make the command measure that sector (#29997
-        // review). A length clicked on the other side of its line, before the preview caught up,
-        // takes the click's side too; one with no frame yet in the sketch (between midpoints
-        // the command adds) keeps the spot the preview showed.
-        let in_clicked_sector = |kind: &ConstraintKind, stored: Vec2| {
+        // review). A length clicked on the other side of its line from where the pointer was
+        // when the spot was chosen, before the preview caught up, takes the click's side too; a
+        // click where the pointer stood keeps the spot, even one across the line from it. One
+        // with no frame yet in the sketch (between midpoints the command adds) keeps the spot the
+        // preview showed.
+        let in_clicked_sector = |kind: &ConstraintKind, stored: Vec2, pointer: Vec2| {
             let angle = matches!(kind, ConstraintKind::Angle { .. });
             let Some(frame) = unsolved_frame(app, kind) else { return !angle };
             let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
             if angle {
                 keeps_sector(kind, unsolved_sector(app, kind, clicked), stored)
             } else {
-                !matches!(frame, DimFrame::Linear { .. }) || (clicked.y < 0.0) == (stored.y < 0.0)
+                clicked_on_the_previewed_side(&frame, clicked, pointer)
             }
         };
-        if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored| in_clicked_sector(&kind, stored))) {
+        if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored, pointer| in_clicked_sector(&kind, stored, pointer))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         }
         if let Some(diameter) = draft.radial_diameter {
@@ -1065,6 +1074,10 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The same box when Automatic placement chose it (the Dimension tool's draft, the option
+    /// on): only then do the constraint glyphs keep off it (#29997 review). The pointer ring reads
+    /// `DRAFT_TEXT` in both modes, as on main.
+    static DRAFT_OBSTACLE: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The Dimension tool panel's Automatic placement checkbox (#29994): a mode of the tool, off
     /// until clicked, and kept for the next time the tool runs, as Project to Surface keeps its
     /// direction.
@@ -1080,12 +1093,22 @@ thread_local! {
     static RADIAL_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Bounds of the Dimension orientation row in the Sketch Palette, with its list while open (#26398).
     static PALETTE_ORIENTATION_RECTS: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The first of `PALETTE_ORIENTATION_RECTS`, the orientation row itself (#26398), apart from
+    /// the More header and the Automatic placement row this PR adds.
+    static PALETTE_ORIENTATION_ROW: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
 /// Record the Sketch Palette's orientation row (and its open list) so clicking it does not close an open
 /// dimension value box before the click is handled (#26398).
-pub(crate) fn set_palette_orientation_rects(rects: Vec<Rect>) {
-    PALETTE_ORIENTATION_RECTS.with(|r| *r.borrow_mut() = rects);
+pub(crate) fn set_palette_orientation_rects(row: Option<Rect>, options: Vec<Rect>) {
+    PALETTE_ORIENTATION_ROW.with(|r| r.set(row));
+    PALETTE_ORIENTATION_RECTS.with(|r| *r.borrow_mut() = row.into_iter().chain(options).collect());
+}
+
+/// Whether `pos` lies on the orientation row itself (#26398): a value being typed stays open when
+/// the focus leaves it with the pointer resting there, as on main.
+fn over_orientation_row(pos: Pos2) -> bool {
+    PALETTE_ORIENTATION_ROW.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
 }
 
 /// Whether `pos` lies on the Sketch Palette's Dimension orientation row or its open list (#26398),
@@ -1217,6 +1240,12 @@ pub(crate) fn hover_tip() -> Option<String> {
 /// Where the value of the dimension being placed or typed was drawn this frame.
 pub(crate) fn draft_text() -> Option<Rect> {
     DRAFT_TEXT.with(std::cell::Cell::get)
+}
+
+/// Where Automatic placement put the value being placed this frame, for the constraint glyphs to
+/// keep off; `None` when the option is off or the draft is not the Dimension tool's.
+pub(crate) fn draft_obstacle() -> Option<Rect> {
+    DRAFT_OBSTACLE.with(std::cell::Cell::get)
 }
 
 /// A shown dimension of a finished sketch, as drawn in the model view (screen space).
@@ -1827,8 +1856,19 @@ fn keeps_sector(kind: &ConstraintKind, sector: Option<DimFrame>, spot: Vec2) -> 
 }
 
 /// See `AUTO_SPOT`: the parameter, the spot in its stored form, the dimension, the measurement
-/// it showed, and the spot as a sketch point in the preview's frame.
-type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>, Vec2);
+/// it showed, the spot as a sketch point in the preview's frame, and the pointer the spot was
+/// chosen from, in stored form.
+type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>, Vec2, Vec2);
+
+/// Whether a click at `clicked` (stored form against `frame`) is on the side of a linear
+/// dimension's line that the pointer was on when Automatic placement chose its spot,
+/// `pointer`. The spot can lie across the line from the pointer, so it is the pointer's side,
+/// not the spot's, that a click where the pointer stood confirms; only a click across the line
+/// from the pointer is newer than the preview (#29997 review). True for a frame other than a
+/// line's.
+fn clicked_on_the_previewed_side(frame: &DimFrame, clicked: Vec2, pointer: Vec2) -> bool {
+    !matches!(frame, DimFrame::Linear { .. }) || cad_geom::label_place::same_side_of_line(clicked, pointer)
+}
 
 /// The frame `kind` has in the active sketch as the design holds it now, before the dimension
 /// being added is solved: the one `sketch.dimension` reads `text_at` against.
@@ -1851,7 +1891,7 @@ fn unsolved_frame(app: &SolveApp, kind: &ConstraintKind) -> Option<DimFrame> {
 /// whose frame the design does not hold yet (one to a midpoint, whose point the command adds).
 fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn(&ConstraintKind) -> Option<DimFrame>) {
     AUTO_SPOT.with(|s| {
-        if let Some((_, stored, kind, measured, shown)) = s.borrow().as_ref().filter(|(k, ..)| k == key) {
+        if let Some((_, stored, kind, measured, shown, _)) = s.borrow().as_ref().filter(|(k, ..)| k == key) {
             let at = frame_now(kind).map_or(*shown, |frame| solidcraft_engine::sketch::decode_text(&frame, *stored));
             params["text_at"] = json!([at.x, at.y]);
             params["text_offset"] = json!([stored.x, stored.y]);
@@ -1866,9 +1906,9 @@ fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn
 }
 
 /// Whether the spot Automatic placement keeps for `key` was chosen for a dimension of `kind`,
-/// and its stored form passes `fits`.
-fn auto_spot_is_for(key: &str, kind: &ConstraintKind, fits: impl Fn(Vec2) -> bool) -> bool {
-    AUTO_SPOT.with(|s| s.borrow().as_ref().is_some_and(|(k, stored, cached, ..)| k == key && cached == kind && fits(*stored)))
+/// and its stored form and the pointer it was chosen from pass `fits`.
+fn auto_spot_is_for(key: &str, kind: &ConstraintKind, fits: impl Fn(Vec2, Vec2) -> bool) -> bool {
+    AUTO_SPOT.with(|s| s.borrow().as_ref().is_some_and(|(k, stored, cached, _, _, pointer)| k == key && cached == kind && fits(*stored, *pointer)))
 }
 
 /// `major` or `minor` when `kind` is the distance from an ellipse's centre to the end of that
@@ -1992,13 +2032,6 @@ pub(crate) fn drag_view_moved(cam: solidcraft_viewport::Camera) -> bool {
             }
         })
     })
-}
-
-/// Whether the drag's view has a camera other than `cam` or a new canvas since its last step,
-/// as [`drag_view_moved`] tells, without taking it as the last step's: a check that must leave
-/// the step to the path that rebases.
-pub(crate) fn drag_view_differs(cam: solidcraft_viewport::Camera) -> bool {
-    DRAG.with(|g| g.borrow().as_ref().is_some_and(|d| d.relaid || d.view.as_ref().is_some_and(|(_, before)| *before != cam)))
 }
 
 /// Start dragging `dragged`'s text, which is at `text` now, from the pointer at `press` (both in
@@ -2266,6 +2299,7 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
+    DRAFT_OBSTACLE.with(|d| d.set(None));
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
@@ -2475,7 +2509,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let measured = ellipse_half_axis(sk, &c.kind).or_else(|| linear_orientation(&c.kind));
             AUTO_SPOT.with(|s| {
                 *s.borrow_mut() =
-                    key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot)))
+                    key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot), pointer))
             });
         } else if is_draft && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             // The pointer is over a panel or in another view: the spot chosen in the view the
@@ -2541,10 +2575,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let Some(tc) = to(lay.text) else { continue };
         let r = Rect::from_center_size(tc, size);
-        // Only Automatic placement makes the glyphs keep off the value being placed: with it
-        // off, the glyphs stay where they are until the value is committed, as on main.
-        if is_draft && auto_place() {
+        if is_draft {
             DRAFT_TEXT.with(|d| d.set(Some(r)));
+            // Only a value Automatic placement placed makes the glyphs keep off it: with the
+            // option off, or for a quick-size draft (which skips the chooser), the glyphs stay
+            // where they are until the value is committed, as on main (#29997 review).
+            if auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                DRAFT_OBSTACLE.with(|d| d.set(Some(r)));
+            }
         }
         placed.push(r);
         painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
@@ -3013,7 +3051,7 @@ pub(crate) fn grip(ui: &egui::Ui, band: Rect) -> (egui::Vec2, bool) {
 
 fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.input(|i| i.pointer.any_down() || i.pointer.primary_clicked() || i.pointer.primary_released()) {
-        CONSUMED_OUTSIDE_PRESS.set(false);
+        CONSUMED_OUTSIDE_PRESS.set(None);
     }
     let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
     name_prompt::show_alone(app, ctx);
@@ -3191,7 +3229,13 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                             && in_viewport
                             && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()))
                         || (lost_or_outside_press && press_on_reference)
-                        || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_control))
+                        || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_row))
+                        // More and Automatic placement keep it open only for a click on them: a
+                        // pointer resting there while Tab takes the focus hands the value back to
+                        // placing (#29997 review).
+                        || (r.lost_focus()
+                            && pointer_pos.is_some_and(over_orientation_control)
+                            && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()))
                     {
                         if !r.has_focus() {
                             r.request_focus();
@@ -3199,7 +3243,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                         done = Some(true);
                         if !ui.input(|i| i.pointer.primary_clicked()) {
-                            CONSUMED_OUTSIDE_PRESS.set(true);
+                            CONSUMED_OUTSIDE_PRESS.set(Some(ui.ctx().viewport_id()));
                         }
                     } else if r.lost_focus() {
                         done = Some(false);
@@ -3319,7 +3363,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // was drawn: a preference turned off since shows the manual spot.
                     if auto_place()
                         && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-                        && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_| true))
+                        && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true))
                     {
                         apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
                     }
@@ -3599,12 +3643,30 @@ mod tests {
     #[test]
     fn switching_automatic_placement_off_forgets_its_spot() {
         let kind = ConstraintKind::Length { l: 0, value: 40.0 };
-        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("aligned"), Vec2::new(20.0, 25.0))));
+        AUTO_SPOT.with(|s| {
+            *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("aligned"), Vec2::new(20.0, 25.0), Vec2::new(0.0, 25.0)))
+        });
         set_auto_place(false);
         let mut p = json!({"entities": ["l1"]});
         apply_auto_spot("d1", &mut p, |_| None);
         AUTO_PLACE.with(|a| a.set(false));
         assert!(p.get("text_offset").is_none() && p.get("text_at").is_none(), "{p}");
+    }
+
+    /// #29997 review: a driven length added while Automatic placement shows its value across the
+    /// line from the pointer takes that preview when the click is where the pointer stood, and the
+    /// click's own side when it is across the line from the pointer. A line along x, the pointer
+    /// 6 below it and the spot chosen 8 above: on the old code the click was compared with the
+    /// spot's side, so a click where the pointer stood dropped the preview.
+    #[test]
+    fn a_driven_length_keeps_a_spot_across_the_line_from_the_pointer() {
+        let frame = DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(20.0, 0.0), dir: Vec2::new(1.0, 0.0) };
+        let pointer = Vec2::new(10.0, -6.0);
+        assert!(clicked_on_the_previewed_side(&frame, Vec2::new(10.0, -6.0), pointer), "a click where the pointer stood keeps the preview");
+        assert!(clicked_on_the_previewed_side(&frame, Vec2::new(4.0, -1.0), pointer), "a click on the pointer's side keeps it");
+        assert!(!clicked_on_the_previewed_side(&frame, Vec2::new(10.0, 8.0), pointer), "a click across the line from the pointer does not");
+        let radial = DimFrame::Radial { center: Vec2::ZERO, radius: 5.0, diameter: false, arc: None };
+        assert!(clicked_on_the_previewed_side(&radial, Vec2::new(0.0, 8.0), pointer), "only a line has sides");
     }
 
     /// #29997 review: two circles' gap is sent with the axis it was drafted with, so the command
@@ -3618,7 +3680,8 @@ mod tests {
             let kind = ConstraintKind::CircleCircleDistance { a: 0, b: 1, value: 90.0, circles: Default::default(), axis };
             assert_eq!(linear_orientation(&kind), Some(want), "{axis:?}");
             AUTO_SPOT.with(|s| {
-                *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind.clone(), linear_orientation(&kind), Vec2::new(50.0, 75.0)))
+                *s.borrow_mut() =
+                    Some(("d1".into(), Vec2::new(0.0, 25.0), kind.clone(), linear_orientation(&kind), Vec2::new(50.0, 75.0), Vec2::new(0.0, 25.0)))
             });
             let mut p = json!({"entities": ["c1", "c2"]});
             apply_auto_spot("d1", &mut p, |_| None);
@@ -3639,7 +3702,8 @@ mod tests {
             let kind = ConstraintKind::PointCircleDistance { p: 0, c: 1, value: 40.0, inside: false, far: false, axis };
             assert_eq!(linear_orientation(&kind), Some(want), "{axis:?}");
             AUTO_SPOT.with(|s| {
-                *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind.clone(), linear_orientation(&kind), Vec2::new(50.0, 75.0)))
+                *s.borrow_mut() =
+                    Some(("d1".into(), Vec2::new(0.0, 25.0), kind.clone(), linear_orientation(&kind), Vec2::new(50.0, 75.0), Vec2::new(0.0, 25.0)))
             });
             let mut p = json!({"entities": ["p1", "c1"]});
             apply_auto_spot("d1", &mut p, |_| None);
@@ -3658,7 +3722,9 @@ mod tests {
     #[test]
     fn an_automatic_spot_carries_the_shown_measurement() {
         let kind = ConstraintKind::Length { l: 0, value: 40.0 };
-        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0))));
+        AUTO_SPOT.with(|s| {
+            *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0), Vec2::new(0.0, 25.0)))
+        });
         let unsolved = |_: &ConstraintKind| Some(DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(20.0, 0.0), dir: Vec2::new(1.0, 0.0) });
         let mut p = json!({"entities": ["l1"], "driven": true});
         apply_auto_spot("d1", &mut p, unsolved);
@@ -3679,7 +3745,9 @@ mod tests {
     #[test]
     fn an_automatic_spot_without_a_frame_yet_keeps_the_preview_spot() {
         let kind = ConstraintKind::Length { l: 0, value: 40.0 };
-        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0))));
+        AUTO_SPOT.with(|s| {
+            *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0), Vec2::new(0.0, 25.0)))
+        });
         let mut p = json!({"entities": ["l1"]});
         apply_auto_spot("d1", &mut p, |_| None);
         assert_eq!(p["text_at"], json!([20.0, 25.0]));
