@@ -597,7 +597,7 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
         );
         let words = e.to_string();
         assert!(
-            words.contains("a wall must be thinner than 1"),
+            words.ends_with("a wall must be thinner than 1"),
             "{t}: {words}"
         );
         assert!(!words.contains("largest wall that fits"), "{t}: {words}");
@@ -6460,6 +6460,23 @@ fn every_other_offset_refusal_says_why_and_where() {
         across.to_string(),
         "the wall reaches half the width between two opposite faces of a boss; the largest wall \
          that fits is 1"
+    );
+    // the wall it names is read to six decimals, not to the last digit of its arithmetic
+    let across = R::WallsMeetAcross {
+        distance: 3.0,
+        largest: 2.1000000000000014,
+    };
+    assert!(
+        across.to_string().ends_with("wall that fits is 2.1"),
+        "{across}"
+    );
+    let collapses = R::Collapses {
+        distance: -2.4000000000000004,
+        radius: 2.1000000000000014,
+    };
+    assert_eq!(
+        collapses.to_string(),
+        "its offset by -2.4 collapses (a radius of curvature 2.1)"
     );
     // the face the kernel sets on a failure whose reason names none (a draft's face without a
     // surface) is the one said
