@@ -8,6 +8,10 @@
 //! the caller's folder scope (`solidcraft_io::vfs`), as the files a link names do; a link that
 //! the scope or the network rules refuse is not followed.
 //!
+//! A design's `document.json` is read whole, and an assembly's can be large, so the scan reads
+//! several designs at once, and keeps what it read for the next scans of this process: a design
+//! whose file has the same size, times and identity is not read again.
+//!
 //! Propagating opens each parent in a session of its own, never the caller's: it runs
 //! `component.update_links` there as the user would, saves it, and drops it, so the design open
 //! in the caller's session is neither replaced nor changed.
@@ -15,6 +19,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -99,6 +105,7 @@ struct Design {
 }
 
 /// What reading a folder of designs found.
+#[derive(Default)]
 struct Scan {
     designs: Vec<Design>,
     truncated: bool,
@@ -127,14 +134,225 @@ fn key_of(file: &Path, known: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     known.entry(file.to_path_buf()).or_insert_with(|| real_file(file).unwrap_or_else(|| file.to_path_buf())).clone()
 }
 
-/// Read the link information of every `.sc` design under `root`, within the caps. `link_budget`:
-/// the most links followed over the whole scan ([`MAX_TOTAL_LINKS`]).
-fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budget: usize) -> Result<Scan> {
-    let mut out = Scan { designs: Vec::new(), truncated: false, unreadable: Vec::new(), unreadable_count: 0, warnings: Vec::new() };
+/// Designs read at once by a scan. Each reader holds one design's whole `document.json` while it
+/// reads it, so they are few.
+const READERS: usize = 4;
+
+/// Designs read together ahead of the scan: a scan that is cancelled, or that reaches a cap, waits
+/// for one such batch at most.
+const READ_AHEAD: usize = 32;
+
+/// The most designs whose links are kept between scans ([`MEMORY`]).
+const MAX_REMEMBERED: usize = 2 * MAX_DESIGNS;
+
+/// The most link names kept between scans, all designs together.
+const MAX_REMEMBERED_LINKS: usize = 2 * MAX_TOTAL_LINKS;
+
+/// A design's links are kept only if its file was last written at least this long before they
+/// were read: a file written again within one tick of its file system's clock (two seconds on FAT)
+/// could keep its time and its size.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// What the links read from a design depend on: its file's version and the design size limit
+/// ([`solidcraft_io::design_link_paths_version`]).
+type Version = (solidcraft_io::vfs::FileVersion, usize);
+
+/// What reading a design's links gave: the files they name, or why it failed.
+type LinkRead = std::result::Result<Vec<String>, String>;
+
+/// The links read from one design file.
+struct Remembered {
+    version: Version,
+    names: Vec<String>,
+    /// When it was last used ([`Memory::clock`]).
+    used: u64,
+}
+
+/// The links of the designs earlier scans read, by file, for every scan of this process: a design
+/// whose file has not changed since is not read again.
+struct Memory {
+    designs: BTreeMap<String, Remembered>,
+    /// Link names kept, all designs together.
+    links: usize,
+    clock: u64,
+}
+
+static MEMORY: Mutex<Memory> = Mutex::new(Memory { designs: BTreeMap::new(), links: 0, clock: 0 });
+
+fn remembered() -> MutexGuard<'static, Memory> {
+    MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Memory {
+    /// The links read from `file` when it was at `version`, if they are kept.
+    fn recall(&mut self, file: &str, version: &Version) -> Option<Vec<String>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let kept = self.designs.get_mut(file).filter(|kept| kept.version == *version)?;
+        kept.used = clock;
+        Some(kept.names.clone())
+    }
+
+    /// Keep the links read from `file` at `version`. Past the caps, the designs used least
+    /// recently give way until a quarter is free.
+    fn keep(&mut self, file: String, version: Version, names: Vec<String>) {
+        self.clock += 1;
+        self.links = self.links.saturating_add(names.len());
+        if let Some(old) = self.designs.insert(file, Remembered { version, names, used: self.clock }) {
+            self.links = self.links.saturating_sub(old.names.len());
+        }
+        if self.designs.len() <= MAX_REMEMBERED && self.links <= MAX_REMEMBERED_LINKS {
+            return;
+        }
+        let mut by_use: Vec<(u64, String)> = self.designs.iter().map(|(file, kept)| (kept.used, file.clone())).collect();
+        by_use.sort_unstable();
+        for (_, file) in by_use {
+            if self.designs.len() <= MAX_REMEMBERED / 4 * 3 && self.links <= MAX_REMEMBERED_LINKS / 4 * 3 {
+                break;
+            }
+            if let Some(gone) = self.designs.remove(&file) {
+                self.links = self.links.saturating_sub(gone.names.len());
+            }
+        }
+    }
+}
+
+/// Whether a file last written at `modified` was settled when a read started at `started`
+/// ([`SETTLED`]). A time ahead of the clock is not.
+fn settled(modified: SystemTime, started: SystemTime) -> bool {
+    started.duration_since(modified).is_ok_and(|age| age >= SETTLED)
+}
+
+/// The links of each of `files`: kept from an earlier scan when the file has not changed since,
+/// else read, several at once.
+fn read_links(files: Vec<PathBuf>) -> Vec<(PathBuf, LinkRead)> {
+    let started = SystemTime::now();
+    let versions: Vec<(PathBuf, String, Option<Version>)> = files
+        .into_iter()
+        .map(|file| {
+            let text = show(&file);
+            let version = solidcraft_io::design_link_paths_version(&text);
+            (file, text, version)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(versions.len());
+    let mut missing = Vec::new();
+    {
+        let mut memory = remembered();
+        for (file, text, version) in versions {
+            match version.as_ref().and_then(|version| memory.recall(&text, version)) {
+                Some(names) => out.push((file, Ok(names))),
+                None => missing.push((file, text, version)),
+            }
+        }
+    }
+    let read = |text: &str| solidcraft_io::read_design_link_paths(text).map_err(|e| e.to_string());
+    let results: Vec<LinkRead> = if missing.len() <= 1 || cfg!(target_arch = "wasm32") {
+        missing.iter().map(|(_, text, _)| read(text)).collect()
+    } else {
+        // The readers keep the caller's folder scope and allowed hosts, and count their reads for it.
+        let caller = std::thread::current().id();
+        let files = solidcraft_io::vfs::ThreadContext::current();
+        let done = solidcraft_kernel::map_on_threads(&missing, READERS, |(_, text, _)| {
+            if std::thread::current().id() == caller {
+                (read(text), 0)
+            } else {
+                files.run(|| {
+                    let before = solidcraft_io::design_link_reads();
+                    let links = read(text);
+                    (links, solidcraft_io::design_link_reads().saturating_sub(before))
+                })
+            }
+        });
+        done.into_iter()
+            .zip(&missing)
+            .map(|(done, (_, text, _))| match done {
+                Some((links, reads)) => {
+                    solidcraft_io::add_design_link_reads(reads);
+                    links
+                }
+                // A reader that was lost: read it here.
+                None => read(text),
+            })
+            .collect()
+    };
+    let mut kept = Vec::new();
+    for ((file, text, version), links) in missing.into_iter().zip(results) {
+        if let (Ok(names), Some(version)) = (&links, version)
+            && settled(version.0.modified(), started)
+        {
+            kept.push((text, version, names.clone()));
+        }
+        out.push((file, links));
+    }
+    if !kept.is_empty() {
+        let mut memory = remembered();
+        for (text, version, names) in kept {
+            memory.keep(text, version, names);
+        }
+    }
+    out
+}
+
+/// The design files a scan reads, in its order, read ahead in batches of [`READ_AHEAD`].
+struct Reads {
+    ahead: Vec<PathBuf>,
+    /// The next of `ahead` the scan asks for.
+    next: usize,
+    ready: HashMap<PathBuf, LinkRead>,
+}
+
+impl Reads {
+    /// The links of `file`, the next design the scan reads.
+    fn links(&mut self, file: &Path) -> LinkRead {
+        if self.ahead.get(self.next).is_some_and(|next| next == file) {
+            if !self.ready.contains_key(file) {
+                let batch: Vec<PathBuf> = self.ahead.iter().skip(self.next).take(READ_AHEAD).cloned().collect();
+                self.ready.extend(read_links(batch));
+            }
+            self.next += 1;
+        }
+        match self.ready.remove(file) {
+            Some(links) => links,
+            None => read_links(vec![file.to_path_buf()]).pop().map_or_else(|| Err("the design was not read".into()), |(_, links)| links),
+        }
+    }
+}
+
+/// A folder listing, or why it failed.
+type Listing = std::result::Result<Vec<String>, String>;
+
+/// Folder listings. The look ahead of a scan lists the folders first and keeps what it found
+/// (`keep`); the scan then takes each listing once. One not kept is made when asked.
+#[derive(Default)]
+struct Listings {
+    keep: bool,
+    kept: HashMap<(String, bool), Listing>,
+}
+
+impl Listings {
+    /// The files directly in `dir`, or with `folders` its folders.
+    fn list(&mut self, dir: &str, folders: bool) -> Listing {
+        let key = (dir.to_string(), folders);
+        if let Some(found) = self.kept.remove(&key) {
+            return found;
+        }
+        let found = if folders { solidcraft_io::vfs::dirs_in(dir, MAX_FOLDERS) } else { solidcraft_io::vfs::files_in(dir, FILES_PER_FOLDER) };
+        let found = found.map_err(|e| e.to_string());
+        if self.keep {
+            self.kept.insert(key, found.clone());
+        }
+        found
+    }
+}
+
+/// Walk the folders under `root` in the scan's order (depth first, by name), giving `design` each
+/// design file met until it answers false. The folders that cannot be read and the folder caps
+/// reached go into `out`.
+fn walk(root: &Path, cmd: &str, listings: &mut Listings, out: &mut Scan, mut design: impl FnMut(PathBuf, &mut Scan) -> bool) -> Result<()> {
     let mut folders = 0usize;
-    let mut followed = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    'walk: while let Some((dir, level)) = stack.pop() {
+    while let Some((dir, level)) = stack.pop() {
         if folders >= MAX_FOLDERS {
             out.truncated = true;
             out.warnings.push(format!("more than {MAX_FOLDERS} folders under the root: the scan stopped, so some designs were not read"));
@@ -142,69 +360,22 @@ fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budg
         }
         folders += 1;
         let shown = show(&dir);
-        let files = match solidcraft_io::vfs::files_in(&shown, FILES_PER_FOLDER) {
+        let files = match listings.list(&shown, false) {
             Ok(files) => files,
             Err(e) if level == 0 => return Err(bad(cmd, format!("`root` {shown}: {e}"))),
             Err(e) => {
                 out.truncated = true;
-                out.unreadable(&dir, e.to_string());
+                out.unreadable(&dir, e);
                 continue;
             }
         };
         for file in files {
             let file = PathBuf::from(file);
-            if !solidcraft_io::is_design_container_path(&file) {
-                continue;
-            }
-            // Every design looked at counts, one that does not read too.
-            if out.designs.len() + out.unreadable_count >= MAX_DESIGNS {
-                out.truncated = true;
-                out.warnings.push(format!("more than {MAX_DESIGNS} designs under the root: the scan stopped, so some were not read"));
-                break 'walk;
-            }
-            if solidcraft_doc::progress::cancelled() {
-                out.truncated = true;
-                out.warnings.push("the scan was cancelled: some designs were not read".into());
-                break 'walk;
-            }
-            let text = show(&file);
-            let mut names = match solidcraft_io::read_design_link_paths(&text) {
-                Ok(names) => names,
-                Err(e) => {
-                    out.unreadable(&file, e.to_string());
-                    continue;
-                }
-            };
-            if names.len() > MAX_LINKS {
-                out.truncated = true;
-                out.warnings.push(format!("{text} names more than {MAX_LINKS} links: only the first were followed"));
-                names.truncate(MAX_LINKS);
-            }
-            // The whole scan follows a bounded number of links: the design that reaches the cap is
-            // kept with the links that fit, and no further design is read.
-            let over_budget = followed + names.len() > link_budget;
-            if over_budget {
-                names.truncate(link_budget - followed);
-            }
-            followed += names.len();
-            let links = names
-                .iter()
-                .map(|name| absolute(&resolve(Some(text.as_str()), name)))
-                // A link the caller may not reach is not followed, and nothing asks the disk about it.
-                .filter(|link| solidcraft_io::vfs::check_design_path(&show(link), Some(text.as_str())).is_ok())
-                .map(|link| key_of(&link, known))
-                .collect();
-            let key = key_of(&file, known);
-            out.designs.push(Design { file, key, links });
-            if over_budget {
-                out.truncated = true;
-                out.warnings.push(format!(
-                    "more than {link_budget} links followed under the root: the scan stopped, so some designs and links were not read"
-                ));
-                break 'walk;
+            if solidcraft_io::is_design_container_path(&file) && !design(file, &mut *out) {
+                return Ok(());
             }
         }
-        match solidcraft_io::vfs::dirs_in(&shown, MAX_FOLDERS) {
+        match listings.list(&shown, true) {
             Ok(dirs) if level >= MAX_FOLDER_DEPTH => {
                 if !dirs.is_empty() {
                     out.truncated = true;
@@ -221,10 +392,77 @@ fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budg
             ),
             Err(e) => {
                 out.truncated = true;
-                out.unreadable(&dir, e.to_string());
+                out.unreadable(&dir, e);
             }
         }
     }
+    Ok(())
+}
+
+/// Read the link information of every `.sc` design under `root`, within the caps. `link_budget`:
+/// the most links followed over the whole scan ([`MAX_TOTAL_LINKS`]).
+fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budget: usize) -> Result<Scan> {
+    // The folders are listed first, for the designs to be read ahead several at once; the scan
+    // then goes through the same listings in the same order.
+    let mut listings = Listings { keep: true, ..Listings::default() };
+    let mut ahead = Vec::new();
+    walk(root, cmd, &mut listings, &mut Scan::default(), |file, _| {
+        ahead.push(file);
+        ahead.len() <= MAX_DESIGNS && !solidcraft_doc::progress::cancelled()
+    })?;
+    listings.keep = false;
+    let mut reads = Reads { ahead, next: 0, ready: HashMap::new() };
+    let mut out = Scan::default();
+    let mut followed = 0usize;
+    walk(root, cmd, &mut listings, &mut out, |file, out| {
+        // Every design looked at counts, one that does not read too.
+        if out.designs.len() + out.unreadable_count >= MAX_DESIGNS {
+            out.truncated = true;
+            out.warnings.push(format!("more than {MAX_DESIGNS} designs under the root: the scan stopped, so some were not read"));
+            return false;
+        }
+        if solidcraft_doc::progress::cancelled() {
+            out.truncated = true;
+            out.warnings.push("the scan was cancelled: some designs were not read".into());
+            return false;
+        }
+        let text = show(&file);
+        let mut names = match reads.links(&file) {
+            Ok(names) => names,
+            Err(e) => {
+                out.unreadable(&file, e);
+                return true;
+            }
+        };
+        if names.len() > MAX_LINKS {
+            out.truncated = true;
+            out.warnings.push(format!("{text} names more than {MAX_LINKS} links: only the first were followed"));
+            names.truncate(MAX_LINKS);
+        }
+        // The whole scan follows a bounded number of links: the design that reaches the cap is
+        // kept with the links that fit, and no further design is read.
+        let over_budget = followed + names.len() > link_budget;
+        if over_budget {
+            names.truncate(link_budget - followed);
+        }
+        followed += names.len();
+        let links = names
+            .iter()
+            .map(|name| absolute(&resolve(Some(text.as_str()), name)))
+            // A link the caller may not reach is not followed, and nothing asks the disk about it.
+            .filter(|link| solidcraft_io::vfs::check_design_path(&show(link), Some(text.as_str())).is_ok())
+            .map(|link| key_of(&link, known))
+            .collect();
+        let key = key_of(&file, known);
+        out.designs.push(Design { file, key, links });
+        if over_budget {
+            out.truncated = true;
+            out.warnings
+                .push(format!("more than {link_budget} links followed under the root: the scan stopped, so some designs and links were not read"));
+            return false;
+        }
+        true
+    })?;
     Ok(out)
 }
 
