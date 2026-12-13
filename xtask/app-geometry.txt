@@ -821,7 +821,7 @@ crates/engine/src/mesh_lines/scene.rs:drawing_from components=2
 crates/engine/src/mesh_lines/scene.rs:edge_on dot=1,triangles=1
 crates/engine/src/mesh_lines/scene.rs:rectangle components=8
 crates/engine/src/mesh_lines/scene.rs:triangle triangles=1
-crates/engine/src/pick_pieces.rs:grouped_selection_in triangles=1
+crates/engine/src/pick_pieces.rs:grouped_with triangles=1
 crates/engine/src/point_cloud_pick.rs:pick_cloud_ray dot=1,normalized=1
 crates/engine/src/point_cloud_pick.rs:pick_cloud_screen dot=1,normalized=1
 crates/engine/src/render_lights.rs:patch cross=2
