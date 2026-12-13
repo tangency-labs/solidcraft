@@ -533,6 +533,58 @@ fn a_placed_part_is_drawn_on_its_own() {
     close(&mut host);
 }
 
+/// Where [`PopupApp`]'s menu opens, in the part's points: below the part, outside it.
+const MENU: egui::Rect = egui::Rect { min: egui::pos2(4.0, 24.0), max: egui::pos2(28.0, 36.0) };
+
+/// An eframe app whose ribbon part keeps a menu open below itself: the part `BLUE_SET`, the menu
+/// `CLICKED`, on the Foreground layer as egui's menus are.
+struct PopupApp;
+
+impl eframe::App for PopupApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        craft_embed::surfaces::show(&ctx, Role::Ribbon, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, BLUE_SET);
+            egui::Area::new(egui::Id::unique("menu")).order(egui::Order::Foreground).fixed_pos(MENU.min).show(ui.ctx(), |ui| {
+                ui.painter().rect_filled(MENU, 0.0, CLICKED);
+                ui.allocate_rect(MENU, egui::Sense::click());
+            });
+        });
+        ui.painter().rect_filled(ui.max_rect(), 0.0, BASE);
+    }
+}
+
+/// A placed part's menu reaches past the part into the room the host gave it: the guest draws it
+/// on its own and says where, and the host shows it there.
+#[test]
+fn a_parts_menu_reaches_past_it() {
+    if craft_embed::is_embedded() {
+        let parts = vec![Part { role: Role::Ribbon, name: "The app's tools".into() }];
+        let options = craft_embed::eframe_guest::Options { parts, ..Default::default() };
+        craft_embed::eframe_guest::run("PopupApp", Vec::new(), options, Box::new(|_| Ok(Box::new(PopupApp)))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_parts_menu_reaches_past_it", config(SIZE.0, SIZE.1, Vec::new()));
+    // The part at the top of a 64 × 64 window, which is its room.
+    host.place_part_in(Role::Ribbon, PART.0, PART.1, 1.0, Some([0.0, 0.0, 64.0, 64.0]));
+    until_surface(&gpu, &mut host, Surface::Part(Role::Ribbon), "the part on its own", |pixels, width, height| {
+        (width, height) == PART && inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(BLUE_SET)))
+    });
+    // egui fades a new menu in: its first frames are fainter.
+    let mut seen = Vec::new();
+    let rect = until("the menu on its own, faded in", || {
+        poll(&mut host, &mut seen);
+        let (rect, frame) = host.popups_of(Role::Ribbon)?;
+        assert_eq!((frame.width, frame.height), (MENU.width() as u32, MENU.height() as u32), "the menu's size");
+        let pixels = read_back(&gpu, frame.view.texture(), frame.width, frame.height);
+        inner_pixels(&pixels, frame.width, frame.height).all(|p| close_to(p, bgra(CLICKED))).then_some(rect)
+    });
+    assert_eq!(rect, [MENU.min.x, MENU.min.y, MENU.width(), MENU.height()], "where the menu is, outside the part");
+    close(&mut host);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Feature `commands`: the host runs the guest's commands
 // ---------------------------------------------------------------------------------------------
@@ -1251,7 +1303,8 @@ fn host_close_ends_guest_cleanly() {
 fn protocol_mismatch_is_refused() {
     if craft_embed::is_embedded() {
         let (mut tx, mut rx) = craft_embed::channel::connect_to_host().expect("channel");
-        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new(), parts: Vec::new() }).expect("send Hello");
+        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new(), parts: Vec::new() })
+            .expect("send Hello");
         // The host never welcomes it: what arrives, if anything, is `Close` from the host's `Drop`,
         // then the end of the channel.
         while let Ok((message, _)) = rx.recv_with_fds::<HostToGuest>() {

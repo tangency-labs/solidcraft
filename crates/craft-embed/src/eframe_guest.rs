@@ -54,6 +54,7 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
     }
     if !options.parts.is_empty() {
         features.push(crate::protocol::SURFACES);
+        features.push(crate::protocol::POPUPS);
     }
     if options.commands {
         features.push(crate::protocol::COMMANDS);
@@ -242,7 +243,13 @@ pub(crate) fn pace(
             }
         }
         if closing {
-            let step = Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
+            let step = Step {
+                closing: true,
+                tool_sets: tool_sets.take(),
+                saves: std::mem::take(&mut saves),
+                runs: std::mem::take(&mut runs),
+                designs: std::mem::take(&mut designs),
+            };
             draw(guest, offscreen, None, step)?;
             if !guest.host_gone() {
                 guest.goodbye();
@@ -253,7 +260,13 @@ pub(crate) fn pace(
         // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
         // panel waits until the panel shows.)
         if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && drawable(guest)) {
-            let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
+            let step = Step {
+                closing: false,
+                tool_sets: tool_sets.take(),
+                saves: std::mem::take(&mut saves),
+                runs: std::mem::take(&mut runs),
+                designs: std::mem::take(&mut designs),
+            };
             let pass = draw(guest, offscreen, None, step)?;
             if pass.close {
                 guest.goodbye();
@@ -283,7 +296,13 @@ pub(crate) fn pace(
         };
 
         let started = Instant::now();
-        let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
+        let step = Step {
+            closing: false,
+            tool_sets: tool_sets.take(),
+            saves: std::mem::take(&mut saves),
+            runs: std::mem::take(&mut runs),
+            designs: std::mem::take(&mut designs),
+        };
         let pass = draw(guest, offscreen, index, step)?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {

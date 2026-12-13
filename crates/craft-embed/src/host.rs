@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
 use crate::protocol::{
-    AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, GuestToHost, HostToGuest, LAYER3D, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet, VIEW,
-    ViewState,
+    AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, GuestToHost, HostToGuest, LAYER3D, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface,
+    ToolSet, VIEW, ViewState,
 };
 use crate::surface::{self, ImportSource, SharedTexture};
 
@@ -79,6 +79,25 @@ pub struct Frame {
 }
 
 /// One of the guest's surfaces as the host holds it: its textures and the frame on show.
+impl Placed {
+    /// The `PartPlaced` that tells the guest how this part is placed.
+    fn message(&self) -> HostToGuest {
+        let (width, height, pixels_per_point) = self.size;
+        HostToGuest::PartPlaced { role: self.role, width, height, pixels_per_point, room: self.room }
+    }
+}
+
+/// A part placed on its own (feature `surfaces`): the size and room it was placed with, its frames,
+/// and its popups' frames and where they are (feature `popups`).
+struct Placed {
+    role: Role,
+    size: (u32, u32, f32),
+    room: Option<[f32; 4]>,
+    view: View,
+    popups: View,
+    popups_at: Option<[f32; 4]>,
+}
+
 #[derive(Default)]
 struct View {
     pool: Vec<SharedTexture>,
@@ -103,7 +122,7 @@ pub struct Host {
     clear: Option<[f32; 4]>,
     panel: View,
     /// The parts placed on their own (feature `surfaces`), with the size they were placed at.
-    parts: Vec<(Role, (u32, u32, f32), View)>,
+    parts: Vec<Placed>,
     /// The parts the guest offered in `Hello`.
     offered: Vec<Part>,
     frame_rate: crate::stats::FrameRate,
@@ -224,10 +243,10 @@ impl Host {
                     self.offered = if self.speaks(SURFACES) { parts } else { Vec::new() };
                     // Parts placed before the guest said hello: the ones it offered.
                     let offered = &self.offered;
-                    self.parts.retain(|(role, _, _)| offered.iter().any(|part| part.role == *role));
-                    let early: Vec<(Role, (u32, u32, f32))> = self.parts.iter().map(|(role, size, _)| (*role, *size)).collect();
-                    for (role, (width, height, pixels_per_point)) in early {
-                        self.send(&mut events, &HostToGuest::PartPlaced { role, width, height, pixels_per_point });
+                    self.parts.retain(|placed| offered.iter().any(|part| part.role == placed.role));
+                    let early: Vec<HostToGuest> = self.parts.iter().map(Placed::message).collect();
+                    for message in early {
+                        self.send(&mut events, &message);
                     }
                     // The part of the panel the host's controls leave uncovered, said before the
                     // guest said hello.
@@ -280,6 +299,12 @@ impl Host {
                     }
                     if let Some(previous) = previous {
                         self.release_when_done(surface, previous.key);
+                    }
+                    events.push(HostEvent::Frame);
+                }
+                GuestToHost::PopupsShown { role, rect } => {
+                    if let Some(placed) = self.parts.iter_mut().find(|placed| placed.role == role) {
+                        placed.popups_at = rect;
                     }
                     events.push(HostEvent::Frame);
                 }
@@ -341,14 +366,16 @@ impl Host {
     fn view(&self, surface: Surface) -> Option<&View> {
         match surface {
             Surface::Panel => Some(&self.panel),
-            Surface::Part(role) => self.parts.iter().find(|(placed, _, _)| *placed == role).map(|(_, _, view)| view),
+            Surface::Part(role) => self.parts.iter().find(|placed| placed.role == role).map(|placed| &placed.view),
+            Surface::Popups(role) => self.parts.iter().find(|placed| placed.role == role).map(|placed| &placed.popups),
         }
     }
 
     fn view_mut(&mut self, surface: Surface) -> Option<&mut View> {
         match surface {
             Surface::Panel => Some(&mut self.panel),
-            Surface::Part(role) => self.parts.iter_mut().find(|(placed, _, _)| *placed == role).map(|(_, _, view)| view),
+            Surface::Part(role) => self.parts.iter_mut().find(|placed| placed.role == role).map(|placed| &mut placed.view),
+            Surface::Popups(role) => self.parts.iter_mut().find(|placed| placed.role == role).map(|placed| &mut placed.popups),
         }
     }
 
@@ -383,22 +410,40 @@ impl Host {
     /// Cheap to call every frame: it only sends when something changed. Ignored for a part the
     /// guest did not offer, once it has said hello.
     pub fn place_part(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32) {
+        self.place_part_in(role, width, height, pixels_per_point, None);
+    }
+
+    /// [`Host::place_part`] with the room its popups may use (feature `popups`): `[x, y, width,
+    /// height]` in the part's points from its top-left corner, around it (the host's window).
+    pub fn place_part_in(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32, room: Option<[f32; 4]>) {
         if self.connected && !self.offered.iter().any(|part| part.role == role) {
             return;
         }
         let size = (width.max(1), height.max(1), pixels_per_point);
-        match self.parts.iter_mut().find(|(placed, _, _)| *placed == role) {
-            Some((_, placed, _)) if *placed == size => return,
-            Some((_, placed, _)) => *placed = size,
-            None => self.parts.push((role, size, View::default())),
+        match self.parts.iter_mut().find(|placed| placed.role == role) {
+            Some(placed) if (placed.size, placed.room) == (size, room) => return,
+            Some(placed) => {
+                placed.size = size;
+                placed.room = room;
+            }
+            None => self.parts.push(Placed { role, size, room, view: View::default(), popups: View::default(), popups_at: None }),
         }
-        self.send_quietly(&HostToGuest::PartPlaced { role, width: size.0, height: size.1, pixels_per_point });
+        if let Some(message) = self.parts.iter().find(|placed| placed.role == role).map(Placed::message) {
+            self.send_quietly(&message);
+        }
+    }
+
+    /// Part `role`'s open menus and tooltips (feature `popups`): where they are, in the part's points
+    /// from its top-left corner, and their latest frame.
+    pub fn popups_of(&self, role: Role) -> Option<([f32; 4], &Frame)> {
+        let placed = self.parts.iter().find(|placed| placed.role == role)?;
+        Some((placed.popups_at?, placed.popups.frame.as_ref()?))
     }
 
     /// Stop showing part `role` on its own: the guest draws it inside the panel again.
     pub fn remove_part(&mut self, role: Role) {
         let before = self.parts.len();
-        self.parts.retain(|(placed, _, _)| *placed != role);
+        self.parts.retain(|placed| placed.role != role);
         if self.parts.len() != before {
             self.send_quietly(&HostToGuest::PartRemoved { role });
         }

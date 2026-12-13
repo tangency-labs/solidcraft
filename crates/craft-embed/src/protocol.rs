@@ -18,6 +18,12 @@ pub const DOCUMENT: (&str, u32) = ("document", 1);
 /// placed part has its own textures, frames and pointer input, named by [`Surface::Part`].
 pub const SURFACES: (&str, u32) = ("surfaces", 1);
 
+/// Feature `popups`, version 1: a placed part's menus and tooltips reach past the part. The host
+/// gives each part its `room` (`PartPlaced`), the guest lays the part's popups out inside it and
+/// draws them to [`Surface::Popups`], and says where (`PopupsShown`); the host shows them over
+/// everything else and sends the pointer over them to the part.
+pub const POPUPS: (&str, u32) = ("popups", 1);
+
 /// What a part of the guest's interface is, which says where a host puts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
@@ -67,6 +73,8 @@ pub enum Surface {
     #[default]
     Panel,
     Part(Role),
+    /// The open menus and tooltips of placed part `Role`, drawn on their own (feature `popups`).
+    Popups(Role),
 }
 
 /// Feature `commands`, version 1: the host runs one of the guest's own commands (`Run`), the way
@@ -268,6 +276,13 @@ pub enum GuestToHost {
         serial: u32,
         result: Result<serde_json::Value, String>,
     },
+    /// Part `role`'s open menus and tooltips cover `rect`, `[x, y, width, height]` in the part's
+    /// points inside its room, and are drawn to `Surface::Popups(role)` (feature `popups`); `None`:
+    /// none is open. Sent when it changes, before the frame that draws the popups there.
+    PopupsShown {
+        role: Role,
+        rect: Option<[f32; 4]>,
+    },
     /// The user changed the view in the guest's viewport (feature `view`). `serial` is the last
     /// `View` the guest had taken: a host that has sent a newer one since drops it.
     ViewChanged {
@@ -338,6 +353,11 @@ pub enum HostToGuest {
         width: u32,
         height: u32,
         pixels_per_point: f32,
+        /// Where the part's popups may go (feature `popups`): `[x, y, width, height]` in the part's
+        /// points, from its top-left corner, around the part (the host's window). The part alone
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<[f32; 4]>,
     },
     /// The host no longer shows part `role` on its own: the guest draws it inside the panel again.
     PartRemoved {
