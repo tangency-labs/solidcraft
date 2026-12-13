@@ -13123,7 +13123,8 @@ mod tests {
             (json!("shown"), Shown, json!(false)),
             (json!("hidden"), Hidden, json!(true)),
         ] {
-            let read = lenient(&json!({"hide_origin":saved, "zoom_reverse":true}));
+            // With the migration marker: a `false` without it reads as Automatic once.
+            let read = lenient(&json!({"hide_origin":saved, "origin_display_migrated":true, "zoom_reverse":true}));
             assert_eq!((read.hide_origin, read.zoom_reverse), (choice, true), "{saved}");
             assert_eq!(serde_json::to_value(&read).unwrap()["hide_origin"], written, "{saved}");
         }
