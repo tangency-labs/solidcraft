@@ -62,10 +62,11 @@ use crate::bspline::{self, MAX_DEGREE};
 use crate::outline::{Outline, Piece, Point, distance, less_gap, rotated};
 use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
 use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
+use cad_geom::det::DetMath;
+use cad_geom::interval::{gamma, next_up};
 use cad_values::{MAX_BEZIER_CTRL, Vec2};
 use solidcraft_kernel::affine::solve_banded;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
-use solidcraft_math::interval::{gamma, next_up};
 use solidcraft_math::prelude::*;
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
@@ -295,7 +296,7 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
             let angle = if at_end { start + sweep } else { *start };
             let s = sweep.signum();
             let at = if at_end { piece.end()? } else { piece.start()? };
-            if *radius > 0.0 && *sweep != 0.0 { exact([-angle.sin() * s, angle.cos() * s], at) } else { None }
+            if *radius > 0.0 && *sweep != 0.0 { exact([-angle.det_sin() * s, angle.det_cos() * s], at) } else { None }
         }
         Piece::Line { from, to, .. } => {
             exact((Vec2::from(*to) - Vec2::from(*from)).unit_above(0.0).map(Point::from)?, if at_end { *to } else { *from })

@@ -1,11 +1,22 @@
 ---
 name: solidcraft-checking
-description: Use alongside solidcraft-modeling and solidcraft-editing whenever you build, change or port a SolidCraft design. Checks for errors SolidCraft does not report (parameter ranges, every allowed value, exact STEP comparison), regression tests, designs kept in git, porting from build123d, CadQuery, OpenSCAD or STEP.
+description: Use alongside solidcraft-modeling and solidcraft-editing whenever you build, change or port a SolidCraft design. The build, check, fix loop (checks written before building, the analysis command for each), checks for errors SolidCraft does not report (parameter ranges, every allowed value, exact STEP comparison), regression tests, designs kept in git, porting from build123d, CadQuery, OpenSCAD or STEP.
 ---
 
 # SolidCraft checking
 
 `solidcraft-modeling` and `solidcraft-editing` cover the commands, plane axes, ids, edge picks and the MCP workflow: load the one that fits first. This skill adds checks for errors SolidCraft does not report, and the work around a design kept in a repo.
+
+## The check loop
+
+Work like coding with tests, but for CAD. One build that reports `ok` proves nothing.
+1. **Write the checks first,** before the first build call: each thing the result must satisfy, the command that measures it, the number you expect (worked out by hand) and the tolerance. Critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance and interference through the whole motion, joint travel and degrees of freedom, mass only against a weight budget and capacity only for a container, manufacturability (inside radius, cutter reach), and that it still rebuilds after a parameter change. Never plan or check by volume.
+2. **Build** a stage. Before each command, say what it should change; read what it did (`report: true` on `batch`, `delta: true` on `execute`, or step mode) and compare. Judge each step: a refusal, a failing feature, or a wrong result that succeeded. Give the cause in one line and fix the cause.
+3. **Run the checks** with analysis commands and read the numbers. A screenshot is for the user to look at, never a check.
+4. **Fix** what failed, then run every check again, not only the one that failed. Repeat until all pass.
+5. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
+
+Which command answers each check, with a single-cylinder engine and a robot arm worked through: in SolidCraft's own chat or any MCP client, `skill_reference {"skill":"solidcraft-checking","file":"reference/check-loop.md"}`; elsewhere, `$SKILL/reference/check-loop.md`.
 
 `$SKILL` below is the folder this file is in (`~/.claude/skills/solidcraft-checking` for a user install). The count, circumscribed-polygon and sign facts were checked against SolidCraft 0.46.2; the remaining facts were last recorded against 0.21.0. `scripts/tests/test_facts.py` checks every trap and convention below, and the facts behind the corrections in `solidcraft-modeling`. After a SolidCraft upgrade, run the tests and fix the text where they fail:
 `PYTHONDONTWRITEBYTECODE=1 uv run --no-project --with pytest --with build123d pytest -p no:cacheprovider $SKILL/scripts/tests`
@@ -20,11 +31,24 @@ In `$SKILL/scripts/`:
 - `uv run --no-project --with build123d python $SKILL/scripts/compare_step.py actual.step expected.step` gives the exact volume of the difference between two STEP files and where it sits. It and the tests run OpenCASCADE through build123d as a separate tool, the way `tools/freecad-oracle` runs FreeCAD: SolidCraft does not use, link, vendor or ship any of it.
 - `solidcraft-cli snapshot <design or script> --out shot.png --view iso` renders a PNG to look at.
 
+## Checks in Python
+
+When you can run Python, a check that walks values or compares many numbers is shorter as a script with the `solidcraft` package from PyPI (`pip install solidcraft`) than as MCP tool calls, and its asserts can go straight into a test. Use the MCP tools directly without Python or for a single look. It runs an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer, and downloads its own version's CLI once without one ([docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md)):
+
+```python
+import solidcraft as sc
+
+with sc.headless("bracket.sc") as d:
+    d.mark()
+    d.call("parameters.change", name="L", expression="80")
+    print(d.changes())  # ~ Plate: vol 19200 -> 25600  bbox [0, 0, 0]..[80, 40, 8]  faces 6
+```
+
 ## Steps to add
 
 1. **Parameters and features.** Each parameter comment states the allowed range ("whole number, 4 or more"): the user reads it in the Parameters table, and SolidCraft enforces no range. Derive sizes from measured values, so that a count parameter changes how many features there are, not how big they are. An expression that more than one sketch or feature uses becomes a named parameter. Add the derived numbers the user needs (parts to print) and mark the driving parameters favourite (`parameters.favorite`). Give each thing the user thinks of (a port, a row of standoffs) its own feature, named after it, so it can be found and changed on its own. Choose the origin so that no sketch dimension reaches 0 for any allowed value (trap 1).
 2. **Every sketch at dof 0.** A sketch with dof left can solve to a different shape after a parameter change, without an error. `run.py` lists them.
-3. **Every allowed value.** One script of `parameters.change` commands walks each driving parameter to both ends of its range, one change after another, and back to the default, as edits in the app do: trap 1 shows only on the change after the one that reaches 0. Put a `document.inspect {measure: true}` after each end of a range and run the walk with `run.py walk.json --in <design>`. Every state must be clean: no `FAIL`, no `SKETCH`, and `BODY` volumes and centres of mass that match the values you compute for that state. A boolean retry can leave the geometry wrong with only a `WARN` line, and the volume shows it (trap 4); a sketch that comes back mirrored (trap 1) keeps the volume, so compare positions as well.
+3. **Every allowed value.** One script of `parameters.change` commands walks each driving parameter to both ends of its range, one change after another, and back to the default, as edits in the app do: trap 1 shows only on the change after the one that reaches 0. Put a `document.inspect {measure: true}` after each end of a range and run the walk with `run.py walk.json --in <design>`. Every state must be clean: no `FAIL`, no `SKETCH`, and `BODY` bounding boxes, hole positions and walls that match the values you compute for that state. A boolean retry can leave the geometry wrong with only a `WARN` line (trap 4), and a sketch can come back mirrored (trap 1): compare positions, not only sizes.
 4. **Exact check** when a port has a reference, or a volume gap leaves doubt: export STEP (`file.export {path, bodies}`) and run `compare_step.py`. Before porting, in SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-checking","file":"reference/porting.md"}`. Elsewhere, read `$SKILL/reference/porting.md`.
 5. **Parts to print.** Before an STL or 3MF export, run `body.print_faces` (in a script, or through `execute`): every body to print must be `set`, and `all_set` true. Export with `lay_on_print_faces: true` (see Finish in `solidcraft-modeling`), and compare the export's `print_faces` with the bodies you meant to lay.
 6. **Kept in a repo.** Save as `<name>.json` with `run.py build.json --save <name>.json`: a `.json` design stays plain JSON when it is saved again, so git diffs stay readable. Saving over a file leaves `<name>.json.bak`, so ignore `*.bak`. An assembly of linked designs (`component.insert_design`) or linked STEP files (`file.insert_step`) keeps a copy of each part's bodies, which is most of its file and changes with every part: save it once with `file.save {linked_bodies: false}` and its file keeps the links only, reads the bodies from the part files when it opens, and stays that way on later saves. A link keeps its bodies in the file all the same when its file is missing, has changed since the design read it, or has no record of what it read (run Update Links, then save again; the save's `warnings` name each such link), and so does a STEP file inserted with `reader: "cadmpeg"`. From then on the design file is the source, and changes go into it with `--in <design> --save <design>`. Copy `$SKILL/templates/test_design.py` next to the design, fill in its cases, set its tolerance as its comment says, and run it until it passes. Expected values come from an exact reference when porting, from hand calculation for simple shapes, or from a build the user has reviewed. After a change, update frozen values only where the change is meant to change them.

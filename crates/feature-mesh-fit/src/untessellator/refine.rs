@@ -16,6 +16,7 @@ use super::par::par_map;
 use super::supergroup::{fit_on, holds, worst_distance};
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 /// How many facets deep a group gives back from its boundary.
@@ -190,7 +191,7 @@ pub fn give_back(mesh: &Mesh, mut groups: Vec<Group>, owner: &mut [i64], dissolv
 pub fn adopt_slivers(mesh: &Mesh, mut groups: Vec<Group>, owner: &mut [i64], watch: &Watch) -> (Vec<Group>, usize) {
     use super::supergroup::worst_distance;
     let tol = mesh.exact();
-    let cos = (2.0 * super::grow::tolerances(mesh).1.acos()).cos();
+    let cos = (2.0 * super::grow::tolerances(mesh).1.det_acos()).det_cos();
     let mut adopted = 0;
     for gi in 0..groups.len() {
         if watch.cancelled() {
@@ -459,7 +460,7 @@ fn around_axis(mesh: &Mesh, piece: &[usize], s: &Surface) -> Option<usize> {
         .flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k)))
         .map(|q| {
             let d = sub(q, at);
-            dot(d, v).atan2(dot(d, u))
+            dot(d, v).det_atan2(dot(d, u))
         })
         .collect();
     ang.sort_by(f64::total_cmp);
@@ -894,7 +895,7 @@ const CHORD_GROUPS: usize = 8;
 /// Returns how many fillets were found.
 pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
     let tol = mesh.exact();
-    let same = (0.1f64).to_radians().cos();
+    let same = (0.1f64).to_radians().det_cos();
     let facing = |f: &[usize]| f.iter().fold([0.0; 3], |a, &t| add(a, scale(mesh.normals[t], mesh.areas[t])));
     // an exact plane group's plane, its normal facing as its facets do
     let wall = |g: &Group| match g.fit.map(|f| f.surface) {
@@ -943,7 +944,7 @@ pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch
         let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
         for a in 0..walls.len() {
             for b in a + 1..walls.len() {
-                let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).acos();
+                let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).det_acos();
                 if angle > FILLET_ANGLE && angle < std::f64::consts::PI - FILLET_ANGLE {
                     pairs.push((angle, a, b));
                 }
@@ -955,8 +956,10 @@ pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch
             let ((_, oa, na), (_, ob, nb)) = (walls[a], walls[b]);
             let axis = normalize(cross(na, nb));
             // the strip runs along the axis, facing between the two
-            let (x, y) = (dot(na, sn).clamp(-1.0, 1.0).acos(), dot(sn, nb).clamp(-1.0, 1.0).acos());
-            if dot(sn, axis).abs() > FILLET_TILT.sin() || !(x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0) {
+            let (x, y) = (dot(na, sn).clamp(-1.0, 1.0).det_acos(), dot(sn, nb).clamp(-1.0, 1.0).det_acos());
+            if dot(sn, axis).abs() > FILLET_TILT.det_sin()
+                || !(x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0)
+            {
                 continue;
             }
             fillet = ends.iter().find_map(|&h| {
@@ -1111,7 +1114,7 @@ pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], w
             let mut lines: Vec<V3> = Vec::new();
             for v in verts {
                 let u = normalize(across(v));
-                if !lines.iter().any(|&w| dot(u, w) >= COAXIAL_APART.cos()) {
+                if !lines.iter().any(|&w| dot(u, w) >= COAXIAL_APART.det_cos()) {
                     lines.push(u);
                 }
             }
@@ -1228,8 +1231,8 @@ fn continued_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: 
     verts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
     verts.dedup();
     let torus = |phi: f64, ln_r: f64| {
-        let n = add(scale(u, phi.cos()), scale(w, phi.sin()));
-        let major = ln_r.exp();
+        let n = add(scale(u, phi.det_cos()), scale(w, phi.det_sin()));
+        let major = ln_r.det_exp();
         Surface::Torus { axis: normalize(cross(t, n)), center: add(j, scale(n, major)), major, minor: rho }
     };
     let worst = |s: &Surface| verts.iter().map(|&v| s.distance(v).abs()).fold(0.0, f64::max);
@@ -1240,12 +1243,12 @@ fn continued_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: 
         let d = sub(add(mesh.centroids[f], scale(mesh.normals[f], side * rho)), j);
         across = add(across, sub(d, scale(t, dot(d, t))));
     }
-    let phi0 = if norm(across) > 0.0 { dot(across, w).atan2(dot(across, u)) } else { 0.0 };
-    let (mut phi, mut ln_r, mut best) = (phi0, (2.0 * rho).ln(), f64::INFINITY);
+    let phi0 = if norm(across) > 0.0 { dot(across, w).det_atan2(dot(across, u)) } else { 0.0 };
+    let (mut phi, mut ln_r, mut best) = (phi0, (2.0 * rho).det_ln(), f64::INFINITY);
     for a in 0..SPINE_BENDS {
         let p = phi0 + std::f64::consts::TAU * a as f64 / SPINE_BENDS as f64;
         for r in 0..SPINE_RADII {
-            let l = (1.05 * rho).ln() + (SPINE_REACH.ln() * r as f64 / (SPINE_RADII - 1) as f64);
+            let l = (1.05 * rho).det_ln() + (SPINE_REACH.det_ln() * r as f64 / (SPINE_RADII - 1) as f64);
             let c = worst(&torus(p, l));
             if c < best {
                 (phi, ln_r, best) = (p, l, c);
@@ -1269,7 +1272,7 @@ fn continued_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: 
             step *= 0.5;
         }
     }
-    (ln_r.exp() > rho).then(|| (torus(phi, ln_r), best))
+    (ln_r.det_exp() > rho).then(|| (torus(phi, ln_r), best))
 }
 
 /// The torus of tube radius `rho` whose spine crosses the piece's (through `j` along `t`) in any direction (a fillet
@@ -1313,12 +1316,12 @@ fn kinked_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: f64
         let j = add(j, scale(t, x[4] * rho));
         let axis = normalize(add(a0, add(scale(u0, x[0]), scale(w0, x[1]))));
         let d0 = normalize(sub(c0, scale(axis, dot(c0, axis))));
-        let n = add(scale(d0, x[2].cos()), scale(cross(axis, d0), x[2].sin()));
-        let major = x[3].exp();
+        let n = add(scale(d0, x[2].det_cos()), scale(cross(axis, d0), x[2].det_sin()));
+        let major = x[3].det_exp();
         Surface::Torus { axis, center: add(j, scale(n, major)), major, minor: rho }
     };
     let worst = |s: &Surface| verts.iter().map(|&v| s.distance(v).abs()).fold(0.0, f64::max);
-    let mut x = [0.0, 0.0, 0.0, norm(c0).ln(), 0.0];
+    let mut x = [0.0, 0.0, 0.0, norm(c0).det_ln(), 0.0];
     let mut best = worst(&torus(x));
     let mut step = 0.1;
     let mut it = 0;
@@ -1355,7 +1358,7 @@ fn kinked_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: f64
             (x, best) = ([a, b, y[2], d, e], c);
         }
     }
-    (x[3].exp() > rho).then(|| (torus(x), best))
+    (x[3].det_exp() > rho).then(|| (torus(x), best))
 }
 
 /// continue_fillets from group `ki`, at the first of its ends where a torus goes on; whether one did.
@@ -1542,13 +1545,13 @@ fn continue_from(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], ki: us
                 let v = mesh.corner(f, c);
                 if let Some((p, _)) = spine_at(&torus, v) {
                     let r = normalize(sub(v, p));
-                    if !rows.iter().any(|&q| dot(q, r) >= COAXIAL_APART.cos()) {
+                    if !rows.iter().any(|&q| dot(q, r) >= COAXIAL_APART.det_cos()) {
                         rows.push(r);
                     }
                 }
             }
         }
-        let span = rows.iter().flat_map(|&a| rows.iter().map(move |&b| dot(a, b).clamp(-1.0, 1.0).acos())).fold(0.0, f64::max);
+        let span = rows.iter().flat_map(|&a| rows.iter().map(move |&b| dot(a, b).clamp(-1.0, 1.0).det_acos())).fold(0.0, f64::max);
         if rows.len() < SPINE_FACETS || span < SPINE_SPAN {
             continue;
         }
@@ -1742,7 +1745,7 @@ fn fillet_pieces(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, tol: f
     let tris = &groups[gi].tris;
     let mut strip_of: BTreeMap<usize, usize> = BTreeMap::new();
     let mut strips: Vec<Vec<usize>> = Vec::new();
-    let same = (0.1f64).to_radians().cos();
+    let same = (0.1f64).to_radians().det_cos();
     for &t in tris {
         if strip_of.contains_key(&t) || mesh.degenerate[t] {
             continue;
@@ -1817,7 +1820,7 @@ fn fillet_pieces(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, tol: f
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for a in 0..walls.len() {
         for b in a + 1..walls.len() {
-            let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).acos();
+            let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).det_acos();
             if angle > FILLET_ANGLE && angle < std::f64::consts::PI - FILLET_ANGLE {
                 pairs.push((angle, a, b));
             }
@@ -1836,11 +1839,11 @@ fn fillet_pieces(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, tol: f
         let between = |n: V3| {
             let p = sub(n, scale(axis, dot(n, axis)));
             let l = norm(p);
-            if l <= 0.0 || dot(n, axis).abs() > FILLET_TILT.sin() {
+            if l <= 0.0 || dot(n, axis).abs() > FILLET_TILT.det_sin() {
                 return false;
             }
             let p = scale(p, 1.0 / l);
-            let (x, y) = (dot(na, p).clamp(-1.0, 1.0).acos(), dot(p, nb).clamp(-1.0, 1.0).acos());
+            let (x, y) = (dot(na, p).clamp(-1.0, 1.0).det_acos(), dot(p, nb).clamp(-1.0, 1.0).det_acos());
             x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0
         };
         let cand: Vec<usize> = (0..strips.len())
@@ -2239,6 +2242,7 @@ pub fn regrow_freeform(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
     /// falls.
@@ -2249,7 +2253,7 @@ mod tests {
         let (u, v) = (perp([0.0, 0.0, 1.0]), cross([0.0, 0.0, 1.0], perp([0.0, 0.0, 1.0])));
         let at = |deg: f64, z: f64| {
             let a = deg.to_radians();
-            add(add(scale(u, a.cos()), scale(v, a.sin())), [0.0, 0.0, z])
+            add(add(scale(u, a.det_cos()), scale(v, a.det_sin())), [0.0, 0.0, z])
         };
         let degs = [-179.95, 179.95, -90.0, 0.0, 90.0, 135.0];
         let mut p = Vec::new();
@@ -2268,7 +2272,7 @@ mod tests {
     /// sphere pins down. A plane beside the rod that is no chord of it stays a plane.
     #[test]
     fn a_rod_going_on_from_its_ball_end() {
-        let ring = |a: f64| (a.to_radians().cos(), a.to_radians().sin());
+        let ring = |a: f64| (a.to_radians().det_cos(), a.to_radians().det_sin());
         let mut p: Vec<f64> = Vec::new();
         let mut quad = |q: [V3; 4]| {
             for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
@@ -2281,8 +2285,8 @@ mod tests {
         // the sphere: x from 0 down to -1 in 8 rings
         let at = |phi: f64, a: f64| {
             let (c, s) = ring(a);
-            let r = phi.to_radians().cos();
-            [-phi.to_radians().sin(), r * c, r * s]
+            let r = phi.to_radians().det_cos();
+            [-phi.to_radians().det_sin(), r * c, r * s]
         };
         for i in 0..8 {
             let (p0, p1) = (90.0 * i as f64 / 8.0, 90.0 * (i + 1) as f64 / 8.0);

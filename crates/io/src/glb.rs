@@ -16,6 +16,7 @@
 //! where it has them; Glass that scatters light inside it is refused, as glTF has no place for
 //! it. Image textures are refused by the engine, which knows the render setups that bind them.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -95,12 +96,12 @@ impl GlbMaterial {
         let glass = if thin {
             // A thin sheet has no volume in glTF: the light its thickness absorbs tints it.
             let t = if optics.thickness_mm.is_finite() { optics.thickness_mm.max(0.0) } else { 0.0 };
-            GlbGlass { tint: absorb.map(|a| (-a * t).exp()), thickness: 0.0, attenuation: None, dispersion: None, film: None }
+            GlbGlass { tint: absorb.map(|a| (-a * t).det_exp()), thickness: 0.0, attenuation: None, dispersion: None, film: None }
         } else {
             // Beer-Lambert: light keeps exp(-a d) of each channel over d millimetres, so over
             // 1 / (strongest a) it keeps exp(-a / strongest), and glTF's distance is in metres.
             let strongest = absorb.iter().copied().fold(0.0, f64::max);
-            let attenuation = (strongest > 0.0).then(|| (absorb.map(|a| (-a / strongest).exp()), 0.001 / strongest));
+            let attenuation = (strongest > 0.0).then(|| (absorb.map(|a| (-a / strongest).det_exp()), 0.001 / strongest));
             let dispersion = model.and_then(|m| m.dispersion).map(|d| 20.0 / d.abbe_number).filter(|d| d.is_finite() && *d >= 0.0);
             GlbGlass { tint: [1.0; 3], thickness: thickness(mesh), attenuation, dispersion, film: None }
         };
