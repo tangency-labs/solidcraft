@@ -5109,7 +5109,7 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
     const DEPTH: f64 = 0.2;
     const ZC: f64 = 15.0;
 
-    fn run_round_pocket(z_lo: f64, z_hi: f64, chamfer: f64) -> (f64, f64, [f64; 3]) {
+    fn run_round_pocket(z_lo: f64, z_hi: f64, chamfer: f64) -> (solidcraft_kernel::BodyMeasure, f64) {
         let mut s = Session::default();
         for (command, params) in [
             ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
@@ -5142,9 +5142,38 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
             assert!(validity.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}: {validity:?}");
             assert_eq!(body.shell_count(), 1, "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}");
         }
-        let m_band = solidcraft_kernel::measure(&state.body("Band").unwrap().body).unwrap();
+        let band_body = &state.body("Band").unwrap().body;
+        let sleeve_body = &state.body("Sleeve").unwrap().body;
+        let m_band = solidcraft_kernel::measure(band_body).unwrap();
+        assert!(
+            m_band.bbox.min.x >= -RADIUS - 1e-3 && m_band.bbox.max.x <= RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band x bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.y >= R - DEPTH - 1e-2 && m_band.bbox.max.y <= R + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band y bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.z >= ZC - RADIUS - 1e-3 && m_band.bbox.max.z <= ZC + RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band z bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        let tol = solidcraft_kernel::MeshTolerance::chord(0.001);
+        let band_mesh = band_body.mesh(&tol).unwrap();
+        let sleeve_mesh = sleeve_body.mesh(&tol).unwrap();
+        let in_pocket = Vec3::new(0.0, R - 0.05, ZC);
+        assert!(band_mesh.contains(in_pocket) && !sleeve_mesh.contains(in_pocket), "pocket interior should stay in Band");
+        for outside in [Vec3::new(1.0, R - 0.5, ZC), Vec3::new(0.0, R - 0.5, ZC), Vec3::new(0.0, -(R - 0.5), ZC)] {
+            assert!(!band_mesh.contains(outside) && sleeve_mesh.contains(outside), "point {outside:?} should be removed from Band");
+        }
+        if (chamfer - DEPTH).abs() < 1e-9 {
+            let in_chamfer = Vec3::new(0.30, R - DEPTH + 0.03, ZC);
+            assert!(!band_mesh.contains(in_chamfer) && sleeve_mesh.contains(in_chamfer), "full chamfer bevel should be outside Band");
+        }
         let sleeve = volume(&s, "Sleeve");
-        (m_band.volume, sleeve, [m_band.centroid.x, m_band.centroid.y, m_band.centroid.z])
+        (m_band, sleeve)
     }
 
     let cylinder = std::f64::consts::PI * R * R * HEIGHT;
@@ -5152,17 +5181,23 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
     let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
     let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * std::f64::consts::PI * RADIUS);
 
-    let (band, sleeve, centroid) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, DEPTH);
+    let (m_band, sleeve) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, DEPTH);
+    let band = m_band.volume;
+    assert_eq!(m_band.faces, 6, "touching full-chamfer Band faces: {:?}", m_band);
     assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
-    assert!(centroid[0].abs() < 1e-5, "Band centroid x not symmetric: {centroid:?}");
-    assert!((centroid[2] - ZC).abs() < 1e-5, "Band centroid z not centered at {ZC}: {centroid:?}");
+    assert!(m_band.centroid.x.abs() < 1e-5, "Band centroid x not symmetric: {:?}", m_band.centroid);
+    assert!((m_band.centroid.z - ZC).abs() < 1e-5, "Band centroid z not centered at {ZC}: {:?}", m_band.centroid);
 
-    let (band_wide, sleeve_wide, _) = run_round_pocket(14.5, 15.5, DEPTH);
+    let (m_wide, sleeve_wide) = run_round_pocket(14.5, 15.5, DEPTH);
+    let band_wide = m_wide.volume;
+    assert_eq!(m_wide.faces, 6, "wide full-chamfer Band faces: {:?}", m_wide);
     assert!((band_wide + sleeve_wide - cylinder).abs() < 1e-6 * cylinder, "band_wide {band_wide} + sleeve_wide {sleeve_wide} vs cylinder {cylinder}");
     assert!((band_wide - band).abs() < 1e-6, "band_wide {band_wide} vs touching band {band}");
 
-    let (band_half_chamfer, sleeve_half_chamfer, _) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, 0.1);
+    let (m_half, sleeve_half_chamfer) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, 0.1);
+    let band_half_chamfer = m_half.volume;
+    assert_eq!(m_half.faces, 8, "half-chamfer Band faces: {:?}", m_half);
     assert!(
         (band_half_chamfer + sleeve_half_chamfer - cylinder).abs() < 1e-6 * cylinder,
         "half chamfer conservation failed: {band_half_chamfer} + {sleeve_half_chamfer} vs {cylinder}"
