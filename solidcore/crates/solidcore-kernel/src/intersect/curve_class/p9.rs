@@ -218,7 +218,7 @@ fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve>
     g.curve(handle)
         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
 }
-fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
+pub(super) fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
     Ok(Curve::from(CrvOnSurf::new(
         k,
         uv.clone_for_evaluation()?,

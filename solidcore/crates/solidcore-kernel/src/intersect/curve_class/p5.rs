@@ -2057,15 +2057,30 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let pole = dist < summed
             && !classification.face_known_seam_free()
             && pole_of_face(geometry, vtx, classification.face())?;
+        let lifted_source = if pole && source.dim() == 2 {
+            classification
+                .face()
+                .and_then(|f| geometry.topology_entity(f))
+                .and_then(|(fb, ent)| match ent {
+                    EntityRef::Face(face_id) => fb.face(face_id).ok()?.surface.as_ref(),
+                    _ => None,
+                })
+                .map(|surf| super::p9::lifted(k, source, surf))
+                .transpose()?
+        } else {
+            None
+        };
+        let working_source = lifted_source.as_ref().unwrap_or(source);
         let cc_vtx_xsect_tol = if pole {
-            let reach = classification.source_reach_at_point(k, geometry, source, vertex_point)?;
+            let reach =
+                classification.source_reach_at_point(k, geometry, working_source, vertex_point)?;
             reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
         } else {
             summed
         };
-        let snap_dist = if pole {
-            let src_pt =
-                ignored(source.evaluate_point(k, sol.start.param(0)?))?.unwrap_or(Point3::UNDEF);
+        let snap_dist = if pole && working_source.dim() == 3 {
+            let src_pt = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
+                .unwrap_or(Point3::UNDEF);
             dist.max(src_pt.distance(vertex_point))
         } else {
             dist

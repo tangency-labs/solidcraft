@@ -1253,13 +1253,13 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        // A split strictly inside the interval (beyond `EFF_ZERO` rounding) may lie within
-        // `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances away in 3D on a
-        // large edge parameterised on `[0, 1]` (e.g. a 1e-4 split on an R = 10_000 sphere
-        // seam is at `t = 3.5e-9`). Check 3D arc length against the end vertex's tolerance
-        // before collapsing onto the end vertex; keep the parameter-zero snap when the end
-        // vertex carries no positive tolerance.
-        let min_param_gap = crate::math::EFF_ZERO * (1.0 + parameter.abs());
+        // A split strictly inside the interval (beyond `BSplineCurve::trim`'s `100 * scaled_zero`
+        // end-knot snap floor) may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting
+        // many tolerances away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 1e-4
+        // split on an R = 10_000 sphere seam is at `t = 3.5e-9`). Check 3D arc length against
+        // the end vertex's tolerance before collapsing onto the end vertex; keep the
+        // parameter-zero snap when the end vertex carries no positive tolerance.
+        let min_param_gap = 100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs());
         let mut near_start = parameter < interval.min() + min_param_gap;
         let mut near_end = parameter > interval.max() - min_param_gap;
         if !near_start && !near_end {

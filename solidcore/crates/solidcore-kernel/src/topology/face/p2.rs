@@ -3617,10 +3617,12 @@ pub fn fix_uv_trim_curves_notified(
     let mut uv_vertex = uv_domain.clamp_point(uv_vertex);
 
     // If either incident trim is an iso-curve lying strictly on a periodic seam boundary,
-    // keep the target UV point on that seam boundary whenever the 3D shift is within
-    // tolerance: a vertex drop near a singular pole carries parameter noise along the
-    // collapsing periodic direction, and pulling a long seam trim off its boundary tilts
-    // the trim across the face's fast interior (e.g. a sphere's equator).
+    // keep the target UV point on that seam boundary when the periodic direction collapses
+    // at the vertex (so pinning shifts the vertex by <= 1e-2 * tol_3d) while pulling the
+    // seam trim off its boundary would amplify that parameter noise across the face's fast
+    // interior (e.g. a sphere's equator) by more than 10x and > 1e-2 * tol_3d. Non-singular
+    // seams (cylinders, cones away from the apex) have uniform speed along the seam and are
+    // left untouched.
     {
         let surf = surface_deref(b, curr_face)?;
         let closed_u = surf
@@ -3633,33 +3635,59 @@ pub fn fix_uv_trim_curves_notified(
             let curr_c = held_curve(b, curr_holder)?;
             let prev_c = held_curve(b, prev_holder)?;
             let mut candidate = uv_vertex;
+            let mut seam_trim: Option<&Curve> = None;
             if closed_u {
                 for bound in [nat_domain.min().x, nat_domain.max().x] {
-                    if (trim_lies_on_iso(k, curr_c, true, bound)?
-                        || trim_lies_on_iso(k, prev_c, true, bound)?)
-                        && (uv_vertex.x - bound).abs() <= min_domain_size / 20.0
-                    {
-                        candidate.x = bound;
-                        break;
+                    if (uv_vertex.x - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
                     }
                 }
             }
             if closed_v {
                 for bound in [nat_domain.min().y, nat_domain.max().y] {
-                    if (trim_lies_on_iso(k, curr_c, false, bound)?
-                        || trim_lies_on_iso(k, prev_c, false, bound)?)
-                        && (uv_vertex.y - bound).abs() <= min_domain_size / 20.0
-                    {
-                        candidate.y = bound;
-                        break;
+                    if (uv_vertex.y - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
                     }
                 }
             }
             if candidate != uv_vertex {
-                let before_3d = surf.evaluate_point(k, uv_vertex)?;
-                let snapped_3d = surf.evaluate_point(k, candidate)?;
-                if snapped_3d.distance(before_3d) <= 1e-2 * tol_3d {
-                    uv_vertex = candidate;
+                if let Some(trim) = seam_trim {
+                    let before_3d = surf.evaluate_point(k, uv_vertex)?;
+                    let snapped_3d = surf.evaluate_point(k, candidate)?;
+                    let shift_at_vtx = snapped_3d.distance(before_3d);
+                    if shift_at_vtx <= 1e-2 * tol_3d {
+                        let ivl = trim.natural_interval();
+                        let mid = trim.evaluate_point(k, 0.5 * (ivl.min() + ivl.max()))?;
+                        let mid_uv = Point2::new(mid.x, mid.y);
+                        let tilted_uv = uv_domain.clamp_point(Point2::new(
+                            mid_uv.x + 0.5 * (uv_vertex.x - candidate.x),
+                            mid_uv.y + 0.5 * (uv_vertex.y - candidate.y),
+                        ));
+                        let mid_3d = surf.evaluate_point(k, mid_uv)?;
+                        let tilted_3d = surf.evaluate_point(k, tilted_uv)?;
+                        let tilt_at_mid = tilted_3d.distance(mid_3d);
+                        if tilt_at_mid > 10.0 * shift_at_vtx && tilt_at_mid > 1e-2 * tol_3d {
+                            uv_vertex = candidate;
+                        }
+                    }
                 }
             }
         }
