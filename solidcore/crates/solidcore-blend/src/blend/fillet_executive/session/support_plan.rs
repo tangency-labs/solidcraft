@@ -33,7 +33,6 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3};
-use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::LazyBrep;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::topology::face::p2 as face2;
@@ -668,10 +667,12 @@ impl Reader<'_, '_> {
                 let Some(foot) = rolling.foot_of(centre) else {
                     return Ok(None);
                 };
-                let Ok(drop) = edge_closest_point(self.k, b, e, foot) else {
+                // an edge with no closest point carries no crossing; a query that stops or
+                // fails says nothing of the edge and is passed on
+                let Some(drop) = crate::query::edge::closest_point(self.k, b, e, foot)? else {
                     continue;
                 };
-                let off = drop.closest.distance;
+                let off = drop.distance;
                 if off > self.tol.max(edge_tol) {
                     continue;
                 }
@@ -1729,6 +1730,79 @@ mod tests {
             assert_eq!(vector, Vec3::new(1.0, 0.0, 0.0));
         }
         assert_eq!(proven_line(&quintic(1.0e-6)).unwrap(), None);
+    }
+
+    /// The roots on a face of a box: the rail on the top, with the ball against the wall
+    /// `x = 10`, ends on the top's two edges square to the wall, a radius from it, each root
+    /// dropped onto its edge by the edge's closest-point query. (That query polls no
+    /// cancellation on a line; the stops it can return come from a proof-work allowance, which
+    /// only the kernel crate can attach, so a stop is not injected here.)
+    #[test]
+    fn the_rail_on_a_box_s_top_ends_on_the_two_edges_square_to_the_wall() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let target = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let k = k;
+        let (tol, r) = (2.0e-5, 1.0);
+        let middle = Point3::new(5.0, 10.0, 15.0);
+        // the faces z = 30 (rolled on) and x = 10 (the other support), the ball inside
+        let support = |k: &Kernel, at: Point3| {
+            let face = target
+                .faces()
+                .ids()
+                .find(|&f| {
+                    face_quadric(k, &target, f, tol).unwrap().is_some_and(|q| {
+                        q.dir.dot(at - q.point).abs() < 1e-9 && q.dir.dot(at - middle).abs() > 1.0
+                    })
+                })
+                .unwrap();
+            let quadric = face_quadric(k, &target, face, tol).unwrap().unwrap();
+            Support {
+                face,
+                quadric,
+                offset: r * quadric.dir.dot(middle - quadric.point).signum(),
+            }
+        };
+        let top = support(&k, Point3::new(5.0, 10.0, 30.0));
+        let wall = support(&k, Point3::new(10.0, 10.0, 15.0));
+        let (top_offset, wall_offset) = (
+            top.offset_quadric(tol).unwrap(),
+            wall.offset_quadric(tol).unwrap(),
+        );
+        let start = match spine_locus(&top_offset, &wall_offset, middle).unwrap() {
+            Locus::Line { origin, .. } => origin,
+            Locus::Trig { .. } => panic!("two planes"),
+        };
+        assert!(start.distance(Point3::new(9.0, 10.0, 29.0)) < 1e-12);
+        let spine =
+            spine_through(&top_offset, &wall_offset, start, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+        let search = |k: &Kernel| {
+            let mut lazy = LazyBrep::from(&target);
+            Reader {
+                k,
+                lazy: &mut lazy,
+                tol,
+                tangency: 0.01,
+            }
+            .candidates(0, &top, wall.face, &wall_offset, &spine, start)
+        };
+        // the rail on the top ends on its edges y = 0 and y = 20, a radius from the wall
+        let all = search(&k).unwrap().unwrap();
+        let mut feet: Vec<f64> = all.iter().map(|c| c.centre.y).collect();
+        feet.sort_by(f64::total_cmp);
+        assert_eq!(feet, [0.0, 20.0]);
+        assert!(all
+            .iter()
+            .all(|c| c.clean && (c.centre.x - 9.0).abs() < 1e-12));
+        for c in &all {
+            let on_edge = edge::curve(&target, c.edge)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, c.edge_param)
+                .unwrap();
+            assert!(on_edge.distance(Point3::new(9.0, c.centre.y, 30.0)) < 1e-12);
+            assert!((c.advance - (c.centre.y - 10.0)).abs() < 1e-12, "{c:?}");
+        }
     }
 
     /// The end face square to the strip: `r_e = 1 / (5/13 + sqrt 2)`, `r1 = 1 / (5/13 + 1 /
