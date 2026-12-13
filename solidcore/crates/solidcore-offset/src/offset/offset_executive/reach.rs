@@ -43,7 +43,6 @@ use crate::error::offset::OffsetFailure;
 use crate::error::Failure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::certified;
-use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -1230,15 +1229,25 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    curve_pieces(nurb, edge::interval(b, e)?)
+    curve_pieces(nurb, edge::interval(b, e)?, Vec3::ZERO)
 }
 
-fn curve_pieces(nurb: &NlCurve, interval: Extent1d) -> Result<Option<Vec<Piece>>> {
+fn curve_pieces(
+    nurb: &NlCurve,
+    interval: crate::geom::extent1d::Extent1d,
+    about: Vec3,
+) -> Result<Option<Vec<Piece>>> {
     let control = |c: CPoint| {
-        if c.w == NOW {
-            [c.x, c.y, c.z, 1.0]
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if about == Vec3::ZERO {
+            [c.x, c.y, c.z, w]
         } else {
-            [c.x, c.y, c.z, c.w]
+            [
+                (-about.x).mul_add(w, c.x),
+                (-about.y).mul_add(w, c.y),
+                (-about.z).mul_add(w, c.z),
+                w,
+            ]
         }
     };
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
@@ -1254,6 +1263,11 @@ fn curve_pieces(nurb: &NlCurve, interval: Extent1d) -> Result<Option<Vec<Piece>>
     // the Bézier extraction inserts up to `p + 1` knots into each span
     #[allow(clippy::cast_precision_loss)] // a degree
     let extraction = (nurb.degree() + 2) as f64 * certified::gamma(4) * size;
+    let translation = if about == Vec3::ZERO {
+        0.0
+    } else {
+        certified::gamma(1) * size
+    };
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
     for seg in create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))? {
@@ -1275,7 +1289,7 @@ fn curve_pieces(nurb: &NlCurve, interval: Extent1d) -> Result<Option<Vec<Piece>>
         };
         pieces.push(Piece {
             cp,
-            err: extraction + 2.0 * certified::gamma(3) * size,
+            err: translation + extraction + 2.0 * certified::gamma(3) * size,
             depth: 0,
         });
     }
@@ -3112,7 +3126,7 @@ fn kept_rail_corner(
             if !implicit::curve_lies_on(&rail, support)? {
                 continue;
             }
-            let Some(pieces) = curve_pieces(nurb, interval)? else {
+            let Some(pieces) = curve_pieces(nurb, interval, p)? else {
                 continue;
             };
             for piece in pieces {
@@ -3136,7 +3150,7 @@ fn rail_piece_crossing(
 ) -> Option<f64> {
     let normal = Dv::constant(plane.raw);
     let normal_length = normal.dot(normal).v.sqrt();
-    let origin = Dv::constant(plane.point);
+    let origin = Dv::constant(plane.point).sub(Dv::constant(p));
     let side = |&(point, error): &(Vec3, f64)| {
         let h = Dv::constant(point).sub(origin).dot(normal).v;
         let slack = (Ivl::from(error) * normal_length).hi;
@@ -3186,15 +3200,15 @@ fn rail_piece_crossing(
         })
         .reduce(|[a, b, c], [d, e, f]| [a.hull(d), b.hull(e), c.hull(f)])?;
     // The implicit cone equation also contains the opposite nappe.
+    let world = [p.x, p.y, p.z];
+    let bounds = std::array::from_fn(|i| bounds[i] + Ivl::from(world[i]));
     if !quadric::on_nappe(support, bounds) {
         return None;
     }
-    let origin = Dv::constant(p);
     let reach = points
         .into_iter()
         .map(|(point, error)| {
-            let d = Dv::constant(point).sub(origin);
-            round_up(net::length_bound([d.x.v, d.y.v, d.z.v]) + error)
+            round_up(net::length_bound([point.x, point.y, point.z].map(Ivl::from)) + error)
         })
         .reduce(f64::max)?;
     reach.is_finite().then_some(reach)
