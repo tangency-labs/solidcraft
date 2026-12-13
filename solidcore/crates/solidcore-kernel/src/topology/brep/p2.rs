@@ -4599,6 +4599,37 @@ mod tests {
         assert_eq!(edge::tolerance(&b, e).unwrap(), after);
     }
 
+    /// Regression for #30533: removing a raised edge or vertex drops its entry from
+    /// `Brep::trim_cover_raises` so copying and writing the edited B-rep never look up a
+    /// deleted id, while still preserving raises on remaining live entities.
+    #[test]
+    fn removing_a_raised_edge_or_vertex_drops_its_trim_cover_raise() {
+        let mut k = Kernel::default();
+        let mut b = read_brep_file(&mut k, "Solids/fillet_ts.smb");
+        let e = EdgeId::from_index(29);
+        assert!(b.trim_cover_raises().edges.contains_key(&e));
+        let v = b.trim_cover_raises().vertices.keys().next().copied();
+
+        b.remove_edge_record(e).unwrap();
+        assert!(!b.trim_cover_raises().edges.contains_key(&e));
+        if let Some(v) = v {
+            b.remove_vertex_record(v).unwrap();
+            assert!(!b.trim_cover_raises().vertices.contains_key(&v));
+        }
+
+        // `set_trim_cover_raises` also filters out non-live ids.
+        let mut with_dead = b.trim_cover_raises().clone();
+        with_dead.edges.insert(e, (1e-6, 1e-4));
+        if let Some(v) = v {
+            with_dead.vertices.insert(v, (1e-6, 1e-4));
+        }
+        b.set_trim_cover_raises(with_dead);
+        assert!(!b.trim_cover_raises().edges.contains_key(&e));
+        if let Some(v) = v {
+            assert!(!b.trim_cover_raises().vertices.contains_key(&v));
+        }
+    }
+
     // ---- an edit's attributes handed back in one pass (#28867) --------------------
 
     /// An edit's naming of a box's attributed objects, then their return, as before

@@ -397,9 +397,10 @@ impl Out {
         if text.is_empty() {
             return Ok(());
         }
-        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`), the
-        // scale along its up direction.
-        let k = t.uniform().unwrap_or_else(|| t.vec(Vec2::Y).len());
+        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`) or a
+        // skew, the scale square to the baseline.
+        let k =
+            t.uniform().unwrap_or_else(|| cad_geom::sketch::width_across(Vec2::ZERO, Vec2::from_angle(t.vec(Vec2::X).angle()), t.vec(Vec2::Y)).abs());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -1982,6 +1983,24 @@ mod tests {
     /// SVG 1.1, 7.8: a nested `svg` or a `symbol` fits its `viewBox` to its box as its
     /// `preserveAspectRatio` says: `none` stretches it, `meet` fits it inside, `slice` covers the
     /// box, each aligned at the start, the middle or the end along x and y.
+    /// A skew slants a text's up direction without raising its letters: the height is measured
+    /// square to the baseline.
+    #[test]
+    fn skewed_text_keeps_its_height_above_the_baseline() {
+        // The last is a baseline far shorter than any tolerance on a length.
+        for transform in ["", "skewX(45)", "matrix(1e-10 0 0 1 0 0)"] {
+            let g = read_svg(&format!(
+                r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="1" y="5" font-size="1" transform="{transform}">A</text></svg>"#
+            ))
+            .unwrap();
+            let height = match g.as_slice() {
+                [Geom2::Text { height, .. }] => *height,
+                other => panic!("{transform}: expected one text, got {other:?}"),
+            };
+            assert!((height - 0.7).abs() < 1e-9, "{transform}: {height}");
+        }
+    }
+
     #[test]
     fn a_viewbox_is_fitted_to_its_box_as_preserve_aspect_ratio_says() {
         // A user unit of the outer drawing is a millimetre; y is flipped.
