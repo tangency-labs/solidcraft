@@ -3062,3 +3062,78 @@ fn an_exploded_view_lifts_a_flexible_occurrences_part_from_its_pose() {
     assert_eq!(boxes(&s), up);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The warnings of an Update Links reply that say a linked design holds older bodies of a design
+/// it links itself.
+fn older_nested_notes(reply: &Value) -> Vec<String> {
+    reply["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("holds older bodies"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A part changed on disk after the subassembly that links it was saved with its bodies: the
+/// assembly that links the subassembly takes it as saved, and its Update Links says, every time,
+/// that the subassembly holds older bodies of the part, until the subassembly is updated and saved.
+#[test]
+fn update_links_names_a_nested_part_newer_than_the_linked_subassembly_holds() {
+    let dir = scratch("nested-older");
+    let (part, sub) = (dir.join("bracket.sc"), dir.join("frame.sc"));
+    save_part(&part, [40.0, 20.0, 5.0], "Bracket", "BR-1");
+    let mut frame = Session::default();
+    run(&mut frame, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [0, 22, 0], "body_name": "Rail"}));
+    run(&mut frame, "component.insert_design", json!({"path": part, "structure": true}));
+    run(&mut frame, "file.save", json!({"path": sub}));
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": sub, "name": "Frame", "structure": true}));
+    assert!((volume(&mut top) - 4160.0).abs() < 1e-6, "{}", volume(&mut top));
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+
+    // The part gets thicker; the subassembly is not opened.
+    save_part(&part, [40.0, 20.0, 8.0], "Bracket", "BR-1");
+    for _ in 0..2 {
+        let reply = run(&mut top, "component.update_links", json!({}));
+        assert_eq!(reply["unchanged"], json!(["Frame"]), "{reply}");
+        let notes = older_nested_notes(&reply);
+        assert_eq!(notes.len(), 1, "{reply}");
+        assert!(notes[0].starts_with("Frame: ") && notes[0].contains("frame.sc") && notes[0].contains("bracket.sc"), "{reply}");
+        assert!((volume(&mut top) - 4160.0).abs() < 1e-6, "the assembly keeps what the subassembly holds: {}", volume(&mut top));
+    }
+
+    // The subassembly takes the new part and is saved: the assembly reads it, with nothing to say.
+    let mut frame = open(&sub);
+    run(&mut frame, "component.update_links", json!({}));
+    run(&mut frame, "file.save", json!({}));
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert_eq!(reply["updated"], json!(["Frame"]), "{reply}");
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+    assert!((volume(&mut top) - 6560.0).abs() < 1e-6, "{}", volume(&mut top));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A subassembly saved without its linked bodies reads its part again as it opens: the assembly
+/// takes the new part and has no older bodies to name.
+#[test]
+fn update_links_names_no_older_part_of_a_subassembly_saved_without_linked_bodies() {
+    let dir = scratch("nested-left-out");
+    let (part, sub) = (dir.join("bracket.sc"), dir.join("frame.sc"));
+    save_part(&part, [40.0, 20.0, 5.0], "Bracket", "BR-1");
+    let mut frame = Session::default();
+    run(&mut frame, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [0, 22, 0], "body_name": "Rail"}));
+    run(&mut frame, "component.insert_design", json!({"path": part}));
+    run(&mut frame, "file.save", json!({"path": sub, "linked_bodies": false}));
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": sub, "name": "Frame"}));
+    save_part(&part, [40.0, 20.0, 8.0], "Bracket", "BR-1");
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+    assert!((volume(&mut top) - 6560.0).abs() < 1e-6, "{}", volume(&mut top));
+    let _ = std::fs::remove_dir_all(&dir);
+}

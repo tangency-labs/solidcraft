@@ -2072,7 +2072,9 @@ fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<
 }
 
 type FileReadKey = (PathBuf, Option<std::ffi::OsString>);
-type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64), (String, Option<Vec<String>>)>;
+/// The file's bytes, its digests, the hash of its bytes, and whether it is a design with links of
+/// its own to files.
+type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64, bool), (String, Option<Vec<String>>)>;
 
 /// Phase 2A reader for `update_links`: reads `file` once, queries/populates [`DIGESTS`] (keyed by
 /// `(path, stamp, bytes_hash)`), uses single-pass ZIP inspection on a cache miss to extract both
@@ -2119,11 +2121,40 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             (paths, digests)
         }
     };
+    let has_links = link_paths.as_ref().is_some_and(|paths| paths.iter().any(|path| !path.is_empty()));
     // A design's links must not lead back to this design: the link then keeps its bodies.
     if let Some(paths) = link_paths {
         let _ = check_component_cycles_cached(own, file, paths, cycle_cache).map_err(link_failure)?;
     }
-    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash))
+    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash, has_links))
+}
+
+/// The files of the links of `file`, a linked design read as `bytes`, that it holds older bodies
+/// of: each link whose bodies the design keeps in its own file and whose file changed since the
+/// design read it. Update Links takes such a design as it was saved, without going through its
+/// links, so the design that links it says what it is behind on. One level: the nested design
+/// says the same of its own links when it is updated. A nested file is read again only when its
+/// time or size changed since it was last looked at ([`file_sha256_against`]).
+fn stale_nested_links(file: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let Ok(kept) = solidcraft_io::read_design_kept_links_bytes(bytes) else {
+        return Vec::new();
+    };
+    let from = file.to_string_lossy().into_owned();
+    let from = Some(from.as_str());
+    let mut stale: Vec<PathBuf> = Vec::new();
+    for link in kept {
+        let Some(read) = link.file_sha256 else { continue };
+        if link_refusal(from, &link.path).is_some() {
+            continue;
+        }
+        let nested = resolve(from, &link.path);
+        // A file that cannot be read now is not said to be newer.
+        let now = file_sha256_against(&nested, from, link.importer, &read);
+        if now.is_some_and(|now| now != read) && !stale.contains(&nested) {
+            stale.push(nested);
+        }
+    }
+    stale
 }
 
 /// Read a configuration selector before any I/O. An explicit null follows the saved state.
@@ -5370,10 +5401,41 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cycle_cache = CycleWalkCache::default();
     let read_results = map_link_work(&file_jobs, |job| read_and_inspect_native_link(&job.file, own.as_deref(), job.need_whole, &cycle_cache));
+    // A linked design with links of its own may hold bodies older than its links' files now. That
+    // is looked at on every update and never remembered with a read: the design's bytes stay the
+    // same when only a file below it changes.
+    let nested: Vec<(FileReadKey, &Path, std::sync::Arc<Vec<u8>>)> = file_jobs
+        .iter()
+        .zip(&read_results)
+        .filter_map(|(job, result)| match result {
+            Some(Ok((bytes, _, _, true))) => Some((job.key.clone(), job.file.as_path(), bytes.clone())),
+            _ => None,
+        })
+        .collect();
+    let nested_found = map_link_work(&nested, |(_, file, bytes)| stale_nested_links(file, bytes));
+    let stale_nested: std::collections::HashMap<FileReadKey, (PathBuf, Vec<PathBuf>)> = nested
+        .into_iter()
+        .zip(nested_found)
+        .filter_map(|((key, file, _), found)| Some((key, (file.to_path_buf(), found.filter(|stale| !stale.is_empty())?))))
+        .collect();
     let mut file_reads: std::collections::HashMap<FileReadKey, FileReadResult> = std::collections::HashMap::with_capacity(file_jobs.len());
     for (job, result) in file_jobs.into_iter().zip(read_results) {
         let entry = result.unwrap_or_else(|| Err(("linked file read failed".to_string(), None)));
         file_reads.insert(job.key, entry);
+    }
+    // What each link says of the older bodies its design holds, after what its update says.
+    let mut nested_warnings: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
+    for (slot, target) in targets.iter().enumerate() {
+        let TargetLink::Native { cname, file, canonical, .. } = target else { continue };
+        let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
+        let Some((read, stale)) = stale_nested.get(&read_key) else { continue };
+        let design = read.display();
+        for older in stale {
+            let older = older.display();
+            nested_warnings[slot].push(format!(
+                "{cname}: {design} holds older bodies of {older}, which changed since {design} read it; open {design}, update its links and save it, then update this link again"
+            ));
+        }
     }
 
     // Phase 2B: check per-link `unchanged_read` cache and deduplicate unique sources that need evaluation.
@@ -5384,7 +5446,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     for (slot, target) in targets.iter().enumerate() {
         let TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, .. } = target else { continue };
         let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
-        let Some(Ok((bytes, sha256, bytes_hash))) = file_reads.get(&read_key) else { continue };
+        let Some(Ok((bytes, sha256, bytes_hash, _))) = file_reads.get(&read_key) else { continue };
         // A link that keeps the design's components follows where the design places them and
         // what it calls them: the bodies say nothing about that, only the file does. A link that
         // has not recorded the properties it inherited (made before they were) is read again too.
@@ -5715,7 +5777,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
                 let (sha256, bytes_hash) = match file_reads.get(&read_key) {
-                    Some(Ok((_, sha256, bytes_hash))) => (sha256.current().to_string(), *bytes_hash),
+                    Some(Ok((_, sha256, bytes_hash, _))) => (sha256.current().to_string(), *bytes_hash),
                     Some(Err((e, cycle))) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -5982,6 +6044,11 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for (slot, cname, tie_before) in tie_queue {
         link_warnings[slot].extend(tie_numbered_joint_warnings(s, &cname, &tie_before));
+    }
+    for (slot, notes) in nested_warnings.into_iter().enumerate() {
+        if let Some(said) = link_warnings.get_mut(slot) {
+            said.extend(notes);
+        }
     }
     let mut warnings: Vec<String> = link_warnings.into_iter().flatten().collect();
     warnings.extend(batch_tree_warnings);
