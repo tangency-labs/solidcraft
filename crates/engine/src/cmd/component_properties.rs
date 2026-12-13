@@ -97,26 +97,13 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
-    let placement = placement_frames(&doc, &path).map(|(local, world)| OccurrencePlacement { in_parent: pose(&local), world: pose(&world) });
+    // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence
+    // of a linked subassembly the pose that occurrence has its copy in, as `measure` places it.
+    let placement = s
+        .occurrence_placement_with(&path, &s.uncaptured_moves())
+        .ok()
+        .map(|p| OccurrencePlacement { in_parent: pose(&p.local), world: pose(&p.world) });
     super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, param_warnings: Vec::new() })
-}
-
-/// The occurrence's own transform and its world transform, walking `path` on `doc` (pending
-/// moves already applied). `None` when the path does not match the tree.
-fn placement_frames(doc: &Document, path: &[u64]) -> Option<(Mat, Mat)> {
-    if path.is_empty() || path.len() > 64 {
-        return None;
-    }
-    let mut parent = 0u64;
-    let mut world = solidcraft_doc::IDENTITY;
-    let mut local = solidcraft_doc::IDENTITY;
-    for id in path {
-        let occurrence = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
-        local = occurrence.transform;
-        world = solidcraft_doc::mat_mul(&world, &local);
-        parent = occurrence.component;
-    }
-    Some((local, world))
 }
 
 /// One pose, in the form `occurrence.move` takes: position in mm, the rotation's axis and

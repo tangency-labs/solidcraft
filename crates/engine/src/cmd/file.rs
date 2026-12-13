@@ -29,7 +29,7 @@ use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, Send
 #[cfg(not(target_arch = "wasm32"))]
 use crate::schema::file::GpgKeyInfo;
 use crate::schema::file::{
-    ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
+    ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenReply, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
     OpenedPointCloud, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
@@ -71,10 +71,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+O")
         .noundo()
         .contract(&OPEN_CONTRACT)
-        .output(output_schema_for::<OpenResult>)
+        .output(output_schema_for::<OpenReply>)
         .params(concat!(
             "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
-            "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; the desktop window only); ",
+            "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); ",
             "names?: auto|solid|product|instance for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -11500,5 +11500,48 @@ Shape { geometry Box { size 2 2 2 } }",
         let (other, _, read) = open(Session::default(), Validation::Off);
         assert_eq!((other.model.recomputed > 0, read), (true, 1), "a kept model not taken: the stale cache is read and compared");
         assert_eq!(volumes(&other), volumes(&first));
+    }
+
+    /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
+    /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
+    /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
+    /// axis meets the cut face. Opening it beside a window says the body came out differently and
+    /// keeps the saved one, instead of showing the 0.62.0 hole until an edit rebuilds it with
+    /// nothing said. Holes with a To Object rebuild once (a salt in their fingerprint), so a
+    /// file from a build whose kernel result numbers are this one's says so too.
+    #[test]
+    fn a_hole_to_a_split_cut_face_saved_by_0_62_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-to-split-cut-face-0.62.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    }
+
+    /// #31414: `pattern-named-body-fillet-0.62.0.sc`, saved by the 0.62.0 release with its model:
+    /// `Other` and `Block` touch at `x = 20`, `Blend1` fillets that shared edge with
+    /// `body: "Block"`, and `Pattern1` copies `Other`, `Block`, and `Blend1`. 0.62.0 rounded the
+    /// copied `Other` (`Body1`) and left the copied `Block` (`Body2`) sharp; this version rounds
+    /// `Body2` (`Block`'s copy) and leaves `Body1` sharp. Opening it beside a window shows the
+    /// saved bodies at once, says they came out differently and keeps the saved ones, and Undo
+    /// shows the rebuilt bodies. The `"pattern-named-body-copies-31414"` salt in `chain_fingerprint`
+    /// ensures patterns/mirrors of named-body edits also rebuild when kernel result numbers match.
+    #[test]
+    fn a_pattern_of_named_body_fillet_saved_by_0_62_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-named-body-fillet-0.62.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+
+        let round = 40.0 * (4.0 - std::f64::consts::PI);
+        let vol = |s: &Session, name: &str| volumes(s).into_iter().find(|(n, _)| n == name).unwrap().1;
+        assert!((vol(&opened, "Body1") - (16000.0 - round)).abs() < 1e-3, "kept 0.62.0 Body1");
+        assert!((vol(&opened, "Body2") - 8000.0).abs() < 1e-3, "kept 0.62.0 Body2");
+
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((vol(&opened, "Body1") - 16000.0).abs() < 1e-3, "rebuilt Body1");
+        assert!((vol(&opened, "Body2") - (8000.0 - round)).abs() < 1e-3, "rebuilt Body2");
     }
 }
