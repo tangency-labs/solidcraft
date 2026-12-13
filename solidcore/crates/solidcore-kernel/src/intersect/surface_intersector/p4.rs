@@ -462,12 +462,14 @@ impl<'s> IntersectorVirtuals<'s> for SurfaceIntersector<'s> {
 
 /// The outputs of `ComputeNextPoint` that `TraceCurve` keeps between calls.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // step flags mirrored from NextPoint
 struct Step {
     found_good_point: bool,
     deviation: f64,
     angle_found: f64,
     clipped: bool,
     hit_boundary: bool,
+    terminal_contact: bool,
 }
 
 fn too_many(op: &'static str) -> SolidError {
@@ -1194,6 +1196,7 @@ fn trace_step<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             step.clipped = n.clipped;
             step.hit_boundary = n.boundary_hit;
+            step.terminal_contact = n.terminal_contact;
             Ok(true)
         }
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -1302,6 +1305,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         let mut fresh = TsectPnt::zeroed();
         fresh.point_type = IntersectionPointType::Unknown;
@@ -1317,7 +1321,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 ));
             }
             let ok = trace_step(v, k, from, step_size, mid, &mut st)?;
-            if ok && st.hit_boundary {
+            if ok && (st.hit_boundary || st.terminal_contact) {
                 return Err(SolidError::intersect(
                     OP_APPROACH,
                     IntersectFailure::ApproachHitBoundary,
@@ -1496,6 +1500,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         angle_found: 0.0,
         clipped: false,
         hit_boundary: false,
+        terminal_contact: false,
     };
 
     // (not upstream, #26784) the stall window: where it began, its last point, its path and
@@ -1542,6 +1547,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4d. the next point for the current step size
         if !trace_step(v, k, tsp, step_size, next, &mut st)? {
             // an error return indicates that it can never succeed
+            break;
+        }
+
+        // stop cleanly when the previous point already reached a terminal singular contact
+        if st.terminal_contact {
             break;
         }
 
@@ -2445,7 +2455,9 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                     }
                 }
             }
+            v.intersector_mut().extending_back = true;
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
+            v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
@@ -2836,6 +2848,7 @@ mod tests {
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         assert_eq!(si.trace_steps_left, u64::MAX);
         si.check_trace_budget().unwrap();
@@ -3019,6 +3032,7 @@ mod tests {
                 angle_found_rad: None,
                 clipped: false,
                 boundary_hit: false,
+                terminal_contact: false,
             })
         }
 
