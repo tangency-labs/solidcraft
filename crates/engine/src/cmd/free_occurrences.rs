@@ -90,7 +90,9 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
     // The occurrence each driven one follows, and how: a mirror image kept following its source
     // (`component.mirror`), whatever its own joints leave it, and an active component-pattern
     // copy, placed from its seed (as the joint solve places it). Neither moves on its own.
-    let present: HashSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    // Only an active occurrence places one or is placed: a copy of a suppressed or rolled-back
+    // pattern is not in the design as it stands.
+    let present: HashSet<u64> = s.doc.active_occurrences().map(|o| o.id).collect();
     let mut follows: HashMap<u64, (u64, &'static str)> = HashMap::new();
     for m in &s.doc.assembly.mirrors {
         if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
