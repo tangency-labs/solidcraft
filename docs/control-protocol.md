@@ -613,6 +613,11 @@ label metadata. The bridged MCP server checks it before requesting a labelled sc
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
 `version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
 older than this field leaves it out.
+`patient_wait_ms` is only on a patient connection (the Assistant's own endpoint), where every
+request waits as long as a batch (3600 s) before the app says it is still running, since a person
+may have to allow it. A client that waits less for a reply asks it when a read times out, and
+waits that long plus a margin, so it gets the reply or the "still running" answer instead of
+giving up first.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s

@@ -57,6 +57,10 @@ web-time = { workspace = true }
 # browser's source in the wasm build.
 getrandom = { version = "0.2", features = ["js"] }
 
+[dev-dependencies]
+# Counts what reading a saved model back allocates (tests/saved_model_decode.rs).
+dhat = "0.3.3"
+
 # Lists the format change files (build.rs).
 [build-dependencies]
 solidcraft-format = { workspace = true }
