@@ -708,6 +708,37 @@ fn a_geodesic_along_a_side_of_the_box_runs_its_length() {
     }
 }
 
+/// The plate 10 square, from (5, 0, 0) on its side y = 0 along (1, -0.01, 0), 1 long at a
+/// tolerance of 0.2 (settling 0.02): it moves out across the side at a hundredth of its speed,
+/// 0.01 out by its end, within the settling, so the start's check lets it run along the side. Its
+/// steps hold it there: not refused as leaving the surface where its first step's half-stage
+/// (1/32 on) lies 3.1e-4 out, past the box's tolerance (1e-4). It runs all its length on the side,
+/// 1 / sqrt(1.0001) along it. Pointing out of the box as much as along it, (1, -1, 0), it leaves
+/// at its start and is refused.
+#[test]
+fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    let from = Vec3::new(5.0, 0.0, 0.0);
+    let g = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -0.01, 0.0), 1.0, 0.2)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let ivl = g.curve.natural_interval();
+    assert!((ivl.max() - 1.0).abs() <= 1e-12, "{ivl:?}");
+    let speed = 1.0 / 1.0001f64.sqrt();
+    for i in 0..=64 {
+        let at = f64::from(i) / 64.0;
+        let p = g.curve.evaluate_point(&k, at).unwrap();
+        let want = Vec3::new(5.0 + speed * at, 0.0, 0.0);
+        assert!(p.distance(want) <= 1e-9, "{at}: {p:?} vs {want:?}");
+    }
+    let out = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -1.0, 0.0), 1.0, 0.2);
+    assert!(
+        matches!(&out, Err(e @ SolidError::InvalidInput { .. }) if format!("{e:?}").contains("at its start")),
+        "{out:?}"
+    );
+}
+
 /// A fit that agrees with the truth at its stations and its spans' middles and bulges between:
 /// the line from (0, 0, 0) to (1, 0, 0) against the truth `(t, 0.01 sin 4 pi t, 0)` (zero at
 /// every quarter of [0, 1]), stations at 0, 1/2 and 1. The middles (1/4, 3/4) read no gap; the

@@ -604,17 +604,13 @@ impl Shoot<'_> {
     /// on the side), moving out across it fast enough to pass the side by more than the
     /// settling over the length left. (A state moving out slower than that runs along the side
     /// to the integration's resolution, as a ruling or a circle on a box's side does, its rate
-    /// across the side a rounding off zero: it is not stopped.) The distance from a side of
+    /// across the side a rounding off zero: it is not stopped, and its steps hold it on the
+    /// side, [`Shoot::held`].) The distance from a side of
     /// constant u grows at `|du/ds| |S_u x S_v| / |S_v|` (the parallelogram's height over the
     /// side), and from one of constant v at `|dv/ds| |S_u x S_v| / |S_u|`.
     fn leaving(&self, s: [f64; 4], left: f64) -> Result<bool> {
         let [u, v, a, b] = s;
-        let out = |x: f64, rate: f64, side: Extent1d, period: f64| {
-            (period == 0.0 && ((x <= side.min() && rate < 0.0) || (x >= side.max() && rate > 0.0)))
-                .then_some(rate.abs())
-        };
-        let across_u = out(u, a, self.domain.u_interval(), self.periods.0);
-        let across_v = out(v, b, self.domain.v_interval(), self.periods.1);
+        let [across_u, across_v] = self.sides_out(s);
         if across_u.is_none() && across_v.is_none() {
             return Ok(false);
         }
@@ -630,6 +626,34 @@ impl Shoot<'_> {
         // NaN (a side of no length) counts as leaving
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         Ok(!(speed * left <= self.settle))
+    }
+
+    /// For u and for v, the rate across a side of the box that state `s` lies on (or past),
+    /// moving out across it, where the side is not a periodic seam.
+    fn sides_out(&self, s: [f64; 4]) -> [Option<f64>; 2] {
+        let [u, v, a, b] = s;
+        let out = |x: f64, rate: f64, side: Extent1d, period: f64| {
+            (period == 0.0 && ((x <= side.min() && rate < 0.0) || (x >= side.max() && rate > 0.0)))
+                .then_some(rate.abs())
+        };
+        [
+            out(u, a, self.domain.u_interval(), self.periods.0),
+            out(v, b, self.domain.v_interval(), self.periods.1),
+        ]
+    }
+
+    /// The parameters a step from state `s` holds where they are: for a geodesic from a point
+    /// ([`Shoot::stops_at_sides`]) that [`Shoot::leaving`] did not stop, the parameter across
+    /// each side it lies on moving out (slower than that rule stops it, so it runs along the
+    /// side: its drift out over the length left is within the settling). Its stages stay on the
+    /// side rather than drift past the box's tolerance and be refused. An offset's geodesics
+    /// hold none (main's march).
+    fn held(&self, s: [f64; 4]) -> [Option<f64>; 2] {
+        if !self.stops_at_sides() {
+            return [None, None];
+        }
+        let [across_u, across_v] = self.sides_out(s);
+        [across_u.map(|_| s[0]), across_v.map(|_| s[1])]
     }
 
     /// The derivatives at `uv`, read on the spans a line moving along `(a, b)` runs into (at
@@ -763,18 +787,29 @@ impl Shoot<'_> {
             }
             out
         };
-        // one step; `None` where a stage lies outside the box
+        // the state with the parameters `hold` names put back where they are held
+        let pin = |mut s: [f64; 4], hold: [Option<f64>; 2]| {
+            for (x, at) in s.iter_mut().zip(hold) {
+                if let Some(at) = at {
+                    *x = at;
+                }
+            }
+            s
+        };
+        // one step, its stages and end holding the parameters [`Shoot::held`] names; `None`
+        // where a stage lies outside the box
         let step = |s: [f64; 4], h: f64| -> Result<Option<[f64; 4]>> {
+            let hold = self.held(s);
             let Some(k1) = self.rate(s, s)? else {
                 return Ok(None);
             };
-            let Some(k2) = self.rate(add(s, k1, 0.5 * h), s)? else {
+            let Some(k2) = self.rate(pin(add(s, k1, 0.5 * h), hold), s)? else {
                 return Ok(None);
             };
-            let Some(k3) = self.rate(add(s, k2, 0.5 * h), s)? else {
+            let Some(k3) = self.rate(pin(add(s, k2, 0.5 * h), hold), s)? else {
                 return Ok(None);
             };
-            let Some(k4) = self.rate(add(s, k3, h), s)? else {
+            let Some(k4) = self.rate(pin(add(s, k3, h), hold), s)? else {
                 return Ok(None);
             };
             let mut next = s;
@@ -782,7 +817,7 @@ impl Shoot<'_> {
             {
                 *x += h / 6.0 * (a + 2.0 * b + 2.0 * c + d);
             }
-            Ok(Some(next))
+            Ok(Some(pin(next, hold)))
         };
         // A step across a knot line (where the surface's second derivatives jump, as at a
         // rational circle's quarters and a periodic surface's seam) is cut there and the state
@@ -801,6 +836,7 @@ impl Shoot<'_> {
             }
             self.poll()?;
             // on a side of the box, moving out: a geodesic from a point leaves the surface here
+            // (moving out slower, its step holds it on the side: [`Shoot::held`])
             if self.stops_at_sides() && self.leaving(s, left)? {
                 return self.stopped(s, ran);
             }
@@ -813,7 +849,7 @@ impl Shoot<'_> {
                 None if !self.stops_at_sides() => return Err(leaves()),
                 None => {
                     let [u, v, a, b] = s;
-                    ([u + hh * a, v + hh * b, a, b], true)
+                    (pin([u + hh * a, v + hh * b, a, b], self.held(s)), true)
                 }
             };
             let mut knot = self.first_knot(s, next, (left / hh).min(1.5))?;
