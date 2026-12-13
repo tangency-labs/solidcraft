@@ -3451,6 +3451,39 @@ mod tests {
         sound(b);
     }
 
+    /// A stop at any check of the flat cap (its cut, its checks) is the cap's answer, never "not
+    /// that shape", which would leave the plain refusal.
+    #[test]
+    fn a_stop_during_the_flat_cap_is_not_a_refusal() {
+        let chamfered = chamfered_pin();
+        let pointed = delete_faces(&chamfered, &faces_where(&chamfered, |p| (p.z - 15.0).abs() < 1e-6)).unwrap();
+        let tip = cone_faces(&pointed, false);
+        assert_eq!(tip.len(), 1, "{tip:?}");
+        a_stop_is_never_no_heal(|| super::heal_by_flat_cap(&pointed, &tip));
+    }
+
+    /// The flat cap's result is checked like any other: where its loop check cannot run the plain
+    /// refusal stands, and where it is stopped the stop is the answer.
+    #[test]
+    fn a_flat_cap_whose_loop_check_cannot_run_is_refused_and_a_stop_is_passed_on() {
+        let chamfered = chamfered_pin();
+        let pointed = delete_faces(&chamfered, &faces_where(&chamfered, |p| (p.z - 15.0).abs() < 1e-6)).unwrap();
+        let tip = cone_faces(&pointed, false);
+        let plain = super::heal_selection(&pointed, &tip).unwrap_err().to_string();
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&pointed, &tip)).unwrap_err();
+        assert_eq!(err.to_string(), plain);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stopping = || {
+            if let Some(s) = solidcraft_smlib::stop::current() {
+                s.stop();
+            }
+            Some(crate::KernelError::Failed("cancelled".into()))
+        };
+        let err = stop.within(|| with_loop_check_error(stopping, || delete_faces(&pointed, &tip))).unwrap_err();
+        assert!(stop.is_stopped());
+        assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
+    }
+
     /// A pin (r 5, 10 high) with a dome on it (a half ball of r 5): the dome deleted gives the
     /// pin a flat top at the dome's rim.
     #[test]
@@ -4373,8 +4406,8 @@ mod tests {
     /// The plain pick runs first: a pick that heals on its own grows nothing and gives the plain
     /// result (a boss top inside its deleted round has the topology of a hole's floor, yet must
     /// stay). A chamfered post's wall alone is refused plain; growing it would take the floor
-    /// along and cap the chamfer's band flat, keeping a 2 mm frustum (488pi/3 of about 2963pi),
-    /// so the grown pick refuses too and says to delete the body.
+    /// along and cap the chamfer's band flat, keeping a 2 mm frustum (488pi/3 of about 2963pi):
+    /// only the flat cap closes that, so the grown pick keeps the plain refusal.
     #[test]
     fn a_pick_that_heals_on_its_own_grows_nothing() {
         use super::delete_faces_grown;
@@ -4393,7 +4426,7 @@ mod tests {
         let wall = cylinder_faces(&chamfered);
         assert!(delete_faces(&chamfered, &wall).is_err());
         let refusal = delete_faces_grown(&chamfered, &wall).unwrap_err().to_string();
-        assert!(refusal.contains("remove most of the body") && refusal.contains("delete the body instead"), "{refusal}");
+        assert_eq!(refusal, delete_faces(&chamfered, &wall).unwrap_err().to_string());
 
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let boss = cylinder(Vec3::new(20.0, 15.0, 5.0), Vec3::Z, 5.0, 8.0).unwrap();
@@ -4610,6 +4643,28 @@ mod tests {
             let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((grown.added.len(), grown.growth), (added, Some(Growth::Lump)), "{name}");
             assert!((grown.body.volume_at(1e-8).unwrap() - 24000.0).abs() < 1e-6, "{name}");
+            assert_eq!(grown.body.face_count(), 6, "{name}");
+            sound(&grown.body);
+        }
+    }
+
+    /// The grown pick takes what is left of a boss that stands on a plate thinner than the boss
+    /// is tall, as it always did: the result is the plate, whatever share of the body that is.
+    /// A pin 40 high on a 60 x 40 x 1 plate with its wall picked, and a box boss on the same plate.
+    #[test]
+    fn a_boss_on_a_thin_plate_goes_whole_however_little_is_left() {
+        use super::delete_faces_grown;
+
+        let plate = || box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 1.0)).unwrap();
+        let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
+        let pin = join(&cylinder(Vec3::new(30.0, 20.0, 1.0), Vec3::Z, 5.0, 40.0).unwrap());
+        let boss = join(&box_solid(Vec3::new(20.0, 10.0, 1.0), Vec3::new(40.0, 30.0, 11.0)).unwrap());
+        for (name, body, at) in [("pin wall", &pin, Vec3::new(35.0, 20.0, 20.0)), ("box boss side", &boss, Vec3::new(20.0, 20.0, 6.0))] {
+            let face = body.nearest_face(at).unwrap().1;
+            assert!(delete_faces(body, &[face]).is_err(), "{name}");
+            let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!grown.added.is_empty(), "{name}");
+            assert!((grown.body.volume_at(1e-8).unwrap() - 2400.0).abs() < 1e-6, "{name}");
             assert_eq!(grown.body.face_count(), 6, "{name}");
             sound(&grown.body);
         }
