@@ -1016,6 +1016,12 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        // solidcore's exact distances on its own body; ids are its record's indices.
+        let near = self.body.face_distances_near(solidcore_record::Vec3::from(point), reach);
+        Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1264,6 +1270,22 @@ mod tests {
             assert!(held.retained_bytes() <= solid.retained_bytes(), "{what}");
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// The face a point lies on, and the faces near it, are found on a held body by its kernel's
+    /// distances ([`HeldBody::face_distances`]), as solidcore finds them on its own body, with no
+    /// record made: a drilled box, at a corner, on its top, on the hole's wall and off the body.
+    #[test]
+    fn a_held_bodys_faces_at_a_point_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 15.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(50.0, 50.0, 50.0)] {
+            assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
+            assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
+            assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and

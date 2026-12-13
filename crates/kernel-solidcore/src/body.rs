@@ -2480,11 +2480,43 @@ impl Body {
 
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
-    fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+    pub(crate) fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+        // A body another kernel holds: its kernel's distances, renumbered into face order, so no
+        // record of it is made.
+        if let Some(given) = self.held_face_distances(p, reach) {
+            return given;
+        }
         let Some(form) = self.ops_body() else { return Ok(Vec::new()) };
         let (ops, order) = &*form;
         let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
         Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
+    }
+
+    /// [`Body::face_distances_near`] as the kernel holding the body answers
+    /// ([`solidcraft_kernel_api::HeldBody::face_distances`]), in face order. `None` when no other
+    /// kernel holds it, or it gives no topology to number the faces by or no answer (a panic is
+    /// logged): the record answers then. A face id its topology does not have is an error.
+    fn held_face_distances(&self, p: Vec3, reach: f64) -> Option<Result<Vec<(usize, f64)>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let given = match crate::guard("face distances", || cell.body.face_distances([p.x, p.y, p.z], reach).transpose().map_err(KernelError::from)) {
+            Ok(given) => given?,
+            Err(e) => return Some(Err(e)),
+        };
+        Some((|| {
+            let mut out = given
+                .into_iter()
+                .map(|(id, d)| {
+                    let face = numbering
+                        .faces
+                        .get(&id)
+                        .ok_or_else(|| KernelError::Invalid(format!("face distances: the kernel names a face {id} its topology does not have")))?;
+                    Ok((*face as usize, d))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            out.sort_by_key(|&(f, _)| f);
+            Ok(out)
+        })())
     }
 
     fn nearest_face_query(&self, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {

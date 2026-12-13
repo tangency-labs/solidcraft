@@ -587,6 +587,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// How far `point` is from the body's faces, each by its [`HeldTopology`] id: the exact
+    /// distance to the trimmed face (its rims included, never its display triangles), for every
+    /// face within `reach` of it, and perhaps others past the reach, but always the nearest face.
+    /// What finding the face a point lies on (a saved pick, a name's face) asks. `None`: the router
+    /// measures the record's.
+    fn face_distances(&self, _point: [f64; 3], _reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        None
+    }
+
     /// The tangent chain of `seeds` (its [`HeldTopology`] edge ids, each once): the seeds first,
     /// in order, then every other edge that continues one of them tangentially at a shared
     /// vertex (within `angles.join`), until no more do. An edge only one face uses ends a chain,
