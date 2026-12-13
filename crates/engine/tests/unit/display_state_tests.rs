@@ -325,3 +325,26 @@ fn a_state_is_not_an_isolate_and_applying_one_ends_the_isolate() {
     assert!(hidden(&s).is_empty());
     assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated any more");
 }
+
+/// Two states that show the same thing (one saved from the other): the one saved or applied last
+/// is the active one, not the first in the list.
+#[test]
+fn of_two_states_that_show_the_same_the_last_used_is_active() {
+    let (mut s, n) = session();
+    hide(&mut s, &[&n[1]]);
+    s.execute("display.save", &json!({"name": "First"})).unwrap();
+    s.execute("display.save", &json!({"name": "Copy"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("Copy"), "a state just saved is the active one");
+    s.execute("display.apply", &json!({"state": "First"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("First"));
+    s.execute("display.apply", &json!({"state": "Copy"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("Copy"), "applying the later one moves the marker to it");
+    // Updating it from what is shown (as the menu's Update does) keeps it the active one.
+    hide(&mut s, &[&n[2]]);
+    s.execute("display.save", &json!({"name": "Copy"})).unwrap();
+    s.execute("display.apply", &json!({"state": "First"})).unwrap();
+    s.execute("display.apply", &json!({"state": "Copy"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("Copy"));
+    s.execute("display.rename", &json!({"state": "Copy", "name": "Renamed"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("Renamed"));
+}

@@ -1879,6 +1879,9 @@ pub struct Session {
     /// undo step of its own ([`Snapshot::visibility`]). A design brings its saved visibility when
     /// it opens (`Session::new`).
     pub visibility: Visibility,
+    /// The display state last saved or applied (view state, not saved): when several states show
+    /// the same thing, it is the one marked active, as long as it still matches.
+    pub last_display_state: Option<String>,
     /// The camera `view.apply` asked the view to use (view state, not saved). The desktop app
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
@@ -2832,6 +2835,7 @@ impl Session {
             scratch_doc: None,
             opened_import: None,
             visibility,
+            last_display_state: None,
             camera: None,
             render_camera: None,
             render_viewport: None,
@@ -6546,6 +6550,7 @@ impl Session {
             next_checkpoint: 1,
             replacements: 0,
             visibility: self.visibility.clone(),
+            last_display_state: self.last_display_state.clone(),
             camera: self.camera,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
@@ -6791,6 +6796,7 @@ impl Session {
             next_checkpoint: 1,
             replacements: 0,
             visibility: Default::default(),
+            last_display_state: None,
             camera: None,
             render_camera: None,
             render_viewport: None,

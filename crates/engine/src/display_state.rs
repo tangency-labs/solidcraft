@@ -21,10 +21,12 @@ impl Session {
     /// The saved display state that shows exactly what is shown now (what is hidden, and the
     /// looks of states that store them), if any.
     pub fn active_display_state(&self) -> Option<&str> {
-        self.doc
-            .visible_display_states()
-            .map(|(_, d)| d)
-            .find(|d| d.snapshot.matches(&self.visibility) && d.appearances.as_ref().is_none_or(|a| *a == self.doc.appearances))
-            .map(|d| d.name.as_str())
+        let shows_now = |d: &&solidcraft_doc::display_state::NamedDisplayState| {
+            d.snapshot.matches(&self.visibility) && d.appearances.as_ref().is_none_or(|a| *a == self.doc.appearances)
+        };
+        // Several states can show the same thing (one saved from another): the one saved or
+        // applied last is the active one, not whichever comes first in the list.
+        let last = self.last_display_state.as_deref().and_then(|name| self.doc.find_display_state(name)).map(|(_, d)| d).filter(shows_now);
+        last.or_else(|| self.doc.visible_display_states().map(|(_, d)| d).find(shows_now)).map(|d| d.name.as_str())
     }
 }

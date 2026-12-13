@@ -126,6 +126,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(i) => list[i] = state,
         None => list.push(state),
     }
+    s.last_display_state = Some(name.clone());
     reply(cmd, DisplaySaved { state: name, scope: scope_param(scope), param_warnings: Vec::new() })
 }
 
@@ -142,6 +143,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(looks) = state.appearances.as_ref().filter(|a| **a != s.doc.appearances) {
         s.doc_mut().appearances = looks.clone();
     }
+    s.last_display_state = Some(state.name.clone());
     reply(cmd, DisplayApplied { state: state.name, param_warnings: Vec::new() })
 }
 
@@ -154,8 +156,12 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name != str_(p, "state").unwrap_or_default() && s.doc.display_state_name_taken(name) {
         return Err(bad(cmd, format!("another display state is called `{name}`")));
     }
+    let old = s.doc.find_display_state(str_(p, "state").unwrap_or_default()).map(|(_, v)| v.name.clone());
     if let Some(v) = s.doc_mut().display_states_mut(scope).get_mut(i) {
         v.name = name.to_string();
+    }
+    if s.last_display_state == old {
+        s.last_display_state = Some(name.to_string());
     }
     reply(cmd, DisplayRenamed { state: name.to_string(), param_warnings: Vec::new() })
 }
