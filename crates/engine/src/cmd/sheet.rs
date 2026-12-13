@@ -2695,9 +2695,24 @@ fn dxf_profile(p: &Value, cmd: &str, options: &DxfOptions) -> Result<Option<soli
     Ok(Some(profile))
 }
 
+/// Most bytes of a body's name that its DXF file's name keeps: with the path's own name, the
+/// `-` and a `_N` number, the file name stays under the 255 bytes a file system allows.
+const BODY_NAME_BYTES: usize = 100;
+
+/// `text` cut to at most `max` bytes, between characters.
+fn cut_at_boundary(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
 /// The files of an export of every sheet body: `path` with `-<body>` before its extension
 /// (`.dxf` when it has none). Characters a file name cannot hold become `_`, and a name another
-/// body's file already has (in any case) gets `_2`, `_3`…
+/// body's file already has (in any case, or in another Unicode form of the same letters, as a
+/// disk that ignores both sees it) gets `_2`, `_3`…; a body name past [`BODY_NAME_BYTES`] is cut
+/// there, so the file name stays under the 255 bytes a file system allows.
 fn body_paths(path: &str, bodies: &[String]) -> Vec<String> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().map_or_else(|| "flat".to_string(), |s| s.to_string_lossy().to_string());
@@ -2707,15 +2722,15 @@ fn body_paths(path: &str, bodies: &[String]) -> Vec<String> {
         .iter()
         .map(|body| {
             let clean: String = body.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
-            let clean = clean.trim().trim_end_matches(['.', ' ']);
+            let clean = cut_at_boundary(clean.trim(), BODY_NAME_BYTES).trim_end_matches(['.', ' ']);
             let base = if clean.is_empty() { "body" } else { clean };
             let mut name = base.to_string();
             let mut n = 2;
-            while taken.contains(&name.to_lowercase()) {
+            while taken.contains(&solidcraft_io::vfs::name_key(&name)) {
                 name = format!("{base}_{n}");
                 n += 1;
             }
-            taken.push(name.to_lowercase());
+            taken.push(solidcraft_io::vfs::name_key(&name));
             p.with_file_name(format!("{stem}-{name}.{ext}")).to_string_lossy().to_string()
         })
         .collect()

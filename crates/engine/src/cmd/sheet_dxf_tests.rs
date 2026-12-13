@@ -832,6 +832,32 @@ fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     assert_eq!(names("p.dxf", &["Lid", "lid", "LID", "Lid_2"]), ["p-Lid.dxf", "p-lid_2.dxf", "p-LID_3.dxf", "p-Lid_2_2.dxf"]);
 }
 
+/// Two bodies whose names are one name on a disk that ignores case and Unicode form (macOS,
+/// Windows) must not be given one file: the second export would replace the first. A body name
+/// longer than a file name may be is cut, not left to fail the write after earlier bodies' files
+/// were made.
+#[test]
+fn per_body_file_names_are_distinct_on_a_disk_that_folds_unicode_and_fit_a_file_name() {
+    let names = |bodies: &[&str]| -> Vec<String> {
+        super::body_paths("p.dxf", &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .into_iter()
+            .map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect()
+    };
+    // `É` as one character, then as `E` with a combining accent: one file name on macOS.
+    let files = names(&["\u{c9}tag\u{e8}re", "E\u{301}tage\u{300}re", "\u{e9}TAG\u{c8}RE"]);
+    let keys: std::collections::HashSet<String> = files.iter().map(|f| solidcraft_io::vfs::name_key(f)).collect();
+    assert_eq!(keys.len(), 3, "{files:?}");
+    assert_eq!(files[0], "p-\u{c9}tag\u{e8}re.dxf", "the first keeps its name");
+    // A 300-byte body name gives a file name a disk accepts, and two such names stay apart.
+    let long = "b".repeat(300);
+    let files = names(&[&long, &long.to_uppercase()]);
+    assert!(files.iter().all(|f| f.len() <= 255), "{:?}", files.iter().map(String::len).collect::<Vec<_>>());
+    assert_ne!(files[0].to_lowercase(), files[1].to_lowercase());
+    let wide = "\u{5757}".repeat(100);
+    assert!(names(&[&wide])[0].len() <= 255);
+}
+
 /// #4314: a cutter that cuts every line gets a file without the bend lines, or with everything
 /// on layer 0. The default keeps the role layers and the dashed bend lines.
 #[test]
