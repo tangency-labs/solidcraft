@@ -1049,6 +1049,31 @@ fn an_emboss_on_a_picked_face_leaves_a_design_that_saves() {
     assert_eq!(face.as_deref(), Some("Lid Top"));
 }
 
+/// A body is given a name by the commands that make it and by `timeline.edit`, and `body.rename`
+/// keeps a name without the spaces around it. A name with spaces (`  Lid  `) was kept as typed by
+/// the first two: the browser showed it as `Lid`, a feature naming `Lid` found no body, and a second
+/// body named ` Lid` looked the same. A blank name made a body of that name. Edit took a name with
+/// a control character or over 128 characters that the commands refuse.
+#[test]
+fn body_names_are_kept_as_body_rename_keeps_them_by_the_commands_and_by_edit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "  Lid  "}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "operation": "new", "body_name": "   "}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Lid", "Body1"], "spaces around a name are not part of it, and a blank one is no name");
+    run(&mut s, "solid.move", json!({"bodies": ["Lid"], "translate": [0, 20, 0]}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "a feature finds the body by the name the browser shows");
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"body_names": ["  Plate  "]}}));
+    assert_eq!(names(&s)[0], "Plate");
+    for name in ["Lid\tTop", "Lid\nTop", "Lid\u{7}"] {
+        let e = s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"body_names": [name]}})).unwrap_err().to_string();
+        assert!(e.contains("control characters"), "{name:?}: {e}");
+    }
+    let e = s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"body_names": ["é".repeat(129)]}})).unwrap_err().to_string();
+    assert!(e.contains("at most 128 characters"), "{e}");
+    assert_eq!(names(&s)[0], "Plate", "a refused edit leaves the name");
+}
+
 /// #26155: a 0.001 mm projected emboss or deboss on a planar face is shallower than geometric face
 /// matching's tolerance (`size * 1e-4`), so without kernel lineage the letter caps steal the base
 /// face's stem (`F1:+z`) and share its appearance. Keeping lineage names the surviving base face
