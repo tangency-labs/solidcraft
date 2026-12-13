@@ -326,6 +326,8 @@ pub struct Body {
     pub(crate) color: Option<[f32; 3]>,
     /// Opacity and face colours for export (set by the document; operations drop it).
     pub(crate) paint: Option<std::sync::Arc<Paint>>,
+    /// The physical material a STEP export states for the body ([`Body::with_material`]).
+    pub(crate) material: Option<std::sync::Arc<PhysicalMaterial>>,
     /// Lines the user split faces along (Split Face), as polylines: export keeps the faces on
     /// either side apart where it would otherwise join pieces of one surface.
     pub(crate) splits: Option<std::sync::Arc<Vec<Vec<Vec3>>>>,
@@ -689,6 +691,15 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 /// kernel-api's values, moved unchanged so a build with no kernel names them too.
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
+
+/// A physical material as a STEP file states it (the CAx-IF practice for material identification
+/// and density): its name and its density in g/cm³.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicalMaterial {
+    pub name: String,
+    /// Density (g/cm³).
+    pub density: f64,
+}
 
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
@@ -1105,6 +1116,7 @@ impl Body {
             mesh,
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -2692,6 +2704,19 @@ impl Body {
         self.color
     }
 
+    /// The physical material a STEP export states for the body, if it is to state one.
+    pub fn material(&self) -> Option<&PhysicalMaterial> {
+        self.material.as_deref()
+    }
+
+    /// The same body with the physical material a STEP export is to state for it (`None`: none).
+    /// The document sets it on the copies it exports ([`PhysicalMaterial`]); a body's own
+    /// material is the document's, not this.
+    pub fn with_material(mut self, m: Option<PhysicalMaterial>) -> Body {
+        self.material = m.map(std::sync::Arc::new);
+        self
+    }
+
     /// The same body with a display colour.
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = solidcraft_kernel_api::look::clean_color(c);
@@ -2798,6 +2823,7 @@ impl Body {
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
+            material: self.material.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -2846,6 +2872,7 @@ impl Body {
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
+            material: self.material.clone(),
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -5440,7 +5467,7 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
 /// and polylines (an edge is often a short piece of a far larger curve), its points for lines,
 /// circles and ellipses (their exact extreme points), the leader's hull for an intersection curve.
-fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
+pub(crate) fn curve_hull(c: &Curve, interval: [f64; 2], b: &mut Aabb3) {
     use solidcraft_geom::bspline::HPoint;
     match c {
         Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => {

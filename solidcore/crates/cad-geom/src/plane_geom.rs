@@ -111,12 +111,7 @@ pub struct FlatOutline {
 impl FlatOutline {
     /// The face's plane, through one of its outline's points or circle centres.
     pub fn plane(&self) -> Option<Plane> {
-        let on = self
-            .points
-            .first()
-            .copied()
-            .or_else(|| self.circles.first().map(|c| c.0))?;
-        Plane::from_normal(on, self.normal)
+        Plane::from_normal(self.anchor()?, self.normal)
     }
 
     /// The box the outline covers in `plane`'s coordinates, seen along its normal: its points, and
@@ -134,6 +129,36 @@ impl FlatOutline {
         area
     }
 
+    /// A point of the outline: its first point, else its first circle's centre.
+    pub fn anchor(&self) -> Option<Vec3> {
+        self.points
+            .first()
+            .copied()
+            .or_else(|| self.circles.first().map(|c| c.0))
+    }
+
+    /// The outline moved by `by`.
+    #[must_use]
+    pub fn moved(&self, by: Vec3) -> FlatOutline {
+        FlatOutline {
+            normal: self.normal,
+            points: self.points.iter().map(|p| *p + by).collect(),
+            circles: self
+                .circles
+                .iter()
+                .map(|(c, rim)| (*c + by, *rim + by))
+                .collect(),
+        }
+    }
+
+    /// The face made ready to be met flush: its plane and the box its outline covers in it.
+    /// `None` with no outline or a degenerate normal.
+    pub fn flush_target(&self) -> Option<FlushTarget> {
+        let plane = self.plane()?;
+        let shadow = self.shadow(&plane);
+        (!shadow.is_empty()).then_some(FlushTarget { plane, shadow })
+    }
+
     /// The centre of the box the outline covers in its own plane: a rectangle's centre, a disc's
     /// or a ring's centre. `None` with no outline or a degenerate normal.
     pub fn centre(&self) -> Option<Vec3> {
@@ -142,6 +167,112 @@ impl FlatOutline {
         (!area.is_empty())
             .then(|| plane.to_world(area.center()))
             .filter(|c| c.is_finite())
+    }
+}
+
+/// A flat face made ready to be met flush (Assemble mode's face snap), worked out once: its plane
+/// and the box its outline covers in it ([`FlatOutline::flush_target`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlushTarget {
+    /// The face's plane, its normal the face's outward normal.
+    pub plane: Plane,
+    /// The box the face's outline covers in that plane.
+    pub shadow: Aabb2,
+}
+
+/// How the flat face `moving`, moved on by `by`, comes flush on `target`, which it faces: its
+/// signed height above the target's plane and the target's unit normal, so the move `-gap` along
+/// that normal puts the two in one plane, facing.
+///
+/// `None` when the normals are not opposite to within `facing` (the largest `1 + cos` of the angle
+/// between them still taken as facing), when the two outlines (round edges included) do not
+/// overlap seen along the target's normal, or when `moving` is degenerate (no outline, a zero or
+/// non-finite normal).
+pub fn flush_gap(
+    moving: &FlatOutline,
+    by: Vec3,
+    target: &FlushTarget,
+    facing: f64,
+) -> Option<(f64, Vec3)> {
+    let n = target.plane.normal();
+    if moving.normal.normalized()?.dot(n) > -1.0 + facing {
+        return None;
+    }
+    let moved = moving.moved(by);
+    if !moved.shadow(&target.plane).meets(&target.shadow) {
+        return None;
+    }
+    let gap = target.plane.height(moved.anchor()?);
+    gap.is_finite().then_some((gap, n))
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
+
+    /// The square 0..10 × 0..10 at height `z`, by its corners, facing `normal`.
+    fn square(z: f64, normal: Vec3) -> FlatOutline {
+        let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .map(|(x, y)| Vec3::new(x, y, z))
+            .to_vec();
+        FlatOutline {
+            normal,
+            points,
+            circles: Vec::new(),
+        }
+    }
+
+    /// A disc of radius `r` about `(x, 0, z)`, facing `normal`: no points, one circle.
+    fn disc(x: f64, z: f64, r: f64, normal: Vec3) -> FlatOutline {
+        let centre = Vec3::new(x, 0.0, z);
+        FlatOutline {
+            normal,
+            points: Vec::new(),
+            circles: vec![(centre, centre + Vec3::new(0.0, r, 0.0))],
+        }
+    }
+
+    /// A bottom face 1.5 above a top face it overlaps (moved on by 3 sideways): the gap is 1.5
+    /// along the top face's normal; below the plane it is negative, and the move goes up.
+    #[test]
+    fn a_facing_overlapping_face_is_its_height_above_the_plane() {
+        let top = square(10.0, Vec3::Z).flush_target().expect("target");
+        let gap = flush_gap(&square(11.5, DOWN), Vec3::new(3.0, 0.0, 0.0), &top, 2e-4);
+        assert_eq!(gap, Some((1.5, Vec3::Z)));
+        assert_eq!(
+            flush_gap(&square(9.0, DOWN), Vec3::ZERO, &top, 2e-4).map(|f| f.0),
+            Some(-1.0)
+        );
+    }
+
+    /// Facing the same way, tilted past the tolerance, side by side with no overlap, or with a
+    /// zero normal: no snap.
+    #[test]
+    fn faces_that_do_not_face_or_overlap_do_not_snap() {
+        let top = square(10.0, Vec3::Z).flush_target().expect("target");
+        assert!(flush_gap(&square(12.0, Vec3::Z), Vec3::ZERO, &top, 2e-4).is_none());
+        let tilted = square(12.0, Vec3::new(0.1, 0.0, -1.0));
+        assert!(flush_gap(&tilted, Vec3::ZERO, &top, 2e-4).is_none());
+        assert!(flush_gap(&square(12.0, DOWN), Vec3::new(20.0, 0.0, 0.0), &top, 2e-4).is_none());
+        assert!(flush_gap(&square(12.0, Vec3::ZERO), Vec3::ZERO, &top, 2e-4).is_none());
+        assert_eq!(FlatOutline::default().flush_target(), None);
+    }
+
+    /// Two discs, off centre from each other: a disc has no outline points, only its rim, so
+    /// they meet as long as their rims overlap (6 apart with radii 5 and 4), and not when they
+    /// are apart (12 apart).
+    #[test]
+    fn off_centre_discs_meet_by_their_rims() {
+        let base = disc(0.0, 10.0, 5.0, Vec3::Z)
+            .flush_target()
+            .expect("target");
+        assert_eq!(
+            flush_gap(&disc(6.0, 10.5, 4.0, DOWN), Vec3::ZERO, &base, 2e-4),
+            Some((0.5, Vec3::Z))
+        );
+        assert!(flush_gap(&disc(12.0, 10.5, 4.0, DOWN), Vec3::ZERO, &base, 2e-4).is_none());
     }
 }
 

@@ -43,6 +43,11 @@ pub struct Drag {
     snap: Option<Arc<crate::assemble_snap::Points>>,
     /// The point the part snapped to in the last frame, drawn while the drag lasts.
     pub(crate) snapped: Option<crate::assemble_snap::Snapped>,
+    /// The faces the part came flush with in the last frame, lit while the drag lasts.
+    pub(crate) flush: Option<crate::assemble_snap::Flush>,
+    /// The bodies that move with the drag, drawn see-through while it lasts so the faces behind
+    /// them show (`viewport::assemble_ghosted`).
+    pub(crate) ghost: Arc<Vec<String>>,
 }
 
 /// Why a press in Assemble mode on a body moves nothing.
@@ -122,6 +127,30 @@ pub(crate) fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, u
     faces(crate::viewport::pick_all(app, proj, p)).find(|(body, ..)| crate::selection::holds_body(s, body)).or(Some(front))
 }
 
+/// The bodies a drag of the placement `path` moves: those placed under it, or under a placement
+/// of `group` that moves with it. Sorted.
+pub(crate) fn moving_bodies(app: &SolveApp, path: &[u64], group: &[Vec<u64>]) -> Vec<String> {
+    let s = &app.session;
+    let mut bodies: Vec<String> = s
+        .doc
+        .body_frames(&s.model.state())
+        .into_iter()
+        .filter(|(_, _, at, _)| at.starts_with(path) || group.iter().any(|g| at.starts_with(g)))
+        .map(|(name, ..)| name)
+        .collect();
+    bodies.sort();
+    bodies
+}
+
+/// The bodies drawn see-through while a part is dragged or turned in Assemble mode.
+pub(crate) fn ghosted(app: &SolveApp) -> Option<&[String]> {
+    app.viewport
+        .occurrence_drag
+        .as_ref()
+        .map(|d| d.ghost.as_slice())
+        .or_else(|| app.viewport.occurrence_turn.as_ref().and_then(crate::occurrence_rotate::ghost))
+}
+
 /// Begin a drag on the part under `p` when nothing holds it in place. True when the press is on
 /// such a part. Parts move loosely only in Assemble mode (#28099): outside it the press starts no
 /// drag, and the part stays where it is (Move, Align and Joints still place it).
@@ -137,8 +166,10 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     };
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
+    let ghost = Arc::new(moving_bodies(app, &path, &group));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
-    app.viewport.occurrence_drag = Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None });
+    app.viewport.occurrence_drag =
+        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
     true
 }
 
@@ -191,8 +222,15 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     if let Some(snapped) = snapped {
         target = at + snapped.delta;
     }
+    // A flat face that comes near a flat face it faces goes on until the two are flush.
+    let flush =
+        d.snap.as_ref().and_then(|points| crate::assemble_snap::flush(points, app.viewport.assemble_snap, proj, dir, &placement.world, target - at));
+    if let Some(flush) = &flush {
+        target = at + flush.delta;
+    }
     if let Some(d) = app.viewport.occurrence_drag.as_mut() {
         d.snapped = snapped;
+        d.flush = flush;
     }
     if !target.is_finite() || !at.is_finite() || target.dist(at) < 1e-9 {
         return;
