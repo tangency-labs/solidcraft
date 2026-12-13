@@ -25902,9 +25902,6 @@ fn instance_body_targets(
             if mine.is_empty() {
                 return InstanceBodyTarget::Apply(vec![name.0.clone()]);
             }
-            if skip_live && mine.iter().all(|(_, live)| *live) {
-                return InstanceBodyTarget::AlreadyApplied;
-            }
             let mut names: Vec<String> = Vec::with_capacity(mine.len());
             for (copy_name, live) in mine {
                 if !(skip_live && live) && !names.contains(&copy_name) {
@@ -27428,9 +27425,10 @@ fn replay_planned(
             // round on either path, so a switch between them renames nothing. An older pattern
             // blends them one by one and names them as before: by their place in the body, which
             // a joint blend would change, so every saved pick of them finds the same face.
-            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. }) && per_instance.is_none();
+            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
             let together = copies_together
+                && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
@@ -27873,6 +27871,9 @@ fn replay_planned(
         if let FeatureKind::Thread { face, additional_faces, target_bodies, modeled, .. } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            if !target_bodies.is_empty() && (target_bodies.len() != 1 + additional_faces.len() || target_bodies.len() > 1024) {
+                return Err(DocError::Invalid("a Thread target body is required for each selected face".into()));
             }
             let picks = PickFrames::new(doc, st, own, src);
             // Each further face is kept in its own target body's frame, where the thread finds it.
