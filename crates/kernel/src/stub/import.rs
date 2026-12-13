@@ -349,3 +349,52 @@ pub fn finish_kept_imports() {}
 pub fn step_read_pmi(text: &str, bodies: &[crate::ImportedBody]) -> Result<solidcraft_kernel_api::step_export::ReadPmi> {
     Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
 }
+
+/// A STEP file being read a piece at a time: none in the stub build, which reads no STEP
+/// ([`StepReading::new`] refuses).
+pub struct StepReading(super::Never);
+
+impl StepReading {
+    /// Start reading `text`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no STEP.
+    pub fn new(text: &str) -> Result<StepReading> {
+        Err(KernelError::Failed(format!("reading a STEP file: {NO_KERNEL}")))
+    }
+
+    /// Start reading body `body_index` of `text` (or all).
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no STEP.
+    pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
+        Err(KernelError::Failed(format!("reading a STEP file: {NO_KERNEL}")))
+    }
+
+    /// Convert the next few solids; `false` once done.
+    pub fn step(&mut self) -> bool {
+        match self.0 {}
+    }
+
+    /// The solids converted and the solids in all.
+    #[must_use]
+    pub fn progress(&self) -> (usize, usize) {
+        match self.0 {}
+    }
+
+    /// The import.
+    ///
+    /// # Errors
+    /// The read's refusal.
+    pub fn finish(self) -> Result<StepImport> {
+        match self.0 {}
+    }
+
+    /// The import, shared.
+    ///
+    /// # Errors
+    /// The read's refusal.
+    pub fn finish_shared(self) -> Result<Arc<StepImport>> {
+        match self.0 {}
+    }
+}

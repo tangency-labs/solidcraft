@@ -1519,6 +1519,17 @@ pub const MAX_TRIANGLES: usize = 20_000_000;
 /// on solidcore; solidcore's adapter checks the two agree when it builds.
 pub const MAX_NETWORK_CURVES: usize = 64;
 
+/// A corner's default setback: this times its round's radius along each edge. It must reach
+/// past where the rounds meet without one (the radius, at a square corner), and the kernel's own
+/// patch bulges past the faces beyond about twice the radius; one and a half leaves the patch a
+/// side as long as the round's section is wide, with room either way.
+pub const DEFAULT_SETBACK_FACTOR: f64 = 1.5;
+/// What a refusal of a setback too short for its corner says before the least that builds (mm).
+pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
+/// The most turns a helical sweep takes: solidcore's, repeated here; solidcore's adapter checks
+/// the two agree when it builds.
+pub const MAX_HELIX_TURNS: f64 = 1500.0;
+
 /// Most iso curves each way an iso grid draws across one face.
 pub const MAX_ISO_COUNT: usize = 100;
 

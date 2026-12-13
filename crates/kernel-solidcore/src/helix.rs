@@ -8,8 +8,11 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// The most turns a helical sweep takes: the kernel's, as many as its spans hold.
-pub const MAX_HELIX_TURNS: f64 = solidcore_ops::sweep::SCREW_MAX_TURNS;
+/// The most turns a helical sweep takes: the kernel's, as many as its spans hold. kernel-api's,
+/// so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_HELIX_TURNS;
+// kernel-api repeats solidcore's number; the two must agree.
+const _: () = assert!(MAX_HELIX_TURNS.to_bits() == solidcore_ops::sweep::SCREW_MAX_TURNS.to_bits());
 /// The fewest turns a helical sweep takes: the screw sweep's lower bound.
 pub const MIN_HELIX_TURNS: f64 = 1e-3;
 /// The size a helical sweep's pitch must exceed: the screw sweep's lower bound.

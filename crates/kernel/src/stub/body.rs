@@ -33,6 +33,8 @@ pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_
 /// How [`Body::export_mesh`] meshes and what it reports: kernel-api's values, as the solidcore
 /// build names them.
 pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+/// A corner's default setback, a short setback's words and the helix's turns: kernel-api's values.
+pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TURNS, SETBACK_AT_LEAST};
 /// The iso grid's and the boundary surface's limits: kernel-api's values.
 pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
@@ -617,6 +619,12 @@ impl Body {
     /// Why the kernel refuses the body, if it does: the stub sends the body to no kernel, so none.
     #[must_use]
     pub fn smlib_refusal(&self) -> Option<&Refusal> {
+        None
+    }
+
+    /// Why the kernel refused the body, if it did: the stub sends the body to no kernel, so none.
+    #[must_use]
+    pub fn smlib_refused(&self) -> Option<&Refusal> {
         None
     }
 
@@ -1621,6 +1629,50 @@ pub fn circle_edge_at(_b: &Body, _p: Vec3, _reach: f64, _among: &[usize]) -> Res
 /// Always, in the stub build: it reads no edge.
 pub fn rim_circle(_b: &Body, _edge: usize) -> Result<Option<RimCircle>> {
     refused("a rim's circle")
+}
+
+/// The least setback that builds a fillet's corner at `at` of radius `radius`.
+///
+/// # Errors
+/// Always, in the stub build: it builds no corner.
+pub fn fillet_least_setback(_body: &Body, _at: Vec3, _radius: f64) -> Result<Option<f64>> {
+    refused("the least setback of a fillet corner")
+}
+
+/// Whether the line through `o` along `d` meets the box `b`: unanswered (`false`), as the stub
+/// has no maths for it.
+#[must_use]
+pub fn line_meets_box(_b: &cad_geom::Aabb3, _o: Vec3, _d: Vec3) -> bool {
+    unanswered("line_meets_box", false)
+}
+
+/// The angle a loft's arrow handle turns to under the pointer's ray: unanswered.
+#[must_use]
+pub fn loft_arrow_angle(_origin: Vec3, _ray: Vec3, _foot: Vec3, _direction: Vec3, _side: Vec3) -> Option<f64> {
+    unanswered("loft_arrow_angle", None)
+}
+
+/// A joint offset's in-plane axes and the map of its offsets, as `solidcraft_kernel::joint_offset`:
+/// the stub has no maths for them, so both refuse.
+pub mod joint_offset {
+    use super::refused;
+    use crate::Result;
+
+    /// The two in-plane axes of a joint offset on a face with normal `normal`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn joint_offset_axes(_normal: [f64; 3]) -> Result<[[f64; 3]; 2]> {
+        refused("a joint offset's axes")
+    }
+
+    /// The map of a joint offset's in-plane values under `a_frame`, `sign` the side.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn joint_offset_map(_a_frame: &[[f64; 4]; 4], _sign: f64) -> Result<[[f64; 2]; 2]> {
+        refused("a joint offset's map")
+    }
 }
 
 /// Whether two solid bodies share no interior volume: undecided (`None`), as for a body the
