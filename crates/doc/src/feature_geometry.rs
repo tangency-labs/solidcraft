@@ -88,7 +88,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceMorph { .. } => &["faces"],
-            FeatureKind::SplitFace { .. } => &["faces", "tool"],
+            FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
             FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
@@ -118,7 +118,6 @@ impl FeatureKind {
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
             | FeatureKind::Dogbone { body, .. }
-            | FeatureKind::SplitFace { body, .. }
             | FeatureKind::OffsetFace { body, .. }
             | FeatureKind::DeleteFace { body, .. }
             | FeatureKind::ReplaceFace { body, .. }
@@ -128,6 +127,7 @@ impl FeatureKind {
             | FeatureKind::Lip { body, .. }
             | FeatureKind::SnapFit { body, .. }
             | FeatureKind::Rest { body, .. } => body.as_deref(),
+            FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() => body.as_deref(),
             FeatureKind::TransformFace { body, .. }
             | FeatureKind::SheetConvert { body, .. }
             | FeatureKind::SheetSurfaceConvert { body, .. }
@@ -166,7 +166,7 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
+    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
     /// named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
@@ -175,6 +175,13 @@ impl FeatureKind {
                 1 => Some(b.body.0.as_str()),
                 _ => None,
             },
+            FeatureKind::SplitFace { face_bodies, tool, .. } if !face_bodies.is_empty() => {
+                if slot == face_bodies.len() {
+                    tool.as_ref().map(|tool| tool.body.as_ref())
+                } else {
+                    face_bodies.get(slot).map(AsRef::as_ref)
+                }
+            }
             _ => self.thread_target_body(slot),
         }
     }

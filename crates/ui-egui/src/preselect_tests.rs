@@ -8126,6 +8126,71 @@ fn split_face_dialog_takes_a_sketch_as_its_splitting_tool() {
     assert_eq!(measured["bodies"][0]["kernel"]["faces"], json!(7), "{measured}");
 }
 
+#[test]
+fn split_face_dialog_splits_multiple_bodies_as_one_undo_step() {
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[0,-5,0],"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,-5,0],"body_name":"B"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[40,20,0],"body_name":"Missed"}}
+    ]));
+    let faces = |app: &crate::SolveApp, body: &str| app.session.model.state().body(body).unwrap().body.face_count();
+    let mut dialog = crate::dialogs::Dialog::for_command(&app, "solid.split_face").unwrap();
+    let a = crate::dialogs::face_sel_on(&app.session, Some("A"), Vec3::new(4.0, -1.0, 10.0)).unwrap();
+    let b = crate::dialogs::face_sel_on(&app.session, Some("B"), Vec3::new(24.0, 1.0, 10.0)).unwrap();
+    let missed = crate::dialogs::face_sel_on(&app.session, Some("Missed"), Vec3::new(44.0, 24.0, 10.0)).unwrap();
+    dialog.inputs[0].items = vec![a.clone(), missed];
+    dialog.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    assert!(crate::dialogs::run_dialog(&mut app, &dialog).is_err());
+    assert_eq!(faces(&app, "A"), 6, "a failed second split must not commit the first");
+
+    dialog.inputs[0].items = vec![a, b];
+    let commands = crate::dialogs::apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].1["body"], "A");
+    assert_eq!(commands[0].1["faces"], json!([[4.0, -1.0, 10.0]]));
+    assert_eq!(commands[1].1["body"], "B");
+    assert_eq!(commands[1].1["faces"], json!([[24.0, 1.0, 10.0]]));
+    assert_eq!(commands[0].1["plane"], commands[1].1["plane"]);
+
+    app.session.preview(&commands).unwrap();
+    assert_eq!(faces(&app, "A"), 6, "preview must not edit the document");
+    crate::dialogs::run_dialog(&mut app, &dialog).unwrap();
+    assert_eq!(faces(&app, "A"), 7);
+    assert_eq!(faces(&app, "B"), 7);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(faces(&app, "A"), 6);
+    assert_eq!(faces(&app, "B"), 6);
+}
+
+#[test]
+fn split_face_edit_adds_a_face_from_another_body_to_the_existing_feature() {
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[0,-5,0],"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,-5,0],"body_name":"B"}},
+        {"command":"solid.split_face", "params":{"faces":[[4,-1,10]],"body":"A","plane":"XZ","name":"Cut"}}
+    ]));
+    let id = app.session.doc.find_feature("Cut").unwrap().id;
+    let marker = app.session.doc.marker;
+    let before = app.session.doc.feature_index(id).unwrap();
+    let mut dialog = crate::dialogs::for_feature(&app, id, marker).unwrap();
+    app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+    dialog.inputs[0].items = [("A", 4.0), ("B", 24.0)]
+        .into_iter()
+        .map(|(body, x)| crate::dialogs::face_sel_on(&app.session, Some(body), Vec3::new(x, -1.0, 10.0)).unwrap())
+        .collect();
+    let commands = apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, "timeline.redefine");
+    assert_eq!(commands[0].1["params"]["face_bodies"], json!(["A", "B"]));
+    app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+    app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+    assert_eq!(app.session.doc.find_feature("Cut").unwrap().id, id);
+    assert_eq!(app.session.doc.features.len(), 3);
+    for body in ["A", "B"] {
+        assert_eq!(app.session.model.state().body(body).unwrap().body.face_count(), 7);
+    }
+}
+
 /// #16400: Plane Through Three Points takes a point on a mesh body's surface, the exact point of
 /// the triangle under the pointer.
 #[test]

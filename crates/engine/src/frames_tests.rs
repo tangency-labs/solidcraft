@@ -2529,6 +2529,36 @@ fn split_face_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
+/// A shared cut crosses each picked face where the body is placed. The root block spans
+/// x = 0..20 and the moved block x = 5..25. At x = 10 the tops become 100 + 100 and 50 + 150.
+#[test]
+fn split_face_uses_the_same_shown_tool_for_bodies_in_different_frames() {
+    for tool_face in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":10,"height":10,"body_name":"RootBlock"}));
+        run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+        run(&mut s, "solid.box", json!({"corner":[0,12,0],"length":20,"width":10,"height":10,"body_name":"MovedBlock"}));
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[5,0,0]}));
+        run(&mut s, "solid.box", json!({"corner":[10,24,0],"length":5,"width":5,"height":5,"body_name":"Cutter"}));
+
+        let mut params = json!({"faces":[[9,15,10],[4,5,10]],"face_bodies":["MovedBlock","RootBlock"]});
+        if tool_face {
+            params["tool"] = json!({"body":"Cutter","point":[10,25,2]});
+        } else {
+            params["plane"] = json!({"origin":[10,0,0],"normal":[1,0,0]});
+        }
+        run(&mut s, "solid.split_face", params);
+        let root = face_areas(&mut s, "RootBlock");
+        let moved = face_areas(&mut s, "MovedBlock");
+        assert_eq!(root.len(), 7, "{root:?}");
+        assert_eq!(moved.len(), 7, "{moved:?}");
+        assert_eq!(root.iter().filter(|area| (**area - 100.0).abs() < 1e-6).count(), 4, "{root:?}");
+        assert!(moved.iter().any(|area| (*area - 50.0).abs() < 1e-6), "{moved:?}");
+        assert!(moved.iter().any(|area| (*area - 150.0).abs() < 1e-6), "{moved:?}");
+    }
+}
+
 /// The areas of `body`'s faces.
 fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
     let faces = run(s, "model.faces", json!({"body": body}));
