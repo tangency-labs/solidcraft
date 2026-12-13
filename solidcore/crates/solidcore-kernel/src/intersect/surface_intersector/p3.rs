@@ -1762,10 +1762,17 @@ impl SurfaceIntersector<'_> {
                 .distance(p.srf_pos(SrfIndex::Second))
         };
         let (before_gap, after_gap) = (gap(&arriving), gap(&departing));
-        if !(before_gap <= tolerance && after_gap <= tolerance) {
+        let [first_gap, second_gap] =
+            surfaces.map(|s| arriving.crv_pos().distance(departing.srf_pos(s)));
+        // Both traces must meet at one point even if both surfaces cross knot lines.
+        if !(before_gap <= tolerance
+            && after_gap <= tolerance
+            && first_gap <= tolerance
+            && second_gap <= tolerance)
+        {
             return Ok(None);
         }
-        arriving.deviation = before_gap.max(after_gap);
+        arriving.deviation = before_gap.max(after_gap).max(first_gap).max(second_gap);
         departing.deviation = arriving.deviation;
         departing.curve_pv[0] = arriving.crv_pos();
         departing.corner = true;
