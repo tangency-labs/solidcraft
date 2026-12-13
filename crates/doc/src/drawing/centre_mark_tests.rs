@@ -23,6 +23,7 @@ fn marked() -> (Drawing, u64) {
         settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -38,7 +39,7 @@ fn marked() -> (Drawing, u64) {
 
 fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     use crate::drawing::centre_line::CentreLine;
-    use crate::drawing::dimension::ModelPoint;
+    use crate::drawing::dimension::{BodyPoint, ModelPoint};
     use crate::drawing::symbol::{Piece, Symbol};
     use cad_values::{Seg2, Vec2};
     use solidcraft_geom::paper::line::LineKind;
@@ -46,8 +47,16 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     let (mut d, mark) = marked();
     let mut ids = IdSource::seeded(13064);
     let line = d.allocate_id(&mut ids).unwrap();
-    let point =
-        |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, end_of_first: None, path: vec![7] };
+    let point = |name: &str| {
+        ModelPoint::Body(BodyPoint {
+            body: "Part".into(),
+            origin_feature: 1,
+            edges: vec![name.into()],
+            centre: true,
+            end_of_first: None,
+            path: vec![7],
+        })
+    };
     d.add_centre_lines([Arc::new(CentreLine { id: line, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
     let symbol = d.allocate_id(&mut ids).unwrap();
     d.symbols.add([Arc::new(Symbol {
@@ -158,17 +167,25 @@ fn rejects_invalid_values_missing_views_and_duplicate_ids() {
 #[test]
 fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     use crate::drawing::centre_line::CentreLine;
-    use crate::drawing::dimension::ModelPoint;
+    use crate::drawing::dimension::{BodyPoint, ModelPoint};
     let (mut d, _) = marked();
     let mut ids = IdSource::seeded(12345);
     let id = d.allocate_id(&mut ids).unwrap();
-    let point =
-        |name: &str| ModelPoint { body: "Part".into(), origin_feature: 1, edges: vec![name.into()], centre: true, end_of_first: None, path: vec![7] };
+    let point = |name: &str| {
+        ModelPoint::Body(BodyPoint {
+            body: "Part".into(),
+            origin_feature: 1,
+            edges: vec![name.into()],
+            centre: true,
+            end_of_first: None,
+            path: vec![7],
+        })
+    };
     d.add_centre_lines([Arc::new(CentreLine { id, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
     d.validate().unwrap();
     let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     assert_eq!(reopened, d);
-    assert_eq!(reopened.centre_line(id).unwrap().a.path, [7]);
+    assert_eq!(reopened.centre_line(id).unwrap().a.references()[0].path(), [7]);
     let sheet = d.sheets[0].id;
     assert_eq!(d.on_sheet(sheet).centre_lines, [id]);
     let mut invalid = d.clone();
@@ -178,7 +195,9 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     Arc::make_mut(&mut invalid.centre_lines[0]).view = 999;
     assert!(invalid.validate().is_err());
     let mut invalid = d.clone();
-    Arc::make_mut(&mut invalid.centre_lines[0]).a.edges.clear();
+    if let ModelPoint::Body(bp) = &mut Arc::make_mut(&mut invalid.centre_lines[0]).a {
+        bp.edges.clear();
+    }
     let error = invalid.validate().unwrap_err().to_string();
     assert!(error.contains(&format!("centre line {}", ids::encode(id))), "{error}");
     d.remove_sheet(sheet);

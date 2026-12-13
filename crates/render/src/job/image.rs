@@ -478,7 +478,8 @@ fn row_span([a, b, c]: &[[f64; 3]; 3], area: f64, [x0, x1]: [usize; 2], y: usize
 /// A request's pixel tests, counted before a job starts as its raster will count them.
 fn projected_pixel_tests(scene: &ProductScene, view: &View, roles: &[BodyRole], tiles: &[PixelWindow], ss: usize, max: u64) -> Result<u64> {
     let mut tests = 0;
-    for (role, body) in scene.meshes.iter().enumerate() {
+    for (body_index, body) in scene.meshes.iter().enumerate() {
+        let role = body_role(roles, body_index);
         let mut looks = BTreeMap::new();
         for face in &body.faces {
             validate_face(face)?;
@@ -488,7 +489,7 @@ fn projected_pixel_tests(scene: &ProductScene, view: &View, roles: &[BodyRole], 
         for index in 0..body.mesh.triangles.len() {
             let (world, normals) = corners(body, index)?;
             let face = body.mesh.tri_face.get(index).and_then(|face| looks.get(face)).copied();
-            if look(body, face, paints(roles, role), normals)?.is_some()
+            if look(body, face, role, normals)?.is_some()
                 && let Some(placed) = view.place(world)?
             {
                 add_pixel_tests(&mut tests, &placed, tiles, ss, max)?;
@@ -527,9 +528,11 @@ impl Supersample {
 /// What a body is in a picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BodyRole {
-    /// Drawn in its own colours.
+    /// Drawn in its own colours under the picture's lighting.
     #[default]
     Painted,
+    /// Drawn in its assigned colours without lighting.
+    Unlit,
     /// Hides what lies behind it and draws nothing itself (a reference part that hides the model
     /// while only its lines are drawn).
     DepthOnly,
@@ -739,12 +742,12 @@ fn corners(body: &crate::ProductMesh, triangle: usize) -> Result<([Vec3; 3], [Ve
     Ok((world, normals))
 }
 
-/// How a triangle of `body` is painted, in `look` where its face has one (`paint` off: depth only);
-/// `None` for one that is wholly transparent.
-fn look(body: &crate::ProductMesh, look: Option<&FaceAppearance>, paint: bool, [na, nb, nc]: [Vec3; 3]) -> Result<Option<Look>> {
+/// How a triangle of `body` is painted in its role, using `look` where its face has one.
+/// Returns `None` for a wholly transparent triangle.
+fn look(body: &crate::ProductMesh, look: Option<&FaceAppearance>, role: BodyRole, [na, nb, nc]: [Vec3; 3]) -> Result<Option<Look>> {
     // Transmission is physical optical data, never a request to change CPU preview.
     // Keep the existing scalar sorted-alpha shading for glass previews.
-    let (colour, opacity, surface) = if !paint {
+    let (colour, opacity, surface) = if role == BodyRole::DepthOnly {
         // A depth-only body is solid, whatever it is made of, and is never shaded.
         (body.color, 1.0, None)
     } else {
@@ -755,6 +758,7 @@ fn look(body: &crate::ProductMesh, look: Option<&FaceAppearance>, paint: bool, [
     if surface.is_some() && opacity != 1.0 {
         return Err(invalid("opaque PBR requires opacity 1"));
     }
+    let surface = surface.filter(|_| role == BodyRole::Painted);
     let normals = if surface.is_some() {
         [
             solidcraft_viewport::surface::unit_direction(na),
@@ -770,7 +774,7 @@ fn look(body: &crate::ProductMesh, look: Option<&FaceAppearance>, paint: bool, [
     if opacity <= 0.0 {
         return Ok(None);
     }
-    Ok(Some(Look { colour, opacity, surface, paint, normals }))
+    Ok(Some(Look { colour, opacity, surface, role, normals }))
 }
 
 /// The same clipping, supersampling and bounds govern admission and raster work.
@@ -804,9 +808,9 @@ impl View {
     }
 }
 
-/// Whether the body at `index` is painted: roles are one per body, or empty for all painted.
-fn paints(roles: &[BodyRole], index: usize) -> bool {
-    roles.get(index).is_none_or(|role| *role == BodyRole::Painted)
+/// The body at `index` is painted with lighting when no roles were supplied.
+fn body_role(roles: &[BodyRole], index: usize) -> BodyRole {
+    roles.get(index).copied().unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -830,8 +834,7 @@ struct Triangle {
     colour: [f64; 3],
     opacity: f64,
     surface: Option<solidcraft_viewport::surface::OpaqueSurface>,
-    /// Off for a depth-only body.
-    paint: bool,
+    role: BodyRole,
     area: f64,
     /// Whole-canvas sample bounds `[x0, x1, y0, y1]` (inclusive), narrowed to the tile drawn.
     bounds: [usize; 4],
@@ -844,10 +847,10 @@ struct Triangle {
 impl Triangle {
     /// Its cursor at the first row of its bounds.
     fn new(world: [Vec3; 3], look: Look, placed: Placed) -> Self {
-        let Look { colour, opacity, surface, paint, normals } = look;
+        let Look { colour, opacity, surface, role, normals } = look;
         let Placed { points, inv_w, area, bounds } = placed;
         let mut triangle =
-            Self { points, world, normals, inv_w, colour: colour.map(decode), opacity, surface, paint, area, bounds, x: 0, y: 0, end: 0 };
+            Self { points, world, normals, inv_w, colour: colour.map(decode), opacity, surface, role, area, bounds, x: 0, y: 0, end: 0 };
         triangle.start_row(bounds[2]);
         triangle
     }
@@ -864,7 +867,7 @@ struct Look {
     colour: [u8; 3],
     opacity: f64,
     surface: Option<solidcraft_viewport::surface::OpaqueSurface>,
-    paint: bool,
+    role: BodyRole,
     normals: [Vec3; 3],
 }
 
@@ -1088,10 +1091,10 @@ impl Raster {
     /// How a triangle is painted, in its body's role and its face's appearance.
     fn look(&self, draw: Draw, normals: [Vec3; 3]) -> Result<Option<Look>> {
         let body = self.body(draw)?;
-        let paint = paints(&self.roles, draw.body as usize);
+        let role = body_role(&self.roles, draw.body as usize);
         let face =
             self.looks.get(draw.body as usize).and_then(|looks| body.mesh.tri_face.get(draw.triangle as usize).and_then(|face| looks.get(face)));
-        look(body, face, paint, normals)
+        look(body, face, role, normals)
     }
 
     fn prepare_step(&mut self) -> Result<()> {
@@ -1420,31 +1423,38 @@ fn raster_pixel(
     if z > *old_depth {
         return Ok(());
     }
-    if !t.paint {
-        *old_depth = z;
-        *pixels.get_mut(index).ok_or_else(|| invalid("missing colour pixel"))? = clear;
-        return Ok(());
-    }
-    let weights = [w0 * t.inv_w[0], w1 * t.inv_w[1], w2 * t.inv_w[2]];
-    let sum: f64 = weights.iter().sum();
-    if !sum.is_finite() || sum <= 1e-12 {
-        return Ok(());
-    }
-    let n = t.normals.iter().zip(weights).fold(Vec3::ZERO, |v, (n, w)| v + *n * (w / sum)).normalized().unwrap_or(Vec3::Z);
-    let colour = if let Some(surface) = t.surface {
-        let world = t.world.iter().zip(weights).fold(Vec3::ZERO, |p, (v, w)| p + *v * (w / sum));
-        let to_eye = view.eye.map_or(view.back, |eye| eye - world);
-        let radiance = crate::studio::shade_weighted(surface, n, to_eye, studio_weights.unwrap_or([1.0; 3])).map_err(|e| invalid(&e.to_string()))?;
-        let mapped = crate::studio::tone_map(radiance).map_err(|e| invalid(&e.to_string()))?;
-        [mapped.x, mapped.y, mapped.z]
-    } else if let Some(weights) = studio_weights {
-        let [r, g, b] = t.colour;
-        let surface = solidcraft_viewport::surface::OpaqueSurface::new(Vec3::new(r, g, b), 0.0, 1.0, 1.5).map_err(|e| invalid(&e.to_string()))?;
-        let radiance = crate::studio::shade_weighted(surface, n, view.back, weights).map_err(|e| invalid(&e.to_string()))?;
-        let mapped = crate::studio::tone_map(radiance).map_err(|e| invalid(&e.to_string()))?;
-        [mapped.x, mapped.y, mapped.z]
-    } else {
-        solidcraft_viewport::shade(n, view.back, t.colour)
+    let colour = match t.role {
+        BodyRole::DepthOnly => {
+            *old_depth = z;
+            *pixels.get_mut(index).ok_or_else(|| invalid("missing colour pixel"))? = clear;
+            return Ok(());
+        }
+        BodyRole::Unlit => t.colour,
+        BodyRole::Painted => {
+            let weights = [w0 * t.inv_w[0], w1 * t.inv_w[1], w2 * t.inv_w[2]];
+            let sum: f64 = weights.iter().sum();
+            if !sum.is_finite() || sum <= 1e-12 {
+                return Ok(());
+            }
+            let n = t.normals.iter().zip(weights).fold(Vec3::ZERO, |v, (n, w)| v + *n * (w / sum)).normalized().unwrap_or(Vec3::Z);
+            if let Some(surface) = t.surface {
+                let world = t.world.iter().zip(weights).fold(Vec3::ZERO, |p, (v, w)| p + *v * (w / sum));
+                let to_eye = view.eye.map_or(view.back, |eye| eye - world);
+                let radiance =
+                    crate::studio::shade_weighted(surface, n, to_eye, studio_weights.unwrap_or([1.0; 3])).map_err(|e| invalid(&e.to_string()))?;
+                let mapped = crate::studio::tone_map(radiance).map_err(|e| invalid(&e.to_string()))?;
+                [mapped.x, mapped.y, mapped.z]
+            } else if let Some(weights) = studio_weights {
+                let [r, g, b] = t.colour;
+                let surface =
+                    solidcraft_viewport::surface::OpaqueSurface::new(Vec3::new(r, g, b), 0.0, 1.0, 1.5).map_err(|e| invalid(&e.to_string()))?;
+                let radiance = crate::studio::shade_weighted(surface, n, view.back, weights).map_err(|e| invalid(&e.to_string()))?;
+                let mapped = crate::studio::tone_map(radiance).map_err(|e| invalid(&e.to_string()))?;
+                [mapped.x, mapped.y, mapped.z]
+            } else {
+                solidcraft_viewport::shade(n, view.back, t.colour)
+            }
+        }
     };
     if colour.iter().any(|v| !v.is_finite()) {
         return Err(invalid("non-finite shaded colour"));

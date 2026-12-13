@@ -15,6 +15,7 @@ use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits, BrepClassifier, Ray};
 use solidcore::query::face::p1 as face_p1;
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::{Brep, FaceId};
 use solidcore_record::brep::Surface;
 
@@ -48,6 +49,7 @@ pub struct Probe<'s> {
     b: &'s mut Brep,
     order: &'s Order,
     index: Option<HashMap<FaceId, usize>>,
+    rays: usize,
 }
 
 fn p3(p: [f64; 3]) -> Point3 {
@@ -70,6 +72,7 @@ impl Probe<'_> {
     /// order (`query::brep::face_hits`). `None` for a ray the kernel refuses (a point or
     /// direction that is not finite, a direction of no length) or a query that fails.
     pub fn ray_hits(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Option<Vec<ProbeHit>> {
+        self.rays = self.rays.saturating_add(1);
         let ray = Ray::new(p3(origin), p3(direction)).ok()?;
         let hits = face_hits(self.k, self.b, ray).ok()?;
         let order = self.order;
@@ -116,6 +119,69 @@ impl Probe<'_> {
             face_p1::point_on_face(self.k, self.b, f, p3(p), tolerance),
             Ok(Some(_))
         )
+    }
+
+    /// Whether `p`, within `tolerance` of record face `face`'s surface, lies inside the face's
+    /// outer boundary or on it, over an opening its inner loops cut too
+    /// (`query::face::p1::point_within_face_outline`); a point farther from the surface is not.
+    /// `None` for a face past the record's or a query that fails.
+    pub fn within_outline(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> Option<bool> {
+        let f = self.face(face)?;
+        face_p1::point_within_face_outline(self.k, self.b, f, p3(p), tolerance)
+            .ok()
+            .map(|n| n.is_some())
+    }
+
+    /// Whether record face `face` lies on a plane: its surface is the kernel's plane. `false`
+    /// for a face past the record's or one without a surface.
+    pub fn planar(&mut self, face: usize) -> bool {
+        let Some(f) = self.face(face) else {
+            return false;
+        };
+        matches!(
+            solidcore::topology::face::surface(self.b, f),
+            Ok(Some(s)) if matches!(s.kind(), SurfaceKind::Plane(_))
+        )
+    }
+
+    /// How many rays [`Probe::ray_hits`] has cast in this session.
+    #[must_use]
+    pub fn rays(&self) -> usize {
+        self.rays
+    }
+
+    /// Whether the record names face `face`.
+    #[must_use]
+    pub fn has_face(&self, face: usize) -> bool {
+        self.face(face).is_some()
+    }
+
+    /// The tight box `(min, max)` of record face `face`
+    /// (`query::api_queries::face_bounding_box`); `None` for a face past the record's or a
+    /// query that fails.
+    pub fn face_box(&mut self, face: usize) -> Option<([f64; 3], [f64; 3])> {
+        let f = self.face(face)?;
+        let e = solidcore::query::api_queries::face_bounding_box(self.k, self.b, f, true).ok()?;
+        Some(([e.min.x, e.min.y, e.min.z], [e.max.x, e.max.y, e.max.z]))
+    }
+
+    /// The principal curvatures `(k1, k2)` (1/mm, `k1 >= k2`) of record face `face` where `p`
+    /// drops on its surface, signed convex positive against the face's outward normal
+    /// (`query::continuity::principal_curvatures_on_use` on its outer use): a solid cylinder's
+    /// side reads `(1/r, 0)`, a bore's `(0, -1/r)`, a plane `(0, 0)`. `None` for a face past the
+    /// record's, a face with material on both sides, a singular point or a query that fails.
+    pub fn principal_curvatures(&mut self, face: usize, p: [f64; 3]) -> Option<(f64, f64)> {
+        let f = self.face(face)?;
+        let outer = crate::measure::outer_faceuse(self.b, f).ok()?.ok()?;
+        let pr = solidcore::query::continuity::principal_curvatures_on_use(
+            self.k,
+            self.b,
+            f,
+            outer,
+            p3(p),
+        )
+        .ok()??;
+        Some((pr.k1, pr.k2))
     }
 
     /// The body's point classifier ([`Classifier`]); while it lives, the probe asks nothing
@@ -172,6 +238,7 @@ impl Body {
                 b,
                 order,
                 index: None,
+                rays: 0,
             }));
             Ok(())
         })?;

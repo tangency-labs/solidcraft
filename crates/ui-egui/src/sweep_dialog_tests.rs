@@ -31,7 +31,7 @@ fn a_new_sweep_takes_its_options_from_the_dialog() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
-    d.inputs[2].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[2].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     opts.orientation = 2;
     opts.twist = "90 deg".into();
@@ -601,8 +601,9 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
 #[test]
 fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
     use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
-    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.coil"].into_iter().all(primitive_offers));
-    assert!(!primitive_offers("solid.wedge"), "Wedge has no window");
+    assert!(
+        ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"].into_iter().all(primitive_offers)
+    );
     let mut h = Harness::new();
     h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
     h.frames(3);
@@ -706,4 +707,30 @@ fn a_thicken_edited_from_new_component_back_to_new_body_leaves_its_component() {
     let f = h.app.session.doc.find_feature("Slab").unwrap();
     assert_eq!(f.component, 0, "back in the parent component");
     assert_eq!(h.app.session.doc.component_started_by(f.id), None);
+}
+
+#[test]
+fn a_coil_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.coil"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { cmd: "solid.coil", operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Spring "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Spring").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Coil { .. }), "{:?}", feature.kind);
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { cmd: "solid.coil", operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Spring"));
 }

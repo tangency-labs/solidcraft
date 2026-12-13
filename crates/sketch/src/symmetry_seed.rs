@@ -3,6 +3,7 @@
 //! lets the solver verify every constraint.
 
 use crate::model::Vec2;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 
 /// Where the mirrored line of a perpendicular symmetry must lie.
@@ -45,7 +46,7 @@ pub fn axis_supports(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2, mid: Vec2) -> Optio
 
 /// How far a seeded line (ends `p`, `q`) sits from the line it replaces (ends `l0`, `l1`).
 pub fn seed_distance(p: Vec2, q: Vec2, l0: Vec2, l1: Vec2) -> f64 {
-    p.dist(l0).hypot(q.dist(l1))
+    p.dist(l0).det_hypot(q.dist(l1))
 }
 
 /// New positions for the ends of a line (`p0`..`p1`) put on the support through `anchor` along

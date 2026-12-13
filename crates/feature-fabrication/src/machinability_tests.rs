@@ -2,14 +2,17 @@
 //! expected value is derived by hand from the fixture's geometry. (Thin walls need faces whose
 //! trims the query can decide on; the engine's tests cover them on real bodies.)
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface, Vertex};
+use solidcraft_kernel::api::record::brep::{
+    Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface, Vertex,
+};
 use solidcraft_kernel::query::Query;
 use solidcraft_math::prelude::*;
 
 use super::{
-    Grid, Limits, MAX_CHECKS, MAX_PAIRS, Report, SAG, Slab, ThinWall, across, analyse, boundary, collect_slabs, extent, label_forward, overlap,
-    probe, thin_walls_with,
+    ACCEPT, BACK, CENTER_OUT, GRID, Gap, Grid, LEVEL, Limits, MAX_CHECKS, MAX_PAIRS, PARALLEL, Report, Row, SAG, Slab, ThinWall, across, analyse,
+    boundary, collect_slabs, extent, gaps_with, label_forward, overlap, probe, thin_walls_with,
 };
 
 fn frame(origin: [f64; 3]) -> Frame {
@@ -114,7 +117,7 @@ fn corner(inside: bool) -> Brep {
 /// edge along (sin, cos) of the angle in the xy plane (+x at 90°), its normal pointing into the
 /// void.
 fn wedge(inside: bool, degrees: f64) -> Brep {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     let wall = |u: [f64; 3], v: [f64; 3], runs_up: bool| {
         face(Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: u, v_axis: v }, [[0.0, 10.0], [0.0, 5.0]], vec![used(0, runs_up)])
     };
@@ -374,7 +377,7 @@ fn tilted(n: Vec3, delta: f64, rng: &mut Rng) -> Vec3 {
         return n;
     };
     let about = if rng.below(2) == 0 { u } else { v };
-    (n * delta.cos() + about * delta.sin()).normalized().unwrap_or(n)
+    (n * delta.det_cos() + about * delta.det_sin()).normalized().unwrap_or(n)
 }
 
 fn random_soup(rng: &mut Rng) -> Soup {
@@ -466,7 +469,7 @@ fn normals_a_tolerance_from_opposite_are_judged_as_before() {
     // stays inside the 1e-6 a point may be off a face.
     for delta in [0.0_f64, 1e-5, 4.0e-5, 4.4e-5, 4.47e-5, 4.48e-5, 4.5e-5, 5.0e-5, 1e-4, 1e-3] {
         for lean in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalized().unwrap_or(Vec3::X)] {
-            let m = -(Vec3::Z * delta.cos() + lean * delta.sin());
+            let m = -(Vec3::Z * delta.det_cos() + lean * delta.det_sin());
             let mut soup = Soup::default();
             soup.plate(Vec3::Z, 1.0, -0.005, -0.005, 0.01, 0.01);
             soup.plate(m, 0.0, -0.005, -0.005, 0.01, 0.01);
@@ -617,4 +620,203 @@ fn bench_pair_counts_on_a_pocketed_plate() {
             probe::used_index()
         );
     }
+}
+
+// ---- Gaps: a point of a wall met again reads its whole ray once (#28852) ----
+
+/// The gap pass before #28852, kept as the reference: a ray up to `b` from every grid point on
+/// both walls, with its budgets as parameters. Also returns the points it tried and the rays.
+fn gaps_reference(
+    query: &Query,
+    slabs: &[Slab],
+    bounds: &[Vec<Vec3>],
+    setups: &[Vec3],
+    reach: &[Option<Row>],
+    max_gap: f64,
+    limits: Limits,
+) -> (Vec<Gap>, bool, usize, usize) {
+    if max_gap <= LEVEL {
+        return (Vec::new(), true, 0, 0);
+    }
+    let (mut out, mut checked, mut pairs, mut checks, mut rays) = (Vec::new(), true, 0usize, 0usize, 0usize);
+    for (i, a) in slabs.iter().enumerate() {
+        for b in slabs.iter().skip(i + 1) {
+            pairs += 1;
+            if pairs > limits.max_pairs {
+                return (Vec::new(), false, checks, rays);
+            }
+            let width = a.normal.dot(b.point) - a.normal.dot(a.point);
+            if a.normal.dot(b.normal) > -PARALLEL || !(width > LEVEL && width <= max_gap) {
+                continue;
+            }
+            let reached =
+                |s: usize| [a.face, b.face].iter().all(|f| reach.get(*f).and_then(|r| r.as_ref()).and_then(|r| r.get(s)).is_some_and(|p| p.0));
+            let Some(setup) = setups.iter().enumerate().position(|(s, d)| a.normal.dot(*d).abs() <= BACK && reached(s)) else {
+                continue;
+            };
+            let (Some((u, v)), Some(pa), Some(pb)) = (across(a.normal), bounds.get(a.face), bounds.get(b.face)) else {
+                continue;
+            };
+            let (ea, eb) = (extent(pa, u, v), extent(pb, u, v));
+            let lo = [ea[0][0].max(eb[0][0]), ea[1][0].max(eb[1][0])];
+            let hi = [ea[0][1].min(eb[0][1]), ea[1][1].min(eb[1][1])];
+            if !(hi[0] - lo[0] > LEVEL && hi[1] - lo[1] > LEVEL) {
+                continue;
+            }
+            let (mut clear, mut saw_untested) = (None, false);
+            'grid: for gi in CENTER_OUT {
+                for gj in CENTER_OUT {
+                    checks += 1;
+                    if checks > limits.max_checks {
+                        return (Vec::new(), false, checks, rays);
+                    }
+                    let s = lo[0] + (hi[0] - lo[0]) * ((gi as f64 + 0.5) / GRID as f64);
+                    let t = lo[1] + (hi[1] - lo[1]) * ((gj as f64 + 0.5) / GRID as f64);
+                    let on_a = a.point + u * (s - a.point.dot(u)) + v * (t - a.point.dot(v));
+                    let on_b = on_a + a.normal * width;
+                    if !(query.face_contains(a.face, on_a, ACCEPT) && query.face_contains(b.face, on_b, ACCEPT)) {
+                        continue;
+                    }
+                    rays += 1;
+                    let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, width);
+                    if hits.iter().any(|(dist, face, _)| *face != a.face && *face != b.face && *dist > ACCEPT && *dist < width - ACCEPT) {
+                        continue;
+                    }
+                    if untested.is_some() {
+                        saw_untested = true;
+                        continue;
+                    }
+                    clear = Some(on_a + a.normal * (width * 0.5));
+                    break 'grid;
+                }
+            }
+            match clear {
+                Some(at) => out.push(Gap { faces: [a.face, b.face], setup, width, at }),
+                None => checked &= !saw_untested,
+            }
+        }
+    }
+    (out, checked, checks, rays)
+}
+
+/// The gaps as bits, so equal means equal to the last bit.
+fn gap_bits(gaps: &[Gap]) -> Vec<[u64; 7]> {
+    gaps.iter()
+        .map(|g| [g.faces[0] as u64, g.faces[1] as u64, g.setup as u64, g.width.to_bits(), g.at.x.to_bits(), g.at.y.to_bits(), g.at.z.to_bits()])
+        .collect()
+}
+
+/// What [`Walls::check`] saw: gaps found, the verdict, the reference's points and rays, the rays cast.
+struct GapOutcome {
+    gaps: usize,
+    ok: bool,
+    checks: usize,
+    rays_before: usize,
+    rays_after: usize,
+}
+
+/// A record with what the gap pass needs: its setups, and each face reached from every setup.
+struct Walls {
+    record: Brep,
+    setups: Vec<Vec3>,
+    reach: Vec<Option<Row>>,
+}
+
+impl Walls {
+    fn new(record: Brep, setups: &[Vec3]) -> Walls {
+        let reach = vec![Some(vec![(true, true); setups.len()]); record.faces.len()];
+        Walls { record, setups: setups.to_vec(), reach }
+    }
+
+    /// The pass under test and the reference under `limits`: the same gaps in the same order to the
+    /// last bit, and the same verdict.
+    fn check(&self, max_gap: f64, limits: Limits) -> GapOutcome {
+        let (slabs, bounds) = prepare(&self.record);
+        let query = Query::new(&self.record);
+        let (want, want_ok, checks, rays_before) = gaps_reference(&query, &slabs, &bounds, &self.setups, &self.reach, max_gap, limits);
+        probe::reset();
+        let (got, got_ok) = gaps_with(&query, &slabs, &bounds, &self.setups, &self.reach, max_gap, limits);
+        assert_eq!((gap_bits(&got), got_ok), (gap_bits(&want), want_ok), "max_gap {max_gap}");
+        GapOutcome { gaps: got.len(), ok: got_ok, checks, rays_before, rays_after: probe::rays() }
+    }
+
+    /// [`Walls::check`] under production budgets, then under budgets around where the reference
+    /// stopped.
+    fn check_everywhere(&self, max_gap: f64) -> GapOutcome {
+        let out = self.check(max_gap, production());
+        let slabs = prepare(&self.record).0.len();
+        let total = slabs * slabs.saturating_sub(1) / 2;
+        for max_pairs in [0, total.saturating_sub(1), total, total + 1] {
+            self.check(max_gap, Limits { max_pairs, max_checks: MAX_CHECKS });
+        }
+        for max_checks in [0, 1, out.checks / 2, out.checks.saturating_sub(1), out.checks, out.checks + 1] {
+            self.check(max_gap, Limits { max_pairs: MAX_PAIRS, max_checks });
+        }
+        out
+    }
+}
+
+/// `n` grooves across a plate, 200 long and 6 deep, `width` wide at `pitch`: two walls each,
+/// facing into the groove (out of the material), each groove's walls the same rectangle.
+fn grooves(n: usize, width: f64, pitch: f64) -> Soup {
+    let mut soup = Soup::default();
+    for k in 0..n {
+        let y = k as f64 * pitch;
+        soup.rect(Vec3::new(0.0, y, 0.0), Vec3::Z, Vec3::X, 6.0, 200.0);
+        soup.rect(Vec3::new(0.0, y + width, 0.0), Vec3::X, Vec3::Z, 200.0, 6.0);
+    }
+    soup
+}
+
+#[test]
+fn the_gap_pass_answers_as_before_on_random_bodies() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let setups = [Vec3::X, Vec3::Y, Vec3::Z];
+    let (mut gaps, mut before, mut after) = (0, 0, 0);
+    for _ in 0..60 {
+        let mut walls = Walls::new(random_soup(&mut rng).record(), &setups);
+        for row in walls.reach.iter_mut().flatten() {
+            for pair in row.iter_mut() {
+                *pair = if rng.below(5) == 0 { (false, false) } else { (true, true) };
+            }
+        }
+        for max_gap in [0.0, 1e-6, 0.5, 1.5, 3.0, 2.0e6] {
+            let out = walls.check_everywhere(max_gap);
+            gaps += out.gaps;
+            (before, after) = (before + out.rays_before, after + out.rays_after);
+        }
+    }
+    println!("random bodies: {gaps} gaps, rays before {before}, after {after}");
+    assert!(gaps > 20, "the bodies hold gaps to find: {gaps}");
+}
+
+#[test]
+fn parallel_grooves_cast_far_fewer_rays_for_the_same_gaps() {
+    // Each groove is one gap; every wall also faces the far wall of each later groove, a rib away,
+    // and the 25 points of each such pair are blocked: before, each cast its own ray.
+    let walls = Walls::new(grooves(8, 5.0, 10.0).record(), &[Vec3::Z]);
+    let out = walls.check_everywhere(2.0e6);
+    assert_eq!((out.gaps, out.ok), (8, true));
+    let walls = Walls::new(grooves(30, 5.0, 10.0).record(), &[Vec3::Z]);
+    let out = walls.check(2.0e6, production());
+    assert_eq!((out.gaps, out.ok), (30, true));
+    println!("30 grooves: rays before {}, after {} (points tried {})", out.rays_before, out.rays_after, out.checks);
+    assert_eq!(out.rays_before, 30 + 30 * 29 / 2 * 25);
+    assert!(out.rays_after * 5 < out.rays_before, "rays {} of {}", out.rays_after, out.rays_before);
+    // With a gap limit of a groove's width, each wall has one partner: no ray is reused.
+    let out = walls.check(3.0, production());
+    assert_eq!((out.gaps, out.rays_before, out.rays_after), (0, 0, 0));
+    let out = walls.check(5.0, production());
+    assert_eq!((out.gaps, out.rays_before, out.rays_after), (30, 30, 30));
+}
+
+#[test]
+fn a_face_no_ray_can_test_leaves_the_gaps_unproven_as_before() {
+    // A torus whose box spans the three grooves: no ray that is not blocked is clear air.
+    let mut soup = grooves(3, 5.0, 10.0);
+    let torus = Surface::Torus { frame: frame([100.0, 12.5, 3.0]), major_radius: 150.0, minor_radius: 10.0, tube_start: 0.0 };
+    soup.faces.push(Face { surface: torus, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() });
+    let walls = Walls::new(soup.record(), &[Vec3::Z]);
+    let out = walls.check_everywhere(2.0e6);
+    assert_eq!((out.gaps, out.ok), (0, false));
 }

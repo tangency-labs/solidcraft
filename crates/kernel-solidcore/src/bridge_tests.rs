@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{box_solid, cylinder};
+use cad_geom::det::DetMath;
 
 #[test]
 fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {
@@ -12,7 +13,7 @@ fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {
     };
     let end = std::f64::consts::FRAC_PI_2;
     let line = ChainLine {
-        curves: vec![(CurveEval::new(&curve).unwrap(), [0.0, end])],
+        curves: vec![(ExactCurve::read(&curve).unwrap(), [0.0, end])],
         samples: vec![
             Sample { p: Vec3::new(1.0, 0.0, 0.0), s: 0.0, edge: 0, t: 0.0 },
             Sample { p: Vec3::new(0.0, 1.0, 0.0), s: 2.0_f64.sqrt(), edge: 0, t: end },
@@ -55,7 +56,7 @@ fn section_end_at(body: &Body, u: f64) -> (Vec3, Vec3, Vec3, Vec3) {
 
 /// The angle between two vectors, in degrees.
 fn angle_deg(a: Vec3, b: Vec3) -> f64 {
-    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).acos().to_degrees()
+    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).det_acos().to_degrees()
 }
 
 /// Two planes 10 mm apart: the lower one leaves along +y, the upper one has no curvature, and the
@@ -106,7 +107,7 @@ fn loop_of(body: &Body, face: usize) -> Chain {
 /// The face of `body` (its index) whose surface contains `at`.
 fn face_at(body: &Body, at: Vec3) -> usize {
     let r = body.record();
-    r.faces.iter().position(|f| SurfaceEval::new(&f.surface).unwrap().project(at, None, 1e-6).is_some()).unwrap()
+    r.faces.iter().position(|f| ExactSurface::new(&f.surface).unwrap().project(at, None, 1e-6).is_some()).unwrap()
 }
 
 /// A 600 by 150 mm sheet with crown in both directions. Its height is
@@ -126,8 +127,8 @@ fn a_double_curvature_panel_corner_keeps_its_g3_frame() {
     let leave = Vec3::new(1.0, -1.0, 0.0).normalized().unwrap();
     let frames = frames(&panel, 0, &boundary, leave, 5).unwrap();
     let corner = frames.iter().find(|f| f.p.len() < 1e-8).unwrap();
-    let expected_bend = 60.0 * (leave.x / 600.0).powi(2) + 18.0 * (leave.y / 150.0).powi(2);
-    let expected_change = 36.0 * (leave.y / 150.0).powi(3);
+    let expected_bend = 60.0 * (leave.x / 600.0).det_powi(2) + 18.0 * (leave.y / 150.0).det_powi(2);
+    let expected_change = 36.0 * (leave.y / 150.0).det_powi(3);
     assert!((corner.bend.z - expected_bend).abs() < 1e-10, "{corner:?}");
     assert!((corner.bend_change.z - expected_change).abs() < 1e-11, "{corner:?}");
 }
@@ -276,7 +277,7 @@ fn open_tube(z0: f64, turn: f64, open_at: f64) -> Body {
 
 /// Points round a radius-10 rim at height `z`.
 fn rim_at(z: f64) -> Vec<Vec3> {
-    (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1).map(|a| Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), z)).collect()
+    (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1).map(|a| Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), z)).collect()
 }
 
 /// How far a blend between two coaxial rims turns round the axis: the most, over its stations,
@@ -298,7 +299,7 @@ fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
     let rim = ChainLine::of(&tube, &chain(&tube, &rim_at(30.0)).unwrap()).unwrap();
     let (a, b) = (rim.samples[0].p, rim.samples[1].p);
     let mid = (a + b) * 0.5;
-    let expected = 10.0 - mid.x.hypot(mid.y);
+    let expected = 10.0 - mid.x.det_hypot(mid.y);
     assert!(expected > 1e-5);
     let row = |dz: f64| -> Vec<Frame> {
         (0..5)
@@ -360,7 +361,7 @@ fn a_blend_between_offset_strips_is_the_cubic_hermite_strip() {
     let chord = 125f64.sqrt();
     let control = [(10.0, 10.0), (10.0 + chord / 9.0, 10.0), (20.0 - chord / 9.0, 15.0), (20.0, 15.0)];
     let bezier = |t: f64| {
-        let w = [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+        let w = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
         control.iter().zip(w).fold((0.0, 0.0), |(y, z), ((cy, cz), w)| (y + cy * w, z + cz * w))
     };
     let across = 11;
@@ -428,7 +429,7 @@ fn a_blend_leaves_each_face_square_to_its_rim() {
     assert!(square < 1e-6, "each side leaves square to its rim: {square}° off");
     let chord = Vec3::new(3.0, 10.0, 5.0);
     let along = off_square(Some([Vec3::new(20.0, 10.0, 10.0) + chord, Vec3::new(23.0, 20.0, 15.0) - chord]));
-    let asked = (3f64 / 10.0).atan().to_degrees();
+    let asked = (3f64 / 10.0).det_atan().to_degrees();
     assert!((along - asked).abs() < 1e-6, "`align` sets the direction: {along}° off square, {asked}° asked");
 }
 
@@ -447,4 +448,76 @@ fn a_blend_between_offset_tubes_reads_stations_on_the_walls_seams() {
         let (_, gap) = made.unwrap_or_else(|e| panic!("{orders:?}: {e:?}"));
         assert!(gap < 1e-3, "{orders:?}: {gap}");
     }
+}
+
+/// The solid of tangency-labs/solidcore#3458's script: a radius-25 cylinder over z in [-20, 0] and a
+/// radius-15 one over [40, 60], the upper one's bottom rim blended to the lower one's top rim at
+/// `orders` and `crown` (the script asks for [`SCRIPT_CROWN`]), stitched into one closed solid when
+/// `stitch`.
+const SCRIPT_CROWN: [f64; 2] = [3.0, 2.43];
+
+fn blended_cylinders(orders: [Continuity; 2], crown: [f64; 2], stitch: bool) -> Body {
+    let low = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 25.0, 20.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 15.0, 20.0).unwrap();
+    let (made, _) =
+        blend_between(&high, &[Vec3::new(-15.0, 0.0, 40.0)], &low, &[Vec3::new(-25.0, 0.0, 0.0)], orders, crown, None, None, 41, stitch).unwrap();
+    made
+}
+
+#[test]
+fn a_blend_between_closed_rims_has_no_crease_along_its_seam() {
+    // Round two closed rims the stations close on themselves, and the face's two sides of its
+    // seam (its first and last stations) are one surface: the same tangent plane on both. The
+    // fit holds the derivatives along the rims equal at the two ends as equations, so the
+    // normals there differ by rounding only (sine of the angle under 1e-10, where an open fit
+    // left 1.2e-3 rad between them).
+    for orders in [[Continuity::G0; 2], [Continuity::G1; 2], [Continuity::G2; 2]] {
+        let made = blended_cylinders(orders, SCRIPT_CROWN, false);
+        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+        for k in 0..=8 {
+            let v = v0 + (v1 - v0) * f64::from(k) / 8.0;
+            let normal = |u: f64| {
+                let (_, du, dv) = surf.derivs(u, v).unwrap();
+                du.cross(dv).normalized().unwrap()
+            };
+            // the seam's two sides start and end on the same control row: one point
+            assert_eq!(surf.point([u0, v]), surf.point([u1, v]), "{orders:?}: the seam opens at v = {v}");
+            let crease = normal(u0).cross(normal(u1)).len();
+            assert!(crease < 1e-10, "{orders:?}: the seam bends by {crease} rad at v = {v}");
+        }
+    }
+}
+
+#[test]
+fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
+    // Every face moved 3 inward: the cavity repeats the solid's 5 faces, 7 edges and 4
+    // vertices; open at the top, the top face is a ring from radius 12 to 15 instead of a disc
+    // and a cap of the cavity.
+    //
+    // Volumes by the divergence theorem with F = (0, 0, z), piece by piece, from the blend's
+    // B-spline (Gauss-Legendre per knot span; orders 16 and 24 agree to 1e-6 mm3): the solid
+    // 20 pi 25^2 + 20 pi 15^2 + the region inside the blend, 104346.289514; the cavity, every
+    // face 3 inward (cylinders r 22 over [-17, 0] and r 12 over [40, 57], the blend's offset
+    // S - 3 n over the same parameters), 70165.942267, and 3 pi 12^2 more open at the top.
+    // The kernel's offset of the blend is a fitted surface: 1e-5 of the volume (0.34 mm3) is
+    // what a fit 3e-5 mm off would move over the cavity's area of about 10,000 mm2.
+    let solid = blended_cylinders([Continuity::G1; 2], SCRIPT_CROWN, true);
+    assert_eq!((solid.face_count(), solid.edge_count(), solid.vertex_count()), (5, 7, 4));
+    for (open, faces, want) in [(vec![], 10, 34180.347247), (vec![Vec3::new(0.0, 0.0, 60.0)], 9, 32823.179221)] {
+        let shelled = crate::shell(&solid, &open, 3.0).unwrap_or_else(|e| panic!("open at {open:?}: {e}"));
+        assert_eq!((shelled.face_count(), shelled.edge_count(), shelled.vertex_count()), (faces, 14, 8), "open at {open:?}");
+        let volume = shelled.volume_at(1e-6).unwrap();
+        assert!((volume - want).abs() < 1e-5 * want, "open at {open:?}: volume {volume}, {want} by the divergence theorem");
+    }
+    // The script's other settings: a G2 blend, and one without crown. Each shells to the same
+    // faces, edges and vertices, and the solid also grows outward, every face moved 3 out with
+    // the same neighbours (the offset there refused the crease as a seam that opens).
+    for (orders, crown) in [([Continuity::G2; 2], SCRIPT_CROWN), ([Continuity::G1; 2], [0.0, 0.0])] {
+        let solid = blended_cylinders(orders, crown, true);
+        assert_eq!((solid.face_count(), solid.edge_count(), solid.vertex_count()), (5, 7, 4), "{orders:?} {crown:?}");
+        let shelled = crate::shell(&solid, &[], 3.0).unwrap_or_else(|e| panic!("{orders:?} {crown:?}: {e}"));
+        assert_eq!((shelled.face_count(), shelled.edge_count(), shelled.vertex_count()), (10, 14, 8), "{orders:?} {crown:?}");
+    }
+    let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
+    assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }

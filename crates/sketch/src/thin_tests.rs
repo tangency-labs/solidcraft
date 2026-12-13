@@ -1,6 +1,7 @@
 //! Thin walls against areas worked out by hand: a wall along a chain covers its length times
 //! the thickness, less what corners overlap and plus what mitres add.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -71,11 +72,11 @@ fn walls_inside_sharp_corners_stay_inside_the_outline() {
     stays_within(&regions, |p| p.x >= -1e-9 && p.y >= -1e-9 && p.x / 20.0 + p.y / 10.0 <= 1.0 + 1e-9);
     // The opening is the triangle shrunk about its incircle's centre.
     let r = 200.0 / (30.0 + 500f64.sqrt());
-    close(area(&triangle, 1.0, 0.0), 100.0 * (1.0 - ((r - 1.0) / r).powi(2)));
+    close(area(&triangle, 1.0, 0.0), 100.0 * (1.0 - ((r - 1.0) / r).det_powi(2)));
     assert_eq!((regions[0].outer.segs.len(), regions[0].holes[0].segs.len()), (3, 3));
 
     // A parallelogram with 80° corners; its opening is a parallelogram 2 mm narrower each way.
-    let (c, s) = (80f64.to_radians().cos(), 80f64.to_radians().sin());
+    let (c, s) = (80f64.to_radians().det_cos(), 80f64.to_radians().det_sin());
     let p = [[0.0, 0.0], [20.0, 0.0], [20.0 + 10.0 * c, 10.0 * s], [10.0 * c, 10.0 * s]];
     let sides: Vec<Vec<Seg2>> = (0..4).map(|k| line(p[k], p[(k + 1) % 4])).collect();
     let regions = thin_wall_regions(&sides, 1.0, 0.0).unwrap();
@@ -93,7 +94,7 @@ fn walls_inside_sharp_corners_stay_inside_the_outline() {
     ];
     let regions = thin_wall_regions(&cap, 1.0, 0.0).unwrap();
     stays_within(&regions, |q| q.y >= 5.0 - 1e-9 && q.len() <= 10.0 + 1e-9);
-    let segment = |r: f64, d: f64| r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let segment = |r: f64, d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     close(area(&cap, 1.0, 0.0), segment(10.0, 5.0) - segment(9.0, 6.0));
 }
 
@@ -239,7 +240,9 @@ fn turns(curves: &[Vec<Seg2>], closed: bool) -> Vec<f64> {
     let segs: Vec<Seg2> = curves.iter().flatten().copied().collect();
     let n = segs.len();
     (0..if closed { n } else { n - 1 })
-        .map(|i| segs[i].end_tangent().cross(segs[(i + 1) % n].start_tangent()).atan2(segs[i].end_tangent().dot(segs[(i + 1) % n].start_tangent())))
+        .map(|i| {
+            segs[i].end_tangent().cross(segs[(i + 1) % n].start_tangent()).det_atan2(segs[i].end_tangent().dot(segs[(i + 1) % n].start_tangent()))
+        })
         .collect()
 }
 
@@ -293,7 +296,7 @@ fn a_closed_curve_with_slight_kinks_makes_one_ring() {
     // between straight neighbours a mitre adds tan(a/2) - a/2 at a joint that turns left by a,
     // and the cut takes as much at one that turns right. An inside wall loses what an outside
     // one gains, and a centred wall gains on one side what it loses on the other.
-    let kinks: f64 = turns.iter().map(|a| (a / 2.0).tan() - a / 2.0).sum();
+    let kinks: f64 = turns.iter().map(|a| (a / 2.0).det_tan() - a / 2.0).sum();
     for (side, t) in [
         ("outside", 0.2),
         ("outside", 0.5),
@@ -318,7 +321,7 @@ fn a_closed_curve_with_slight_kinks_makes_one_ring() {
         let regions = thin_wall_regions(&eye, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(regions[0].holes.len(), 1, "{what}");
         // A mitre's corner is the thickness over the cosine of half the turn from the kink.
-        let far = (sharpest / 2.0).cos().recip();
+        let far = (sharpest / 2.0).det_cos().recip();
         sound_wall(&regions, &eye, t, 0.0, inside.max(outside) * far, &what);
         for p in regions[0].outer.polyline(1e-4).iter() {
             let d = distance(&eye, *p);
@@ -383,7 +386,7 @@ fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
     let turns = turns(&arrow, true);
     let sharpest = turns.iter().fold(0.0f64, |m, a| m.max(*a));
     assert!((sharpest.to_degrees() - 112.0).abs() < 1.0, "{}", sharpest.to_degrees());
-    sound_wall(&regions, &arrow, t, 0.0, t / (sharpest / 2.0).cos(), "arrow");
+    sound_wall(&regions, &arrow, t, 0.0, t / (sharpest / 2.0).det_cos(), "arrow");
     for p in regions[0].outer.polyline(1e-4).iter() {
         assert!(distance(&arrow, *p) > t - 1e-3, "the wall is thinner than {t} mm at {p:?}");
     }
@@ -395,8 +398,8 @@ fn an_outline_with_sharp_and_rounded_corners_is_one_ring() {
     // curve that turns by b adds t² b/2. The shoulder curves are short beside the wall, so
     // this holds within the fit's 1e-4 mm along the outer side and 1e-3 mm² for the corners.
     let length: f64 = arrow.iter().flatten().map(|s| s.length()).sum();
-    let bends: f64 = arrow.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
-    let corners: f64 = turns.iter().map(|a| (a / 2.0).tan()).sum();
+    let bends: f64 = arrow.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).det_atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+    let corners: f64 = turns.iter().map(|a| (a / 2.0).det_tan()).sum();
     let expected = length * t + t * t * (corners + bends / 2.0);
     let area = regions[0].area();
     assert!((area - expected).abs() < length * 1e-4 + 1e-3, "{area} mm², not {expected}");
@@ -410,7 +413,7 @@ fn a_kinked_polyline_wall_has_one_corner_per_kink() {
     let (mut at, mut heading, mut tans) = (Vec2::ZERO, 0.0f64, 0.0);
     for (k, turn) in [0.0f64, 0.01, 1.0, 13.5, -5.0, 60.0].iter().enumerate() {
         heading += turn.to_radians();
-        tans += (turn.to_radians() / 2.0).tan();
+        tans += (turn.to_radians() / 2.0).det_tan();
         let next = at + Vec2::from_angle(heading) * (4.0 + k as f64);
         curves.push(vec![Seg2::Line { a: at, b: next }]);
         at = next;
@@ -458,12 +461,12 @@ fn walls_that_run_into_each_other_or_themselves_are_still_one_region() {
     let rings = vec![Loop2::circle(Vec2::ZERO, 10.0).segs, Loop2::circle(Vec2::ZERO, 10.4).segs];
     let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
     assert_eq!((regions.len(), regions[0].holes.len()), (1, 1));
-    close(regions[0].area(), PI * (10.65f64.powi(2) - 9.75f64.powi(2)));
+    close(regions[0].area(), PI * (10.65f64.det_powi(2) - 9.75f64.det_powi(2)));
     // Two rings that stay apart are two rings.
     let rings = vec![Loop2::circle(Vec2::ZERO, 10.0).segs, Loop2::circle(Vec2::ZERO, 11.0).segs];
     let regions = thin_wall_regions(&rings, 0.25, 0.25).unwrap();
     assert_eq!(regions.len(), 2);
-    close(regions.iter().map(|r| r.area()).sum(), PI * (10.25f64.powi(2) - 9.75f64.powi(2) + 11.25f64.powi(2) - 10.75f64.powi(2)));
+    close(regions.iter().map(|r| r.area()).sum(), PI * (10.25f64.det_powi(2) - 9.75f64.det_powi(2) + 11.25f64.det_powi(2) - 10.75f64.det_powi(2)));
     // A U whose arms are closer together than the wall is thick: a solid block.
     let u = vec![line([0.0, 10.0], [0.0, 0.0]), line([0.0, 0.0], [1.0, 0.0]), line([1.0, 0.0], [1.0, 10.0])];
     let regions = thin_wall_regions(&u, 1.0, 1.0).unwrap();
@@ -507,14 +510,14 @@ fn a_segment_shorter_than_the_cuts_at_its_ends_is_left_out_of_the_inner_side() {
     assert_eq!(regions[0].outer.segs.len(), 7);
     assert_eq!(regions[0].outer.segs.iter().filter(|s| s.length() < 1.0).count(), 3);
     // The offsets y = d and the last line's meet at x where (x - p2.x) sin 2a - (d - p2.y) cos 2a = -d.
-    let x = Vec2::new(p2.x + ((d - p2.y) * (2.0 * turn).cos() - d) / (2.0 * turn).sin(), d);
+    let x = Vec2::new(p2.x + ((d - p2.y) * (2.0 * turn).det_cos() - d) / (2.0 * turn).det_sin(), d);
     let outline = [p0, p1, p2, p3, p3 + Vec2::from_angle(2.0 * turn).perp() * d, x, p0 + Vec2::new(0.0, d)];
     close(regions[0].area(), Loop2::polygon(&outline).signed_area());
     // On the other side the corners are mitred: the short line's offset stays, 0.01 mm
     // + 2 × 0.5 mm × tan 1° long.
     let regions = thin_wall_regions(&curves, 0.0, d).unwrap();
     assert_eq!(regions[0].outer.segs.len(), 8);
-    close(regions[0].area(), 20.01 * d + 2.0 * d * d * (turn / 2.0).tan());
+    close(regions[0].area(), 20.01 * d + 2.0 * d * d * (turn / 2.0).det_tan());
 }
 
 #[test]
@@ -573,6 +576,26 @@ fn a_straight_wall_takes_its_side_from_the_drawn_direction() {
     close(area(&[line([0.0, 0.0], [10.0, 0.0])], 1.5, 0.5), 20.0);
 }
 
+/// A straight chain of several lines keeps the side its first line was drawn to far from the
+/// sketch origin too: its area, summed about the origin, came out as the rounding of the
+/// distance squared, which gave the straight chain a bend and the wall the other side 100 m away.
+#[test]
+fn a_straight_chain_far_from_the_origin_keeps_its_drawn_side() {
+    for far in [0.0, 1e4, 1e5, 1e6] {
+        let o = Vec2::new(far, -0.7 * far);
+        let u = Vec2::new(0.6, 0.8);
+        for (n, len) in [(2, 1.0), (3, 0.3)] {
+            let curves: Vec<Vec<Seg2>> =
+                (0..n).map(|i| vec![Seg2::Line { a: o + u * (len * f64::from(i)), b: o + u * (len * f64::from(i + 1)) }]).collect();
+            let regions = thin_wall_regions(&curves, 0.5 * len, 0.0).unwrap();
+            let mid = o + u * (len * f64::from(n) * 0.5);
+            let left = Vec2::new(-u.y, u.x) * (0.25 * len);
+            assert!(regions.iter().any(|r| r.contains(mid + left)), "{far} mm away, {n} lines: the wall is not on the left");
+            assert!(!regions.iter().any(|r| r.contains(mid - left)), "{far} mm away, {n} lines: the wall is on the right");
+        }
+    }
+}
+
 #[test]
 fn a_circle_makes_an_exact_ring() {
     let circle = Loop2::circle(Vec2::new(3.0, 4.0), 10.0).segs;
@@ -580,7 +603,7 @@ fn a_circle_makes_an_exact_ring() {
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].holes.len(), 1);
     assert!(regions[0].outer.segs.iter().chain(&regions[0].holes[0].segs).all(|s| matches!(s, Seg2::Arc { .. })));
-    close(area(std::slice::from_ref(&circle), 1.0, 1.0), PI * (11.0f64.powi(2) - 9.0f64.powi(2)));
+    close(area(std::slice::from_ref(&circle), 1.0, 1.0), PI * (11.0f64.det_powi(2) - 9.0f64.det_powi(2)));
     close(area(std::slice::from_ref(&circle), 3.0, 0.0), PI * (100.0 - 49.0));
     // A clockwise circle still has its inside inside.
     let cw: Vec<Seg2> = circle.iter().rev().map(Seg2::reversed).collect();
@@ -646,7 +669,7 @@ fn a_wall_thicker_than_an_arcs_radius_covers_the_arcs_whole_sector() {
     // The bands of a half-circle: the sector out to radius + the outer wall, however thick the inner one.
     let arc = vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: PI }];
     close(area(std::slice::from_ref(&arc), 3.0, 0.0), 0.5 * PI * r * r);
-    close(area(std::slice::from_ref(&arc), 2.5, 2.5), 0.5 * PI * 4.5f64.powi(2));
+    close(area(std::slice::from_ref(&arc), 2.5, 2.5), 0.5 * PI * 4.5f64.det_powi(2));
 }
 
 #[test]
@@ -703,7 +726,7 @@ fn chamfered(pts: &[Vec2], cut: f64) -> Vec<Vec<Seg2>> {
     let mut out = Vec::new();
     for (i, p) in pts.iter().enumerate() {
         let (da, db) = ((pts[(i + n - 1) % n] - *p).normalized().unwrap(), (pts[(i + 1) % n] - *p).normalized().unwrap());
-        let along = cut / 2.0 / (da.dot(db).acos() / 2.0).sin();
+        let along = cut / 2.0 / (da.dot(db).det_acos() / 2.0).det_sin();
         out.extend([*p + da * along, *p + db * along]);
     }
     polygon(&out)
@@ -717,7 +740,7 @@ fn chamfered_wall_area(curves: &[Vec<Seg2>], whole: &[Vec2], inside: f64, outsid
     let grown = |curves: &[Vec<Seg2>], d: f64| {
         let area: f64 = curves.iter().flatten().map(|s| s.area_term()).sum();
         let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
-        let mitres: f64 = turns(curves, true).iter().map(|a| (a / 2.0).tan()).sum();
+        let mitres: f64 = turns(curves, true).iter().map(|a| (a / 2.0).det_tan()).sum();
         area + length * d + d * d * mitres
     };
     grown(curves, outside) - grown(&polygon(whole), -inside)
@@ -746,7 +769,7 @@ fn a_sharp_corner_cut_by_a_short_segment_keeps_its_whole_wall() {
         // within a mitre's reach of it (a 60° turn: the thickness over cos 30°).
         for p in regions[0].outer.polyline(1e-3).iter() {
             let d = distance(&curves, *p);
-            assert!(d < outside / (PI / 6.0).cos() + 1e-6, "{what}: the outer side is {d} mm out at {p:?}");
+            assert!(d < outside / (PI / 6.0).det_cos() + 1e-6, "{what}: the outer side is {d} mm out at {p:?}");
             assert!(outside > 0.0 || d < 1e-9, "{what}: the wall leaves the outline at {p:?}");
         }
         if outside == 0.0 {
@@ -797,8 +820,9 @@ fn a_rounded_rectangle_with_slightly_kinked_fillets_is_one_ring() {
     let joints = turns(&curves, true);
     assert!(joints.iter().all(|a| (a.abs() - kink).abs() < 1e-9), "{joints:?}");
     let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
-    let bends: f64 = curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
-    let corners: f64 = joints.iter().map(|a| (a / 2.0).tan()).sum();
+    let bends: f64 =
+        curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).det_atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+    let corners: f64 = joints.iter().map(|a| (a / 2.0).det_tan()).sum();
     for (inside, outside) in [(0.2266, 0.0), (0.1133, 0.1133), (0.2266, 0.0199)] {
         let what = format!("{inside} + {outside}");
         let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -854,7 +878,7 @@ fn joints_too_slight_for_a_corner_leave_no_gap_in_the_outline() {
                 assert!(gap <= exact, "{what}: the outline is open by {gap} mm");
                 let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
                 let bends: f64 =
-                    curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+                    curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).det_atan2(s.start_tangent().dot(s.end_tangent()))).sum();
                 let expected = length * (inside + outside) + (outside * outside - inside * inside) * bends / 2.0;
                 assert!((regions[0].area() - expected).abs() < 1e-5, "{what}: {} mm², not {expected}", regions[0].area());
             }
@@ -884,7 +908,7 @@ fn arcs_into_kinked_cubics(off: f64, kink: f64) -> Vec<Vec<Seg2>> {
         Seg2::Arc { center: Vec2::ZERO, radius: r - off, start: 0.0, sweep: PI },
     ];
     let step = PI / 12.0;
-    let handle = r * 4.0 / 3.0 * (step / 4.0).tan();
+    let handle = r * 4.0 / 3.0 * (step / 4.0).det_tan();
     for i in 0..6 {
         let (a0, a1) = (PI + i as f64 * step, PI + (i + 1) as f64 * step);
         let turn = match i {
@@ -912,7 +936,7 @@ fn arcs_whose_ends_are_a_hair_apart_keep_their_wall_whole_and_exact() {
         let curves = arcs_into_kinked_cubics(1e-7, kink);
         let regions = thin_wall_regions(&curves, inside, outside).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "{what}");
-        let far = inside.max(outside) / (kink.to_radians() / 2.0).cos();
+        let far = inside.max(outside) / (kink.to_radians() / 2.0).det_cos();
         sound_wall(&regions, &curves, inside + outside, 0.0, far, &what);
         // The sides that are offsets close exactly; the side that is the curves themselves is
         // as open as they are.
@@ -944,7 +968,7 @@ fn arcs_whose_ends_are_a_hair_apart_keep_their_wall_whole_and_exact() {
             }
             // Each half circle's half of a ring: within the fit tolerance along both sides, and
             // as near as an exact circle's ring is (arcs need no fit).
-            let half = |r: f64| PI / 2.0 * ((r + outside).powi(2) - (r - inside).powi(2));
+            let half = |r: f64| PI / 2.0 * ((r + outside).det_powi(2) - (r - inside).det_powi(2));
             let expected = half(10.0) + half(10.0 - off);
             let length = 2.0 * PI * (10.0 + outside) + 2.0 * PI * (10.0 - inside);
             assert!((regions[0].area() - expected).abs() < length * 1e-4, "{what}: {} mm², not {expected}", regions[0].area());
@@ -1010,7 +1034,7 @@ fn walls_come_in_the_order_the_union_alone_gives_them() {
     curves.extend(rect(-60.0));
     let regions = thin_wall_regions(&curves, 0.5, 0.5).unwrap();
     assert_eq!(regions.iter().map(|r| r.holes.len()).collect::<Vec<_>>(), [2, 1, 1]);
-    close(regions[1].area(), PI * (5.5f64.powi(2) - 4.5f64.powi(2)));
+    close(regions[1].area(), PI * (5.5f64.det_powi(2) - 4.5f64.det_powi(2)));
     close(regions[2].area(), 60.0);
     // The same and other mixes, however the curves are listed: region for region what the
     // union alone gives (compared by area and by a point inside).
@@ -1050,5 +1074,32 @@ fn walls_come_in_the_order_the_union_alone_gives_them() {
         for (at, (mine, theirs)) in regions.iter().zip(&union).enumerate() {
             assert!((mine.area() - theirs.area()).abs() < 1e-6 && mine.contains(theirs.interior_point()), "mix {k}: region {at} is another wall");
         }
+    }
+}
+
+/// Only a closed chain that no other curve meets is told as one (a tapered Thin Extrude leans
+/// both of its sides the same way, #7016): a circle and a rectangle are; an open arc, and a
+/// rectangle with a line across it (walls the union builds), are not.
+#[test]
+fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
+    let flags = |curves: &[Vec<Seg2>]| -> Vec<bool> {
+        crate::thin_wall_regions_closed(curves, 1.0, 1.0).unwrap_or_else(|e| panic!("wall: {e}")).into_iter().map(|(_, closed)| closed).collect()
+    };
+    let circle = [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start, sweep: PI }]);
+    assert_eq!(flags(&circle), [true]);
+    assert_eq!(flags(&rectangle()), [true]);
+    assert_eq!(flags(&[vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI }]]), [false]);
+    let mut divided = rectangle();
+    divided.push(line([20.0, 0.0], [20.0, 20.0]));
+    assert!(flags(&divided).iter().all(|closed| !closed), "{:?}", flags(&divided));
+    // Two closed chains apart are each one; the regions are the ones `thin_wall_regions` gives.
+    let mut two = rectangle();
+    two.extend([0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::new(100.0, 0.0), radius: 20.0, start, sweep: PI }]));
+    assert_eq!(flags(&two), [true, true]);
+    let plain = thin_wall_regions(&two, 1.0, 1.0).unwrap();
+    let marked = crate::thin_wall_regions_closed(&two, 1.0, 1.0).unwrap();
+    assert_eq!(plain.len(), marked.len());
+    for (a, (b, _)) in plain.iter().zip(&marked) {
+        close(a.area(), b.area());
     }
 }

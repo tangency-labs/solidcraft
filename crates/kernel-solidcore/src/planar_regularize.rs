@@ -4,14 +4,14 @@
 //! every other edge kept by a point at its middle).
 use super::Body;
 use crate::{KernelError, Result, guard};
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 use std::sync::Arc;
 
 /// Points along a record edge (ends and three inside).
 fn edge_points(e: &brep::Edge) -> Vec<Vec3> {
-    let Ok(c) = CurveEval::new(e.parameters()) else { return Vec::new() };
+    let Ok(c) = ExactCurve::read(e.parameters()) else { return Vec::new() };
     let [t0, t1] = e.interval;
     (0..=4).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 4.0)).collect()
 }
@@ -19,11 +19,11 @@ fn edge_points(e: &brep::Edge) -> Vec<Vec3> {
 /// The point halfway along a record edge's interval.
 fn edge_middle(e: &brep::Edge) -> Option<Vec3> {
     let [t0, t1] = e.interval;
-    CurveEval::new(e.parameters()).ok()?.point(0.5 * (t0 + t1))
+    ExactCurve::read(e.parameters()).ok()?.point(0.5 * (t0 + t1))
 }
 
 fn failed(e: impl crate::Cause) -> KernelError {
-    KernelError::smlib("SMLib planar regularization", e)
+    crate::smlib_error("SMLib planar regularization", e)
 }
 
 impl Body {
@@ -52,6 +52,14 @@ impl Body {
                         .filter(|p| actual.is_some_and(|actual| super::planar_sources::same_support(p, &actual, at)))
                 })
                 .collect();
+            // Only two faces on one certified plane can be merged: with none, the record (made
+            // for a body another kernel holds) is not read.
+            // (Compared by their bits, a zero of either sign as zero, as `==` compares them.)
+            let bits = |v: Vec3| [v.x, v.y, v.z].map(|c| (c + 0.0).to_bits());
+            let mut seen = std::collections::HashSet::new();
+            if !valid.iter().flatten().any(|p| !seen.insert((bits(p.origin), bits(p.x), bits(p.y)))) {
+                return Ok(None);
+            }
             let record = self.kernel_record();
             let mut shell_of = vec![usize::MAX; record.faces.len()];
             for (k, shell) in record.shells.iter().enumerate() {

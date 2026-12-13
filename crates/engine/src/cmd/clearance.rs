@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
     .output(output_schema_for::<ClearanceReply>)
     .params(
     "bodies?: [names] (default: every solid body, in world placement, but those in `against`; mesh bodies are not measured); against?: [names] (only pairs with one body in `bodies` and the other here); \
-     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near); \
+     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in overlaps and near either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]); \
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
@@ -756,11 +756,14 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(err);
     }
 
-    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
-    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked);
+    // one in a tapped hole of its size but of the other hand stays, with the hand as the reason.
+    let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches =
+        engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -772,6 +775,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         overlaps,
         near,
         thread_engagements,
+        thread_hand_mismatches,
         nearest: summary.nearest,
         unchecked,
         unchecked_count,
@@ -966,14 +970,16 @@ fn measure_pair(
             return out;
         }
     }
-    if mesh.is_none() {
+    let Some(mesh) = mesh else {
         if incomplete_pair && gap > 0.0 {
             out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
         }
         return out;
-    }
-    match solidcraft_kernel::body_distance(a, b, gap) {
-        Ok(Some(mut d)) => {
+    };
+    // `mesh` is the nearest pair `body_distance(a, b, gap)` would look for first (same limit,
+    // `gap` is finite): measured from it, the meshes are not walked again.
+    match solidcraft_kernel::body_distance_from_mesh(a, b, mesh) {
+        Ok(mut d) => {
             if d.distance < tolerance {
                 d.distance = 0.0;
             }
@@ -981,11 +987,6 @@ fn measure_pair(
                 out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             } else {
                 out.distance = Some(d);
-            }
-        }
-        Ok(None) => {
-            if incomplete_pair && gap > 0.0 {
-                out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
             }
         }
         Err(e) => out.unchecked = Some(e.to_string()),
@@ -1360,6 +1361,12 @@ fn measure_near_origin(body: &solidcraft_kernel::Body, at: cad_values::Vec3) -> 
 /// Each subject's `count` nearest bodies, nearest first: pairs are measured in the order of their
 /// boxes' gaps (a lower bound of their distance), in rounds, until the boxes of the next ones
 /// are farther apart than the last neighbour kept. `known` holds distances already measured.
+///
+/// A subject's candidates are the bodies of `0..n` that `allowed` (a pure test) lets pair with it
+/// at a finite box gap, met in the order of (box gap, body). They are met one at a time from a
+/// [`Bvh`] of the boxes ([`Candidates`]), rather than listed and sorted in full for every subject,
+/// and a subject's measured neighbours are read from the bodies it has a distance to (`met`)
+/// rather than by looking every candidate up in `known`: the same pairs, in the same order.
 fn nearest_lists(
     subjects: &[usize],
     n: usize,
@@ -1374,16 +1381,51 @@ fn nearest_lists(
         (Some(a), Some(b)) => box_gap(a, b),
         _ => f64::INFINITY,
     };
+    // The hierarchy leaves out boxes that are not finite, and orders gaps exactly only for a
+    // finite target ([`solidcraft_geom::NearestBoxes`]): with such a box, the full sorted list.
+    let finite = |b: &Aabb3| [b.min, b.max].iter().all(|p| p.is_finite());
+    let tree = if boxes.iter().all(|b| b.is_empty() || finite(b)) { Bvh::try_new(boxes.get(..n).unwrap_or(boxes)).ok() } else { None };
     // Each subject's candidates, by box gap.
-    let mut order: BTreeMap<usize, (Vec<(f64, usize)>, usize)> = BTreeMap::new();
-    for &i in subjects {
-        let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
-        c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        order.insert(i, (c, 0));
+    let start = |i: usize| match &tree {
+        Some(t) => Candidates::Tree(t.nearest_boxes(boxes, boxes.get(i).copied().unwrap_or(Aabb3::EMPTY))),
+        None => {
+            #[cfg(test)]
+            tests::LISTED.with(|c| c.set(c.get() + n));
+            let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
+            c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            Candidates::List(c, 0)
+        }
+    };
+    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect();
+    // The bodies each body has a distance to in `known` (only its `key` form is ever looked up).
+    let mut met: HashMap<usize, Vec<usize>> = HashMap::new();
+    let add_met = |met: &mut HashMap<usize, Vec<usize>>, (a, b): (usize, usize)| {
+        met.entry(a).or_default().push(b);
+        if a != b {
+            met.entry(b).or_default().push(a);
+        }
+    };
+    for &k in known.keys() {
+        if k.0 <= k.1 {
+            add_met(&mut met, k);
+        }
     }
     let mut failed: HashSet<(usize, usize)> = HashSet::new();
-    let measured = |known: &HashMap<(usize, usize), f64>, i: usize, c: &[(f64, usize)]| -> Vec<(usize, f64)> {
-        let mut l: Vec<(usize, f64)> = c.iter().filter_map(|&(_, j)| known.get(&key(i, j)).map(|d| (j, *d))).collect();
+    // The measured candidates of `i`, nearest first: those of the bodies it has a distance to that
+    // pass the candidates' test.
+    let measured = |known: &HashMap<(usize, usize), f64>, met: &HashMap<usize, Vec<usize>>, i: usize| -> Vec<(usize, f64)> {
+        let mut l: Vec<(usize, f64)> = Vec::new();
+        for &j in met.get(&i).into_iter().flatten() {
+            #[cfg(test)]
+            tests::SCANNED.with(|c| c.set(c.get() + 1));
+            if j < n
+                && allowed(i, j)
+                && gap_of(i, j).is_finite()
+                && let Some(&d) = known.get(&key(i, j))
+            {
+                l.push((j, d));
+            }
+        }
         l.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
         l
     };
@@ -1391,15 +1433,15 @@ fn nearest_lists(
     for _ in 0..n.max(1) {
         let mut todo: Vec<(usize, usize)> = Vec::new();
         let mut todo_set: HashSet<(usize, usize)> = HashSet::new();
-        for (&i, (c, next)) in order.iter_mut() {
-            let have = measured(known, i, c);
+        for (&i, c) in order.iter_mut() {
+            let have = measured(known, &met, i);
+            // Candidates whose boxes are farther apart than the `count`-th neighbour measured are
+            // left for a later round.
+            let bound = count.checked_sub(1).and_then(|k| have.get(k)).map_or(f64::INFINITY, |x| x.1);
             let mut added = 0;
-            while let Some(&(g, j)) = c.get(*next) {
-                let bound = if have.len() >= count { have.get(count - 1).map_or(f64::INFINITY, |x| x.1) } else { f64::INFINITY };
-                if g > bound || added >= count {
-                    break;
-                }
-                *next += 1;
+            while added < count
+                && let Some(j) = c.next_within(bound, i, allowed)
+            {
                 let k = key(i, j);
                 if !known.contains_key(&k) && !failed.contains(&k) && todo_set.insert(k) {
                     todo.push(k);
@@ -1413,7 +1455,9 @@ fn nearest_lists(
         for (k, r) in todo.iter().zip(measure(&todo)) {
             match r {
                 Ok(Some(d)) => {
-                    known.insert(*k, d);
+                    if known.insert(*k, d).is_none() {
+                        add_met(&mut met, *k);
+                    }
                 }
                 _ => {
                     failed.insert(*k);
@@ -1421,7 +1465,40 @@ fn nearest_lists(
             }
         }
     }
-    order.iter().map(|(&i, (c, _))| (i, measured(known, i, c).into_iter().take(count).collect())).collect()
+    order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect()
+}
+
+/// One subject's candidates, met in the order of the full list of them sorted by (box gap, body):
+/// from a best-first walk of the boxes' [`Bvh`], or that list itself when some box is not finite.
+enum Candidates<'a> {
+    Tree(NearestBoxes<'a>),
+    /// The list, and the next in it.
+    List(Vec<(f64, usize)>, usize),
+}
+
+impl Candidates<'_> {
+    /// The next candidate of `subject`, unless its box gap is more than `bound`: then `None`, and
+    /// it is still next.
+    fn next_within(&mut self, bound: f64, subject: usize, allowed: &dyn Fn(usize, usize) -> bool) -> Option<usize> {
+        match self {
+            Candidates::Tree(walk) => loop {
+                let (_, j) = walk.next_within(bound)?;
+                #[cfg(test)]
+                tests::LISTED.with(|c| c.set(c.get() + 1));
+                if allowed(subject, j as usize) {
+                    return Some(j as usize);
+                }
+            },
+            Candidates::List(list, next) => {
+                let &(g, j) = list.get(*next)?;
+                if g > bound {
+                    return None;
+                }
+                *next += 1;
+                Some(j)
+            }
+        }
+    }
 }
 
 /// Counts of participating bodies partitioned by subject/against membership, for exact algebraic

@@ -537,6 +537,97 @@ fn a_square_record_builds_a_sheet_holding_both_sides() {
     valid(&mut k, &mut b);
 }
 
+/// Adds to `r`'s infinite region a wire shell, two line edges meeting at a corner, and a vertex
+/// shell, after `r`'s own edges and vertices (as the canonical order puts them).
+fn add_wire_and_point(r: &mut Record) {
+    let (e0, v0) = (r.edges.len() as u32, r.vertices.len() as u32);
+    let p = [[5., 0., 0.], [6., 0., 0.], [6., 2., 0.], [7., 7., 7.]];
+    for i in 0..2 {
+        r.edges.push(Edge {
+            nurbs: None,
+            curve: Curve::Line {
+                start: p[i],
+                end: p[i + 1],
+            },
+            interval: [0.0, 1.0],
+            vertices: [v0 + i as u32, v0 + i as u32 + 1],
+            tolerance: 1e-6,
+            uses: vec![],
+        });
+    }
+    r.vertices.extend(p.iter().map(|&point| Vertex {
+        point,
+        tolerance: 1e-6,
+    }));
+    let s = r.shells.len() as u32;
+    r.shells.push(Shell::Wire {
+        edges: vec![e0, e0 + 1],
+    });
+    r.shells.push(Shell::Vertex { vertex: v0 + 3 });
+    r.regions[0].shells.extend([s, s + 1]);
+}
+
+/// Wire and vertex shells (curves and points as bodies, #30918) go round alone and beside a
+/// solid, healed or not: the kernel builds a wire shell and a vertex shell, and the record comes
+/// back the same.
+#[test]
+fn wire_and_vertex_shells_go_round() {
+    let mut k = kernel();
+    let alone = Record {
+        version: VERSION,
+        tolerance: 1e-6,
+        regions: vec![Region {
+            shells: vec![],
+            void: false,
+        }],
+        shells: vec![],
+        faces: vec![],
+        edges: vec![],
+        vertices: vec![],
+    };
+    for (name, mut r, faces, trusted) in [
+        ("alone", alone.clone(), 0, true),
+        ("alone, healed", alone, 0, false),
+        ("beside a cube", cube(1.0), 6, true),
+        ("beside a cube, healed", cube(1.0), 6, false),
+    ] {
+        let counts = [faces, r.edges.len() + 2, r.vertices.len() + 4];
+        add_wire_and_point(&mut r);
+        r.validate().unwrap();
+        let (mut b, order) =
+            to_kernel(&mut k, &r, trusted).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, &r, &b);
+        assert_eq!(
+            [
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len()
+            ],
+            counts,
+            "{name}"
+        );
+        let infinite = b.infinite_region().unwrap();
+        let shells = b.region(infinite).unwrap().shells.clone();
+        let wire = shells
+            .iter()
+            .filter(|&&s| b.shell(s).unwrap().is_wire_shell());
+        let point = shells
+            .iter()
+            .filter(|&&s| b.shell(s).unwrap().is_vertex_shell());
+        assert_eq!((wire.count(), point.count()), (1, 1), "{name}");
+        valid(&mut k, &mut b);
+        let (back, _) = to_record(&mut k, &mut b).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if !trusted {
+            // the healer resets every tolerance from the model size: twice the zone 1e-5 of
+            // sizes 0.5 to 500 (`size_estimate_to_zone_tol_3d`)
+            r.tolerance = 2e-5;
+            r.edges.iter_mut().for_each(|e| e.tolerance = 2e-5);
+            r.vertices.iter_mut().for_each(|v| v.tolerance = 2e-5);
+        }
+        assert_eq!(back, r, "{name}");
+    }
+}
+
 /// A record not marked trusted is healed as it is built, and the healed cube is the cube.
 #[test]
 fn an_untrusted_record_is_healed_into_the_same_body() {
@@ -888,6 +979,46 @@ fn a_void_goes_round_as_its_own_region_and_shell() {
     back.region_mut(region).unwrap().shells = before.iter().rev().copied().collect();
     put_enclosing_shells_first(&mut k, &mut back).unwrap();
     assert_eq!(back.region(region).unwrap().shells, before);
+}
+
+#[test]
+fn to_kernel_enclosing_first_matches_to_kernel_on_a_void_record() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::topology::brep::enclosing::containment_tests;
+    let mut k = kernel();
+    let outer = boxed(&mut k, [0.0; 3], 10.0);
+    let inner = boxed(&mut k, [3.0; 3], 4.0);
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (record, _) = to_record(&mut k, &mut b).unwrap();
+
+    let before_ref = containment_tests();
+    let (ref_body, _) = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ref,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_skip = containment_tests();
+    let (mut back, order) =
+        solidcore_convert::brep::to_kernel_enclosing_first(&mut k, &record, true).unwrap();
+    assert_eq!(
+        containment_tests() - before_skip,
+        0,
+        "to_kernel_enclosing_first must skip containment tests"
+    );
+    order_is_total(&order, &record, &back);
+    valid(&mut k, &mut back);
+
+    let ref_region = b_region_with_two_shells(&ref_body);
+    let back_region = b_region_with_two_shells(&back);
+    assert_eq!(
+        back.region(back_region).unwrap().shells.len(),
+        ref_body.region(ref_region).unwrap().shells.len()
+    );
+    let (again, _) = to_record(&mut k, &mut back).unwrap();
+    assert_eq!(again.regions, record.regions);
+    assert_eq!(again.shells.len(), record.shells.len());
+    assert!((volume(&k, &mut back) - 936.0).abs() < 1e-9);
 }
 
 /// The cup and lid on the default kernel: a 100-cube hollowed to an open cup (walls and floor

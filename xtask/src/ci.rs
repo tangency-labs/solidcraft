@@ -5,7 +5,7 @@
 //!
 //! [`PATH_GATES`] is the one place that says which paths need which check.
 //!
-//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/17] clippy -D
+//! Each step that runs is numbered as it starts and timed as it ends (`ci: [7/18] clippy -D
 //! warnings: ok in 3m12s`), and a failure names its step. `--status-file PATH` also keeps one
 //! line of JSON about the current step in that file, for scripts and agents that watch a run.
 
@@ -32,6 +32,7 @@ pub struct Gate {
 ///   scripts/ci/kernel_rig_plan.py matches (the command registry or the cases).
 /// - `plugin-examples`: ci.yml's `wasm` job, for the plugin guide and its examples.
 /// - `scripts/test-format-pending.sh`: ci.yml's `repo-checks` job (and lists.yml).
+/// - `scripts/test-result-versions-pending.sh`: ci.yml's `repo-checks` job (and lists.yml).
 pub const PATH_GATES: &[Gate] = &[
     Gate {
         check: "i18n --check",
@@ -59,11 +60,22 @@ pub const PATH_GATES: &[Gate] = &[
         ],
         what: "design-format change files",
     },
+    Gate {
+        check: "scripts/test-result-versions-pending.sh",
+        globs: &[
+            "crates/kernel/src/result_versions.rs",
+            "crates/kernel/src/result_versions/**",
+            "crates/kernel/build.rs",
+            "scripts/fold-result-versions-pending.sh",
+            "scripts/test-result-versions-pending.sh",
+        ],
+        what: "kernel result change files",
+    },
 ];
 
 /// The checks every run makes, in order, for the report.
 const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules, \
-mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
+mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -166,6 +178,12 @@ fn format_pending(root: &Path) -> Result<(), String> {
     crate::run(c, "bash scripts/test-format-pending.sh")
 }
 
+fn result_versions_pending(root: &Path) -> Result<(), String> {
+    let mut c = Command::new("bash");
+    c.arg("scripts/test-result-versions-pending.sh").current_dir(root);
+    crate::run(c, "bash scripts/test-result-versions-pending.sh")
+}
+
 /// A path gate's check, run from the repository root.
 type Runner = fn(&Path) -> Result<(), String>;
 
@@ -176,12 +194,13 @@ fn runner(check: &str) -> Option<Runner> {
         "kernel-cases --coverage" => Some(kernel_coverage),
         "plugin-examples" => Some(plugin_examples),
         "scripts/test-format-pending.sh" => Some(format_pending),
+        "scripts/test-result-versions-pending.sh" => Some(result_versions_pending),
         _ => None,
     }
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 17;
+const ALWAYS_STEPS: usize = 18;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
@@ -276,6 +295,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("lists", || crate::lists::run(root, false))?;
     p.step("skills", || crate::skills::run(root))?;
     gate(&mut p, "scripts/test-format-pending.sh")?;
+    gate(&mut p, "scripts/test-result-versions-pending.sh")?;
     // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
     p.step("layers", || crate::cmd_layers(o.base.as_deref()))?;
     p.step("package-includes", || crate::package_includes::run(root))?;
@@ -288,6 +308,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
     let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
     p.step("app-geometry", || crate::app_geometry::run(root, &base))?;
+    p.step("maths-copies", || crate::maths_copies::run(root, &[]))?;
     p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
     let (c, what) = crate::clippy_workspace();
     p.step("clippy -D warnings", || crate::run(c, what))?;

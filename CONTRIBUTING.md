@@ -401,6 +401,24 @@ files into `crates/doc/src/format/v<N>/` and fixes that number for good (see
 follow the same rules with their own numbers, from 1, in `crates/doc/src/drawing/format/` (see its
 `pending/README.md`), and the same script folds them.
 
+## Changing a kernel result
+
+A saved design keeps each feature's result, tagged with the number of every kernel family the
+feature used (make, boolean, blend, offset, split, exchange). If your kernel change makes a
+family's operations give another result for the same input, raise that family's number. **Add one
+file, and edit nothing shared:**
+
+1. Create `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`.
+2. Write one line in it: `<family>: <why>`, for example
+   `boolean: a cut whose flat end grazes a cylindrical face keeps the face whole (#27975)`.
+3. Don't touch `BASE` or `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`.
+
+The build gives each family its base number plus its pending files, so two pull requests that
+change one family merge without a conflict and each raises the number. The rig tells you when a
+case gives another result with the same number, and which family to raise.
+`crates/kernel/src/result_versions/pending/README.md` has the details. **At release time**
+`scripts/fold-format-pending.sh` also folds these files into the base table.
+
 ## Lists many changes add to
 
 Some files gain an item in many pull requests at once. They are kept so that two changes that
@@ -461,9 +479,10 @@ and a fresh CI run:
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
    and why (`--all` runs everything). A change that can make geometry slower or worse (the
-   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf`: the kernel
-   rig's cases on your build and on main's, side by side. CI runs the same comparison and fails
-   a case made more than 2× and 0.25 s slower, or with a worse output
+   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf --area <area>`
+   (or `--ladder`): the kernel rig's cases on your build and on main's, side by side. Run it before
+   you push a kernel speed change: CI does not time pull requests, it compares main nightly and
+   opens an issue for a case made more than 2× and 0.25 s slower, or with a worse output
    ([tests/kernel-cases/README.md](tests/kernel-cases/README.md), "The speed and quality gate"); a
    slowdown worth its price is a maintainer's decision, with the `slowdown-accepted` label. The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and
@@ -471,7 +490,7 @@ and a fresh CI run:
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a
    quick compile (`cargo check`) when you push. Once a maintainer has reviewed it they add the
    `approved-for-ci` label when the PR is ready to merge, which runs the full CI (build, tests,
-   goldens, Clippy); every push after that runs the full set again. Contributors don't queue or
+   kernel rig, Clippy); every push after that runs the full set again. Contributors don't queue or
    merge their own pull requests. A maintainer or steward adds `ready to merge` (and `approved-for-ci`
    for a pull request from a fork), and the merge shepherd then enqueues it once it is green and
    passes the review gates: CodeRabbit's threads are resolved, and a change to CI or workflow files
@@ -563,7 +582,7 @@ comments only when they're about crashes, wrong results, data loss or security.
 
 Two quick checks run on every pull request (`.github/workflows/pr-checks.yml`, not required): it
 fails when a lower-numbered open PR by someone else already closes the same issue (the label
-`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`. Fixing janky or unintended behaviour is a bug fix, so `no` (a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. `yes` is only for a deliberate change to established, intentional behaviour users rely on (sketch endpoints now merge instead of getting a coincident constraint).
+`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`. Fixing janky or unintended behaviour is a bug fix, so `no` (a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. `yes` is only for a deliberate change to established, intentional behaviour users rely on (sketch endpoints now merge instead of getting a coincident constraint). A new button, command or tool is not a default change either, unless it replaces, moves or rearranges UI people already use. A change the owner approved with no preference to keep the old behaviour behind says `Changes a default: yes — <what>, approved by the owner` and carries the `owner-approved` label.
 
 ## Labels and triage
 

@@ -16,8 +16,10 @@
 //!   `flat_length` and `flat_width`, each shown only when every sheet metal body it owns gives the
 //!   same value;
 //! - **drawing:** `name`, `number` (its `part_number` property: the drawing's identification
-//!   number; without one, the name of the component the sheet documents), `organization`, `author`,
-//!   `language` (its language code in capitals, `EN`), `project`, and `properties.<key>` (any of its properties);
+//!   number; without one, the part number of the component the sheet documents, else its name),
+//!   `organization`, `author`, `project` (each its own property, else the documented component's),
+//!   `language` (its language code in capitals, `EN`), `units` (the drawing's resolved primary length
+//!   unit, such as `mm` or `in`), and `properties.<key>` (any of its properties);
 //! - **sheet:** `name`, `number`, `count`: sheets left out of the count are neither counted nor
 //!   numbered, and such a sheet shows neither; `scale`: the scale its base views share (neither a
 //!   drawing nor a sheet sets a scale of its own), written `1:2`; a sheet with no base view, such as
@@ -42,7 +44,7 @@ const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", 
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
 const SHEET_DECIMALS: u8 = 2;
-const DRAWING: [&str; 6] = ["name", "number", "organization", "author", "project", "language"];
+const DRAWING: [&str; 7] = ["name", "number", "organization", "author", "project", "language", "units"];
 const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
 /// Before a property's name: the field reads that property.
 const PROPERTIES: &str = "properties.";
@@ -234,6 +236,8 @@ pub struct Values<'a> {
     pub drawing: &'a Drawing,
     pub sheet: usize,
     pub component: Documented<'a>,
+    /// The design's length unit (such as `"mm"` or `"in"`), read when `drawing.units` follows the model.
+    pub model_units: Option<&'a str>,
     /// A placed symbol's answers to its prompts, by key: none for anything else.
     pub answers: Option<&'a BTreeMap<String, String>>,
 }
@@ -294,9 +298,20 @@ impl Values<'_> {
         match source {
             Source::Drawing => match key {
                 "name" => Some(d.name.clone()),
-                "number" => d.properties.part_number().or(self.component.component().map(|c| c.name)).map(str::to_string),
-                "organization" | "author" | "project" => d.properties.text(key).map(str::to_string),
+                // Without its own, the drawing takes the documented component's: its part number
+                // (else its name), and the project, author and organisation of its properties.
+                "number" => {
+                    let c = self.component.component();
+                    d.properties.part_number().or_else(|| c.and_then(|c| c.metadata.part_number())).or(c.map(|c| c.name)).map(str::to_string)
+                }
+                "organization" | "author" | "project" => {
+                    d.properties.text(key).or_else(|| self.component.component().and_then(|c| c.metadata.text(key))).map(str::to_string)
+                }
                 "language" => Some(d.language.to_uppercase()),
+                "units" => match &d.units {
+                    super::Units::Fixed { unit } => Some(unit.clone()),
+                    super::Units::FollowModel => self.model_units.map(str::to_string),
+                },
                 _ => property(&d.properties),
             },
             Source::Sheet => {
@@ -320,7 +335,8 @@ impl Values<'_> {
                 let c = self.component.component()?;
                 match key {
                     "name" => Some(c.name.to_string()),
-                    "material" => c.material.map(str::to_string),
+                    // What its bodies are made of, else the material its properties name.
+                    "material" => c.material.or_else(|| c.metadata.text(crate::metadata::MATERIAL)).map(str::to_string),
                     "mass" => c.mass.map(str::to_string),
                     "part_number" | "description" | "revision" => c.metadata.text(key).map(str::to_string),
                     _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string),
@@ -331,6 +347,8 @@ impl Values<'_> {
                             .and_then(|properties| properties.get(property))
                             .map(String::as_str)
                             .or_else(|| c.name_split?.property(c.name, property))
+                            // A part property of that name (the design's own finish, say).
+                            .or_else(|| c.metadata.text(property))
                             .map(str::to_string)
                     }
                 }
