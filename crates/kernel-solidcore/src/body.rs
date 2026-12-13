@@ -480,21 +480,8 @@ impl WeakBodyIdentity {
     }
 }
 
-/// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
-pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
-    match curve {
-        solidcore_record::brep::Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
-        solidcore_record::brep::Curve::Spline { knots, points } => knots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<f64>())
-            .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
-        solidcore_record::brep::Curve::RationalSpline { knots, homogeneous } => knots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<f64>())
-            .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
-        _ => 0,
-    }
-}
+/// Heap bytes a record curve holds: kernel-api's plain read.
+pub use solidcraft_kernel_api::brep_values::record_curve_heap_bytes;
 
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
@@ -1441,6 +1428,23 @@ impl Body {
         self.held_item_answer("face area", face, crate::topology::Numbering::face_id, |b, id| b.face_area(id, accuracy)).unwrap_or(Some(None))
     }
 
+    /// [`Body::held_face_answer`] for a query whose kernel's refusal is the answer (a face with no
+    /// normal at a point): `Some(Err(_))` for the kernel's error or a panic, not the record's
+    /// answer. `None` when no other kernel holds the body or its kernel gives no topology or no
+    /// answer; `Some(Ok(past))` for a face past the body's faces.
+    fn held_face_result<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<Result<T>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
+        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -1531,6 +1535,22 @@ impl Body {
             Ok(curve) => curve.and_then(|c| EdgeCurve(EdgeCurveForm::Held(c)).exact()),
         };
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
+    }
+
+    /// Edge `edge` (canonical index) when its curve is one straight line
+    /// ([`crate::point_path::edge_line`]): its ends and unit direction. `None` past the body's
+    /// edges, for a mesh body, and for a curved or degenerate edge. A body another kernel holds
+    /// reads the exact curve its kernel gives ([`Body::edge_exact`]), and its record (counted
+    /// there) only when its kernel gives none.
+    #[track_caller]
+    pub fn edge_line(&self, edge: usize) -> Option<crate::point_path::EdgeLine> {
+        if self.is_mesh() {
+            return None;
+        }
+        if self.held_body().is_some() {
+            return crate::point_path::record_edge_line(&edge_of_exact(self.edge_exact(edge)?));
+        }
+        crate::point_path::edge_line(&self.record, edge)
     }
 
     /// Face `face`'s surface exactly (canonical index), in the exchange form
@@ -4318,6 +4338,10 @@ impl Body {
                 solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
             });
         }
+        // Its kernel's side of the point, with no face named, before its record is made.
+        if let Some(class) = self.held_answer(|h| h.point_class([p.x, p.y, p.z])) {
+            return class.map_err(KernelError::from);
+        }
         let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         Ok(point_class(class))
     }
@@ -4329,6 +4353,13 @@ impl Body {
     /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
     /// usable; `Err` for the kernel's failure.
     pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) =
+            self.held_face_answer("point within face outline", face_index, None, |b, id| b.point_within_face_outline(id, at, tolerance))
+        {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4347,6 +4378,11 @@ impl Body {
     /// index out of range, a point or tolerance that is not usable; `Err` for the kernel's
     /// failure.
     pub fn point_lies_on_face(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        let at = [point.x, point.y, point.z];
+        if let Some(found) = self.held_face_answer("point on face", face_index, None, |b, id| b.point_on_face(id, at, tolerance)) {
+            return Ok(found.map(|p| Vec3::new(p[0], p[1], p[2])));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4440,6 +4476,11 @@ impl Body {
     /// [`KernelError::Invalid`] where the face has no normal (a pole, an apex) or no side that
     /// faces out (material on both sides); [`KernelError::Failed`] for the kernel's failure.
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's normal, its refusal where the face has none.
+        let at = [point.x, point.y, point.z];
+        if let Some(given) = self.held_face_result("face normal", face_index, None, |b, id| b.face_normal_at(id, at)) {
+            return given.map(|n| n.map(Vec3::from));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
@@ -4931,6 +4972,20 @@ impl Body {
             return points.iter().map(|&p| self.classify_point(p)).collect();
         }
         let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        // Its kernel's classes of them all, before its record is made.
+        // One class per point, in order: a kernel that answers fewer or more is logged and the
+        // record answers, since callers pair classes with points by position.
+        match self.held_answer(|h| h.point_classes(&at)) {
+            Some(Ok(classes)) if classes.len() == points.len() => return Ok(classes),
+            Some(Ok(classes)) => log::warn!(
+                "the body {} holds answers {} classes for {} points; its record answers",
+                self.held_body().map_or("?", |h| h.backend().0),
+                classes.len(),
+                points.len()
+            ),
+            Some(Err(e)) => return Err(KernelError::from(e)),
+            None => {}
+        }
         let classes = self.smlib()?.classify_points(&at).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }

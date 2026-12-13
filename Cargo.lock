@@ -6837,7 +6837,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-nurbs",
- "solidcore-record",
  "solidcraft-kernel-api",
  "solidcraft-kernel-services",
  "solidcraft-math",

@@ -6402,7 +6402,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-            ui.scroll_to_rect(rect, None);
+            // The remedy for an unknown name sits by its editor. Scrolling to the
+            // bottom error instead can hide both the editor and its action on Enter.
+            if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+                ui.scroll_to_rect(offer, Some(egui::Align::Center));
+            } else {
+                ui.scroll_to_rect(rect, None);
+            }
             ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
     }
@@ -7444,7 +7450,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
-                let (accepted, fields) = crate::ui_kit::value_fields(ctx, || dense::rows(app, ctx, d, ui));
+                let error = d.error.as_deref().or(app.preview.error.as_deref());
+                // Section Analysis saves numeric planes and slice widths. No expression
+                // survives for the command to turn into a parameter.
+                let unknown = match d.kind {
+                    Kind::Section { .. } => None,
+                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+                };
+                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
@@ -12329,6 +12342,9 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
 thread_local! {
     /// A dialog is being filled from a feature: its points are in component frames.
     static REFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The point being looked up is in the world already (an edge or face found by its name in
+    /// the placed model), not a point stored in a body's frame.
+    static POINT_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While filling a dialog from a feature (dropped at the end).
@@ -12373,7 +12389,7 @@ fn stored_on(frames: &Option<Vec<(String, solidcraft_engine::doc::Mat)>>, body: 
 
 /// Body placements while filling a dialog from a feature (when anything is placed).
 fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat)>> {
-    if !REFILL.with(std::cell::Cell::get) || !solidcraft_engine::frames::placed(s) {
+    if !REFILL.with(std::cell::Cell::get) || POINT_SHOWN.with(std::cell::Cell::get) || !solidcraft_engine::frames::placed(s) {
         return None;
     }
     let st = s.model.state();
@@ -12967,12 +12983,17 @@ fn gone_point(name: String, feature: Option<u64>) -> Sel {
 /// face where it is now.
 pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     use solidcraft_engine::doc::construct::GeoRef;
+    // The point is found in the world as it is shown (a name finds the edge or face where its
+    // body stands), so it is not a stored point to place a second time.
     let at = g.picked_point(&crate::open_meshing::session_world(s))?;
-    match g {
+    POINT_SHOWN.with(|c| c.set(true));
+    let found = match g {
         GeoRef::Edge { .. } => edge_sel(s, at),
         GeoRef::Face { .. } => face_sel(s, at),
         _ => None,
-    }
+    };
+    POINT_SHOWN.with(|c| c.set(false));
+    found
 }
 
 /// Refill the same axis selection for Revolve and Coil when editing a feature.

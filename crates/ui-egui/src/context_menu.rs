@@ -1259,6 +1259,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             ("drawing.view.base.planned", "Base View"),
             ("drawing.dimension", "Dimension"),
             ("drawing.centre_mark", "Center Mark"),
+            ("drawing.centre_line", "Center Line"),
             ("drawing.note", "Note"),
         ] {
             v.push(tool(app, id, label, true));
@@ -1504,6 +1505,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let touched = touched_bodies(app);
         v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
+        if let [Sel::Face { body, point, .. }] = sel
+            && one_flat
+            && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| !b.body.is_mesh() && !b.is_surface())
+        {
+            v.push(act("ui.exportFaceDxf", "Export Face as DXF…", "export").with(json!({ "body": body, "point": point })));
+        }
         v.push(Item::sep());
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         // A right-click on a tube selects a face: Remove Tube for the faces' members.
@@ -3272,6 +3279,25 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         // The component's world bodies through every placement (#30679), as the row's eye and
         // the menu's Show/Hide name them, not only the design-state names.
         bodies.extend(crate::browser::bodies_of_component(app, c));
+    }
+    // A picked feature row stands for the bodies it made, as its eye does (#5099): V on an
+    // Extrude or Fillet row used to do nothing. Sketches and construction items have their own.
+    let made: Vec<u64> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Feature { id } => Some(*id),
+            _ => None,
+        })
+        .filter(|id| app.session.doc.feature(*id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()))
+        .collect();
+    if !made.is_empty() {
+        for name in app.session.feature_bodies(&made, None) {
+            if !bodies.contains(&name) {
+                bodies.push(name);
+            }
+        }
     }
     // A picked profile, curve or point stands for its sketch, as a picked face stands for its body (#13026).
     let mut sketches: Vec<u64> = app
