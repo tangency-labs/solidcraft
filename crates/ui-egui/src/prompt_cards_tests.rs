@@ -575,6 +575,37 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     let hinge = h.app.session.doc.assembly.joints[0].values[0].to_degrees();
     assert!((hinge - 45.0).abs() < 1e-6, "the driven pose stays as it was, got {hinge}");
 
+    // #31977: a command that cannot edit the design does not ask; where the moved part sits makes
+    // no difference to it. The buttons of the Inspect tab's Check panel:
+    for id in [
+        "inspect.measure",
+        "inspect.center_of_mass",
+        "component.properties",
+        "inspect.interference",
+        "inspect.draft",
+        "inspect.accessibility",
+        "contact.check",
+        "inspect.zebra",
+        "inspect.curvature_map",
+        "inspect.curvature_comb",
+        "inspect.isocurve",
+        "document.inspect",
+    ] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} only reads the design and must not ask for Capture Position");
+    }
+    // Section and Note add an undo step (a saved plane, a note in the design) and still ask.
+    for id in ["inspect.section", "note.add"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} edits the design and asks");
+    }
+    // Saving, exporting and opening add no undo step, but write the moved pose out or leave it: they ask.
+    for id in ["file.save", "file.save_as", "file.export", "doc.open"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} asks");
+    }
+    h.app.start("inspect.measure");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "Measure opened the Capture Position question");
+    crate::dialogs::cancel(&mut h.app);
+
     // Modelling and saving still ask.
     assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
     assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));

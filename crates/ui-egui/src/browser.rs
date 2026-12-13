@@ -4989,8 +4989,18 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+///
+/// A command that cannot edit the design never asks (#31977): one its specification declares
+/// read-only, or one that adds no undo step (Measure, Zebra, the reports and the view commands).
+/// Where a moved component sits makes no difference to them, and the list below need not name
+/// each. The file and document commands add no undo step either, but they write the design out
+/// or leave it, moved pose and all, so they ask as [`SAVE`] and Save As do.
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    let edits = solidcraft_engine_app::find_command(what).is_none_or(|spec| {
+        (spec.undoable && spec.effect != solidcraft_engine::plugin::Effect::Read) || spec.id.starts_with("file.") || spec.id.starts_with("doc.")
+    });
     app.session.has_uncaptured_positions()
+        && edits
         && !matches!(
             what,
             "component.capture_position"
