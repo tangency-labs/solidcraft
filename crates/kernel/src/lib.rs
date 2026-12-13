@@ -60,6 +60,10 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
     step_import_unchecked,
 };
+/// The stub build's meshes with their faces joined, and its mesh bodies, under the solidcore build's
+/// names, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::mesh::{MESH_MIN_ANGLE, MeshSpec, PlanStats, ShapeLimit, Unshaped, WeldedMesh, mesh_body};
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;

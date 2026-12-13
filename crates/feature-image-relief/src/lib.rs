@@ -29,16 +29,18 @@ pub use grey::{Grey, MAX_PIXELS, Smoothed, image_info};
 pub use map::Mapping;
 pub use tones::Tones;
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
 use cad_geom::relief::fold::{self, Way};
 use cad_geom::relief::image_map::DrawnLine;
-use cad_geom::relief::{align, image_map, thin};
+use cad_geom::relief::{align, image_map, patch, thin};
 use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, WeldedMesh, face_surface, probe, watch};
+use solidcraft_kernel::{Body, FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, WeldedMesh, face_surface, probe, watch};
 
 use border::Border;
 use map::FaceMap;
@@ -271,7 +273,8 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     // A twentieth of the resolution off the surface at most.
     let face_chord = (r.resolution * 0.05).max(body.size() * 1e-6);
     let lines = body.edge_polylines(face_chord).map_err(|e| ReliefError::Kernel(e.to_string()))?;
-    let lines: Vec<[Vec3; 2]> = (body.record().edges.iter().zip(&lines))
+    let record = body.try_record().map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let lines: Vec<[Vec3; 2]> = (record.edges.iter().zip(&lines))
         .filter(|(e, _)| {
             // An edge to another face: a seam of the face's own moves with it.
             let here = |f: u32| f as usize == r.face;
@@ -279,7 +282,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         })
         .flat_map(|(_, points)| points.windows(2).filter_map(|w| Some([*w.first()?, *w.get(1)?])))
         .collect();
-    let border = Border::new(&lines, r, finer, |p| map.image_xy_within(p, r.resolution).map(|xy| picture.level(xy)));
+    let border = Border::new(&lines, r, finer, picture.has_detail(), |p| map.image_xy_within(p, r.resolution).map(|xy| picture.level(xy)));
     // Once asked to stop, no point asks for finer triangles: the mesher then soon has no more to
     // split, on whichever thread it asks.
     let watched = watch::current();
@@ -382,20 +385,13 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     // earlier relief's walls under it are lifted into new ones. Otherwise a point moves along its
     // own normal, and a triangle that turns over on the way is a fold.
     let on = |t: usize| part.get(t).is_some_and(|&f| f == 0);
-    let unfolded = |tris: &[[u32; 3]]| -> f64 {
+    let folds_at = |tris: &[[u32; 3]]| -> Option<f64> {
         match along {
-            Some(n) => {
-                if fold::all_face_along(&positions, tris, on, *n) {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            Some(n) => (!fold::all_face_along(&positions, tris, on, *n)).then_some(0.0),
             None => fold::fold_limit(from, &positions, tris, on),
         }
     };
-    let fits = unfolded(laid_triangles);
-    if fits < 1.0 {
+    if let Some(fits) = folds_at(laid_triangles) {
         return Err(ReliefError::Folds { max_height: r.height * fits * 0.99, base: r.base * fits * 0.99 });
     }
     go_on()?;
@@ -403,7 +399,7 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     let mut triangles = laid_triangles.clone();
     if align {
         let mut turned = triangles.clone();
-        if align::align_edges(from, &positions, &mut turned, on, watch::cancelled) > 0 && unfolded(&turned) >= 1.0 {
+        if align::align_edges(from, &positions, &mut turned, on, watch::cancelled) > 0 && folds_at(&turned).is_none() {
             triangles = turned;
         }
         go_on()?;
@@ -427,7 +423,8 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
         go_on()?;
     }
     within(triangles.len(), *bodys_triangles, r, false)?;
-    let fits = passes(from, &positions, &triangles, r.resolution);
+    let fits = passes(from, &positions, &triangles, r.resolution)?;
+    go_on()?;
     if fits < 1.0 {
         return Err(ReliefError::Crosses { max_height: r.height * fits, base: r.base * fits });
     }
@@ -451,34 +448,75 @@ pub(crate) fn within(count: usize, own: usize, r: &Relief, raw: bool) -> Result<
 /// How many times the share of a relief that fits is halved in on ([`passes`]): to a thousandth.
 const HALVINGS: usize = 10;
 
+/// How far short of another side of the body a relief stops, as a share of the resolution.
+const CLEARANCE: f64 = 1e-3;
+
 /// The share in [0, 1] of the move from `from` to `to` at which the triangles with a point that
-/// moves do not pass through those with none: 1 when the whole move does not. Nothing is refused
-/// for a body whose triangles there pass through each other before the move (a poor scan).
-fn passes(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], resolution: f64) -> f64 {
+/// moves stay clear of those with none: 1 when they do over the whole move. Each point is tried a
+/// little farther ([`CLEARANCE`]) than it goes, so the two neither pass nor touch. Two triangles
+/// that pass through each other before the move (a poor scan, or a body of shells pushed into each
+/// other) are not the relief's doing: crossings among those triangles, and any more between the
+/// same two shells, count for nothing, and every other one does.
+///
+/// # Errors
+/// When the watch over this thread's work asks it to stop.
+fn passes(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], resolution: f64) -> Result<f64, ReliefError> {
     let moves = |t: &[u32; 3]| t.iter().any(|&i| from.get(i as usize) != to.get(i as usize));
     let (moved, still): (Vec<[u32; 3]>, Vec<[u32; 3]>) = triangles.iter().partition(|t| moves(t));
     if moved.is_empty() || still.is_empty() {
-        return 1.0;
+        return Ok(1.0);
     }
-    let still = solidcraft_geom::Mesh { positions: from.to_vec(), triangles: still, ..Default::default() };
-    let mut at = solidcraft_geom::Mesh { positions: to.to_vec(), triangles: moved, ..Default::default() };
-    let tol = resolution * 1e-3;
-    if !at.crosses(&still, tol) {
-        return 1.0;
-    }
-    let mut crosses = |share: f64| {
-        at.positions = from.iter().zip(to).map(|(a, b)| *a + (*b - *a) * share).collect();
-        at.crosses(&still, tol)
+    // Each triangle is a face of its own, so a crossing says which two it is between.
+    let mesh = |positions: &[Vec3], triangles: &[[u32; 3]]| solidcraft_geom::Mesh {
+        positions: positions.to_vec(),
+        triangles: triangles.to_vec(),
+        tri_face: (0..triangles.len()).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect(),
+        ..Default::default()
     };
-    if crosses(0.0) {
-        return 1.0;
+    let (rest, mut at) = (mesh(from, &still), mesh(from, &moved));
+    let clearance = resolution * CLEARANCE;
+    let tol = clearance * 0.1;
+    let moved_by = |share: f64| -> Vec<Vec3> {
+        let farther = |a: Vec3, b: Vec3| UnitVec3::new(b - a).map_or(Vec3::ZERO, |way| Vec3::from(way) * clearance);
+        from.iter().zip(to).map(|(a, b)| *a + (*b - *a) * share + farther(*a, *b)).collect()
+    };
+    at.positions = moved_by(1.0);
+    if !at.crosses(&rest, tol) {
+        return Ok(1.0);
+    }
+    go_on()?;
+    // What crosses before the move: triangles of each kind, and pairs of shells.
+    let shells = fold::shells(from.len(), triangles);
+    let shell = |of: &[[u32; 3]], i: u32| of.get(i as usize).and_then(|t| shells.get(t[0] as usize)).copied();
+    let before = RefCell::new((HashSet::new(), HashSet::new(), HashSet::new()));
+    at.positions = from.to_vec();
+    at.crosses_except(&rest, tol, |_, i, j| {
+        let (moving, resting, between) = &mut *before.borrow_mut();
+        moving.insert(i);
+        resting.insert(j);
+        let (a, b) = (shell(&moved, i), shell(&still, j));
+        if a != b {
+            between.insert((a, b));
+        }
+        true
+    });
+    let (moving, resting, between) = before.into_inner();
+    let mut crosses = |share: f64| -> Result<bool, ReliefError> {
+        go_on()?;
+        at.positions = moved_by(share);
+        let known =
+            |_: Vec3, i: u32, j: u32| (moving.contains(&i) && resting.contains(&j)) || between.contains(&(shell(&moved, i), shell(&still, j)));
+        Ok(at.crosses_except(&rest, tol, known))
+    };
+    if !crosses(1.0)? {
+        return Ok(1.0);
     }
     let (mut fits, mut not) = (0.0, 1.0);
     for _ in 0..HALVINGS {
         let middle = (fits + not) / 2.0;
-        if crosses(middle) { not = middle } else { fits = middle }
+        if crosses(middle)? { not = middle } else { fits = middle }
     }
-    fits
+    Ok(fits)
 }
 
 /// Where an image relief's image lies at its centre, for handles that move and turn it.
@@ -561,23 +599,19 @@ fn not_over(e: ReliefError) -> ReliefError {
 
 /// The unturned image's frame on the mesh body `body` where the middle of `drawn` meets it: along
 /// the normal of the line's sketch, on the side facing as `facing` does, or straight along `facing`
-/// for a sketch standing on that side.
+/// where that way misses the side (a sketch standing on it, or one leaning past its edge).
 fn over_mesh(body: &Body, drawn: &DrawnLine, line: &PlaceLine, mapping: Mapping, facing: Option<Vec3>) -> Result<ImageFrame, ReliefError> {
-    let sketch = facing.map(|f| image_map::leaning(line.normal, f));
-    let reach = (body.size() * 1e-2).max(1e-3);
-    for way in [sketch, facing] {
-        let frame = match image_frame(body, 0, drawn.middle, 0.0, mapping, drawn.length, way) {
-            Ok(frame) => frame,
-            Err(ReliefError::Input(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        // The nearest point is given where the line along `way` misses the mesh: that is not over it.
-        let along = UnitVec3::new(way.unwrap_or(frame.normal)).map_or(frame.normal, Vec3::from);
-        if line_point_distance(drawn.middle, along, frame.centre) <= reach {
-            return Ok(frame);
-        }
+    let frame = |middle: Vec3| image_frame(body, 0, middle, 0.0, mapping, drawn.length, facing).map_err(not_over);
+    let sketch = facing.zip(body.triangle_mesh());
+    let met = sketch.and_then(|(f, (positions, triangles))| patch::side_along(positions, triangles, drawn.middle, line.normal, f));
+    if let Some(middle) = met {
+        return frame(middle);
     }
-    Err(ReliefError::Input(NOT_OVER.into()))
+    let frame = frame(drawn.middle)?;
+    // The nearest point is given where the line along `facing` misses the mesh: that is not over it.
+    let along = facing.and_then(UnitVec3::new).map_or(frame.normal, Vec3::from);
+    let reach = (body.size() * 1e-2).max(1e-3);
+    if line_point_distance(drawn.middle, along, frame.centre) <= reach { Ok(frame) } else { Err(ReliefError::Input(NOT_OVER.into())) }
 }
 
 /// Why a line's middle has no place on the face.

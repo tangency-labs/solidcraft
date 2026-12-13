@@ -6,8 +6,7 @@ use cad_geom::det;
 use cad_geom::relief::image_map::{ClearSpheres, PlaneImage, Projector, parameter_facing, upright_angle, within, x_direction};
 use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::{FaceSurface, developables, face_surface, probe};
+use solidcraft_kernel::{Body, FaceSurface, developables, face_surface, probe};
 
 use crate::ReliefError;
 
@@ -85,7 +84,7 @@ impl<'a> FaceMap<'a> {
     /// The map of `face` of `body` with the image's centre at `anchor` (a point on the face,
     /// taken onto it), turned by `angle` (radians, counter-clockwise seen from outside).
     pub(crate) fn new(body: &'a Body, face: usize, anchor: Vec3, angle: f64, mapping: Mapping) -> Result<FaceMap<'a>, ReliefError> {
-        let record = body.record();
+        let record = body.try_record().map_err(|e| ReliefError::Kernel(e.to_string()))?;
         let Some(f) = record.faces.get(face) else {
             return Err(ReliefError::Input(format!("the body has no face {face}")));
         };
@@ -209,7 +208,7 @@ impl<'a> FaceMap<'a> {
         let period = self.periods[0]?;
         let step = match &self.flat {
             Flat::Chart if self.cylinder_chart => {
-                let f = self.body.record().faces.get(self.face)?;
+                let f = self.body.try_record().ok()?.faces.get(self.face)?;
                 let at = |u: f64| developables::chart_point(&f.surface, 0.0, [u, self.uv0[1]]).ok();
                 let (a, b) = (at(self.uv0[0])?, at(self.uv0[0] + period)?);
                 [b[0] - a[0], b[1] - a[1]]
@@ -278,7 +277,7 @@ impl<'a> FaceMap<'a> {
         let uv = [self.uv0[0] + near(uv[0] - self.uv0[0], self.periods[0]), self.uv0[1] + near(uv[1] - self.uv0[1], self.periods[1])];
         let flat = match &self.flat {
             Flat::Chart => {
-                let f = self.body.record().faces.get(self.face)?;
+                let f = self.body.try_record().ok()?.faces.get(self.face)?;
                 developables::chart_point(&f.surface, 0.0, uv).ok()?
             }
             Flat::Scaled { su, sv } => [(uv[0] - self.uv0[0]) * su, (uv[1] - self.uv0[1]) * sv],

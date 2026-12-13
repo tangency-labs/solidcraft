@@ -37,17 +37,17 @@ fn corners(ps: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
     ])
 }
 
-/// The largest share `t` in [0, 1] of the move from `from` to `to` for which no triangle that `on`
-/// takes (by its place in `triangles`) turns over: its normal stays on the side of its normal
-/// before the move.
+/// The share in [0, 1] of the move from `from` to `to` at which the first triangle that `on` takes
+/// (by its place in `triangles`) turns over: its normal leaves the side of its normal before the
+/// move. `None` when none does, not even as the move ends.
 #[must_use]
 pub fn fold_limit(
     from: &[Vec3],
     to: &[Vec3],
     triangles: &[[u32; 3]],
     on: impl Fn(usize) -> bool,
-) -> f64 {
-    let mut limit = 1.0f64;
+) -> Option<f64> {
+    let mut limit: Option<f64> = None;
     for (i, t) in triangles.iter().enumerate() {
         if !on(i) {
             continue;
@@ -57,7 +57,7 @@ pub fn fold_limit(
         };
         let s = folds_at(before, after);
         if s <= 1.0 {
-            limit = limit.min(s.max(0.0));
+            limit = Some(limit.map_or(s, |l| l.min(s)));
         }
     }
     limit
@@ -91,8 +91,10 @@ pub fn first_root(k0: f64, k1: f64, k2: f64) -> f64 {
     if disc < 0.0 {
         return f64::INFINITY;
     }
-    let r = disc.sqrt();
-    [(-k1 - r) / (2.0 * k2), (-k1 + r) / (2.0 * k2)]
+    // The root whose two terms add, and the other from the product of the two (k0 / k2): taken as
+    // a difference it would lose its digits where k1 is much the largest.
+    let q = -(k1 + disc.sqrt().copysign(k1)) / 2.0;
+    [q / k2, k0 / q]
         .into_iter()
         .filter(|s| *s > 0.0)
         .fold(f64::INFINITY, f64::min)
@@ -176,6 +178,39 @@ pub fn inner_points(
         .collect()
 }
 
+/// For each of `points` points, the shell it is on: the same number for two points exactly when
+/// `triangles` lead from one to the other over points they share.
+#[must_use]
+pub fn shells(points: usize, triangles: &[[u32; 3]]) -> Vec<usize> {
+    fn root(of: &mut [usize], mut i: usize) -> usize {
+        while let Some(&up) = of.get(i).filter(|up| **up != i) {
+            // Each point looked up is hung on its grandparent, so the way up stays short.
+            let over = of.get(up).copied().unwrap_or(up);
+            if let Some(x) = of.get_mut(i) {
+                *x = over;
+            }
+            i = over;
+        }
+        i
+    }
+    let mut of: Vec<usize> = (0..points).collect();
+    for t in triangles {
+        for (a, b, _) in super::turns(*t) {
+            let (a, b) = (root(&mut of, a as usize), root(&mut of, b as usize));
+            if let Some(x) = of.get_mut(a.max(b)) {
+                *x = a.min(b);
+            }
+        }
+    }
+    for i in 0..points {
+        let r = root(&mut of, i);
+        if let Some(x) = of.get_mut(i) {
+            *x = r;
+        }
+    }
+    of
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,8 +229,32 @@ mod tests {
         assert_eq!(folds_at(flat, lifted), f64::INFINITY);
         let ps = [flat.as_slice(), &[v(0.0, -1.0, 0.0)]].concat();
         let to = [flat[0], flat[1], v(0.0, -1.0, 0.0), v(0.0, -1.0, 0.0)];
-        assert!((fold_limit(&ps, &to, &[[0, 1, 2]], |_| true) - 0.5).abs() < 1e-12);
-        assert_eq!(fold_limit(&ps, &to, &[[0, 1, 2]], |_| false), 1.0);
+        let limit = |to: &[Vec3], on: bool| fold_limit(&ps, to, &[[0, 1, 2]], |_| on);
+        assert!((limit(&to, true).unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(limit(&to, false), None);
+        // Folded flat just as the move ends is a fold too; short of it is none.
+        let end = |y: f64| [flat[0], flat[1], v(0.0, y, 0.0), v(0.0, -1.0, 0.0)];
+        assert_eq!(limit(&end(0.0), true), Some(1.0));
+        assert_eq!(limit(&end(0.25), true), None);
+    }
+
+    /// The smallest root above 0, however much larger the other is: s² − 10⁹ s + 1 has 10⁻⁹ and
+    /// 10⁹ (to 1 part in 10¹⁸); (s − 2)(s − 3) has 2; s² + 1 and (s + 1)(s + 2) have none.
+    #[test]
+    fn the_first_root_keeps_its_digits_beside_a_large_one() {
+        assert!((first_root(1.0, -1e9, 1.0) * 1e9 - 1.0).abs() < 1e-12);
+        assert!((first_root(6.0, -5.0, 1.0) - 2.0).abs() < 1e-12);
+        assert!((first_root(1.0, 0.0, -4.0) - 0.5).abs() < 1e-12);
+        assert_eq!(first_root(1.0, 0.0, 1.0), f64::INFINITY);
+        assert_eq!(first_root(2.0, 3.0, 1.0), f64::INFINITY);
+    }
+
+    /// Two triangles sharing a point are one shell, a third apart from them another.
+    #[test]
+    fn triangles_that_share_a_point_are_one_shell() {
+        let of = shells(9, &[[4, 5, 6], [0, 1, 2], [2, 3, 8]]);
+        assert!([1, 2, 3, 8].iter().all(|&i| of[i] == of[0]), "{of:?}");
+        assert!(of[4] == of[5] && of[5] == of[6] && of[4] != of[0] && of[7] != of[0]);
     }
 
     /// A cone's tip moves along its axis, farther than a unit by as much as its sides lean.

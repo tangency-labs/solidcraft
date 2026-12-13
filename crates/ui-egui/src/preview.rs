@@ -1670,9 +1670,10 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
             ghost_kept(&mut b, &p.before, &p.after, name, colors);
         }
         // An image relief stands where its body is, an engraved one inside it: the body is
-        // hidden while the relief is shown, from the first preview that shows it.
+        // hidden while the relief is shown, from the first preview that shows it. A mesh body
+        // takes the relief itself: one the relief leaves as it was (a black image) stays shown.
         if let Some(name) = &relief_source
-            && p.after.body(name).is_some()
+            && p.after.body(name).is_some_and(|b| !b.body.is_mesh())
             && !b.replaced.contains(name)
         {
             b.replaced.push(name.clone());

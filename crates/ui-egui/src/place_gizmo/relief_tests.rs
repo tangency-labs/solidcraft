@@ -97,6 +97,12 @@ fn the_marker_moves_an_edited_image_across_the_body_it_hid() {
 #[test]
 fn an_image_changed_under_the_same_name_shows_at_once() {
     let mut h = plate();
+    // A file of its own: the one `plate` picks is shared with every test that uses that picture.
+    let own = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-relief-changed-{}.png", std::process::id()));
+    std::fs::write(&own, even(16, 8, 255)).unwrap();
+    if let Kind::ImageRelief { image, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *image = own.to_str().unwrap().into();
+    }
     h.frames_after_preview(4);
     let seen = |h: &Harness| {
         let d = h.app.dialog.as_ref().unwrap();
@@ -104,10 +110,10 @@ fn an_image_changed_under_the_same_name_shows_at_once() {
     };
     let (size, top) = seen(&h);
     assert!(size == (20.0, 10.0) && (top - 11.0).abs() < 1e-6, "{size:?} {top}");
-    let Kind::ImageRelief { image, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
-    std::fs::write(image, even(16, 32, 51)).unwrap();
+    std::fs::write(&own, even(16, 32, 51)).unwrap();
     h.frames_after_preview(4);
     let (size, top) = seen(&h);
+    let _ = std::fs::remove_file(&own);
     assert!(size == (20.0, 40.0) && (top - 10.2).abs() < 1e-6, "{size:?} {top}");
 }
 
@@ -149,6 +155,14 @@ fn a_sketch_line_places_the_image_instead_of_the_handles() {
     assert!(!shown(&mut h), "the sketch moves the image, not the handles");
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!((&commands[0].1["sketch"], &commands[0].1["line"]), (&json!(sketch), &json!("across")));
+    // The line gives the width: what is left in the field it turns off does not stop the relief.
+    let width = |h: &mut Harness, text: &str| {
+        let Kind::ImageRelief { width, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *width = text.into();
+        crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["width"].clone()
+    };
+    assert_eq!(width(&mut h, "12 mm"), json!("12 mm"));
+    assert_eq!(width(&mut h, "no such"), json!("30 mm"));
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none(), "made");
@@ -160,4 +174,33 @@ fn a_sketch_line_places_the_image_instead_of_the_handles() {
     h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
     h.settle();
     assert!(shown(&mut h), "without the line the handles are back");
+}
+
+/// A black image raises nothing of a mesh body, which takes the relief itself: the body stays shown
+/// in the preview. A solid is hidden behind the relief made beside it whatever the image.
+#[test]
+fn a_mesh_body_a_black_image_leaves_alone_stays_shown() {
+    for mesh in [false, true] {
+        let mut h = plate();
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        let body = if mesh {
+            // An earlier relief's, beside the place taken below.
+            let white = crate::scenario::image_file(&even(16, 8, 255));
+            h.app.run("mesh.image_relief", json!({"face": [60, 35, 10], "body": "Plate", "path": white, "width": 10})).unwrap();
+            h.app.session.model.state().bodies.last().unwrap().name.clone()
+        } else {
+            "Plate".to_owned()
+        };
+        h.settle();
+        let path = crate::scenario::image_file(&even(16, 8, 0));
+        h.app.start("mesh.image_relief");
+        h.frames(3);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Face { body: body.clone(), index: 0, point: Vec3::new(20.0, 15.0, 10.0) }];
+        let Kind::ImageRelief { image, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        *image = path;
+        h.frames_after_preview(4);
+        assert!(h.app.preview.active, "previewed (mesh: {mesh})");
+        assert_eq!(h.app.preview.replaced.contains(&body), !mesh, "mesh: {mesh}");
+    }
 }

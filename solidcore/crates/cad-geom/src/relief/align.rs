@@ -4,7 +4,7 @@
 //! quadrilateral) along which they meet at the flatter angle, which turns sides to run along the
 //! walls rather than across them; the triangles stay as many, and the mesh as closed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
@@ -18,7 +18,7 @@ const GAIN: f64 = 1e-6;
 /// Turns sides between triangles that `on` takes (by their place in `triangles`) whose pair meets
 /// flatter across the other diagonal at the moved points `to`, keeping every triangle facing as it
 /// did at the points before the move, `from`, and after it. A pair none of whose points moved is
-/// left as it is. Stops between passes once `stop` says
+/// left as it is, and so is one across a side that other triangles are on too. Stops between passes once `stop` says
 /// so. Returns how many sides were turned.
 pub fn align_edges(
     from: &[Vec3],
@@ -29,9 +29,14 @@ pub fn align_edges(
 ) -> usize {
     let on_face = &on;
     let mut sides: HashMap<(u32, u32), usize> = HashMap::with_capacity(triangles.len() * 3);
+    // The sides more than two triangles are on: no turn makes one of them (it would need the new
+    // side to be there already) or takes one away.
+    let mut crowded: HashSet<(u32, u32)> = HashSet::new();
     for (i, t) in triangles.iter().enumerate() {
         for (a, b, _) in super::turns(*t) {
-            sides.insert((a, b), i);
+            if sides.insert((a, b), i).is_some() {
+                crowded.extend([(a, b), (b, a)]);
+            }
         }
     }
     let at = |ps: &[Vec3], i: u32| ps.get(i as usize).copied();
@@ -55,7 +60,11 @@ pub fn align_edges(
                 let Some(&j) = sides.get(&(b, a)) else {
                     continue;
                 };
-                if j == i || touched.get(j).copied().unwrap_or(true) || !on_face(j) {
+                if j == i
+                    || crowded.contains(&(a, b))
+                    || touched.get(j).copied().unwrap_or(true)
+                    || !on_face(j)
+                {
                     continue;
                 }
                 let Some(&t2) = triangles.get(j) else {
@@ -170,5 +179,26 @@ mod tests {
         );
         let has = |p: u32, q: u32| raised.iter().all(|t| t.contains(&p) && t.contains(&q));
         assert!(has(1, 3) && !has(0, 2), "{raised:?}");
+    }
+    /// A side with a third triangle on it, though only two run it opposite ways, is not the pair's
+    /// to turn: the third would lose its neighbours.
+    #[test]
+    fn a_side_three_triangles_are_on_stays() {
+        let flat = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.5, 0.5, -1.0),
+        ];
+        let mut raised = flat;
+        raised[2] = Vec3::new(1.0, 1.0, 1.0);
+        let fin = [[0, 2, 4], [0, 1, 2], [0, 2, 3]];
+        let mut left = fin;
+        assert_eq!(
+            align_edges(&flat, &raised, &mut left, |_| true, || false),
+            0
+        );
+        assert_eq!(left, fin);
     }
 }

@@ -12,6 +12,8 @@ pub mod body;
 pub mod hlr;
 /// The stub build's check of an import's parts (none runs) and its STEP reads (refused).
 pub mod import;
+/// The stub build's meshes with their faces joined, and its mesh bodies, refused.
+pub mod mesh;
 /// The stub build's analytic surfaces of a record's faces, unanswered.
 pub mod offset;
 /// The stub build's sweep path searches, unanswered.

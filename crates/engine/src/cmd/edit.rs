@@ -2107,9 +2107,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     nf.keep_binary_data(&f);
-    // An image relief centred elsewhere on a mesh body no longer faces as it did where it was.
-    if let (FeatureKind::ImageRelief { face: old, .. }, FeatureKind::ImageRelief { face, facing, .. }) = (&f.kind, &mut nf.kind)
-        && old != face
+    // An image relief centred elsewhere on a mesh body, or put on another body, no longer faces as it
+    // did where it was.
+    if let (FeatureKind::ImageRelief { body: was_on, face: old, .. }, FeatureKind::ImageRelief { body, face, facing, .. }) = (&f.kind, &mut nf.kind)
+        && (old != face || was_on != body)
         && set.get("facing").is_none()
     {
         *facing = None;

@@ -2023,6 +2023,7 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
         p.iter().map(|p| p.z).fold(f64::MIN, f64::max)
     };
     let mut m = imported_box();
+    run(&mut m, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 0, 20], "body_name": "Solid"}));
     let (before, bodies) = (mesh_volume(&m, "Mesh"), m.model.state().bodies.len());
     let reply = run(
         &mut m,
@@ -2036,10 +2037,16 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
     assert!((least..=most).contains(&added), "{added}");
     assert!((top(&m, "Mesh") - 31.0).abs() < 1e-6);
     // The centre given above the top is kept on it, where an edit finds the mesh again.
-    match &m.doc.feature(reply["feature"].as_u64().unwrap()).unwrap().kind {
-        FeatureKind::ImageRelief { face, .. } => assert!((face.0 - Vec3::new(5.0, 10.0, 30.0)).len() < 1e-9, "{:?}", face.0),
+    let id = reply["feature"].as_u64().unwrap();
+    let placed = |m: &Session| match &m.doc.feature(id).unwrap().kind {
+        FeatureKind::ImageRelief { face, facing, .. } => (face.0, facing.is_some()),
         other => panic!("{other:?}"),
-    }
+    };
+    let (face, facing) = placed(&m);
+    assert!((face - Vec3::new(5.0, 10.0, 30.0)).len() < 1e-9 && facing, "{face:?}");
+    // The way it faced there is the mesh body's: put on another body, it is let go.
+    run(&mut m, "timeline.edit", json!({"feature": id, "set": {"body": "Solid"}}));
+    assert!(!placed(&m).1);
 
     let mut s = Session::new(Document::default());
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));

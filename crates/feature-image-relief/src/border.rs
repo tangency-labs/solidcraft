@@ -11,7 +11,8 @@ use crate::picture::Level;
 use crate::{GRADE, Relief};
 
 /// A climb lower than this share of the resolution asks for nothing: it is within what the relief's
-/// surface may lie off when its points are thinned.
+/// surface may lie off when its points are thinned. Not for an image of one level, whose border is
+/// all that shows its height.
 const LEAST: f64 = 0.05;
 
 /// The most pieces a border is cut into.
@@ -23,13 +24,14 @@ pub(crate) struct Border(BorderSizes);
 
 impl Border {
     /// The border `lines` (the straight pieces it is made of), for a relief laid as `r`, its steep
-    /// walls' triangles at most `finer` times finer than the resolution; `level` is what the image
-    /// has at a point of it.
-    pub(crate) fn new(lines: &[[Vec3; 2]], r: &Relief, finer: f64, level: impl Fn(Vec3) -> Option<Level>) -> Border {
+    /// walls' triangles at most `finer` times finer than the resolution; `detail`: the image has
+    /// slopes of its own; `level` is what it has at a point of the border.
+    pub(crate) fn new(lines: &[[Vec3; 2]], r: &Relief, finer: f64, detail: bool, level: impl Fn(Vec3) -> Option<Level>) -> Border {
+        let least = if detail { LEAST * r.resolution } else { 0.0 };
         let climb = |p: Vec3| level(p).map_or(0.0, |l| l.climb(r));
         let side = |p: Vec3, q: Vec3| {
             let most = climb(p).max(climb(q));
-            (most > LEAST * r.resolution).then(|| r.resolution / (most / r.resolution).clamp(1.0, finer.max(1.0)))
+            (most > least).then(|| r.resolution / (most / r.resolution).clamp(1.0, finer.max(1.0)))
         };
         Border(BorderSizes::new(lines, r.resolution, MOST_PIECES, side, GRADE))
     }

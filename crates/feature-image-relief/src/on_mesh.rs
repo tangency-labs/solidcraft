@@ -10,7 +10,7 @@
 
 use cad_geom::relief::patch::{self, FrameError, MeshFrame, Patch};
 use cad_values::Vec3;
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 
 use crate::border::Border;
 use crate::picture::Picture;
@@ -46,14 +46,16 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
     let Some((positions, triangles)) = body.triangle_mesh() else {
         return Err(ReliefError::Input("the body has no triangles".into()));
     };
+    go_on()?;
     let frame = mesh_frame(positions, triangles, r.anchor, r.angle, r.width, r.facing)?;
+    go_on()?;
     let (w, h) = (image.width() as f64, image.height() as f64);
     let picture = Picture::new(image, r, r.width, r.width * h / w, finer);
 
     let (bodys_own, bodys_triangles) = (positions.len(), triangles.len());
     let mut patch = Patch::new(positions, triangles, frame.start, frame.normal, r.mapping == Mapping::Wrap);
     // The patch's border: its sides to the rest of the body, whose points stay.
-    let border = Border::new(&patch.rim(), r, finer, |p| Some(picture.level(frame.image_xy(p))));
+    let border = Border::new(&patch.rim(), r, finer, picture.has_detail(), |p| Some(picture.level(frame.image_xy(p))));
     // Cut the patch finer where the image asks it.
     if picture.has_detail() || !border.is_level() {
         let size_at = |p: Vec3| picture.size(frame.image_xy(p)).min(border.size(p));
@@ -64,6 +66,7 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
         patch.refine(size_at, checked, || ReliefError::TooFine)?;
     }
     within(patch.triangle_count(), bodys_triangles, r, true)?;
+    go_on()?;
 
     // The patch's points move; its border points (on a triangle outside it too) stay.
     let under = (patch.moving().into_iter().enumerate())
@@ -80,5 +83,6 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
         .collect();
     let (positions, triangles, region) = patch.into_parts();
     let part = region.iter().map(|&inside| u32::from(!inside)).collect();
+    go_on()?;
     Ok(Laid { positions, triangles, part, under, bodys_own, bodys_triangles, along: (r.mapping == Mapping::Project).then_some(frame.normal) })
 }

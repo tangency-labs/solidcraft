@@ -10488,7 +10488,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
         }
-        Kind::ImageRelief { image, tile, base, two_tones, black, white, threshold, .. } => {
+        Kind::ImageRelief { image, width, tile, base, two_tones, black, white, threshold, .. } => {
             need(0, "the face")?;
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
@@ -10502,6 +10502,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 [Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }] => {
                     p["sketch"] = json!(sketch);
                     p["line"] = json!(id);
+                    // The line gives the width, so one typed wrong in the field it turns off is
+                    // no reason to refuse the relief: the command's own stands in for it.
+                    if !s.doc.eval(width, ValueKind::Length).is_ok_and(|w| w > 0.0) {
+                        p["width"] = json!("30 mm");
+                    }
                 }
                 _ => return Err(tr!("ui.image_relief.line_pick").to_string()),
             }

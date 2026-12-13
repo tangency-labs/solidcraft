@@ -6,9 +6,9 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > y)`: a NaN must take the refusing branch
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::image_map::upright;
+use super::image_map::{leaning, upright};
 use crate::det;
 use crate::simplify::nearest::closest_on_triangle;
 use crate::vec_geom::Vec3Geom;
@@ -197,7 +197,8 @@ fn key(a: u32, b: u32) -> (u32, u32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-/// The triangles reached from `start` across shared sides through triangles that `keep` takes.
+/// The triangles reached from `start` across shared sides through triangles that `keep` takes. Each
+/// side is crossed once, however many triangles are on it.
 fn patch(
     triangles: &[[u32; 3]],
     around: &Around,
@@ -205,6 +206,7 @@ fn patch(
     mut keep: impl FnMut(usize) -> bool,
 ) -> Vec<bool> {
     let mut inside = vec![false; triangles.len()];
+    let mut crossed = HashSet::new();
     let mut stack = vec![start];
     if let Some(s) = inside.get_mut(start) {
         *s = true;
@@ -214,6 +216,9 @@ fn patch(
             continue;
         };
         for (a, b, _) in super::turns(*tri) {
+            if !crossed.insert(key(a, b)) {
+                continue;
+            }
             for u in around.across(triangles, (a, b)) {
                 if inside.get(u).copied() == Some(false) && keep(u) {
                     if let Some(s) = inside.get_mut(u) {
@@ -246,6 +251,19 @@ fn centre_on(
     let Some(way) = facing.and_then(Vec3Geom::normalized) else {
         return nearest(positions, triangles, anchor, |_| true);
     };
+    on_line(positions, triangles, anchor, way, |_| true)
+        .or_else(|| nearest(positions, triangles, anchor, |n| n.dot(way) > STILL_FACING))
+}
+
+/// The point nearest `anchor` on the line through it along `way` (a unit direction) on a triangle
+/// that faces that way and whose unit normal `takes` takes, and its triangle.
+fn on_line(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    anchor: Vec3,
+    way: Vec3,
+    takes: impl Fn(Vec3) -> bool,
+) -> Option<(usize, Vec3)> {
     let mut best: Option<(f64, usize, Vec3)> = None;
     for (i, t) in triangles.iter().enumerate() {
         let Some((a, b, c)) = corners(positions, t) else {
@@ -253,7 +271,7 @@ fn centre_on(
         };
         let n = (b - a).cross(c - a);
         let lean = n.dot(way);
-        if !(lean > FACING * n.len()) {
+        if !(lean > FACING * n.len() && n.normalized().is_some_and(&takes)) {
             continue;
         }
         // Which side of each of the triangle's sides the line passes, as a share of the triangle:
@@ -268,7 +286,24 @@ fn centre_on(
         }
     }
     best.map(|(_, i, p)| (i, p))
-        .or_else(|| nearest(positions, triangles, anchor, |n| n.dot(way) > STILL_FACING))
+}
+
+/// The point of a mesh's side nearest `anchor` on the line through it along `along` (either way),
+/// the side being the triangles that face within 60° of `facing`: never a wall the line meets on
+/// its way there. `None` where the line meets no triangle of that side.
+#[must_use]
+pub fn side_along(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    anchor: Vec3,
+    along: Vec3,
+    facing: Vec3,
+) -> Option<Vec3> {
+    let (way, facing) = (leaning(along, facing).normalized()?, facing.normalized()?);
+    on_line(positions, triangles, anchor, way, |n| {
+        n.dot(facing) > STILL_FACING
+    })
+    .map(|(_, p)| p)
 }
 
 /// The point nearest `anchor` of the triangles whose unit normal `takes` takes, and its triangle.
@@ -294,7 +329,7 @@ fn nearest(
         let d = (q - anchor).len2();
         if d.is_finite()
             && best.is_none_or(|(bd, _, _)| d < bd)
-            && (b - a).cross(c - a).normalized().is_none_or(&takes)
+            && (b - a).cross(c - a).normalized().is_some_and(&takes)
         {
             best = Some((d, i, q));
         }
@@ -441,16 +476,15 @@ impl Patch {
             .iter()
             .enumerate()
             .filter(|(i, _)| within_patch(*i)))
-        .flat_map(|(_, t)| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
-        .filter(|side| {
-            around
-                .across(&self.triangles, *side)
-                .any(|t| !within_patch(t))
-        })
-        .map(|(a, b)| key(a, b))
+        .flat_map(|(_, t)| [key(t[0], t[1]), key(t[1], t[2]), key(t[2], t[0])])
         .collect();
         rim.sort_unstable();
         rim.dedup();
+        rim.retain(|side| {
+            around
+                .across(&self.triangles, *side)
+                .any(|t| !within_patch(t))
+        });
         rim.iter()
             .filter_map(|&(a, b)| {
                 Some([
@@ -678,5 +712,49 @@ mod tests {
             let got = area_within(t, up, v(0.0, 0.0, z), 5.0);
             assert!((got - want).abs() < 1e-9, "{got}, not {want}");
         }
+    }
+    /// A fin of `n` triangles on one side (a poor mesh) is crossed there once: all are reached, each
+    /// asked for once rather than once from every other.
+    #[test]
+    fn a_side_with_many_triangles_on_it_is_crossed_once() {
+        let n = 2000u32;
+        let fin: Vec<[u32; 3]> = (0..n).map(|k| [0, 1, 2 + k]).collect();
+        let around = Around::new(n as usize + 2, &fin, |_| true);
+        let mut asked = 0;
+        let taken = patch(&fin, &around, 0, |_| {
+            asked += 1;
+            false
+        });
+        assert_eq!(taken.iter().filter(|t| **t).count(), 1);
+        assert_eq!(asked, n - 1);
+        assert!(patch(&fin, &around, 0, |_| true).iter().all(|t| *t));
+    }
+
+    /// Looked for along a slanting line, a corner's top is never mistaken for its side: the line
+    /// from (9, 0, 7) along (1, 0, 1) meets the side x = 10 at height 8 and no top (which ends at
+    /// x = 10), and from (5, 0, 7) the top at (8, 0, 10), whichever way along the line it lies.
+    #[test]
+    fn a_slanting_line_finds_the_side_asked_for() {
+        let v = Vec3::new;
+        let ps = [
+            v(0.0, -9.0, 10.0),
+            v(10.0, -9.0, 10.0),
+            v(10.0, 9.0, 10.0),
+            v(0.0, 9.0, 10.0),
+            v(10.0, -9.0, 0.0),
+            v(10.0, 9.0, 0.0),
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3], [1, 4, 5], [1, 5, 2]];
+        let (slant, up) = (v(1.0, 0.0, 1.0), v(0.0, 0.0, 1.0));
+        let at = |x: f64, z: f64, along: Vec3, facing: Vec3| {
+            side_along(&ps, &tris, v(x, 0.0, z), along, facing)
+        };
+        assert_eq!(at(9.0, 7.0, slant, up), None);
+        for (z, along) in [(7.0, slant), (7.0, slant * -1.0)] {
+            let top = at(5.0, z, along, up).unwrap();
+            assert!((top - v(8.0, 0.0, 10.0)).len() < 1e-9, "{top:?}");
+        }
+        let side = at(9.0, 7.0, slant, v(1.0, 0.0, 0.0)).unwrap();
+        assert!((side - v(10.0, 0.0, 8.0)).len() < 1e-9, "{side:?}");
     }
 }

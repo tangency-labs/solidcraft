@@ -1081,6 +1081,80 @@ fn an_engraving_deeper_than_the_plate_is_refused_with_the_depth_that_fits() {
     }
 }
 
+/// An engraving no deeper than the plate leaves something of it: one as deep to within the
+/// thousandth of the resolution kept clear (0.0005 mm), or deeper by as little, is refused.
+#[test]
+fn an_engraving_as_deep_as_the_plate_is_refused() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 2.0)).unwrap();
+    let at = v(10.0, 10.0, 2.0);
+    let image = flat(10, 10, 1.0);
+    for body in [solid.clone(), as_mesh(&solid)] {
+        let face = if body.is_mesh() { 0 } else { face_at(&body, at) };
+        let deep = |height: f64| relief(&body, &image, &Relief { face, anchor: at, width: 8.0, height, engrave: true, ..top_relief() });
+        for height in [1.9999, 2.0, 2.0001, 2.0004, 2.001] {
+            assert!(matches!(deep(height), Err(ReliefError::Crosses { .. })), "{height}");
+        }
+        let made = deep(1.999).unwrap();
+        let lowest = |off: f64| made.positions.iter().map(|p| p.z).filter(|z| *z > off).fold(f64::INFINITY, f64::min);
+        assert!((lowest(1e-9) - 0.001).abs() < 1e-9 && lowest(-1.0) == 0.0);
+    }
+}
+
+/// A body of two shells pushed into each other: a plate 2 mm thick and a pin standing 1 mm into its
+/// top and 1 mm out. They pass through each other before any relief, so a relief under the pin is
+/// made, but an engraving through the plate's own bottom is refused with what fits, as without it.
+#[test]
+fn shells_that_pass_through_each_other_hide_no_other_crossing() {
+    let plate = as_mesh(&box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 2.0)).unwrap());
+    let pin = as_mesh(&box_solid(v(17.0, 9.0, 1.0), v(19.0, 11.0, 3.0)).unwrap());
+    let (mut points, mut triangles) = (plate.triangle_mesh().unwrap().0.to_vec(), plate.triangle_mesh().unwrap().1.to_vec());
+    let (more, theirs) = pin.triangle_mesh().unwrap();
+    let first = points.len() as u32;
+    points.extend_from_slice(more);
+    triangles.extend(theirs.iter().map(|t| t.map(|i| i + first)));
+    let body = solidcraft_kernel::mesh_body(&points, &triangles).unwrap();
+    let image = flat(10, 10, 1.0);
+    let r =
+        Relief { anchor: v(10.0, 10.0, 2.0), facing: Some(v(0.0, 0.0, 1.0)), width: 18.0, mapping: Mapping::Project, engrave: true, ..top_relief() };
+    let Err(ReliefError::Crosses { max_height, .. }) = relief(&body, &image, &Relief { height: 3.0, ..r }) else { panic!("3 mm into 2 mm") };
+    assert!((max_height - 2.0).abs() <= 3.0 / 1000.0 + 0.5e-3, "{max_height}");
+    let sunk = relief(&body, &image, &Relief { height: 0.5, ..r }).unwrap();
+    assert!(sunk.moved > 0 && sunk.positions.iter().all(|p| p.z >= 0.0));
+    let raised = relief(&body, &image, &Relief { height: 0.5, engrave: false, ..r }).unwrap();
+    assert!(raised.positions.iter().any(|p| (p.z - 2.5).abs() < 1e-9));
+}
+
+/// White tiles all over a side of a mesh box raise it however little: 0.01 mm, less than a twentieth
+/// of the resolution, where the box has no point inside the side to raise. Black ones raise nothing.
+#[test]
+fn one_level_tiled_over_a_mesh_side_raises_it_however_little() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    for body in [as_mesh(&solid), solid] {
+        let at = v(10.0, 10.0, 10.0);
+        let face = if body.is_mesh() { 0 } else { face_at(&body, at) };
+        let r = Relief { face, anchor: at, width: 5.0, height: 0.01, tile: true, resolution: 0.4, ..top_relief() };
+        let made = relief(&body, &flat(10, 10, 1.0), &r).unwrap();
+        assert!(made.moved > 0 && closed(&made));
+        assert!(made.positions.iter().any(|p| (p.z - 10.01).abs() < 1e-9), "mesh: {}", body.is_mesh());
+        assert_eq!(relief(&body, &flat(10, 10, 0.0), &r).unwrap().moved, 0);
+    }
+}
+
+/// A sketch that leans at a mesh box's corner places the image on the side picked, not on the wall
+/// its normal meets first: from (19, 10, 7) along (1, 0, 1) is the wall x = 20, so the middle is
+/// taken straight up instead, to the top. From (15, 10, 7) the same way is the top at (18, 10, 10).
+#[test]
+fn a_leaning_sketch_line_places_the_image_on_the_mesh_side_picked() {
+    let body = as_mesh(&box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap());
+    let up = v(0.0, 0.0, 1.0);
+    for (x, want) in [(19.0, v(19.0, 10.0, 10.0)), (15.0, v(18.0, 10.0, 10.0))] {
+        let line = PlaceLine { from: v(x, 8.0, 7.0), to: v(x, 12.0, 7.0), normal: v(1.0, 0.0, 1.0), near: v(15.0, 10.0, 10.0) };
+        let (centre, width, angle) = place_on_line(&body, 0, &line, Mapping::Project, Some(up)).unwrap();
+        assert!(centre.dist(want) < 1e-9, "{centre:?}");
+        assert!((width - 4.0).abs() < 1e-9 && (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{width} {angle}");
+    }
+}
+
 /// A pointed cone (10 mm in radius and height, so its sides lean 45°) takes an image. One on its
 /// side that does not reach the tip leaves the tip where it is. White tiles all over raise every
 /// side by the height along its normal, so the tip, where the raised sides meet, goes up by the
@@ -1200,7 +1274,9 @@ fn an_image_raised_up_to_the_border_climbs_from_it_in_a_wall() {
     let border = |r: &Relief, image: &Grey| {
         let map = map::FaceMap::new(&solid, r.face, at, 0.0, r.mapping).unwrap();
         let picture = Picture::new(image, r, r.width, r.width, FINER);
-        border::Border::new(&[[v(0.0, 0.0, 10.0), v(40.0, 0.0, 10.0)]], r, FINER, |p| map.image_xy(p).map(|xy| picture.level(xy)))
+        border::Border::new(&[[v(0.0, 0.0, 10.0), v(40.0, 0.0, 10.0)]], r, FINER, picture.has_detail(), |p| {
+            map.image_xy(p).map(|xy| picture.level(xy))
+        })
     };
     assert!(border(&small, &white).is_level() && border(&r, &black).is_level());
     assert!((border(&r, &white).size(v(20.0, 8.0, 10.0)) - (0.2 + GRADE * 8.0)).abs() < 1e-9);
