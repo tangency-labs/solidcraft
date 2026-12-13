@@ -7108,4 +7108,185 @@ mod strip_step {
             &[],
         );
     }
+
+    /// One radius of chain B past its event with the end face clear of every ball section at a
+    /// smooth edge: the definition's volume and vertices (the rail ends Q on S/E and R on the
+    /// end face's edge with P, then the feet of the ball section at L|P).
+    struct PastTheEdge {
+        what: &'static str,
+        r: f64,
+        volume: f64,
+        vertices: &'static [[f64; 3]],
+    }
+
+    const OWN1_B: [PastTheEdge; 2] = [
+        PastTheEdge {
+            what: "own1 B 1.0",
+            r: 1.0,
+            volume: 30298.215700718443,
+            vertices: &[
+                [15.0, 19.038705507839, 31.0],
+                [15.0, 19.667154605421, 29.201171053012],
+                [14.201171053012, 20.0, 30.0],
+                [14.908277834198, 19.076923076923, 31.091722165802],
+            ],
+        },
+        PastTheEdge {
+            what: "own1 B 2.0",
+            r: 2.0,
+            volume: 30291.95153258497,
+            // Q, R, the feet at W|U, the feet at L|P, the far end
+            vertices: &[
+                [15.0, 17.66074434901121, 31.0],
+                [15.0, 18.917642544176267, 27.402342106023042],
+                [10.67157287525381, 20.5, 32.5],
+                [12.085786437626904, 18.5, 33.91421356237309],
+                [12.40234210602304, 20.0, 30.0],
+                [13.816555668396136, 18.153846153846153, 32.183444331603866],
+                [10.0, 18.5, 36.0],
+                [10.0, 20.5, 33.17157287525381],
+            ],
+        },
+    ];
+
+    const OWN2_B: [PastTheEdge; 2] = [
+        PastTheEdge {
+            what: "own2 B 1.5",
+            r: 1.5,
+            volume: 24077.251249034336,
+            vertices: &[
+                [16.0, 18.725, 29.0],
+                [17.681818181818, 18.472727272727, 24.963636363636],
+            ],
+        },
+        PastTheEdge {
+            what: "own2 B 2.5",
+            r: 2.5,
+            volume: 24059.447450446747,
+            vertices: &[
+                [16.0, 16.875, 29.0],
+                [18.80303030303, 16.454545454545, 22.272727272727],
+            ],
+        },
+    ];
+
+    /// `case` on `part` and `side`: the definition's body, the round one face a pair of faces
+    /// its balls touch (`supports`).
+    fn assert_past_the_edge(
+        part: &Part,
+        side: Side,
+        order: [usize; 4],
+        turn: Option<Turn>,
+        case: &PastTheEdge,
+        supports: &[Support],
+    ) {
+        let what = format!("{} {side:?} {order:?} {turn:?}", case.what);
+        let made =
+            round(part, side, B, order, turn, case.r).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_definition(&what, &made, side, case.volume, VOLUME, case.vertices);
+        assert_eq!(
+            no_gouge(&what, part, side, B, case.r, &made),
+            supports,
+            "{what}"
+        );
+    }
+
+    /// The volume's tolerance past the event. The bodies have every vertex of the definition
+    /// within 1e-9, every sampled point of the round on a ball of the definition within 1e-9
+    /// and every edge within 1e-9 of its faces, yet the kernel's volume is below the
+    /// definition's by 2.6e-6 (own1 at 1.0), 2.1e-5 (own1 at 2.0), 1.8e-5 (own2 at 1.5) and
+    /// 8.3e-5 (own2 at 2.5). Main's own single-chain bodies are below it the same way (1.3e-7
+    /// at own1 B 0.5, 2.2e-6 at own1 A 1.4); its two-chain bodies, which are not cut by the
+    /// merge, are within 1e-8.
+    const VOLUME: f64 = 1e-4;
+    const SPLIT: [Support; 4] = [
+        Support::Wall,
+        Support::Strip,
+        Support::Strip,
+        Support::Slant,
+    ];
+    const UNSPLIT: [Support; 3] = [Support::Wall, Support::Strip, Support::Slant];
+
+    /// #24318, part 1. Past the chain's event the side rail of the round of S/U crosses the
+    /// smooth edge L|P onto the slanted plane before the round's end on E. The round is built
+    /// on the faces its balls touch: a cylinder on S and W, the canal on S and the strip (one
+    /// face over U, one over L), and a cylinder on S and P that E cuts from Q to R. Before:
+    /// `BlendFailed { class: TrimLeaks, status: 1001 }` (own2 at 2.5:
+    /// `corner_edges_not_computed`).
+    #[test]
+    fn a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane()
+    {
+        for case in &OWN1_B {
+            assert_past_the_edge(&OWN1, Side::Convex, ORDER, None, case, &SPLIT);
+        }
+        for case in &OWN2_B {
+            assert_past_the_edge(&OWN2, Side::Convex, ORDER, None, case, &SPLIT);
+        }
+    }
+
+    /// The same with the strip held as one face: the same bodies. Before: refused as too
+    /// large, naming the event radius, or a raw `corner_edges_not_computed`.
+    #[test]
+    fn a_round_past_a_smooth_edge_of_a_one_face_strip_is_the_same_body() {
+        for case in &OWN1_B {
+            assert_past_the_edge(&OWN1U, Side::Convex, ORDER, None, case, &UNSPLIT);
+        }
+        for case in &OWN2_B {
+            assert_past_the_edge(&OWN2U, Side::Convex, ORDER, None, case, &UNSPLIT);
+        }
+    }
+
+    /// The mirrored part, the picks in another order and each way of turning give the same
+    /// body (mirrored).
+    #[test]
+    fn a_round_past_a_smooth_edge_is_the_same_mirrored_in_any_pick_order_and_turn() {
+        for case in &OWN1_B {
+            assert_past_the_edge(&OWN1, Side::Mirror, ORDER, None, case, &SPLIT);
+            assert_past_the_edge(&OWN1, Side::Convex, [1, 0, 3, 2], None, case, &SPLIT);
+            for turn in [Turn::Mitre, Turn::MitreFirst] {
+                assert_past_the_edge(&OWN1, Side::Convex, ORDER, Some(turn), case, &SPLIT);
+            }
+        }
+    }
+
+    /// Known limits, as on main: where the end face crosses the ball section at a smooth edge
+    /// (once: own1 B at 0.7, chain A at 1.6; twice: own1 B at 0.93) the end is not planned,
+    /// and the outcome is main's: the merge's trim leaks. Nothing that built is refused.
+    #[test]
+    fn an_end_face_crossing_a_ball_section_at_the_smooth_edge_is_built_as_on_main() {
+        for (mask, r) in [(B, 0.7), (B, 0.93), (A, 1.6)] {
+            let got = round(&OWN1, Side::Convex, mask, ORDER, None, r);
+            assert!(
+                matches!(
+                    &got,
+                    Err(Error::BlendFailed {
+                        class: solidcore::error::ErrorKind::TrimLeaks,
+                        status: 1001,
+                        ..
+                    })
+                ),
+                "own1 {mask:04b} {r}: {:?}",
+                got.err()
+            );
+        }
+    }
+
+    /// A radius that is no radius is refused as an argument on a planned chain too, the body
+    /// as it was.
+    #[test]
+    fn a_radius_that_is_no_size_is_refused_on_a_chain_past_a_smooth_edge() {
+        fixes();
+        for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+            let b = body(&OWN1, Side::Convex);
+            let picks = OWN1.picks();
+            let edges = [edge_at(&b, picks[0]), edge_at(&b, picks[1])];
+            let got = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled);
+            assert!(got.is_err(), "radius {r}: built");
+            assert_eq!(
+                b.volume(1e-12).unwrap().to_bits(),
+                OWN1.v0.to_bits(),
+                "radius {r}"
+            );
+        }
+    }
 }
