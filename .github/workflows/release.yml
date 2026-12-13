@@ -27,6 +27,14 @@
 # without the release job (packages_only).
 # A dry run from any branch also test-signs the Windows files when SIGNPATH_API_TOKEN exists:
 #   gh workflow run release.yml --ref <branch> -f draft=false [-f signpath_signing_policy=test-signing]
+#
+# Caches. The release-* Actions caches (rust-cache) and the Linux sticky disk are restored from this
+# run's own branch scope (release, or main for the nightly), which only trusted code writes: pushes,
+# the schedule, and dispatches of this repository's branches. Untrusted code never runs in those
+# scopes: a fork PR's test build runs on `pull_request` (its own PR scope) and uses test-build-*
+# keys, and a dispatched test build refuses fork commits (test-build.yml, "Threat model"). Keep it
+# that way: no workflow may run PR code on pull_request_target or workflow_run, and nothing here
+# may restore test-build-* or another workflow's keys.
 name: Release
 
 on:

@@ -660,18 +660,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = s.interference_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -749,6 +738,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `selection.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -799,7 +791,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing = super::newly_failing_features(s, &worked);
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -1869,6 +1864,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("step", "the imported STEP text"),
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
+            ("records", "the imported B-rep records (a linked design's bodies)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1891,14 +1887,26 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    let mut def = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
+    // as JSON for a large linked assembly. They are taken out before serialising, not after.
+    let without_records = match &f.kind {
+        FeatureKind::Import { records: Some(_), .. } => {
+            let mut light = f.clone();
+            if let FeatureKind::Import { records, .. } = &mut light.kind {
+                *records = None;
+            }
+            Some(light)
+        }
+        _ => None,
+    };
+    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     if let Some(o) = def.as_object_mut() {
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() {
+            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
@@ -2145,9 +2153,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
-    // A tapped hole's half-turn flank faces stay through an edit.
-    if let (FeatureKind::Hole { half_turn_flanks: was, .. }, FeatureKind::Hole { half_turn_flanks, .. }) = (&f.kind, &mut nf.kind) {
+    // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: was, drilled_then_sized: drilled, .. },
+        FeatureKind::Hole { half_turn_flanks, drilled_then_sized, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
         *half_turn_flanks = *was;
+        *drilled_then_sized = *drilled;
     }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
@@ -3011,6 +3025,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
                 .chain(&on.notes)
+                .chain(&on.tables)
                 .filter(|object| d.has_object(**object))
                 .take(MAX_SELECTION + 1)
                 .map(|object| Sel::Drawing { drawing: open, object: *object })
@@ -3036,10 +3051,10 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
             None => {
                 // The shown bodies, listed, as on any design; past the cap a list would be refused
                 // (and slow to show), so they are selected as a scope: see
-                // `Session::selection_all_bodies`.
-                let hidden = &s.visibility.hidden_bodies;
+                // `Session::selection_all_bodies`. Shown as the scope counts it: a hidden
+                // placement, folder or group hides its bodies too.
                 let st = s.world_state()?;
-                match listed_bodies(st.bodies.iter().filter(|b| !hidden.contains(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
+                match listed_bodies(st.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| Sel::Body { name: b.name.clone() })) {
                     Some(listed) => listed,
                     None => {
                         whole_bodies = true;
@@ -4814,9 +4829,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
-    // A tapped hole's half-turn flank faces stay through a redefine.
-    if let (FeatureKind::Hole { half_turn_flanks: before, .. }, FeatureKind::Hole { half_turn_flanks: after, .. }) = (&old.kind, &mut new.kind) {
+    // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: before, drilled_then_sized: drilled_before, .. },
+        FeatureKind::Hole { half_turn_flanks: after, drilled_then_sized: drilled_after, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
         *after = *before;
+        *drilled_after = *drilled_before;
     }
     // The older design's drill the edit keeps (above), with its mark.
     if let Some((drill, size, follows)) = saved_drill
