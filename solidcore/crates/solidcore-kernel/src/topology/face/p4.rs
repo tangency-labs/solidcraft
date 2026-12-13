@@ -1391,6 +1391,7 @@ pub fn find_vertex_sector(
 
     // locals for no UVTrimCurve inputs
     let mut checked_poles = false;
+    let mut surf_domain = Extent2d::new();
     let mut closure: Option<Closure> = None;
     let mut singularities = SS_NONE;
     let mut vertex_point = Point3::new(0.0, 0.0, 0.0);
@@ -1477,9 +1478,6 @@ pub fn find_vertex_sector(
         } else {
             // just find bIsOnSingularity and bIsOnSeam with 3d checks
             let mut min_pole_dist_sq = BIG_DOUBLE;
-            // `sSurfDomain` is declared in this block upstream: only the pass that fetches
-            // the poles sets it.
-            let mut surf_domain = Extent2d::new();
             let surface = face_surface(b, f)?;
 
             // just once - get pole and vertex positions

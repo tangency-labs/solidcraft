@@ -13165,7 +13165,7 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
                             continue;
                         }
                         let vol = res.volume(1e-7).unwrap();
-                        if (vol - want_vol).abs() > 1e-4 {
+                        if !vol.is_finite() || (vol - want_vol).abs() > 1e-4 {
                             failures.push(format!(
                                 "{} [{op_label}] all_on={all_on}: vol={vol:.6}, want={want_vol:.6}",
                                 c.label
@@ -13258,7 +13258,7 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
                         ));
                     } else {
                         let vol = res.volume(1e-7).unwrap();
-                        if (vol - want_vol).abs() > 1e-4 {
+                        if !vol.is_finite() || (vol - want_vol).abs() > 1e-4 {
                             failures.push(format!(
                                 "pointed pin [{op_label}] all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
                             ));
