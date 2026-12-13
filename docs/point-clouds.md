@@ -223,9 +223,12 @@ highlighted.
   A drag paints dabs half a radius apart, so a quick stroke leaves no gaps; a drag that leaves the
   view paints only the part of its path in it. While a large cloud or body is still being indexed,
   a stroke waits, every place it went kept in order, and is painted as soon as the index is ready.
+  After minutes of dragging while it waits, the stroke stops where it got to: the pointer shows
+  the brush takes no new stroke until the waiting ones are painted.
 - **What is highlighted.** Only the selected samples the view shows, by the brush's own rules: a
   filter, a section, a body or the front of the scan that hides a selected sample (after the view
-  turns, say) hides its highlight too, and the sample stays selected.
+  turns, or a body is shown, say) hides its highlight too, and the sample stays selected. Hiding
+  that body again shows it.
 - **One cloud.** The selection holds samples of one cloud. Painting another cloud starts a new
   selection.
 - **Not saved.** The selection is the session's alone. The design, undo and the cloud's file don't

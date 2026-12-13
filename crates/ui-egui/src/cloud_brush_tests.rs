@@ -275,17 +275,80 @@ fn a_waiting_stroke_keeps_every_place_it_went_in_order() {
     let path: Vec<Pos2> = (0..10_000).map(|k| Pos2::new((k / 2) as f32, if k % 2 == 0 { 0.0 } else { 6.0 })).collect();
     let mut w = None;
     for (k, at) in path.iter().enumerate() {
-        w = Some(super::Waiting::then(w, None, *at, k > 0));
+        w = Some(super::Waiting::then(w, None, *at, k > 0).unwrap());
     }
     let w = w.unwrap();
     assert_eq!(w.steps.iter().map(|s| s.0).collect::<Vec<_>>(), path);
-    assert!(!w.steps[0].1 && w.steps[1..].iter().all(|s| s.1), "the first starts the stroke, the rest join it");
-    // At the limit, the places already waiting stay as they are.
-    let mut w = Some(w);
-    for k in 0..super::MAX_WAITING {
-        w = Some(super::Waiting::then(w, None, Pos2::new(k as f32, 1.0), true));
+    assert!(!w.steps[0].1 && w.steps.iter().skip(1).all(|s| s.1), "the first starts the stroke, the rest join it");
+}
+
+#[test]
+fn a_waiting_stroke_paints_as_drawn_and_stops_where_its_queue_is_full() {
+    use egui::Pos2;
+    let (mut h, id, dir) = scan("waiting");
+    if let Some(p) = h.app.tree.cloud_panel.as_mut() {
+        p.brush.radius = 2.0;
     }
-    let w = w.unwrap();
-    assert_eq!(w.steps.len(), super::MAX_WAITING);
-    assert_eq!(w.steps[..path.len()].iter().map(|s| s.0).collect::<Vec<_>>(), path);
+    // A zig-zag across the middle row whose turns lie at the brush's edge.
+    let mut pixels = Vec::new();
+    for k in 0..=20 {
+        let [x, y] = screen(&mut h, [f64::from(k) - 10.0, 0.0, 0.0]);
+        pixels.push([x, y + if k % 2 == 0 { -1.5 } else { 1.5 }]);
+    }
+    let drawn = {
+        selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": pixels, "radius": 2}));
+        let drawn = all_indices(&mut h);
+        selection(&mut h, json!({"action": "clear"}));
+        drawn
+    };
+    assert!((210..231).all(|i| drawn.contains(&i)), "{drawn:?}");
+    // The same places waiting for an index, then as many more as may wait: another stroke, far
+    // out of the view, which paints nothing.
+    let mut w = None;
+    for (k, [x, y]) in pixels.iter().enumerate() {
+        w = Some(super::Waiting::then(w, None, Pos2::new(*x as f32, *y as f32), k > 0).unwrap());
+    }
+    let mut w = w.unwrap();
+    let mut joined = false;
+    while !w.full() {
+        w = super::Waiting::then(Some(w), None, Pos2::new(-1.0e5, -1.0e5), joined).unwrap();
+        joined = true;
+    }
+    // Full: a place over the top row is refused, and the queue is left as it was.
+    let top = screen(&mut h, [0.0, 10.0, 0.0]);
+    let before = w.clone();
+    let w = super::Waiting::then(Some(w), None, Pos2::new(top[0] as f32, top[1] as f32), true).unwrap_err();
+    assert_eq!(w, before);
+    // Painted once the index is ready: exactly what the stroke drawn at once takes.
+    let rect = h.app.viewport.rect.unwrap();
+    let proj = crate::viewport::projection(&h.app, rect);
+    assert!(super::paint_waiting(&mut h.app, &proj, id, w, 2.0, false, None).is_none(), "nothing still waits");
+    assert_eq!(all_indices(&mut h), drawn);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// How many dots the highlight drew in the last frame.
+fn drawn_highlight() -> Option<usize> {
+    super::HIGHLIGHT.with_borrow(|h| h.as_ref().map(|h| h.dots.len()))
+}
+
+#[test]
+fn hiding_or_showing_a_body_redraws_the_highlight_without_moving_the_view() {
+    let (mut h, id, dir) = scan("reveal");
+    // The right half selected, then covered by a plate: its highlight is hidden.
+    let right = screen(&mut h, [5.0, 0.0, 0.0]);
+    let count = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [right], "radius": 20}))["count"].as_u64().unwrap() as usize;
+    assert!(count > 4);
+    h.app.run("solid.box", json!({"corner": [0.5, -12, 2], "length": 12, "width": 24, "height": 2})).unwrap();
+    h.settle();
+    assert_eq!(drawn_highlight(), Some(0), "under the plate");
+    let plate = crate::open_meshing::shown_world(&h.app).bodies.last().unwrap().name.clone();
+    // Hidden in the Browser, with the camera where it was: the dots behind it show.
+    h.app.run("browser.visibility", json!({"visible": false, "items": [plate]})).unwrap();
+    h.settle();
+    assert_eq!(drawn_highlight(), Some(count), "the plate hidden");
+    h.app.run("browser.visibility", json!({"visible": true, "items": [plate]})).unwrap();
+    h.settle();
+    assert_eq!(drawn_highlight(), Some(0), "the plate shown again");
+    let _ = std::fs::remove_dir_all(dir);
 }

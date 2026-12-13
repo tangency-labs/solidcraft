@@ -9,7 +9,7 @@
 //! paints it, and hands out its sample numbers a page at a time.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use cad_geom::vec_geom::{clip_segment, steps_along, within_radius};
 use egui::{Event, PointerButton, Pos2, Stroke};
@@ -35,8 +35,8 @@ const MAX_MARKERS: usize = 5_000;
 /// across any view up to this many points, so a stroke (clipped to the view) never leaves gaps.
 const MAX_DABS: usize = 16_384;
 /// The most places of strokes kept while they wait for an index (a few megabytes): every place is
-/// kept, so the strokes are painted as drawn; past this many (minutes of dragging while an index
-/// builds), further places are not.
+/// kept, so the strokes are painted as drawn. With this many waiting (minutes of dragging while an
+/// index builds) the stroke stops there, and the brush takes no new one until they are painted.
 const MAX_WAITING: usize = 1 << 18;
 /// The default and largest page of sample numbers `ui.cloudSelection` hands out.
 const PAGE: usize = 10_000;
@@ -66,23 +66,31 @@ impl Default for Brush {
 #[derive(Clone, Debug, PartialEq)]
 struct Waiting {
     last: Option<Pos2>,
-    steps: Vec<(Pos2, bool)>,
+    steps: VecDeque<(Pos2, bool)>,
 }
 
 impl Waiting {
     /// `waiting` with the place `at` after it, `joined` to the one before (from `last` when
-    /// nothing waits yet); while [`MAX_WAITING`] places wait, no more are kept.
-    fn then(waiting: Option<Waiting>, last: Option<Pos2>, at: Pos2, joined: bool) -> Waiting {
-        let mut w = waiting.unwrap_or(Waiting { last, steps: Vec::new() });
-        if w.steps.len() < MAX_WAITING {
-            w.steps.push((at, joined));
+    /// nothing waits yet). `Err` with `waiting` as it was when [`MAX_WAITING`] places already
+    /// wait: `at` is not kept, so the stroke must stop before it.
+    fn then(waiting: Option<Waiting>, last: Option<Pos2>, at: Pos2, joined: bool) -> Result<Waiting, Waiting> {
+        let mut w = waiting.unwrap_or(Waiting { last, steps: VecDeque::new() });
+        if w.full() {
+            return Err(w);
         }
-        w
+        w.steps.push_back((at, joined));
+        Ok(w)
+    }
+
+    /// Whether no more places can wait.
+    fn full(&self) -> bool {
+        self.steps.len() >= MAX_WAITING
     }
 }
 
 /// What the samples a brush may take depend on, besides where it is: the view, the cloud's
-/// samples, placement and filters as drawn, the section, and the bodies that may hide them.
+/// samples, placement and filters as drawn, the section, and the bodies that may hide them (the
+/// world drawn and which of its bodies a pick sees, so hiding or showing one counts too).
 #[derive(Clone, Debug, PartialEq)]
 struct Eligible {
     cam: solidcraft_viewport::Camera,
@@ -90,6 +98,7 @@ struct Eligible {
     samples: usize,
     revision: u64,
     world: usize,
+    bodies: Vec<(String, bool)>,
     filters: Vec<Filter>,
     section: Vec<SectionPlane>,
 }
@@ -97,12 +106,14 @@ struct Eligible {
 impl Eligible {
     fn of(app: &SolveApp, proj: &Proj, c: &PointCloud) -> Eligible {
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
+        let world = crate::open_meshing::shown_world(app);
         Eligible {
             cam: proj.cam,
             rect: proj.rect,
             samples: std::sync::Arc::as_ptr(c.points.samples()) as usize,
             revision: app.session.doc_revision(),
-            world: std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize,
+            world: std::sync::Arc::as_ptr(&world) as usize,
+            bodies: crate::view_pick::depth_bodies(app, &world),
             filters: crate::point_clouds::as_drawn(c, playing).filters.clone(),
             section: crate::viewport::section_planes(app),
         }
@@ -288,17 +299,17 @@ fn paint_waiting(
     app: &mut SolveApp,
     proj: &Proj,
     id: u64,
-    waiting: Waiting,
+    mut waiting: Waiting,
     radius: f32,
     subtract: bool,
     feedback: Option<&egui::Context>,
 ) -> Option<Waiting> {
-    let mut last = waiting.last;
-    for (k, (to, joined)) in waiting.steps.iter().enumerate() {
-        if !paint_to(app, proj, id, last.filter(|_| *joined), *to, radius, subtract, feedback) {
-            return Some(Waiting { last, steps: waiting.steps[k..].to_vec() });
+    while let Some(&(to, joined)) = waiting.steps.front() {
+        if !paint_to(app, proj, id, waiting.last.filter(|_| joined), to, radius, subtract, feedback) {
+            return Some(waiting);
         }
-        last = Some(*to);
+        waiting.last = Some(to);
+        waiting.steps.pop_front();
     }
     None
 }
@@ -306,35 +317,43 @@ fn paint_waiting(
 /// The viewport's pointer while the brush is on: a press over the view starts a stroke, a drag
 /// paints, the release ends it. Navigating, or a view gone out of focus, ends it too. A part of a
 /// stroke that waits for an index to be built is kept, every place it went in order, and painted
-/// once the index is (the release doesn't drop it).
+/// once the index is (the release doesn't drop it). With [`MAX_WAITING`] places waiting the stroke
+/// stops where its queue did, and the pointer shows the brush takes none until they are painted.
 pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool, navigating: bool) {
-    let Some(p) = app.tree.cloud_panel.as_ref().filter(|p| p.brush.on) else { return };
-    let (id, radius, subtract, mut painting, mut waiting) = (p.cloud, p.brush.radius, p.brush.subtract, p.brush.painting, p.brush.waiting.clone());
+    let Some(p) = app.tree.cloud_panel.as_mut().filter(|p| p.brush.on) else { return };
+    let (id, radius, subtract, mut painting, mut waiting) = (p.cloud, p.brush.radius, p.brush.subtract, p.brush.painting, p.brush.waiting.take());
     let feedback = Some(ui.ctx());
     if navigating || !ui.input(|i| i.focused) {
         (painting, waiting) = (None, None);
     } else {
-        if inside {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
         waiting = waiting.and_then(|w| paint_waiting(app, proj, id, w, radius, subtract, feedback));
         for event in ui.input(|i| i.events.clone()) {
-            match event {
+            // The place to paint next, and the one it is joined to: a press starts a stroke.
+            let (at, from) = match event {
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
                     if inside && proj.rect.contains(pos) && !crate::shell::covered(app, pos) =>
                 {
-                    let w = Waiting::then(waiting.take(), None, pos, false);
-                    waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
-                    painting = Some(pos);
+                    (pos, None)
                 }
-                Event::PointerMoved(pos) if let Some(last) = painting => {
-                    let w = Waiting::then(waiting.take(), Some(last), pos, true);
-                    waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
-                    painting = Some(pos);
+                Event::PointerMoved(pos) if painting.is_some() => (pos, painting),
+                Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } | Event::PointerGone => {
+                    painting = None;
+                    continue;
                 }
-                Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } | Event::PointerGone => painting = None,
-                _ => {}
+                _ => continue,
+            };
+            match Waiting::then(waiting.take(), from, at, from.is_some()) {
+                Ok(w) => {
+                    waiting = paint_waiting(app, proj, id, w, radius, subtract, feedback);
+                    painting = Some(at);
+                }
+                // Full: the stroke stops before `at`, which is not painted.
+                Err(w) => (waiting, painting) = (Some(w), None),
             }
+        }
+        if inside {
+            let full = waiting.as_ref().is_some_and(Waiting::full);
+            ui.ctx().set_cursor_icon(if full { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::Crosshair });
         }
     }
     if let Some(p) = app.tree.cloud_panel.as_mut() {
@@ -449,7 +468,8 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj, ho
 
 /// `ui.cloudSelection {action?, …}`: the sample selection.
 ///
-/// - `status` (the default): `cloud`, `count`, `sample_count` and the card's brush.
+/// - `status` (the default): `cloud`, `count`, `sample_count` and the card's brush (with
+///   `waiting`, the places of its strokes still waiting for an index).
 /// - `stroke {cloud, pixels: [[x, y]…], radius?, mode?: "add"|"subtract"}`: dabs at those window
 ///   points (as `ui.worldToScreen` gives them) on a shown cloud.
 /// - `clear`: no selection.
@@ -469,7 +489,7 @@ pub(crate) fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 fn status(app: &SolveApp) -> Value {
     let brush =
         app.tree.cloud_panel.as_ref().map(
-            |p| json!({"cloud": p.cloud, "on": p.brush.on, "radius": p.brush.radius, "mode": if p.brush.subtract { "subtract" } else { "add" }}),
+            |p| json!({"cloud": p.cloud, "on": p.brush.on, "radius": p.brush.radius, "mode": if p.brush.subtract { "subtract" } else { "add" }, "waiting": p.brush.waiting.as_ref().map_or(0, |w| w.steps.len())}),
         );
     match selection(app) {
         Some(s) => json!({"cloud": s.cloud(), "count": s.count(), "sample_count": s.sample_count(), "brush": brush}),
