@@ -57,6 +57,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::surface::extend::{Continuity, SideExtension};
 use crate::surface::side::BoxSide;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -357,9 +358,13 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// `s` continued past each side of `sides` by `distance` as `how` says, by the kernel's one
 /// entry for it ([`Surface::extended_sides`]: a side that closes or is a point left, a cone,
 /// sphere or torus continued by its own net); where it refuses naming a shorter distance every
-/// side reaches, continued that far (the grown trim is checked against it). Given back its
-/// analytic kind where it has one ([`Surface::copy_and_add_analytics`], as the extension past a
-/// whole side is).
+/// side reaches, continued that far (the grown trim is checked against it). An analytic source
+/// (a plane, cone, sphere, torus, surface of revolution or extrusion, a ball patch, or an
+/// offset of one) is given back its analytic kind where it has one
+/// ([`Surface::copy_and_add_analytics`], as the extension past a whole side is). Any other (a
+/// B-spline) is given back as extended: the recogniser only samples it
+/// ([`crate::surface::plane::Plane::is_nurb_surface_plane`]'s ten points, a 7 by 7 grid of
+/// parameters), so a spline with a bump between the samples would come back a plane without it.
 fn grown(
     k: &Kernel,
     s: &Surface,
@@ -375,13 +380,34 @@ fn grown(
         }) if reach > 0.0 && reach < distance => s.extended_sides(k, sides, how, reach)?,
         Err(e) => return Err(e),
     };
-    if e.sides
-        .iter()
-        .any(|x| matches!(x, SideExtension::Extended(_) | SideExtension::UpToLimit(_)))
+    if analytic_source(s)
+        && e.sides
+            .iter()
+            .any(|x| matches!(x, SideExtension::Extended(_) | SideExtension::UpToLimit(_)))
     {
         e.surface.copy_and_add_analytics(k)
     } else {
         Ok(e.surface)
+    }
+}
+
+/// Whether `s` is of an analytic kind ([`grown`]): a plane, cone, sphere, torus, surface of
+/// revolution or extrusion, a ball patch (a sphere's), or an offset of one.
+fn analytic_source(s: &Surface) -> bool {
+    match s.kind() {
+        SurfaceKind::Plane(_)
+        | SurfaceKind::Cone(_)
+        | SurfaceKind::Sphere(_)
+        | SurfaceKind::Torus(_)
+        | SurfaceKind::SurfOfRevolution(_)
+        | SurfaceKind::SurfOfExtrusion(_)
+        | SurfaceKind::BallPatch(_) => true,
+        SurfaceKind::OffsetSurface(o) => analytic_source(o.base_surface()),
+        SurfaceKind::BSpline(_)
+        | SurfaceKind::ProceduralBlend(_)
+        | SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::SrfInVolume(_) => false,
     }
 }
 
@@ -903,6 +929,86 @@ mod tests {
 
     const TOL: f64 = 1e-6;
     const PI: f64 = std::f64::consts::PI;
+
+    /// The bicubic B-spline sheet over x and y in [0, 10] (its parameters u = x / 10 and
+    /// v = y / 10), 20 even spans each way, each control point at its Greville abscissae (so the
+    /// surface is the plane z = 0: linear precision), the control point (18, 9) raised `bump` in
+    /// z. That point's basis lives on u in [0.75, 0.95] and v in [0.3, 0.5] and peaks at 2/3 each
+    /// way at their middles (a uniform cubic's), so the sheet rises 4/9 of `bump` at (8.5, 4).
+    fn sheet_with_bump(bump: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let spans = 20_u32;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+        knots.extend([1.0; 4]);
+        let greville: Vec<f64> = (0..knots.len() - 4)
+            .map(|i| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0)
+            .collect();
+        let pw: Vec<Vec<CPoint>> = greville
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                greville
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &y)| {
+                        let z = if (i, j) == (18, 9) { bump } else { 0.0 };
+                        CPoint::new(10.0 * x, 10.0 * y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = greville.len() - 1;
+        let r = knots.len() - 1;
+        Surface::from(BSplineSurface::from_data(n, n, 3, 3, r, r, &pw, &knots, &knots).unwrap())
+    }
+
+    /// [`sheet_with_bump`] with a bump of 1e-3 (the sheet 4.4e-4 above z = 0 at (8.5, 4)),
+    /// continued 3 past every side as itself, as the trim's probe is: the bump lies between
+    /// every point the analytic recogniser samples on the continued box, which read it as the
+    /// plane z = 0. A B-spline is given back as extended, so the continuation keeps the source's
+    /// net and the bump with it; the flat sheet stays a B-spline too.
+    #[test]
+    fn a_spline_with_a_bump_between_the_samples_keeps_it() {
+        let k = Kernel::default();
+        let bumped = sheet_with_bump(1e-3);
+        let top = bumped.evaluate_point(&k, Point2::new(0.85, 0.4)).unwrap();
+        assert!(
+            top.distance(Point3::new(8.5, 4.0, 4.0e-3 / 9.0)) <= 1e-12,
+            "{top:?}"
+        );
+        // what the recogniser makes of the continuation: the plane z = 0, without the bump
+        let e = bumped
+            .extended_sides(&k, &BoxSide::ALL, Continuity::Natural, 3.0)
+            .unwrap();
+        let read = e.surface.copy_and_add_analytics(&k).unwrap();
+        assert!(
+            matches!(read.kind(), SurfaceKind::Plane(_)),
+            "{:?}",
+            read.kind()
+        );
+        let out = grown(&k, &bumped, &BoxSide::ALL, Continuity::Natural, 3.0).unwrap();
+        assert!(
+            matches!(out.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            out.kind()
+        );
+        let (uv, gap) = foot(&k, &out, &out.natural_uv_domain_with_nurb(&k).unwrap(), top).unwrap();
+        assert!(gap <= 1e-12, "{gap} at {uv:?}");
+        let flat = grown(
+            &k,
+            &sheet_with_bump(0.0),
+            &BoxSide::ALL,
+            Continuity::Natural,
+            3.0,
+        )
+        .unwrap();
+        assert!(
+            matches!(flat.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            flat.kind()
+        );
+    }
 
     /// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to
     /// (-10, 0) (u 0 to 180 degrees), 20 high (v 0 to 20); as its exact B-spline form with
