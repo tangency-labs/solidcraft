@@ -384,6 +384,7 @@ fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
 /// which only the cavity is made, so nothing is turned back.
 fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Option<Brep>> {
     let Side { mut part, open } = side;
+    k.check_cancelled(OP)?;
     match seams_clear_of_loops(k, &mut part, &open, Clearance::Features) {
         // a turn that failed leaves its face's seam where it was; the faces are the side's,
         // not the input's, so the shell's seam report has nowhere to name them
