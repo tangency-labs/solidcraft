@@ -11,7 +11,8 @@
 //! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
 //! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
-//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
+//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
+//! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
 //! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
@@ -278,6 +279,8 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 /// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
 /// does not take the boolean: solidcore runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    // Marked whoever makes it: a held kernel's result is of the family too.
+    crate::result_versions::mark(OpKind::Boolean);
     let what = OpKind::Boolean.name();
     // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
     let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
@@ -305,6 +308,7 @@ fn held_one<T>(
         &dyn HeldBody,
     ) -> Option<std::result::Result<(std::sync::Arc<dyn HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -321,6 +325,7 @@ fn held_body_as(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(std::sync::Arc<dyn HeldBody>) -> Result<Body>,
 ) -> Option<Result<Body>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -609,6 +614,7 @@ fn held_as<M, T>(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(M) -> Result<T>,
 ) -> Option<Result<T>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -778,6 +784,22 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
     }
     match which(OpKind::Split) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.trim_keep(body, tool, keep)),
+    }
+}
+
+/// Two surface bodies trimmed by each other, `a` keeping what `keep_a` says and `b` what `keep_b`
+/// says, one that stops short of the other extended to meet it first when `extend` is set
+/// (`solidcraft_kernel_solidcore::mutual_trim`). Routed here so that it is marked a split
+/// ([`crate::result_versions`]): a saved result names the split family's number. The results'
+/// histories are over `[a]` and `[b]`.
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
     }
 }
 
@@ -1055,6 +1077,12 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+        // The cylinder and the sphere are named from what the loopback gives of their faces and
+        // topology: no record of either is made.
+        for (what, held) in [("cylinder", &got[2]), ("sphere", &got[3])] {
+            assert!(held.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the {what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the

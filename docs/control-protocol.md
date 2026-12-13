@@ -613,6 +613,11 @@ label metadata. The bridged MCP server checks it before requesting a labelled sc
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
 `version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
 older than this field leaves it out.
+`patient_wait_ms` is only on a patient connection (the Assistant's own endpoint), where every
+request waits as long as a batch (3600 s) before the app says it is still running, since a person
+may have to allow it. A client that waits less for a reply asks it when a read times out, and
+waits that long plus a margin, so it gets the reply or the "still running" answer instead of
+giving up first.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
@@ -725,7 +730,7 @@ first, then sends the commands, then moves on:
 | Command | Parameters | Result |
 | --- | --- | --- |
 | `file.new` | `name?`, `new_tab?`: bool (default false) | `{name}`. With `new_tab: true` the design opens in a tab of its own, after the active one, and becomes active; the design that was open stays open as it was. The reply adds `document_id`, the new design's id. It always opens a tab, even where the active design is blank. Without `new_tab` the active design is replaced, as before |
-| `doc.open` | `path`, `new_tab?`: bool (default false), and its other parameters | The file opens in a tab of its own and becomes active, even where the active design is blank, which an ordinary open replaces. A file that is already open in a tab is shown instead, as for any open. Ask for the new design's id with `document.revision` once the reply has come. When the person at the window is in the middle of something (a dialog, a tool, a save prompt), the tab opens behind the active one and the active design does not change: `document.list` says which it is. A failed open opens no tab |
+| `doc.open` | `path`, `new_tab?`: bool (default false), and its other parameters | The file opens in a tab of its own and becomes active, even where the active design is blank, which an ordinary open replaces. A file that is already open in a tab is shown instead, as for any open. Ask for the new design's id with `document.revision` once the reply has come. When the person at the window is in the middle of something (a dialog, a tool, a save prompt), the tab opens behind the active one and the active design does not change: `document.list` says which it is. A failed open opens no tab. A `.scasm` opens in Assemble mode (`assemble.begin`), a `.scprt` on the MODEL tab and a `.scdwg` on its drawing's sheet; `assemble.finish` leaves the mode as usual |
 | `document.list` | `{}` | `{documents: [{document_id, name, path, active, dirty}], active_document_id, start_page}`: the open designs in tab order, `path` null until the design is saved. `start_page` is true while the File / Start page covers the designs, so the active design is not on screen whatever the view commands do; `document.activate` with its id shows it. Only reads |
 | `document.activate` | `document_id` (from `document.list`, `document.revision` or `file.new`) | `{document_id, name, path}`: shows that design's tab, so every later command acts on it, and closes the File / Start page when it covers the designs (also for the design already active). An id that no open design has is an error and changes nothing |
 

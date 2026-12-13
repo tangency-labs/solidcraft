@@ -1422,25 +1422,15 @@ fn rail_end_guesses(
         .chain(defaults.iter().skip(skip).copied())
 }
 
-/// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
-/// `rail_index`'s contact of the ball's section in the plane through the edge's end at
-/// `vertex`, normal to the edge there ([`edge_section`]), dropped onto the side edge within
-/// `interval`. That section starts on the edge, so it is the ball of this round, not one the
-/// faces hold elsewhere. `None` where `vertex` ends neither end of the solver's edge, or the
-/// section is not found.
-///
-/// # Errors
-///
-/// Those of the topology queries, the section, the evaluation and the drop.
-fn corner_section_on_side_edge(
+/// Where the rolling ball in the normal section at the vertex touches one support.
+/// The end topology also needs this point to size a continuation along a tangent seam.
+pub(crate) fn corner_section_contact(
     k: &Kernel,
     ops: &mut dyn FilletSolverOps,
     target: &mut Brep,
     vertex: Option<VertexId>,
     rail_index: usize,
-    side_edge: EdgeId,
-    interval: &Extent1d,
-) -> Result<Option<f64>> {
+) -> Result<Option<Point3>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
@@ -1486,6 +1476,31 @@ fn corner_section_on_side_edge(
         .surface
         .base_surface()
         .evaluate_point(k, section.uv_pos(srf))?;
+    Ok(Some(contact))
+}
+
+/// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
+/// `rail_index`'s contact of the ball's section in the plane through the edge's end at
+/// `vertex`, normal to the edge there ([`edge_section`]), dropped onto the side edge within
+/// `interval`. That section starts on the edge, so it is the ball of this round, not one the
+/// faces hold elsewhere. `None` where `vertex` ends neither end of the solver's edge, or the
+/// section is not found.
+///
+/// # Errors
+///
+/// Those of the topology queries, the section, the evaluation and the drop.
+fn corner_section_on_side_edge(
+    k: &Kernel,
+    ops: &mut dyn FilletSolverOps,
+    target: &mut Brep,
+    vertex: Option<VertexId>,
+    rail_index: usize,
+    side_edge: EdgeId,
+    interval: &Extent1d,
+) -> Result<Option<f64>> {
+    let Some(contact) = corner_section_contact(k, ops, target, vertex, rail_index)? else {
+        return Ok(None);
+    };
     let Some(side_curve) = edge::curve(target, side_edge)? else {
         return Ok(None);
     };
