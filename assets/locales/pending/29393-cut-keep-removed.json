@@ -5,7 +5,7 @@
   },
   "ar": {
     "ui.cut_keep_removed": "الاحتفاظ بالمادة المزالة",
-    "ui.cut_keep_removed_tip": "يحتفظ بالمادة التي يزيلها القطع كجسم جديد. يسميه حقل اسم الجسم."
+    "ui.cut_keep_removed_tip": "يحتفظ بالمادة التي يزيلها القطع كجسم جديد يأخذ اسمه من حقل «اسم الجسم»."
   },
   "de": {
     "ui.cut_keep_removed": "Entferntes Material behalten",

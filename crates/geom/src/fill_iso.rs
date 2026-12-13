@@ -1680,6 +1680,9 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
     let regularization =
         solidcore_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
+    // The free points are solved for as offsets from a point of the fill, so a fill far from
+    // the origin is the one near it moved (see [`least_squares`]).
+    let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
     for round in 0..rounds {
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {
@@ -1714,10 +1717,10 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
         }
         for (p, (patch, uv)) in spec.points.iter().zip(&located) {
             let Some(on) = quilt.patches.get(*patch) else { continue };
-            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p, 1.0);
+            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let solved = least_squares(&quilt, &rows, &energy, regularization)?;
+        let solved = least_squares(&quilt, &rows, &energy, regularization, origin)?;
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
@@ -1898,12 +1901,18 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
 /// patches' energy, the loop's rows held: the normal equations, solved by Cholesky.
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64) -> SplineResult<Vec<Vec3>> {
+///
+/// The points are taken as offsets from `origin`, a point of the fill: rows of a position give
+/// theirs from it, and the other rows (of derivatives) and the energy do not change when every
+/// point moves alike. Solved about the world origin instead, a fill a metre from it came out
+/// microns from the same fill near it, and millimetres off a kilometre out (the energy that
+/// decides the free points is weak against the rounding of coordinates that large).
+fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let slot = |p: usize, flat: usize| quilt.slots.get(p).and_then(|s| s.get(flat)).copied().flatten();
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
     let mut b = vec![0.0; dim];
-    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO);
+    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO) - origin;
     let mut condition_trace = 0.0;
     for r in rows {
         let mut unknown: Vec<(usize, f64)> = Vec::new();
@@ -1959,7 +1968,10 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
     }
     let x = a.solve(b)?;
     Ok((0..quilt.unknowns)
-        .map(|i| Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0)))
+        .map(|i| {
+            origin
+                + Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0))
+        })
         .collect())
 }
 

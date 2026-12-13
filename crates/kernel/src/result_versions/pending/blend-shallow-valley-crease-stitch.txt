@@ -1,0 +1,1 @@
+blend: shallow concave valley crease rounds keep their end-cap faces and arcs intact when stitching the intermediate fillet body (#31043)
