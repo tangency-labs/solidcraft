@@ -792,9 +792,8 @@ fn grows_its_trim(
         // [`one_face`]: the plane widened past the side its edge is all of, its trim grown where
         // that is refused (the edge no whole side, or the widening itself), not where the
         // distance is below the side's resolution
-        let grow = match grown_side(k, b, &surf, &dom, &edges, picked, near(b))? {
-            Ok(s) => s,
-            Err(_) => return Ok(true),
+        let Ok(grow) = grown_side(k, b, &surf, &dom, &edges, picked, near(b))? else {
+            return Ok(true);
         };
         return Ok(matches!(
             extension(surf.extended_by_distance(k, &dom, grow, how, distance))?,
