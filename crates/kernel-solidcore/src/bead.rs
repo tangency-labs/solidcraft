@@ -150,9 +150,12 @@ pub fn meet_read(parts: &[&Body], meet: &Meet) -> Result<Option<MeetRead>> {
 /// Which toes of the beads [`weld_among`] would build for `joints` among `parts` over `spans`
 /// lie over a hole of their face (#24180 W19 item 2): one [`HoleUnder`] for each joint and part
 /// ([`solidcore_ops::bead::holes_under`]). The weld is built over such a hole and says so.
+/// Parts with no face of more than one loop answer none at once, their joints not placed.
 ///
 /// # Errors
-/// An index past its record, a span or size not usable, a mesh part, the kernel's errors.
+/// A span not usable (out of order or overlapping the next included), a mesh part; an index past
+/// its record or a size not usable where a part has a face of more than one loop (with none,
+/// joints are not placed, so neither is checked); the kernel's errors.
 pub fn holes_under(parts: &[&Body], joints: &[Placed], face: impl Into<BeadFace>, spans: &[[f64; 2]]) -> Result<Vec<HoleUnder>> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();

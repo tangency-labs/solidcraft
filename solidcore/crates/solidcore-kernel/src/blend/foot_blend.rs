@@ -62,7 +62,7 @@ pub use bead_end::{
     bead_pair, face_holds, face_holds_except, face_holds_over_holes, hole_loops, read_edge_use,
     BeadEnd,
 };
-use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
+use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support, with_holes};
 
 use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
@@ -1733,6 +1733,29 @@ impl FootBlend {
 }
 
 impl FootBlend {
+    /// Checks `within`, the spans' leader parameters (none: the whole interval): each a number,
+    /// from before to, inside the interval, after the one before it (spans that meet are kept).
+    /// Asked before any answer, so a span the build could not use is refused whatever the faces
+    /// hold (CodeRabbit on #29090).
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a span that is not so.
+    fn check_within(&self, within: &[[f64; 2]]) -> Result<()> {
+        let (lo, hi) = (self.interval.min(), self.interval.max());
+        let mut last = lo;
+        for &[from, to] in within {
+            if !(from.is_finite() && to.is_finite() && last <= from && from < to && to <= hi) {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld's spans are numbers in order along the joint, inside it, none overlapping the next",
+                ));
+            }
+            last = to;
+        }
+        Ok(())
+    }
+
     /// The stations a weld's sizes are checked and searched at: on the leader's knots in the
     /// interval, at least 4 between each two and 32 in all. `within` the spans' leader
     /// parameters, ascending (none: the whole interval): only the stations inside them, and
@@ -2417,7 +2440,7 @@ impl FootBlend {
         within: &[[f64; 2]],
     ) -> Result<[bool; 2]> {
         check_legs(legs)?;
-        self.check_stations(within)?;
+        self.check_within(within)?;
         let mut over = [false; 2];
         for (i, side) in self.sides.iter().enumerate() {
             let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
@@ -2426,9 +2449,10 @@ impl FootBlend {
             // the holes of the face and of the faces its toe runs on onto past a split of it
             // ([`FootBlend::onward`]), as the build leaves them all out of its proof
             let onward = self.onward(k, target, face, legs)?;
+            let onward = with_holes(k, target, &onward)?;
             let mut asked = hole_loops(k, target, face)?;
-            for &f in &onward {
-                asked.extend(hole_loops(k, target, f)?);
+            for (_, holes) in &onward {
+                asked.extend(holes.iter().copied());
             }
             if asked.is_empty() {
                 continue;
@@ -2501,7 +2525,7 @@ impl FootBlend {
         }
         // the faces each side's toe may run on onto past a split of its face, found the first
         // time a toe of that side is off its face ([`FootBlend::onward`])
-        let onward: std::cell::RefCell<[Option<Vec<FaceId>>; 2]> =
+        let onward: std::cell::RefCell<[Option<Vec<(FaceId, Vec<LoopId>)>>; 2]> =
             std::cell::RefCell::new([None, None]);
         // whether the foot `p` (`uv` on support `i`) is on `face`, or on a face it runs on onto
         let on_face = |targets: &mut Toes<'_>,
@@ -2522,7 +2546,8 @@ impl FootBlend {
                 return Ok(false);
             };
             if slot.is_none() {
-                *slot = Some(self.onward(k, target, face, legs)?);
+                let faces = self.onward(k, target, face, legs)?;
+                *slot = Some(with_holes(k, target, &faces)?);
             }
             held_on_any(k, target, slot.as_deref().unwrap_or(&[]), p)
         };
@@ -3169,6 +3194,7 @@ impl FootBlend {
         if onward.is_empty() {
             return Ok(alone);
         }
+        let onward = with_holes(k, target, &onward)?;
         self.strip_off_faces(k, i, target, face, &onward, legs, within, rims)
     }
 
@@ -3227,7 +3253,7 @@ impl FootBlend {
         i: usize,
         target: &mut Brep,
         face: FaceId,
-        onward: &[FaceId],
+        onward: &[(FaceId, Vec<LoopId>)],
         legs: [f64; 2],
         within: &[[f64; 2]],
         rims: &Rims,
@@ -3347,7 +3373,7 @@ impl FootBlend {
         // it has in their loops: an edge between two of them has two, as a seam has
         let mut edges: Vec<(EdgeId, usize)> = Vec::new();
         let mut face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
-        for f in std::iter::once(face).chain(onward.iter().copied()) {
+        for f in std::iter::once(face).chain(onward.iter().map(|&(f, _)| f)) {
             face_tolerance = face_tolerance.max(crate::topology::face::p2::tolerance(target, f)?);
             let left_out = match rims {
                 Rims::NotHoles if f == face => face_holes.clone(),

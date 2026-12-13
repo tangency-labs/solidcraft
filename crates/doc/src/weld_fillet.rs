@@ -1488,15 +1488,18 @@ mod tests {
         }
     }
 
-    /// A hole query that fails tells nothing and fails nothing (#29090 review): asked of a
-    /// joint naming a part that is not there, it gives no notice and keeps those told.
+    /// A hole query that fails tells nothing and fails nothing (#29090 review): asked over a span
+    /// turned round, which the query refuses (checked here, so the test reaches that branch), it
+    /// gives no notice and keeps those told.
     #[test]
     fn a_hole_query_that_fails_tells_nothing() {
         let part = tee();
-        let run = Run { edge: 0, faces: None, size: Size::Legs([6.0; 2]) };
+        let placed = [Placed::Run { part: 0, run: Run { edge: 0, faces: None, size: Size::Legs([6.0; 2]) } }];
+        let turned = [[0.8, 0.2]];
+        assert!(bead::holes_under(&[&part], &placed, BeadFace::Arc(0.0), &turned).is_err(), "the query answers");
         let told = FilletNotice::StopsAtGap { joint: 1, stretches: 2, length: 30.0 };
         let mut notices = vec![told.clone()];
-        hole_notices(&[&part], &[Placed::Run { part: 3, run }], &[1], BeadFace::Arc(0.0), &[], &mut notices);
+        hole_notices(&[&part], &placed, &[1], BeadFace::Arc(0.0), &turned, &mut notices);
         assert_eq!(notices, [told]);
     }
 

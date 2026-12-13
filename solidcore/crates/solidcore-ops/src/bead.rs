@@ -636,8 +636,10 @@ type Placement = (
 /// parts are only read.
 ///
 /// # Errors
-/// [`Error::Argument`] for no joints, a span or size not usable, or an index past its list; the
-/// kernel's other errors.
+/// [`Error::Argument`] for no joints, a span not usable (or out of order, or overlapping the
+/// next), a size not usable, or an index past its list; the kernel's other errors. On parts with
+/// no face of more than one loop the joints are not placed, so a joint's index or size is not
+/// checked there: the spans always are.
 pub fn holes_under(
     parts: &[(&Body, &Order)],
     joints: &[Placed],
@@ -649,14 +651,14 @@ pub fn holes_under(
     {
         return Err(Error::Argument);
     }
-    // the spans checked before any answer, so an unusable one is refused on any part
-    let mut along = Vec::with_capacity(spans.len());
-    for &[from, to] in spans {
-        match BeadSpan::new(from, to) {
-            Ok(span) => along.push(span),
-            Err(_) => return Err(Error::Argument),
-        }
-    }
+    // the spans checked as the build checks them (each usable, in order, none overlapping),
+    // before any answer, so they are refused on any part; none is the whole joint
+    let pairs: Vec<(f64, f64)> = spans.iter().map(|&[from, to]| (from, to)).collect();
+    let along = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        BeadSpan::along(&pairs).map_err(|_| Error::Argument)?
+    };
     // parts with no face of more than one loop have no hole: none, without finding the joints
     // (every fillet weld asks this); a face whose loops aren't read counts as one that may have
     let holed = parts.iter().any(|&(body, _)| {

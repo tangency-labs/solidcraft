@@ -1544,6 +1544,33 @@ fn spans_that_meet_tell_a_hole_where_they_meet() {
     );
 }
 
+/// The hole query refuses spans the build refuses on any part, before it answers none for parts
+/// with no hole (CodeRabbit on #29090): overlapping spans on a plain tee, as on a holed one.
+/// Spans that meet, and no spans (the whole joint), stay usable.
+#[test]
+fn the_hole_query_refuses_overlapping_spans_on_a_part_with_no_hole() {
+    use solidcore_ops::bead::holes_under;
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let w = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, web_order) = record_face_at(&w, [45.0, 20.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let meet = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    });
+    assert!(matches!(
+        holes_under(&parts, &[meet], 0.0, &[[0.0, 0.7], [0.5, 1.0]]),
+        Err(Error::Argument)
+    ));
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[[0.0, 0.5], [0.5, 1.0]]).unwrap(),
+        []
+    );
+    assert_eq!(holes_under(&parts, &[meet], 0.0, &[]).unwrap(), []);
+}
+
 /// A hole in the piece a toe runs on onto past a split of its face lies under the toe too
 /// (#24180 W19 item 2): the tee's base top split 3 mm from the joint (an imprint along x = 42,
 /// [`split_at_42`]), a hole cut through the next piece at x from 39.5 to 41.5, under the toe at

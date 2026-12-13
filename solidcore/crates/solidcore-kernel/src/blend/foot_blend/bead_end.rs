@@ -362,17 +362,40 @@ pub fn reach_box(points: &[Point3], grow: f64) -> crate::geom::extent3d::Extent3
     )
 }
 
-/// Whether the point `p` lies on one of `faces` of `target`, boundary included: dropped onto
-/// each face's surface, within that face's tolerance of it, and classified on the face with its
-/// holes left out ([`face_holds_except`], [`hole_loops`]), as the face a toe starts on is read: a
-/// toe over a hole of a face it runs on onto past a split is on that face (#24180 W19 item 2).
-/// `target` is left as it came in.
+/// `faces` of `target`, each with its holes ([`hole_loops`]): read once, for [`held_on_any`] to
+/// ask at every point.
 ///
 /// # Errors
 ///
-/// Those of the drop, the evaluation, the holes' reading and the classification.
-pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -> Result<bool> {
-    for &g in faces {
+/// Those of the holes' reading.
+pub fn with_holes(
+    k: &Kernel,
+    target: &mut Brep,
+    faces: &[FaceId],
+) -> Result<Vec<(FaceId, Vec<LoopId>)>> {
+    faces
+        .iter()
+        .map(|&f| Ok((f, hole_loops(k, target, f)?)))
+        .collect()
+}
+
+/// Whether the point `p` lies on one of `faces` of `target`, boundary included: dropped onto
+/// each face's surface, within that face's tolerance of it, and classified on the face with its
+/// holes (read beside it, [`with_holes`]) left out ([`face_holds_except`]), as the face a toe
+/// starts on is read: a toe over a hole of a face it runs on onto past a split is on that face
+/// (#24180 W19 item 2). `target` is left as it came in.
+///
+/// # Errors
+///
+/// Those of the drop, the evaluation and the classification.
+pub fn held_on_any(
+    k: &Kernel,
+    target: &mut Brep,
+    faces: &[(FaceId, Vec<LoopId>)],
+    p: Point3,
+) -> Result<bool> {
+    for (g, holes) in faces {
+        let g = *g;
         let Some(surface) = crate::topology::face::p2::surface(target, g)?.cloned() else {
             continue;
         };
@@ -383,8 +406,7 @@ pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -
         if surface.evaluate_point(k, uv)?.distance(p) > target.face(g)?.tolerance {
             continue;
         }
-        let holes = hole_loops(k, target, g)?;
-        if face_holds_except(k, target, g, uv, &holes)? {
+        if face_holds_except(k, target, g, uv, holes)? {
             return Ok(true);
         }
     }

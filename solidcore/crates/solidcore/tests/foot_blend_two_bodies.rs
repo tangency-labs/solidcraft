@@ -406,6 +406,42 @@ fn a_hole_under_the_strip_is_built_over() {
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
+/// The strip query refuses spans it cannot use before it answers for faces with no hole
+/// (CodeRabbit on #29090): on the whole tee, a span that is not a number, one turned round, one
+/// past the joint's ends and two that overlap are each invalid input; none (the whole joint) and
+/// spans in order are answered.
+#[test]
+fn the_strip_query_refuses_spans_it_cannot_use_on_faces_with_no_hole() {
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let mid = 0.5 * (lo + hi);
+    for within in [
+        vec![[f64::NAN, hi]],
+        vec![[hi, lo]],
+        vec![[lo, hi + (hi - lo)]],
+        vec![[lo, mid], [0.5 * (lo + mid), hi]],
+    ] {
+        let got = blend.strips_over_holes(&k, [&web, &base], [LEG, LEG], &within);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::InvalidInput),
+            "{within:?}: {got:?}"
+        );
+    }
+    for within in [vec![], vec![[lo, mid], [mid, hi]]] {
+        assert_eq!(
+            blend
+                .strips_over_holes(&k, [&web, &base], [LEG, LEG], &within)
+                .unwrap(),
+            [false, false],
+            "{within:?}"
+        );
+    }
+}
+
 /// Which toe lies over a hole (#24180 W19 item 2): the hole under the strip of the test above is
 /// under the base's toe (the second side), not the web's; a whole tee has none, so the bead built
 /// there tells of no hole.
