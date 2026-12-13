@@ -134,6 +134,8 @@ mod issue_2005_tests;
 #[cfg(test)]
 mod issue_29710_tests;
 #[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
@@ -315,6 +317,7 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
@@ -330,7 +333,6 @@ pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
 pub use body::PhysicalMaterial;
 pub use body::PlanStats;
-pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
@@ -348,6 +350,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
+pub use body::{CurvedFaces, FaceModes, PlanarFaces};
 pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
@@ -537,7 +540,9 @@ pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
+pub use ops::behind_planes_with;
 pub use ops::half_space;
+pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;

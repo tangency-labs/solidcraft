@@ -8,8 +8,8 @@
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
 //! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
-//! [`step_brep_with_forms`]), [`form_maths`], [`hatch`], [`mesh_edit`], [`morph`], [`nets`],
-//! [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
+//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`mesh_edit`], [`morph`],
+//! [`nets`], [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
 //! [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
 //! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
 //! fillets and chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`],
@@ -51,6 +51,10 @@ pub use stub::assemble;
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's exact face and edge reads, under the names the solidcore build re-exports from
+/// its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::hlr;
@@ -115,6 +119,8 @@ pub mod dxf;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 pub mod form_maths;
+pub mod form_services;
+pub mod forms_view;
 pub mod hatch;
 pub mod held_kernel;
 pub mod history;
