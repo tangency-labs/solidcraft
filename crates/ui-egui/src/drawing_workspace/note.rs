@@ -2,10 +2,14 @@
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::{
-    doc::{drawing::note::WRAP_MM, ids},
+    doc::{
+        drawing::note::{Note, WRAP_MM},
+        ids,
+    },
     geom::cell::{HAlign, MAX_TEXT_BYTES, Part},
 };
 use solidcraft_theme::Tokens;
+use std::sync::Arc;
 
 use super::close_panel;
 use crate::{
@@ -41,8 +45,8 @@ pub(super) struct Draft {
     fields: bool,
     /// The width its lines wrap to, in millimetres, as typed: empty for lines as long as the text (#25829).
     wrap: String,
-    /// The width the edited note had when the card opened, so OK sends a width only when it changes.
-    wrap_was: Option<f64>,
+    /// Last record displayed, so only locally edited fields are written when the card closes.
+    saved: Option<Arc<Note>>,
     /// The preview last drawn: for this text, with the pointer here, on this sheet, aligned so, wrapped
     /// to this width. Drawn again only when one of them changes.
     shown: Option<(String, Vec2, u64, Option<HAlign>, Option<f64>, Option<crate::drawing_sheet_page::Marks>)>,
@@ -67,29 +71,51 @@ fn ready(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES
 }
 
+fn plain_text(note: &Note) -> Option<String> {
+    note.content
+        .0
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => Some(text.as_str()),
+            Part::Field { .. } => None,
+        })
+        .collect()
+}
+
+impl Draft {
+    /// An untouched control follows each new record. A local edit stays until OK or Cancel.
+    fn read(&mut self, note: &Arc<Note>) {
+        if self.saved.as_ref().is_some_and(|last| Arc::ptr_eq(last, note)) {
+            return;
+        }
+        let last = self.saved.as_deref().filter(|last| last.id == note.id);
+        if last.is_none_or(|last| wrap_mm(&self.wrap) == Ok(last.wrap_mm)) {
+            self.wrap = note.wrap_mm.map(|width| format!("{width} mm")).unwrap_or_default();
+        }
+        if last.is_none_or(|last| self.align == last.align) {
+            self.align = note.align;
+        }
+        self.legacy = note.align.is_none();
+        if last.is_none_or(|last| last.content != note.content) {
+            let text = plain_text(note);
+            self.fields = text.is_none();
+            // The editor can change plain text. A linked field always belongs to the saved record.
+            if self.fields || last.and_then(plain_text).is_none_or(|previous| previous == self.text) {
+                self.text = text.unwrap_or_default();
+            }
+        }
+        self.saved = Some(Arc::clone(note));
+    }
+}
+
 pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
-    if app.drawing_workspace.note.is_none() {
-        let draft = match selected {
-            None => Some(Draft { align: Some(HAlign::Left), ..Draft::default() }),
-            Some(id) => app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
-                let note = drawing.notes.by_id(id)?;
-                let text = note.content.0.iter().map(|part| match part {
-                    Part::Text(text) => Some(text.as_str()),
-                    Part::Field { .. } => None,
-                });
-                let plain = text.collect::<Option<String>>();
-                Some(Draft {
-                    fields: plain.is_none(),
-                    text: plain.unwrap_or_default(),
-                    align: note.align,
-                    legacy: note.align.is_none(),
-                    wrap: note.wrap_mm.map(|width| format!("{width} mm")).unwrap_or_default(),
-                    wrap_was: note.wrap_mm,
-                    shown: None,
-                })
-            }),
-        };
-        app.drawing_workspace.note = draft;
+    if let Some(id) = selected {
+        let saved = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.notes.get(drawing.notes.index_of(id)?));
+        if let Some(note) = saved {
+            app.drawing_workspace.note.get_or_insert_with(Draft::default).read(note);
+        }
+    } else {
+        app.drawing_workspace.note.get_or_insert_with(|| Draft { align: Some(HAlign::Left), ..Draft::default() });
     }
     let (cancel, save) = super::inset(ui, |ui| {
         let mut valid = false;
@@ -145,12 +171,16 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         && let Some(id) = selected
         && let Some(draft) = app.drawing_workspace.note.as_ref()
     {
-        let mut set = if draft.fields { json!({}) } else { json!({"content": draft.text}) };
-        if let Some(align) = draft.align {
+        let Some(saved) = draft.saved.as_deref() else { return };
+        let mut set = json!({});
+        if !draft.fields && plain_text(saved).as_deref() != Some(draft.text.as_str()) {
+            set["content"] = json!(draft.text);
+        }
+        if let Some(align) = draft.align.filter(|align| Some(*align) != saved.align) {
             set["align"] = json!(word(align));
         }
         if let Ok(width) = wrap_mm(&draft.wrap)
-            && width != draft.wrap_was
+            && width != saved.wrap_mm
         {
             set["wrap_mm"] = json!(width);
         }
