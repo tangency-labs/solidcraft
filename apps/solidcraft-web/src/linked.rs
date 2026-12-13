@@ -15,6 +15,7 @@ type Reply = Result<(String, Vec<u8>), String>;
 pub struct Download {
     reply: Rc<RefCell<Option<Reply>>>,
     pending: Option<(String, Vec<u8>)>,
+    progress: Rc<RefCell<Option<(String, usize)>>>,
     /// The downloaded design being opened (a few features a frame, #10198): the answer to come,
     /// the name it takes and the file it was read from.
     opening: Option<(std::sync::mpsc::Receiver<serde_json::Value>, String, String)>,
@@ -27,8 +28,10 @@ impl Download {
             let url = url.to_owned();
             let slot = download.reply.clone();
             let ctx = ctx.clone();
+            let progress = download.progress.clone();
             spawn_local(async move {
-                *slot.borrow_mut() = Some(fetch(&url).await);
+                *slot.borrow_mut() = Some(fetch(&url, &progress, &ctx).await);
+                *progress.borrow_mut() = None;
                 ctx.request_repaint();
             });
         }
@@ -36,6 +39,24 @@ impl Download {
     }
 
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        if let Some((name, count)) = self.progress.borrow().as_ref() {
+            let mb = format!("{:.1}", *count as f64 / 1_000_000.);
+            let label = solidcraft_ui_egui::tr!("web.mesh_download", name = name, mb = &mb);
+            ui_kit::Container::new(ctx, ui_kit::Surface::Toast)
+                .area(egui::Id::unique("linked_download"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, [0., 90.])
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let frame = ui_kit::Container::popup_frame(ui.style());
+                    ui_kit::Container::show_backing(ui, frame, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(label);
+                        });
+                    });
+                });
+        }
         self.opened(app);
         if let Some(reply) = self.reply.borrow_mut().take() {
             match reply {
@@ -103,7 +124,7 @@ impl Download {
     }
 }
 
-async fn fetch(value: &str) -> Reply {
+async fn fetch(value: &str, progress: &RefCell<Option<(String, usize)>>, ctx: &egui::Context) -> Reply {
     let window = web_sys::window().ok_or("No browser window")?;
     let page_origin = window.location().origin().map_err(|_| "Cannot read page origin")?;
     let url = design_url(value, &page_origin)?;
@@ -115,6 +136,8 @@ async fn fetch(value: &str) -> Reply {
         _ => decoded.as_str(),
     };
     let name: String = stem.chars().take(255).collect();
+    *progress.borrow_mut() = Some((name.clone(), 0));
+    ctx.request_repaint();
     let response = JsFuture::from(window.fetch_with_str(url.as_str())).await.map_err(|_| "Network request failed or the host refused CORS access")?;
     let response: web_sys::Response = response.dyn_into().map_err(|_| "Invalid download response")?;
     design_url(&response.url(), &page_origin).map_err(|_| "Design redirected to a URL that does not use HTTPS or the page's own origin")?;
@@ -132,7 +155,13 @@ async fn fetch(value: &str) -> Reply {
     }
     let stream = response.body().ok_or("Download has no body")?;
     let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|_| "Cannot read download stream")?;
-    let result = read(&reader).await;
+    let result = read(&reader, |bytes| {
+        if let Some((_, count)) = progress.borrow_mut().as_mut() {
+            *count = bytes;
+        }
+        ctx.request_repaint();
+    })
+    .await;
     if result.is_err() {
         let _ = JsFuture::from(reader.cancel()).await;
     }
@@ -142,7 +171,7 @@ async fn fetch(value: &str) -> Reply {
     Ok((name, bytes))
 }
 
-async fn read(reader: &web_sys::ReadableStreamDefaultReader) -> Result<Vec<u8>, String> {
+async fn read(reader: &web_sys::ReadableStreamDefaultReader, report: impl Fn(usize)) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     // Bound even a stream which keeps returning empty chunks.
     for _ in 0..1_000_000 {
@@ -154,6 +183,7 @@ async fn read(reader: &web_sys::ReadableStreamDefaultReader) -> Result<Vec<u8>, 
         let chunk: Uint8Array = value.dyn_into().map_err(|_| "Invalid download bytes")?;
         check_download_size(bytes.len(), u64::from(chunk.length()))?;
         bytes.extend_from_slice(&chunk.to_vec());
+        report(bytes.len());
     }
     Err("Download returned too many chunks".into())
 }

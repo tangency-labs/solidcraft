@@ -139,6 +139,28 @@ impl Meshing {
         }
     }
 
+    // The staged browser session fills the same reference cells. Only expose
+    // completed placements, including copies of the same part. Keep the old
+    // prefix stable for incremental scene builds.
+    fn follow_browser(&mut self) {
+        let Ok(mut ready) = self.ready.lock() else { return };
+        if self.shown.is_none() {
+            ready.clear();
+        }
+        let mut seen = vec![false; self.world.bodies.len()];
+        for &i in ready.iter() {
+            if let Some(flag) = seen.get_mut(i) {
+                *flag = true;
+            }
+        }
+        for (i, (body, seen)) in self.world.bodies.iter().zip(seen).enumerate() {
+            if !seen && body.reference_ready() {
+                ready.push(i);
+            }
+        }
+        self.done.store(ready.len(), Ordering::Release);
+    }
+
     fn finished(&self) -> bool {
         self.done.load(Ordering::Acquire) >= self.world.bodies.len()
     }
@@ -155,6 +177,9 @@ impl Drop for Meshing {
 pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
     app.open_meshing_next = false;
     let mut meshing = Meshing::start(crate::open_meshing::session_world(&app.session), Caps::of(app));
+    if crate::file_load::browser_preview(app) {
+        meshing.follow_browser();
+    }
     meshing.remember = remember;
     app.open_meshing = Some(meshing);
     app.fit_view();
@@ -190,7 +215,7 @@ pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
 /// a part not drawn yet can't be picked yet either, and this says why.
 pub(crate) fn show(app: &SolveApp, ctx: &egui::Context) {
     // The operations panel shows it instead.
-    if app.preferences.operations_panel {
+    if app.preferences.operations_panel || crate::file_load::browser_preview(app) {
         return;
     }
     let (Some((done, total)), Some(view)) = (progress(app), app.viewport.rect) else { return };
@@ -242,6 +267,11 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let mut next = Meshing::start(world.clone(), caps);
         (next.framed, next.remember) = (framed, remember);
         app.open_meshing = Some(next);
+    }
+    if crate::file_load::browser_preview(app)
+        && let Some(m) = app.open_meshing.as_mut()
+    {
+        m.follow_browser();
     }
     let Some(m) = app.open_meshing.as_ref().filter(|m| !m.complete) else { return };
     if m.finished() && m.shown.as_ref().is_some_and(|(n, _)| *n >= m.world.bodies.len()) {
@@ -323,6 +353,7 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
 /// [`REFRESH_SHARE`] times the last scene build (the bodies shown before keep their place, so the
 /// viewport builds only the new ones).
 pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
+    let browser = crate::file_load::browser_preview(app);
     let build_s = app.viewport.build_ms / 1000.0;
     let Some(m) = app.open_meshing.as_mut().filter(|m| !m.complete) else { return };
     let order: Vec<usize> = match m.ready.lock() {
@@ -331,6 +362,11 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     };
     let done = order.len();
     let all = done >= m.world.bodies.len();
+    // A browser worker can return many small packets between expensive
+    // scene uploads. Show the first parts promptly, then group updates.
+    if browser && !all && m.shown.as_ref().is_some_and(|(n, _)| *n > 0 && done.saturating_sub(*n) < m.world.bodies.len() / 4) {
+        return;
+    }
     let wait = REFRESH.max(build_s * REFRESH_SHARE);
     if m.shown.as_ref().is_some_and(|(n, _)| *n == done) || (now - m.shown_at < wait && !all) {
         return;
@@ -424,7 +460,7 @@ fn threads() -> bool {
     if NO_THREADS.with(std::cell::Cell::get) {
         return false;
     }
-    true
+    !cfg!(target_arch = "wasm32")
 }
 
 #[cfg(test)]

@@ -27,6 +27,8 @@ mod install;
 mod keep;
 #[cfg(target_arch = "wasm32")]
 mod linked;
+#[cfg(target_arch = "wasm32")]
+mod mesh_loader;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -518,6 +520,7 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -1585,6 +1588,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.meshes.tick(&mut self.app, ui.ctx(), self.launch.persists());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1868,6 +1872,7 @@ mod web {
                             app,
                             launch,
                             linked,
+                            meshes: Default::default(),
                             full_url,
                             api,
                             form_check_worker,

@@ -11659,7 +11659,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             ssaa,
             ao_samples,
             occlusion,
-            coarse_lod_px: spatial_lod_px(&app.preferences.display_quality, occlusion, app.preferences.supersampling_adaptive),
+            coarse_lod_px: if crate::file_load::browser_preview(app) {
+                Some(4.0)
+            } else {
+                spatial_lod_px(&app.preferences.display_quality, occlusion, app.preferences.supersampling_adaptive)
+            },
             edge_px,
             product: false,
             upload_error: None,
