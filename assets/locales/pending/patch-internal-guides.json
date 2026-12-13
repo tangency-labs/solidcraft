@@ -2,6 +2,7 @@
   "ar": {
     "ui.patch_guide": "دليل داخلي",
     "ui.patch_guide_needs_edges": "تتطلب الأدلة الداخلية رقعة يحدها محيط من الحواف.",
+    "ui.patch_require_single_face": "اشتراط سطح بوجه واحد",
     "ui.patch_second_guide": "دليل داخلي ثانٍ"
   },
   "de": {
@@ -18,6 +19,7 @@
   "he": {
     "ui.patch_guide": "מנחה פנימי",
     "ui.patch_guide_needs_edges": "מנחים פנימיים דורשים משטח מילוי התחום בקצוות של גוף.",
+    "ui.patch_require_single_face": "דרוש פאה אחת",
     "ui.patch_second_guide": "מנחה פנימי שני"
   },
   "it": {
@@ -29,6 +31,7 @@
   "ja": {
     "ui.patch_guide": "内部ガイド",
     "ui.patch_guide_needs_edges": "内部ガイドには、ボディのエッジで囲まれたパッチが必要です。",
+    "ui.patch_require_single_face": "単一フェースを必須にする",
     "ui.patch_second_guide": "第2内部ガイド"
   },
   "ko": {
@@ -39,11 +42,13 @@
   "vi": {
     "ui.patch_guide": "Đường dẫn bên trong",
     "ui.patch_guide_needs_edges": "Đường dẫn bên trong yêu cầu một mặt vá được giới hạn bởi các cạnh của khối.",
+    "ui.patch_require_single_face": "Yêu cầu một mặt",
     "ui.patch_second_guide": "Đường dẫn bên trong thứ hai"
   },
   "zh": {
     "ui.patch_guide": "内部导向",
     "ui.patch_guide_needs_edges": "内部导向要求补面由实体边线围成。",
+    "ui.patch_require_single_face": "要求单一面",
     "ui.patch_second_guide": "第二内部导向"
   }
 }
