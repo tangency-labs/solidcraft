@@ -2102,11 +2102,37 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// found: the build reads the generator's heights again off the form's ends, and a ring's cone
 /// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
 /// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
-fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
+///
+/// With the cone, whether the form proves it: not where the build refuses it ([`cone_of_arrays`]).
+fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<(Surface, bool)> {
     match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
-        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
+        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok((on_form, true)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
-        Ok(Some(_) | None) | Err(_) => Ok(found),
+        Ok(Some(_)) => Ok((found, true)),
+        Ok(None) | Err(_) => Ok((found, false)),
+    }
+}
+
+/// The cone of the arrays' own numbers (cone `j`'s frame, radius and semi-angle) on the face's
+/// NURBS form, where the kernel proves the form on it
+/// (`solidcore_ops::face_surface::cone_on_written_form`), for a cone
+/// SMLib's test found in the form but the form does not prove ([`cone_on_its_form`]). The test
+/// works the cone back out of the form's points: on a band a hundredth of a millimetre wide 14 m
+/// from the axis (a shell just short of closing a rim chamfer, #29944) its axis came back tilted
+/// 3e-9 rad, 4e-5 off the band's edges at that radius, which the body's own check refused. The
+/// arrays' numbers are the ones the cone was written with. `None` where they name no cone or the
+/// form does not prove it.
+fn cone_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface) -> Result<Option<Surface>> {
+    let numbers = || -> Result<(Axis2Placement, f64, f64)> {
+        // as written: the cone's own placement and signed semi-angle (`Cone::canonical`)
+        let p = placement(get3(f.r(FACE_CONE_ORIGIN), j)?, get3(f.r(FACE_CONE_AXIS), j)?, get3(f.r(FACE_CONE_REF_DIRECTION), j)?)?;
+        Ok((p, get(f.r(FACE_CONE_RADIUS), j)?, rad2deg(get(f.r(FACE_CONE_SEMI_ANGLE), j)?)))
+    };
+    let Ok((placement, base_radius, semi_angle_deg)) = numbers() else { return Ok(None) };
+    match solidcore_ops::face_surface::cone_on_written_form(k, nurbs.copy(), placement, base_radius, semi_angle_deg) {
+        Ok(cone) => Ok(Some(cone)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -2461,6 +2487,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
             let j_cyl = i_cyl;
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
+            let j_cone = i_cone;
             i_cone += usize::from(ty == SURFACE_CONE_I);
             let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
@@ -2479,7 +2506,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     None => found,
                 }
             } else if ty == SURFACE_CONE_I {
-                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
+                match found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()? {
+                    // a cone the form does not prove: the arrays' own, where the form proves it
+                    Some((cone, false)) => Some(cone_of_arrays(k, f, j_cone, &nurbs)?.unwrap_or(cone)),
+                    found => found.map(|(cone, _)| cone),
+                }
             } else {
                 found
             };

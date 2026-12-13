@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checks::{Ended, HealedBody, ImportChecks};
-use super::{ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
+use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
 use crate::{KernelError, Result};
 
 /// Where converted imports are kept, and who computed them.
@@ -76,7 +76,9 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<
 }
 
 /// The bytes' format: a reader of another one finds nothing.
-const MAGIC: &[u8; 8] = b"SCSTEPI3";
+/// 3: bodies keep their exact mass properties and tight bounding box.
+/// 4: bodies keep the material the file states, so an import kept before that is read again.
+const MAGIC: &[u8; 8] = b"SCSTEPI4";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -346,6 +348,8 @@ struct KeptBody {
     refused: Option<String>,
     hidden: bool,
     layer: Option<String>,
+    #[serde(default)]
+    material: Option<FileMaterial>,
     /// The length of its encoded B-rep.
     bytes: u64,
     /// The shared display it shows (an index into [`Kept::shares`]) and where it places it, when
@@ -453,6 +457,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             refused: b.refused.clone(),
             hidden: b.hidden,
             layer: b.layer.clone(),
+            material: b.material.clone(),
             bytes: brep.len() as u64,
             share: shares.of(&b.body),
             measure: measure(&b.body),
@@ -597,6 +602,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            material: b.material,
         });
     }
     let checks = match kept.check {
@@ -713,6 +719,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
             refused: b.refused,
             hidden: b.hidden,
             layer: b.layer,
+            material: b.material,
         });
     }
     let checks = match kept.check {
