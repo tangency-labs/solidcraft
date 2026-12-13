@@ -3035,7 +3035,6 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::Workspace,
         Target::NamedViews,
         Target::DisplayStates,
-        Target::DisplayStates,
         Target::ViewGizmo,
         Target::NamedView { name: "Top".into() },
         Target::DisplayState { name: "Plexi".into() },
