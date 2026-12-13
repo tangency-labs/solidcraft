@@ -32,16 +32,10 @@ pub enum Bound {
     Closed,
 }
 
-/// How many different plane normals a lump may have for [`open_direction`] to try its edges: it
-/// tries the pairs of them, each against all, so the work grows with the cube of the count. Past
-/// it the lump is not called open.
-const MAX_NORMALS: usize = 128;
-
 /// A unit direction leaving a lump bounded by `bounds` without crossing any of them, or `None`
 /// where the lump closes round. `tol` bounds the sine of an angle: a direction within it of a
 /// plane runs along the plane, which does not close it. No bounds at all are open. Planes with
-/// the same normal (within `tol`) count once; a lump with more than [`MAX_NORMALS`] different
-/// ones gives `None`, as one that closes round.
+/// the same normal (within `tol`) count once.
 pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
     let mut normals: Vec<Vec3> = Vec::new();
     let mut axes = Vec::new();
@@ -50,9 +44,6 @@ pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
             Bound::Plane { n } => {
                 let n = n.normalized()?;
                 if !normals.iter().any(|m| (n - *m).len() <= tol) {
-                    if normals.len() == MAX_NORMALS {
-                        return None;
-                    }
                     normals.push(n);
                 }
             }
@@ -204,10 +195,10 @@ mod tests {
         assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
     }
 
-    /// A round boss of a thousand sides is more faces than a lump this test is asked of has: past
-    /// the cap it is not called open, however quickly that is found out.
+    /// A round boss of a thousand sides short of its top is open upward however many different
+    /// faces it has; one of over 128 sides with its top still closes round.
     #[test]
-    fn a_boss_of_more_distinct_faces_than_the_cap_is_not_called_open() {
+    fn a_boss_of_a_thousand_distinct_faces_still_gets_its_open_direction() {
         let sides = |n: usize| -> Vec<Bound> {
             (0..n)
                 .map(|i| {
@@ -217,10 +208,10 @@ mod tests {
                 .chain([plane(0.0, 0.0, -1.0)])
                 .collect()
         };
-        // short of its top it is open upward while the sides are few
         assert!(open_direction(&sides(24), 1e-9).is_some());
-        let start = std::time::Instant::now();
-        assert_eq!(open_direction(&sides(1000), 1e-9), None);
-        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+        assert!(open_direction(&sides(1000), 1e-9).is_some_and(|d| d.z > 0.5));
+        let mut closed = sides(200);
+        closed.push(plane(0.0, 0.0, 1.0));
+        assert_eq!(open_direction(&closed, 1e-9), None);
     }
 }
