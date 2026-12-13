@@ -865,10 +865,12 @@ mod tests {
     }
 
     /// A held body's face normals and the sides of a plane that enter its material come from its
-    /// kernel (no solidcore form behind it, unlike the loopback): solidcore's answers on the same
-    /// shape, with no record made.
+    /// kernel (no solidcore form behind it, unlike the loopback), whose ids are not the record's
+    /// indices: solidcore's answers on the same shape, face for face, with no record made.
     #[test]
     fn a_held_bodys_face_normals_and_material_sides_are_its_kernels_with_no_record() {
+        /// The kernel's ids: the record's indices moved up by this much.
+        const K: u64 = 1000;
         #[derive(Debug)]
         struct Sided(Body);
         impl HeldBody for Sided {
@@ -882,10 +884,41 @@ mod tests {
                 self
             }
             fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-                Some(Ok(solidcraft_kernel_api::topology::of_record(self.0.record())))
+                // Its ids are not the record's indices: every face, edge and vertex moved up by K.
+                use solidcraft_kernel_api::{HeldLoop, HeldShell};
+                let mut t = solidcraft_kernel_api::topology::of_record(self.0.record());
+                let up = |i: &mut u64| *i += K;
+                for region in &mut t.regions {
+                    for shell in &mut region.shells {
+                        match shell {
+                            HeldShell::Faces { faces, wires } => {
+                                faces.iter_mut().for_each(|(f, _)| up(f));
+                                wires.iter_mut().for_each(up);
+                            }
+                            HeldShell::Wire { edges } => edges.iter_mut().for_each(up),
+                            HeldShell::Vertex { vertex } => up(vertex),
+                        }
+                    }
+                }
+                for f in &mut t.faces {
+                    up(&mut f.id);
+                    for l in &mut f.loops {
+                        match l {
+                            HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| up(e)),
+                            HeldLoop::Vertex(v) => up(v),
+                        }
+                    }
+                }
+                for e in &mut t.edges {
+                    up(&mut e.id);
+                    e.vertices.iter_mut().for_each(up);
+                }
+                Some(Ok(t))
             }
             fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
-                let face = usize::try_from(face).ok()?;
+                let Some(face) = face.checked_sub(K).and_then(|f| usize::try_from(f).ok()) else {
+                    return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+                };
                 Some(self.0.face_normal_at(face, Vec3::from(point)).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
             }
             fn material_sides_at(&self, point: [f64; 3], normal: [f64; 3]) -> Option<Result<crate::MaterialSides, BackendError>> {
