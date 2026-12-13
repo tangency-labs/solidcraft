@@ -39,7 +39,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
-use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
+use solidcraft_kernel::bead::{self, BeadFace, Meet, Placed, Run, Size};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
@@ -140,6 +140,9 @@ pub struct FilletWeld<'a> {
     /// The document's standard family and the weld's quality level, for the notices.
     pub family: Family,
     pub level: Level,
+    /// The second half's face, the half from the chord's middle to the second toe (W23); none:
+    /// `face` is one arc between the toes. Some: `face` is the first half's.
+    pub second: Option<FilletFace>,
 }
 
 /// An intermittent fillet weld's lengths, as a saved weld gives them in millimetres (T345,
@@ -162,8 +165,9 @@ pub enum FilletNotice {
     /// the bead lies on the side picked.
     OtherSideIsAnotherEdge { joint: usize },
     /// The convex face's height `height` passes `limit`, the largest `source` allows for this weld's
-    /// face width on joint `joint`.
-    ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str },
+    /// face width on joint `joint`: the one arc's (`half` none), or the first or second half's
+    /// (`half` 1 or 2, W23), each held to the whole face's limit.
+    ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str, half: Option<u8> },
     /// The faces of joint `joint` meet at `degrees`, outside `band`, the fusion faces' angles
     /// `source` gives for a fillet weld (T207): the bead builds on the real faces all the same.
     AngleOutsideStandard { joint: usize, degrees: f64, band: [f64; 2], source: &'static str },
@@ -223,6 +227,21 @@ pub enum FilletRefusal {
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// The kernel's refusal of two beads of two halves meeting at an outside corner with
+    /// different halves on a face they share (its `WeldGap::HalvesDifferAtCorner`): each half is
+    /// its own face's, and the joints' faces were picked in other orders.
+    #[error("{0}: pick each joint's faces in the same order")]
+    HalvesDifferAtCorner(KernelError),
+}
+
+/// The words the kernel's refusal of halves differing at a corner reaches this layer in (as text
+/// only, inside [`KernelError::Failed`]).
+const HALVES_DIFFER: &str = "with different halves on a face they share";
+
+/// The kernel's refusal `e` of a bead, with the hint on picking where the halves differ at a
+/// corner.
+fn bead_refusal(e: KernelError) -> FilletRefusal {
+    if e.to_string().contains(HALVES_DIFFER) { FilletRefusal::HalvesDifferAtCorner(e) } else { FilletRefusal::Kernel(e) }
 }
 
 type Result<T> = std::result::Result<T, FilletRefusal>;
@@ -265,11 +284,20 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         FilletSize::Legs([z1, z2]) if positive(z1) && positive(z2) => Size::Legs([z1, z2]),
         _ => return Err(FilletRefusal::Invalid("a fillet weld size that is not finite and positive")),
     };
-    let sagitta = match weld.face {
-        FilletFace::Flat => 0.0,
-        FilletFace::Convex { height } if positive(height) => height,
-        FilletFace::Concave { depth } if positive(depth) => -depth,
-        _ => return Err(FilletRefusal::Invalid("a fillet weld face height that is not finite and positive")),
+    // each half's sagitta: > 0 convex, < 0 concave, 0 flat
+    let sagitta = |face: FilletFace| match face {
+        FilletFace::Flat => Ok(0.0),
+        FilletFace::Convex { height } if positive(height) => Ok(height),
+        FilletFace::Concave { depth } if positive(depth) => Ok(-depth),
+        _ => Err(FilletRefusal::Invalid("a fillet weld face height that is not finite and positive")),
+    };
+    // two flat halves are the chord: one arc, with no ridge where they meet
+    let face = match weld.second {
+        None => BeadFace::Arc(sagitta(weld.face)?),
+        Some(second) => match [sagitta(weld.face)?, sagitta(second)?] {
+            [0.0, 0.0] => BeadFace::Arc(0.0),
+            halves => BeadFace::Halves(halves),
+        },
     };
     if !weld.spans.iter().all(|&[from, to]| from.is_finite() && to.is_finite() && from < to) {
         return Err(FilletRefusal::Invalid("a fillet weld span whose ends are not finite and in order"));
@@ -278,7 +306,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         return Err(FilletRefusal::Invalid("a fillet weld with both spans and intermittent lengths"));
     }
     if !weld.others.is_empty() {
-        return among(weld, size, sagitta);
+        return among(weld, size, face);
     }
     let mut runs = Vec::new();
     let mut joints = Vec::new();
@@ -323,8 +351,8 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             sides.push(JointSides { joint, angle, at, faces });
         }
     }
-    angle_notices(weld, size, sagitta, &angles, &mut notices);
-    size_notices(weld, size, sagitta, &sides, &mut notices);
+    angle_notices(weld, size, face, &angles, &mut notices);
+    size_notices(weld, size, face, &sides, &mut notices);
     let (spans, start) = match weld.row {
         None => (weld.spans.clone(), None),
         Some(row) => {
@@ -337,7 +365,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld, &[weld.part], spans, ends)?
         }
     };
-    let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
+    let body = bead::weld(weld.part, &runs, face, &spans, weld.ends).map_err(bead_refusal)?;
     Ok(Fillet { body, notices, start })
 }
 
@@ -456,8 +484,9 @@ fn outside([low, high]: [f64; 2], degrees: f64) -> bool {
 /// The notices the angles between each joint's faces give, once per joint each: the fusion faces'
 /// angle outside its band ([`FilletNotice::AngleOutsideStandard`]); on a T joint, the angle
 /// outside the preparation band too ([`FilletNotice::AngleOutsidePreparation`]); then a convex
-/// face (`sagitta > 0`) past the standard for the weld's size at that angle. None refuses.
-fn angle_notices(weld: &FilletWeld, size: Size, sagitta: f64, angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
+/// face (an arc's or a half's sagitta `> 0`) past the standard for the weld's size at that angle,
+/// each half on its own. None refuses.
+fn angle_notices(weld: &FilletWeld, size: Size, face: BeadFace, angles: &[JointAngle], notices: &mut Vec<FilletNotice>) {
     for &JointAngle { angle, joint, tee } in angles {
         let degrees = angle.to_degrees();
         let told = notices.iter().any(|n| matches!(n, FilletNotice::AngleOutsideStandard { joint: j, .. } if *j == joint));
@@ -469,9 +498,13 @@ fn angle_notices(weld: &FilletWeld, size: Size, sagitta: f64, angles: &[JointAng
             notices.push(FilletNotice::AngleOutsidePreparation { joint, degrees, band: FILLET_T_DEGREES, source: T_PREPARATION });
         }
     }
-    if sagitta > 0.0 {
+    let heights = match face {
+        BeadFace::Arc(s) => vec![(s, None)],
+        BeadFace::Halves([first, second]) => vec![(first, Some(1)), (second, Some(2))],
+    };
+    for (height, half) in heights.into_iter().filter(|&(h, _)| h > 0.0) {
         for &JointAngle { angle, joint, .. } in angles {
-            convexity(weld, size, sagitta, angle, joint, notices);
+            convexity(weld, built_width(size, face, angle), height, half, joint, notices);
         }
         notices.dedup();
     }
@@ -591,11 +624,11 @@ fn aws_edge_leg(t: f64) -> f64 {
 
 /// The size notices of each joint in `sides`, once per joint ([`FilletNotice::ThroatUnderMinimum`]
 /// in ISO documents, [`FilletNotice::LegUnderMinimum`] and [`FilletNotice::LegPastEdge`] in AWS
-/// ones), the legs and throat of `size` with the profile `sagitta` at the joint's angle, as the
+/// ones), the legs and throat of `size` with the face `face` at the joint's angle, as the
 /// kernel builds the bead ([`bead::legs_and_throat`]: a concave face's dip counted). Each plate is
 /// read on its own: one under 4 mm keeps the ISO notice back even where the other cannot be read,
 /// and plates that cannot be read do not keep it back; AWS notices need both. None refuses.
-fn size_notices(weld: &FilletWeld, size: Size, sagitta: f64, sides: &[JointSides], notices: &mut Vec<FilletNotice>) {
+fn size_notices(weld: &FilletWeld, size: Size, face: BeadFace, sides: &[JointSides], notices: &mut Vec<FilletNotice>) {
     let Ok(zone) = profiles::zone_tolerance() else { return };
     let mut told: Vec<usize> = Vec::new();
     for s in sides {
@@ -603,7 +636,7 @@ fn size_notices(weld: &FilletWeld, size: Size, sagitta: f64, sides: &[JointSides
             continue;
         }
         told.push(s.joint);
-        let Some((legs, throat)) = bead::legs_and_throat(size, s.angle, sagitta) else { continue };
+        let Some((legs, throat)) = bead::legs_and_throat(size, s.angle, face) else { continue };
         let at = [s.at.x, s.at.y, s.at.z];
         let plates = || -> [Option<Plate>; 2] {
             let normal = |(part, face): (&Body, usize)| part.face_normal_at(face, s.at).ok().flatten().map(|v| [v.x, v.y, v.z]);
@@ -652,18 +685,28 @@ fn is_tee(parts: &[&Body], bodies: [usize; 2], faces: [usize; 2], p: Vec3) -> bo
     bead::is_tee(parts, bodies, faces, [p.x, p.y, p.z], reach).unwrap_or(false)
 }
 
-/// The notice for a convex face of `height` past the standard on joint `joint`, its faces at
-/// `angle`.
-fn convexity(weld: &FilletWeld, size: Size, height: f64, angle: f64, joint: usize, notices: &mut Vec<FilletNotice>) {
-    let (limit, source) = convexity_limit(weld.family, weld.level, face_width(size, angle));
+/// The width of the face the kernel builds for `size` with the face `face` at `angle` (radians):
+/// [`face_width`], but for halves with a concave one, whose dip a throat's legs grow by
+/// ([`bead::legs_and_throat`]): the width between the legs built.
+fn built_width(size: Size, face: BeadFace, angle: f64) -> f64 {
+    match (face, bead::legs_and_throat(size, angle, face)) {
+        (BeadFace::Halves(_), Some((legs, _))) if face.any_concave() => face_width(Size::Legs(legs), angle),
+        _ => face_width(size, angle),
+    }
+}
+
+/// The notice for a convex face (or its half `half`) of `height` past the standard for a face
+/// `width` wide on joint `joint`.
+fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint: usize, notices: &mut Vec<FilletNotice>) {
+    let (limit, source) = convexity_limit(weld.family, weld.level, width);
     if height > limit {
-        notices.push(FilletNotice::ConvexityPastStandard { joint, height, limit, source });
+        notices.push(FilletNotice::ConvexityPastStandard { joint, height, limit, source, half });
     }
 }
 
 /// [`fillet_weld`] among `weld.part` and `weld.others` (T289): each pick on the first part that
 /// holds it, two faces of different parts along the inside corner where they meet.
-fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
+fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let parts: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
     let reach = profiles::zone_tolerance()?;
     // each joint, its pick, and the faces' angle and the joint's middle where the pick's
@@ -752,8 +795,8 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
             sides.push(JointSides { joint: *joint, angle, at, faces });
         }
     }
-    angle_notices(weld, size, sagitta, &angles, &mut notices);
-    size_notices(weld, size, sagitta, &sides, &mut notices);
+    angle_notices(weld, size, face, &angles, &mut notices);
+    size_notices(weld, size, face, &sides, &mut notices);
     let (spans, start) = match weld.row {
         None => (weld.spans.clone(), None),
         Some(row) => {
@@ -782,7 +825,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
+    let body = bead::weld_among(&parts, &joints, face, &spans, weld.ends).map_err(bead_refusal)?;
     Ok(Fillet { body, notices, start })
 }
 
@@ -868,6 +911,7 @@ mod tests {
             ends: [End::Square; 2],
             family: Family::Iso,
             level: Level::C,
+            second: None,
         }
     }
 
@@ -912,7 +956,7 @@ mod tests {
         assert!(fine.notices.is_empty(), "{:?}", fine.notices);
         let high = fillet_weld(&weld(&part, pick.clone(), legs, FilletFace::Convex { height: 2.5 })).unwrap();
         assert!(
-            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
+            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, half: None, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
             "{:?}",
             high.notices
         );
@@ -920,6 +964,64 @@ mod tests {
         other.other_side = true;
         let got = fillet_weld(&other).unwrap();
         assert_eq!(got.notices, vec![FilletNotice::OtherSideIsAnotherEdge { joint: 1 }]);
+    }
+
+    /// W23: a face whose first half is convex and second flat builds, its section between the
+    /// chord's triangle and the one convex arc's.
+    #[test]
+    fn a_fillet_with_a_convex_and_a_flat_half_builds_between_the_arc_and_the_chord() {
+        let part = tee();
+        let pick = vec![FilletPick::Edge([45.0, 50.0, 10.0])];
+        let legs = FilletSize::Legs([6.0, 6.0]);
+        let volume = |face, second| {
+            let mut w = weld(&part, pick.clone(), legs, face);
+            w.second = second;
+            fillet_weld(&w).unwrap().body.volume_at(1e-9).unwrap()
+        };
+        let convex = FilletFace::Convex { height: 1.0 };
+        let (flat, arc, halves) = (volume(FilletFace::Flat, None), volume(convex, None), volume(convex, Some(FilletFace::Flat)));
+        assert!(flat < halves && halves < arc, "flat {flat}, halves {halves}, arc {arc}");
+    }
+
+    /// W23: the kernel's refusal of halves differing at a corner says how to pick; its other
+    /// refusals pass as they are.
+    #[test]
+    fn halves_differing_at_a_corner_are_told_how_to_pick() {
+        let kernel = format!("weld bead: the blend failed (status 1001): two beads of two halves meet here {HALVES_DIFFER}");
+        let told = bead_refusal(KernelError::Failed(kernel.clone())).to_string();
+        assert!(told.contains(&kernel) && told.ends_with("pick each joint's faces in the same order"), "{told}");
+        let other = KernelError::Failed("weld bead: something else".into());
+        assert_eq!(bead_refusal(other.clone()), FilletRefusal::Kernel(other));
+    }
+
+    /// W23: two flat halves build the flat face's body, the chord with no ridge between them.
+    #[test]
+    fn two_flat_halves_build_the_flat_face() {
+        let part = tee();
+        let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        let flat = fillet_weld(&w).unwrap().body;
+        w.second = Some(FilletFace::Flat);
+        let halves = fillet_weld(&w).unwrap().body;
+        assert_eq!(halves.volume_at(1e-9).unwrap(), flat.volume_at(1e-9).unwrap());
+        assert_eq!(halves.face_count(), flat.face_count());
+    }
+
+    /// W23: each convex half is held to the whole face's limit on its own, the notice naming the
+    /// half: legs 6 at ISO 5817 level B allow 1 + 0.1 * 6 sqrt 2 = 1.85; the first half at 1 is
+    /// within it, the second at 2 past it.
+    #[test]
+    fn a_convex_half_past_the_standard_names_its_half() {
+        let part = tee();
+        let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Legs([6.0, 6.0]), FilletFace::Convex { height: 1.0 });
+        w.second = Some(FilletFace::Convex { height: 2.0 });
+        w.level = Level::B;
+        let got = fillet_weld(&w).unwrap();
+        assert!(
+            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, height, limit, half: Some(2), .. }]
+                if (limit - (1.0 + 0.1 * 72.0_f64.sqrt())).abs() < 1e-9 && (height - 2.0).abs() < 1e-12),
+            "{:?}",
+            got.notices
+        );
     }
 
     /// Spans lay their share of the edge; tapered and rounded ends build.
@@ -1260,7 +1362,7 @@ mod tests {
         for (degrees, told) in [(60.0, false), (120.0, false), (59.9, true), (120.1, true), (90.0, false)] {
             let mut notices = Vec::new();
             let joint = JointAngle { angle: f64::to_radians(degrees), joint: 1, tee: false };
-            angle_notices(&w, Size::Legs([6.0, 6.0]), 0.0, &[joint, joint], &mut notices);
+            angle_notices(&w, Size::Legs([6.0, 6.0]), BeadFace::Arc(0.0), &[joint, joint], &mut notices);
             assert_eq!(notices.len(), usize::from(told), "{degrees}°: {notices:?}");
         }
     }
@@ -1275,7 +1377,7 @@ mod tests {
             for tee in [true, false] {
                 let mut notices = Vec::new();
                 let joint = JointAngle { angle: f64::to_radians(degrees), joint: 1, tee };
-                angle_notices(&w, Size::Legs([6.0, 6.0]), 0.0, &[joint, joint], &mut notices);
+                angle_notices(&w, Size::Legs([6.0, 6.0]), BeadFace::Arc(0.0), &[joint, joint], &mut notices);
                 let preparation = notices.iter().filter(|n| matches!(n, FilletNotice::AngleOutsidePreparation { .. })).count();
                 assert_eq!(preparation, usize::from(told && tee), "{degrees}° tee {tee}: {notices:?}");
                 assert!(!notices.iter().any(|n| matches!(n, FilletNotice::AngleOutsideStandard { .. })), "{degrees}°: {notices:?}");
@@ -1329,6 +1431,31 @@ mod tests {
         let (limit, source) = convexity_limit(Family::IsoAluminium, Level::C, 10.0);
         assert!((limit - 3.0).abs() < 1e-12 && source.starts_with("ISO 10042"), "{limit} {source}");
         assert!((convexity_limit(Family::IsoAluminium, Level::D, 10.0).0 - 4.5).abs() < 1e-12);
+    }
+
+    /// W23 (#29353): a convex half is held to the limit of the face the kernel builds. Sized by a
+    /// 3.9 mm throat at 90 degrees, a concave second half's dip grows the legs to about 5.86, so
+    /// the face is about 8.28 wide, past AWS's 8 mm band: 1.7 is within its 3.2 mm limit. With a
+    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 1.6, told.
+    #[test]
+    fn a_convex_half_is_held_to_the_width_a_concave_half_builds() {
+        let part = tee();
+        let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Throat(3.9), FilletFace::Flat);
+        w.family = Family::Aws;
+        let joint = JointAngle { angle: std::f64::consts::FRAC_PI_2, joint: 1, tee: false };
+        let told = |face: BeadFace| {
+            let mut notices = Vec::new();
+            angle_notices(&w, Size::Throat(3.9), face, &[joint], &mut notices);
+            notices
+        };
+        assert!(told(BeadFace::Halves([1.7, -0.5])).is_empty(), "the face built is past 8 mm");
+        assert!(
+            matches!(told(BeadFace::Halves([1.7, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 1.6).abs() < 1e-12),
+            "{:?}",
+            told(BeadFace::Halves([1.7, 0.0]))
+        );
+        // one arc keeps the width it always had, bit for bit
+        assert_eq!(built_width(Size::Throat(3.9), BeadFace::Arc(-0.5), joint.angle).to_bits(), face_width(Size::Throat(3.9), joint.angle).to_bits());
     }
 
     /// A web `web` thick and 40 high standing on the middle of a base `base` thick, 100 by 100,

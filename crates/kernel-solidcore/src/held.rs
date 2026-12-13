@@ -651,6 +651,34 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A held body's kernel that answers a batch of points with one class too few is not
+    /// trusted: callers pair classes with points by position, so the record answers instead.
+    #[test]
+    fn a_short_batch_of_point_classes_falls_back_to_the_record() {
+        #[derive(Debug)]
+        struct Short(Brep);
+        impl HeldBody for Short {
+            fn backend(&self) -> BackendId {
+                BackendId("short")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn point_classes(&self, points: &[[f64; 3]]) -> Option<Result<Vec<crate::PointClass>, BackendError>> {
+                Some(Ok(vec![crate::PointClass::Inside; points.len().saturating_sub(1)]))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Short(solid.record().clone())));
+        let points = [Vec3::new(5.0, 5.0, 5.0), Vec3::new(50.0, 5.0, 5.0), Vec3::new(5.0, 5.0, 30.0)];
+        let classes = held.classify_points(&points).unwrap();
+        assert_eq!(classes.len(), points.len(), "one class per point, never the short answer");
+        assert_eq!(classes, solid.classify_points(&points).unwrap());
+    }
+
     /// A body another kernel holds is shown and picked from that kernel's own answers: its
     /// triangles, its box and size, a ray's faces and a point's side. Its record is
     /// never made, so nothing of solidcore runs on it.
@@ -824,6 +852,34 @@ mod tests {
         let m = crate::measure_mass(&body).unwrap();
         assert_eq!((m.volume, m.area, m.measured_by), (6000.0, 2200.0, "probe"));
         assert_eq!(m.centroid, Vec3::new(5.0, 10.0, 15.0));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
+    /// A body a kernel outside the tree holds gives the straight line of each of its edges
+    /// ([`Body::edge_line`], what Select Parallel Edges reads) from the exact curves that kernel
+    /// gives: the same ends and directions as solidcore's box of the same corners, and the probe
+    /// is never asked for a record.
+    #[test]
+    fn a_probe_box_gives_its_edge_lines_with_no_record() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([1.0, 2.0, 3.0], [11.0, 22.0, 33.0]);
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        let lines = |b: &Body| {
+            let mut all: Vec<[[i64; 3]; 3]> = (0..12)
+                .map(|e| {
+                    let line = b.edge_line(e).unwrap_or_else(|| panic!("edge {e} is a straight line"));
+                    let r = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * 1e6).round() as i64);
+                    let (mut ends, axis) = ([r(line.start), r(line.end)], r(line.direction).map(i64::abs));
+                    ends.sort_unstable();
+                    [ends[0], ends[1], axis]
+                })
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(lines(&body), lines(&solid));
+        assert!(body.edge_line(12).is_none(), "no edge past the body's");
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }

@@ -621,3 +621,71 @@ fn a_point_another_sketchs_line_and_a_line_take_the_point_as_the_centre() {
     assert_eq!(sk.links.len(), 1, "the other sketch's line is projected");
     assert!(sk.constraints.len() > before, "the symmetry is made: {:?}", h.app.status);
 }
+
+/// The layout of #30210: `l` and `r` either side of the construction line `mid`, `r` ending on a
+/// circle that is not symmetric about it, so the two have different lengths and their ends cannot
+/// mirror.
+fn two_lines_ending_on_a_circle() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let circle = h.app.run("sketch.circle.center", json!({"center":[10,0],"radius":50})).unwrap()["curves"][0].clone();
+    h.app.run("sketch.line", json!({"points":[[-20,0],[-20,40]],"ids":["l"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,0],[20,49]],"ids":["r"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[0,65]],"ids":["mid"],"construction":true})).unwrap();
+    h.app.run("sketch.constraint.fix", json!({"entities":[circle, "l", "mid", "r.start"]})).unwrap();
+    h.app.run("sketch.constraint.coincident", json!({"a":"r.end","b":circle})).unwrap();
+    h.app.cam.distance = 300.0;
+    h.settle();
+    h
+}
+
+/// #30210: Symmetric mirrors two lines whose ends cannot mirror as lines, and says so. The status
+/// line has to carry that, from the tool and from a selection alike: the user asked for a
+/// symmetry and got the weaker one, with the ends left free.
+fn assert_lines_mirrored_and_said_so(h: &Harness, how: &str) {
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let mirrored = sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::SymmetricLines { .. }));
+    assert!(mirrored, "{how}: the lines are mirrored ({:?})", h.app.status);
+    let said = solidcraft_ui_text::format_with_shared_english("sketch.symmetry_lines_mirrored", &[]);
+    assert!(said.contains("ends"), "the message has its English text: {said}");
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error));
+    assert_eq!(status, Some((said.as_str(), false)), "{how}: the status line says the lines were mirrored instead");
+}
+
+#[test]
+fn the_symmetric_tool_says_when_it_mirrored_the_lines_instead_of_their_ends() {
+    let mut h = two_lines_ending_on_a_circle();
+    h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+    for xy in [[-20.0, 20.0], [20.0, 25.0], [0.0, 60.0]] {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+    h.frames(2);
+    assert_lines_mirrored_and_said_so(&h, "the tool");
+}
+
+#[test]
+fn symmetric_on_a_selection_says_when_it_mirrored_the_lines_instead_of_their_ends() {
+    use solidcraft_engine::Sel::SketchCurve;
+    let mut h = two_lines_ending_on_a_circle();
+    h.app.session.selection = ["l", "r", "mid"].map(|id| SketchCurve { id: id.into(), sketch: None }).to_vec();
+    h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+    assert!(h.app.tool.is_none(), "the selection is taken whole: no tool is left waiting for picks");
+    assert_lines_mirrored_and_said_so(&h, "a selection");
+}
+
+/// #30210: the note reaches the status line in the user's language.
+#[test]
+fn symmetric_says_it_mirrored_the_lines_in_the_users_language() {
+    use solidcraft_engine::Sel::SketchCurve;
+    let mut h = two_lines_ending_on_a_circle();
+    h.app.preferences.language = "pl".into();
+    let _language = solidcraft_ui_text::scope("pl");
+    let polish = solidcraft_ui_text::tr_by_id("sketch.symmetry_lines_mirrored").to_owned();
+    assert!(polish.starts_with("Końce"), "the Polish catalog has the message: {polish}");
+    h.app.session.selection = ["l", "r", "mid"].map(|id| SketchCurve { id: id.into(), sketch: None }).to_vec();
+    h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error));
+    assert_eq!(status, Some((polish.as_str(), false)));
+}
