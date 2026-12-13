@@ -303,6 +303,9 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
         Ok(v) => Ok(Ok(v)),
         // (not upstream, #23570) a merge the kernel's check would refuse is never soft
         Err(e) if e.is_edge_merge_overreach() => Err(e),
+        // (not upstream, #30139) a drop that gave up: merging on without its curve would
+        // build a different result
+        Err(e) if e.is_drop_work_limit() => Err(e),
         Err(
             e @ (SolidError::Unported { .. }
             | SolidError::Cancelled { .. }

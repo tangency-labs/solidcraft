@@ -146,7 +146,15 @@ pub fn delete_fillet_chain(
     let (copy, input) = body.copy_with_order(order)?;
     let selected = each_once(&input.faces, faces)?;
     let mut brep = copy.into_inner();
+    // the faces beside the selected ones: a cap across a round's end that the removal leaves
+    // with no area goes with the round
+    let mut beside = HashSet::new();
     let made = crate::session::run_on("delete_fillet_chain", &[("brep", body)], |k| {
+        for &f in &selected {
+            for e in face4::edges(&brep, f, None, false, None)? {
+                beside.extend(edge::faces(&brep, e, None)?);
+            }
+        }
         let expect = Expect::under(k, &mut brep, Proof::default(), Contract::Closed)?;
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
@@ -165,7 +173,8 @@ pub fn delete_fillet_chain(
     let Some(made) = made else { return Ok(None) };
     let (record, output) = Body::new(made).to_record()?;
     // Both orders describe the very same copy, before and after the edit. Only the selected
-    // faces may have gone; every remaining face must be one that was there before.
+    // faces, and faces beside them, may have gone; every remaining face must be one that was
+    // there before.
     let mut originals = input.record_faces();
     for face in selected {
         originals.remove(&face);
@@ -176,7 +185,7 @@ pub fn delete_fillet_chain(
         .map(|f| originals.remove(f).map(|i| i as usize))
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
-    if !originals.is_empty() {
+    if originals.keys().any(|f| !beside.contains(f)) {
         return Err(Error::Exception);
     }
     // More than one record edge can represent one kernel edge where solids touch. Its
@@ -387,6 +396,22 @@ pub struct BlendOptions {
     /// in place of the level-2 check of the result (which still decides where the judge does
     /// not pass it). `None` (the default): the level-2 check alone.
     pub judge: Option<FinishJudge>,
+    /// What a round bigger than a face beside its edge does at that face's far edge
+    /// ([`EdgeOverflow::KeepEdges`] unless asked).
+    pub edge_overflow: EdgeOverflow,
+}
+
+/// What a lone constant round bigger than a face beside its edge does at that face's far
+/// edge (#30466, `docs/generic-blend.md` section 3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EdgeOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge, so the edge and the face beyond it stay where they are.
+    #[default]
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed at its crease
+    /// with the face beyond, swallowing the edge (how designs saved before #30466 were built).
+    RollPast,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -1281,6 +1306,8 @@ struct ConcaveTrim {
     /// A session of the blend built a Turn corner whose choice was Auto other than as the
     /// Mitre (T-5606).
     auto_turn_asked: std::cell::Cell<bool>,
+    /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
+    keep_edges: bool,
 }
 
 impl ConcaveTrim {
@@ -1295,7 +1322,14 @@ impl ConcaveTrim {
             on,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
+            keep_edges: true,
         }
+    }
+
+    /// This trim, its rounds keeping edges as `overflow` says.
+    fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
+        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self
     }
 }
 
@@ -1519,6 +1553,8 @@ fn pass_on(
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
+        // read as the corners are made: a lone round's rims (#30466)
+        s.set_keep_edges(p.trim.keep_edges);
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -4691,7 +4727,15 @@ fn blend_session(
         }
         ran?
     };
-    let trim = ConcaveTrim::on();
+    // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
+    // overflowing beside others is built first on its own (overflow first), and keeping its
+    // edges there can leave the others no corner to meet it in: those roll past, as before.
+    let overflow = if edges.len() == 1 {
+        options.edge_overflow
+    } else {
+        EdgeOverflow::RollPast
+    };
+    let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
@@ -4699,7 +4743,7 @@ fn blend_session(
         // named size, not a bare failure).
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
-            run(crossing, &ConcaveTrim::with(false))
+            run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
         }
         other => other,
     }

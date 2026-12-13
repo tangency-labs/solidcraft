@@ -191,6 +191,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
+    // feature-forms takes solidcore's Forms maths through the router (`form_services`)
+    &["kernel", "feature-forms"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
@@ -652,11 +654,22 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// solidcore/docs/layers.md): plain values and the display mesh a kernel and the app both name, and
 /// solidcore's open maths crates, the maths on plain numbers that app crates use instead of keeping
 /// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
-/// the kernel; `cad-geom` until it folds into it). They hold no body, topology,
-/// record or kernel error, so they are not solidcore dependencies for the seam, adapter or coupling
-/// rules.
-pub const NEUTRAL_CRATES: &[&str] =
-    &["cad-values", "cad-mesh", "cad-geom", "cad-refusals", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
+/// the kernel; `cad-geom` until it folds into it), and `solidcore-failure`, the plain data of a
+/// failure (its kinds, codes and classes) that a kernel interface names and `cad-refusals` folds
+/// into (RFC 0024 §14.2), and `solidcore-par`, the one way threads that a call waits for are started
+/// (a browser build can install its worker pool there). They hold no body, topology, record or kernel
+/// error, so they are not solidcore dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &[
+    "cad-values",
+    "cad-mesh",
+    "cad-geom",
+    "cad-refusals",
+    "solidcore-failure",
+    "solidcore-numerics",
+    "solidcore-geom",
+    "solidcore-nurbs",
+    "solidcore-par",
+];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
