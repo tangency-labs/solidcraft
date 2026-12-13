@@ -1479,6 +1479,22 @@ fn check_parameters_reports_only_the_bodies_asked_for_in_summary() {
     assert_eq!(after["undo"], before["undo"], "{after}");
 }
 
+/// Some models quote the booleans in `bodies` because the same argument takes "names" (#31797).
+#[test]
+fn inspect_design_accepts_quoted_body_flags() {
+    for compact in [false, true] {
+        let mut s = server().with_options(crate::Options { compact, ..Default::default() });
+        tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 5, "height": 2}}));
+        for flag in [true, false] {
+            let native = tool(&mut s, "inspect_design", json!({"bodies": flag, "timeline": "summary"}));
+            let quoted = json!({"bodies": flag.to_string(), "timeline": "summary"});
+            assert_eq!(tool(&mut s, "inspect_design", quoted.clone()), native);
+            let batch = tool(&mut s, "batch", json!({"commands": [{"command": "inspect_design", "params": quoted}]}));
+            assert_eq!(batch["results"][0].get("bodies"), native.get("bodies"));
+        }
+    }
+}
+
 /// `timeline` and `bodies` keep `inspect_design` small on a large design (#14162), with and
 /// without compact output and as a batch step; left out, the call and its reply are as before.
 #[test]
