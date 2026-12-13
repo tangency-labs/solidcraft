@@ -218,7 +218,9 @@ impl Plan {
             // Another placement of a part already made: an occurrence of its component, and the
             // file's copy of its bodies is not built.
             self.places.push(Place { slot, parent, transform: node.transform, name: node.occurrence.clone() });
-            collect_bodies(node, &mut self.skip, 0);
+            let mut skipped = Vec::new();
+            collect_bodies(node, &mut skipped, 0);
+            self.skip.extend(skipped.into_iter().map(|b| imp.bodies.get(b as usize).and_then(|x| x.record_index).map_or(b, |r| r as u64)));
             return;
         }
         let slot = self.slots.len();
@@ -409,8 +411,11 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
 /// Returns whether anything changed; the feature is left as it is when the trees can't be
 /// matched.
 pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> bool {
-    let FeatureKind::Import { components, skip, .. } = &f.kind else { return false };
-    if components.is_empty() || *components == imp.tree {
+    let FeatureKind::Import { components, skip, records, .. } = &f.kind else { return false };
+    // Records imports address names, carried faces, threads and skips by fixed record index
+    // (`ImportedBody::record_index`), so an unbuilt record leaves its slot empty without moving
+    // later slots.
+    if records.is_some() || components.is_empty() || *components == imp.tree {
         return false;
     }
     let count = imp.bodies.len();

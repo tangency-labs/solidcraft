@@ -906,14 +906,26 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
-    let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
+    let mut body_names: Vec<String> = records.bodies.iter().map(|r| r.name.clone()).collect();
+    for (k, b) in imp.bodies.iter().enumerate() {
+        let slot = b.record_index.unwrap_or(k);
+        if slot >= body_names.len() {
+            body_names.resize(slot + 1, String::new());
+        }
+        body_names[slot] = body_name(b, names);
+    }
+    let skip: Vec<u64> = if freecad {
+        imp.bodies.iter().enumerate().filter(|(_, b)| b.hidden).map(|(k, b)| b.record_index.unwrap_or(k) as u64).collect()
+    } else {
+        Vec::new()
+    };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
+    let only_body = (imp.bodies.len() == 1).then(|| body_name(&imp.bodies[0], names));
     // As a STEP import's: the root product's name; else the only body's name; else the file name.
-    let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+    let name = match (imp.tree.as_slice(), only_body.as_deref()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
-        (_, [only]) if !generic_name(only) => only.clone(),
+        (_, Some(only)) if !generic_name(only) => only.to_string(),
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());

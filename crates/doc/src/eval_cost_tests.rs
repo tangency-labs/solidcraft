@@ -13781,6 +13781,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             bodies: Arc::from(Vec::new()),
             threads: Arc::from(Vec::new()),
             blocked: Arc::from(vec![format!("b{n}")]),
+            left_out: None,
         }),
         unchecked: None,
         results: None,
@@ -14322,7 +14323,8 @@ fn cached_feature_replay_clones_carried_bodies_once() {
     assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
 
     let imp_bodies = vec![ModelBody::new("ImportedA".into(), solid.clone(), 200), ModelBody::new("ImportedB".into(), solid, 200)];
-    let import_change = Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]) });
+    let import_change =
+        Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]), left_out: None });
     let (next_imp, c_imp) = body_clones(|| base.with_change(&import_change, 200).unwrap());
     assert_eq!(next_imp.bodies.len(), CARRIED + 2);
     assert_eq!(

@@ -1393,6 +1393,7 @@ impl Reader {
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
                         material,
+                        record_index: None,
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {

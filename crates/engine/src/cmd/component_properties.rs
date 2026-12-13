@@ -480,6 +480,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         body: &'a solidcraft_doc::ModelBody,
         transform: Mat,
     }
+    let mut active_components: BTreeSet<u64> = BTreeSet::new();
     let mut active_paths: Vec<Vec<u64>> = Vec::new();
     let mut tasks: Vec<BodyTask<'_>> = Vec::new();
     for (component, path, transform) in selected_placements {
@@ -487,6 +488,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             continue;
         }
         placement_count += 1;
+        active_components.insert(component);
         let path_index = active_paths.len();
         active_paths.push(path);
         for &(index, body) in by_component.get(&component).into_iter().flatten() {
@@ -642,6 +644,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     if let Some(w) = &watch {
         w.progress("measuring", done, total_bodies);
     }
+    warn_missing_imported_bodies(s, doc, &state, &active_components, &mut warnings);
     if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
         return Err(bad(cmd, "physical properties exceed supported numeric range"));
     }
@@ -706,6 +709,77 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             inertia_about,
         },
     })
+}
+
+/// Appends warnings when any active Import feature in `active_components` left bodies unimported
+/// (failed to rebuild from records or refused during STEP import), so mass totals are visibly
+/// incomplete rather than silently omitting missing bodies.
+fn warn_missing_imported_bodies(
+    s: &Session,
+    doc: &Document,
+    state: &solidcraft_doc::ModelState,
+    active_components: &BTreeSet<u64>,
+    warnings: &mut Vec<String>,
+) {
+    for f in &doc.features {
+        if f.suppressed {
+            continue;
+        }
+        let solidcraft_doc::FeatureKind::Import { skip, records, .. } = &f.kind else {
+            continue;
+        };
+        let result = s.model.result(f.id);
+        if result.is_some_and(|r| r.skipped || r.error.is_some()) {
+            continue;
+        }
+        let report = result.and_then(|r| r.import_report.as_deref());
+        let left_out = state.pattern_left_out(f.id);
+        if !left_out.is_empty() {
+            let skip_set: HashSet<u64> = skip.iter().copied().collect();
+            for &slot in left_out {
+                if skip_set.contains(&(slot as u64)) {
+                    continue;
+                }
+                let stored = f.body_names.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty());
+                let owner = stored.and_then(|n| doc.body_components.get(n).copied()).unwrap_or(f.component);
+                if !active_components.contains(&owner) {
+                    continue;
+                }
+                let label = stored
+                    .or_else(|| records.as_deref().and_then(|r| r.bodies.get(slot)).map(|b| b.name.trim()).filter(|n| !n.is_empty()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("body {}", slot + 1));
+                let reason = report.and_then(|rep| {
+                    rep.issues.iter().find_map(|issue| {
+                        (matches!(issue.kind, solidcraft_kernel::IssueKind::NotImported | solidcraft_kernel::IssueKind::Refused)
+                            && issue.item == Some(slot as u64))
+                        .then(|| issue.detail.split_once(": not imported: ").map_or(issue.detail.as_str(), |(_, why)| why))
+                    })
+                });
+                let msg = match reason {
+                    Some(why) if !why.is_empty() => format!("body `{label}` was not imported ({why}): it adds no mass"),
+                    _ => format!("body `{label}` was not imported: it adds no mass"),
+                };
+                warnings.push(msg);
+            }
+        } else if active_components.contains(&f.component)
+            && let Some(rep) = report
+        {
+            for issue in &rep.issues {
+                if !matches!(issue.kind, solidcraft_kernel::IssueKind::NotImported | solidcraft_kernel::IssueKind::Refused) {
+                    continue;
+                }
+                let label = if !issue.part.trim().is_empty() { issue.part.trim() } else { "imported body" };
+                let why = issue.detail.split_once(": not imported: ").map_or(issue.detail.as_str(), |(_, why)| why);
+                let msg = if !why.is_empty() {
+                    format!("body `{label}` was not imported ({why}): it adds no mass")
+                } else {
+                    format!("body `{label}` was not imported: it adds no mass")
+                };
+                warnings.push(msg);
+            }
+        }
+    }
 }
 
 /// The tessellating work a properties command did on this thread, for tests: placed copies

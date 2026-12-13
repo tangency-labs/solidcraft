@@ -936,12 +936,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
-    for (feature, made, skipped) in imported {
+    for (feature, made, left_out, skipped) in imported {
         // A body an outside Import keeps building only drops its material and appearances when it
         // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
         // assigned.
         if let Some(f) = d.feature(feature) {
-            let slots = f.body_name_slots(made.len());
+            let slots = f.body_name_slots_left_out(made.len(), &left_out);
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
@@ -963,7 +963,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(f) = d.feature_mut(feature) else { continue };
         // The bodies left keep the names they have now, though a skipped one had a name first.
-        f.pin_body_names(&made, &[], None);
+        f.pin_body_names(&made, &left_out, None);
         if let FeatureKind::Import { skip, .. } = &mut f.kind {
             skip.extend(skipped);
             skip.sort_unstable();
@@ -1011,22 +1011,24 @@ fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collecti
 /// bodies there, so deleting a part's component deletes no feature of its own. For each such
 /// Import: its id, the names of the bodies it builds now (in the order it builds them), and the
 /// file's body indices of those inside `root`, for its `skip` list.
-fn imported_bodies_within(s: &Session, root: u64) -> Vec<(u64, Vec<String>, Vec<u64>)> {
+fn imported_bodies_within(s: &Session, root: u64) -> Vec<(u64, Vec<String>, Vec<usize>, Vec<u64>)> {
     let doc = &s.doc;
     let inside = |c: u64| doc.component_within(c, root);
     doc.features
         .iter()
         .filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && !inside(f.component))
         .filter_map(|f| {
-            let made: Vec<String> = s.model.result(f.id)?.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
-            let slots = f.body_name_slots(made.len());
+            let r = s.model.result(f.id)?;
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+            let left_out = r.state.pattern_left_out(f.id).to_vec();
+            let slots = f.body_name_slots_left_out(made.len(), &left_out);
             let skipped: Vec<u64> = slots
                 .iter()
                 .zip(&made)
                 .filter(|(_, name)| doc.body_components.get(*name).is_some_and(|c| inside(*c)))
                 .map(|(k, _)| *k as u64)
                 .collect();
-            (!skipped.is_empty()).then_some((f.id, made, skipped))
+            (!skipped.is_empty()).then_some((f.id, made, left_out, skipped))
         })
         .collect()
 }
