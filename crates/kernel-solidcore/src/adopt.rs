@@ -352,6 +352,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) 
     crate::ops::with_operand_roles(a, b, op, Ok(Some(body)))
 }
 
+/// Another kernel's union of `bodies` in one operation (`made`), adopted as [`made_of`], with
+/// what solidcore's union keeps on its result beside the shape (`ops::with_union_roles`).
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn union_all(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    crate::ops::with_union_roles(made_of(made, bodies)?, bodies)
+}
+
 /// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and
 /// checked over no operands as any body it makes from nothing, and named as solidcore names its
 /// own.
