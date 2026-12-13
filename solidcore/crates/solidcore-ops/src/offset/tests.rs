@@ -12062,6 +12062,193 @@ fn a_closed_shell_thicker_than_a_holes_rim_chamfer_has_a_plain_bore() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A block from the origin, `size`, less the notch `cut` (x and y) at its far corner where
+/// that is not zero, every upright edge rounded `r`, then every edge of its bottom chamfered
+/// `d`: straight strips between the sides and the bottom, joined round each corner by a
+/// sector of a cone.
+fn rounded_block_with_a_chamfered_bottom(size: [f64; 3], cut: [f64; 2], r: f64, d: f64) -> Body {
+    let [l, w, h] = size;
+    let mut body = make_box([0.0; 3], size).unwrap();
+    let mut corners = vec![[0.0, 0.0], [l, 0.0], [0.0, w]];
+    if cut == [0.0; 2] {
+        corners.push([l, w]);
+    } else {
+        let (x, y) = (l - cut[0], w - cut[1]);
+        let notch = make_box([x, y, -1.0], [cut[0] + 1.0, cut[1] + 1.0, h + 2.0]).unwrap();
+        body = crate::boolean::boolean(body, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        corners.extend([[l, y], [x, w], [x, y]]);
+    }
+    let upright: Vec<usize> = corners
+        .iter()
+        .map(|&[x, y]| edge_at(&body, [x, y, h / 2.0]))
+        .collect();
+    blend(&body, Blend::Round, &upright, &[r], &[], Corners::Filled).unwrap();
+    let bottom: Vec<usize> = {
+        let brep = body.lock();
+        let low = |v: solidcore::VertexId| {
+            let at = solidcore::topology::vertex::point(&brep, v).unwrap();
+            at.z.abs() < 1e-9
+        };
+        let edges = brep.edge_list();
+        let on_bottom = |&i: &usize| {
+            brep.edge(edges[i])
+                .unwrap()
+                .vertices
+                .iter()
+                .all(|&v| low(v))
+        };
+        (0..edges.len()).filter(on_bottom).collect()
+    };
+    assert_eq!(bottom.len(), 2 * corners.len());
+    blend(&body, Blend::Chamfer, &bottom, &[d], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// The volume of [`rounded_block_with_a_chamfered_bottom`] with the radius `r` at its corners
+/// and `inner` at its notch's. Its section `d - s` above the bottom is the outline inset by
+/// `s`: the sharp outline's area `(l - 2s)(w - 2s)` less the notch, less `(1 - π/4) (r - s)²`
+/// at each outward corner (square once `s` reaches `r`), more `(1 - π/4) (inner + s)²` in the
+/// notch's.
+fn chamfered_bottom_volume(size: [f64; 3], cut: [f64; 2], r: f64, inner: f64, d: f64) -> f64 {
+    let [l, w, h] = size;
+    let cube = |x: f64| x * x * x;
+    let corner = 1.0 - PI / 4.0;
+    let notched = cut != [0.0; 2];
+    let outward = if notched { 5.0 } else { 4.0 };
+    let left = r - r.min(d);
+    let block = l * w * h - (l + w) * d * d + 4.0 / 3.0 * d * d * d - cut[0] * cut[1] * h;
+    let convex = r * r * (h - d) + (cube(r) - cube(left)) / 3.0;
+    let concave = inner * inner * (h - d) + (cube(inner + d) - cube(inner)) / 3.0;
+    block - outward * corner * convex + if notched { corner * concave } else { 0.0 }
+}
+
+/// Shells [`rounded_block_with_a_chamfered_bottom`] `t` inward for each `(r, d, t)`, open at
+/// its top and closed, turned by `turn`, and compares the volume (the hollow is the same
+/// shape with every side moved in by `t`: outward corners of `r - t`, the notch's of `r + t`,
+/// a chamfer of `d - (2 - √2) t` or none), the counts and the check. The misses.
+fn chamfered_bottom_shell_misses(
+    size: [f64; 3],
+    cut: [f64; 2],
+    turn: Option<&crate::affine::Matrix>,
+    cases: &[(f64, f64, f64)],
+) -> Vec<String> {
+    let [l, w, h] = size;
+    let sides = if cut == [0.0; 2] { 4 } else { 6 };
+    let mut misses = Vec::new();
+    for &(r, d, t) in cases {
+        let kept = (d - (2.0 - std::f64::consts::SQRT_2) * t).max(0.0);
+        // the round corners of the hollow: none but the notch's once the wall reaches r
+        let round = if t < r { sides } else { sides - 4 - sides / 6 };
+        for open in [true, false] {
+            let body = rounded_block_with_a_chamfered_bottom(size, cut, r, d);
+            let whole = chamfered_bottom_volume(size, cut, r, r, d);
+            assert!(rel(volume(&body), whole) < 1e-9, "r {r}, d {d}: {whole}");
+            let o = order(&body);
+            let top = face(&body, &o, |bx| bx.min.z > h - 1e-3);
+            if let Some(m) = turn {
+                body.transform(m).unwrap();
+            }
+            let floor = if open { t } else { 2.0 * t };
+            let hollow = [l - 2.0 * t, w - 2.0 * t, h - floor];
+            let want = whole - chamfered_bottom_volume(hollow, cut, (r - t).max(0.0), r + t, kept);
+            let opened = if open { vec![top] } else { Vec::new() };
+            if let Err(e) = shell(&body, &o, &opened, -t) {
+                misses.push(format!("r {r}, d {d}, wall {t}, open {open}: {e:?}"));
+                continue;
+            }
+            // a ring of `n` sides between two flats, and a ring of `n` below it where the
+            // chamfer is there
+            let (n, outline) = (2 * sides, sides + round);
+            let rings = if kept > 0.0 { 2 } else { 1 };
+            let counts = [
+                2 * n + 2 + rings * outline + 2 - usize::from(open),
+                5 * n + (2 * rings + 1) * outline,
+                3 * n + (rings + 1) * outline,
+            ];
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            let (got, found) = (volume(&body), body.counts().unwrap());
+            if !body.is_manifold_solid().unwrap()
+                || report.failures != 0
+                || rel(got, want) >= 1e-9
+                || found != counts
+            {
+                misses.push(format!(
+                    "r {r}, d {d}, wall {t}, open {open}: {got} for {want}, {found:?} for \
+                     {counts:?}, {} failures",
+                    report.failures
+                ));
+            }
+        }
+    }
+    misses
+}
+
+/// solidcraft#31609: an inward shell thicker than a chamfer that runs round rounded corners
+/// can survive. A chamfer of `d` closes at a wall of `d / (2 - √2)`, 1.707 d, along its
+/// straight strips and round its corners' cones alike, so past it the sides' and the bottom's
+/// insets meet in one sharp edge of lines and arcs and the hollow is the unchamfered block's.
+/// Short of it the chamfer's inset is there, round and all; from a wall of the corners' radius
+/// on the corners are sharp too, and from √2 times it the cone has no offset of its own.
+#[test]
+fn a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity() {
+    all_fixes();
+    let size = [60.0, 40.0, 20.0];
+    let cases = [
+        (4.0, 0.5, 0.85),
+        (4.0, 0.5, 0.86),
+        (4.0, 0.5, 1.0),
+        (4.0, 0.5, 4.0),
+        (4.0, 0.5, 4.5),
+        (4.0, 0.5, 6.0),
+        (4.0, 1.0, 1.71),
+        (4.0, 1.0, 2.0),
+        (2.0, 0.5, 0.86),
+        (2.0, 1.0, 2.5),
+        (8.0, 1.0, 1.7),
+        (8.0, 1.0, 2.0),
+        (8.0, 1.0, 8.5),
+        // the corner's radius is gone before the chamfer is
+        (4.0, 3.0, 5.3),
+    ];
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let turned = [(4.0, 0.5, 1.0), (2.0, 1.0, 2.5)];
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], Some(&turn), &turned);
+    assert!(misses.is_empty(), "turned:\n{}", misses.join("\n"));
+}
+
+/// solidcraft#31609, round a notch's corner too, where the cone opens the other way: the
+/// wall's inset has the larger radius there, `r + t`.
+#[test]
+fn a_shell_thicker_than_a_chamfer_round_a_notch_drops_it_from_its_cavity() {
+    all_fixes();
+    let cases = [
+        (4.0, 0.5, 0.85),
+        (4.0, 0.5, 1.0),
+        (4.0, 1.0, 2.0),
+        (4.0, 0.5, 4.5),
+    ];
+    let misses = chamfered_bottom_shell_misses([60.0, 40.0, 20.0], [25.0, 15.0], None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// solidcraft#31609: a wall of half the block's height or width has no hollow, and is still
+/// refused for that.
+#[test]
+fn a_shell_of_half_a_chamfered_rounded_block_is_refused() {
+    all_fixes();
+    for (open, t) in [(false, 10.0), (false, 12.0), (true, 20.0), (true, 25.0)] {
+        let body = rounded_block_with_a_chamfered_bottom([60.0, 40.0, 20.0], [0.0; 2], 4.0, 0.5);
+        let o = order(&body);
+        let top = face(&body, &o, |bx| bx.min.z > 20.0 - 1e-3);
+        let opened = if open { vec![top] } else { Vec::new() };
+        assert!(shell(&body, &o, &opened, -t).is_err(), "{open}: {t}");
+    }
+}
+
 /// solidcraft#29963, where the band that closes is not the chamfer. A disc of radius 20 and
 /// height 4 with both rims chamfered 1.5 keeps a side 1 high between the cones r + z = 22.5
 /// and r - z = 18.5; their insets r ± z = c - t √2 cut the side's inset r = 20 - t at
