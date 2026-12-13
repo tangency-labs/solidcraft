@@ -1707,7 +1707,8 @@ fn interior_line_points<B: QueryBrep>(
 /// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
 /// within `tol`, at least `base_is_degenerate_point`'s rounding floor; `false` when the
 /// surface or an evaluation is missing.
-fn uv_line_collapses(
+#[must_use]
+pub fn uv_line_collapses(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -3029,7 +3030,21 @@ pub fn create_curves_from_face(
             let curr_uv = normalized_evaluate_uv(k, b, eu, 0.0)?;
 
             // when saving just UVCurves
-            if want_uv && !want_3d && last_uv.distance(curr_uv) > hundredth_size {
+            // (not upstream, solidcraft#31827) The domain's diagonal mixes the units of its two
+            // directions: on a pointed cone u runs over 1 whatever its size and v over its
+            // height, so from a height of sqrt(9999) the gap at the apex, all of u, is below a
+            // hundredth of it. A gap above a hundredth of the domain in its own direction is
+            // filled too where its line is one point of the surface (a pole).
+            let gap = curr_uv - last_uv;
+            let wide = gap.x.abs() > uv_size.x / 100.0 || gap.y.abs() > uv_size.y / 100.0;
+            let at_pole = |b: &Brep| {
+                let at = |p: Point3| Point2::new(p.x, p.y);
+                uv_line_collapses(k, b, f, at(last_uv), at(curr_uv), b.tolerance())
+            };
+            if want_uv
+                && !want_3d
+                && (last_uv.distance(curr_uv) > hundredth_size || (wide && at_pole(b)))
+            {
                 // fill the gap with a line segment - add segment to output
                 let line = BSplineCurve::create_line_segment(2, last_uv, curr_uv)?;
                 if let Some(list) = out.uv_curves.as_mut() {
