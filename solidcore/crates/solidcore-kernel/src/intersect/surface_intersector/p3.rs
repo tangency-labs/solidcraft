@@ -1626,7 +1626,7 @@ impl SurfaceIntersector<'_> {
         for surface in surfaces {
             let a = *at(&from, surface);
             let b = *at(&next_uvs, surface);
-            for line in at(&self.trace_knot_lines, surface).crossed_lines(a, b) {
+            for line in at(&self.trace_knot_lines, surface).crossed_lines(a, b, true) {
                 k.check_cancelled(OP_NEXT)?;
                 if let Some((arriving, departing)) =
                     self.smooth_knot_station(k, prev, next_uvs, surface, line, line.fraction(a, b))?
@@ -1667,9 +1667,9 @@ impl SurfaceIntersector<'_> {
                 at(&self.trace_knot_lines, s).settle(k, self.surface(s), *uv)?;
             let (a, b) = (*at(&from, s), *at(&next_uvs, s));
             let sides = |a, b, knot, smooth| {
-                if smooth && a < knot && knot < b {
+                if smooth && a < knot && knot <= b {
                     (Side::Right, Side::Left)
-                } else if smooth && b < knot && knot < a {
+                } else if smooth && b <= knot && knot < a {
                     (Side::Left, Side::Right)
                 } else {
                     (Side::Left, Side::Left)

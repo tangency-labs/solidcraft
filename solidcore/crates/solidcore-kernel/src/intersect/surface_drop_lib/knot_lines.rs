@@ -334,25 +334,29 @@ impl KnotLines {
     /// on neither side of it).
     #[must_use]
     pub fn crossed(&self, a: Point2, b: Point2) -> Option<KnotLine> {
-        self.crossed_lines(a, b)
+        self.crossed_lines(a, b, false)
             .min_by(|x, y| x.fraction(a, b).total_cmp(&y.fraction(a, b)))
     }
 
-    /// Lines strictly inside a UV step. Search the sorted knot lists so the size of the
-    /// unvisited domain does not bound the work of a short step.
+    /// Lines inside a UV step, optionally including a line at the arriving point. Search
+    /// the sorted knot lists so the work of a short step scales with the lines it reaches.
     pub(crate) fn crossed_lines(
         &self,
         a: Point2,
         b: Point2,
+        include_arrival: bool,
     ) -> impl Iterator<Item = KnotLine> + '_ {
         [
             (SurfParamType::U, &self.u, a.x, b.x),
             (SurfParamType::V, &self.v, a.y, b.y),
         ]
         .into_iter()
-        .flat_map(|(direction, knots, from, to)| {
-            let lo = knots.partition_point(|&x| x <= from.min(to));
-            let hi = knots.partition_point(|&x| x < from.max(to));
+        .flat_map(move |(direction, knots, from, to)| {
+            let include_lo = include_arrival && to < from;
+            let include_hi = include_arrival && from < to;
+            let (min, max) = (from.min(to), from.max(to));
+            let lo = knots.partition_point(|&x| x < min || (!include_lo && x == min));
+            let hi = knots.partition_point(|&x| x < max || (include_hi && x == max));
             knots
                 .get(lo..hi)
                 .unwrap_or_default()
