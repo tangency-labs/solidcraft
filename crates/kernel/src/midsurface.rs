@@ -5,7 +5,7 @@
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
 //! [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
 //! [`onto_cylinder`], [`join_on_circles`]) and the
-//! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`polygon_area`], [`onto_plane`],
+//! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
 //!
 //! The values are plain data with the same fields as solidcore's. The router asks the kernel that
@@ -692,12 +692,12 @@ pub fn eroded(regions: &[Region2], width: f64, tolerance: f64) -> Result<Vec<Reg
 ///
 /// # Errors
 /// [`MidRefused`]: a polygon the kernel refuses; always in the stub build.
-pub fn polygon_area(corners: &[[f64; 3]]) -> Result<f64> {
+pub fn corners_area(corners: &[[f64; 3]]) -> Result<f64> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => msh::polygon_area(corners).map_err(refused),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => no_kernel("polygon_area"),
+        Which::Stub => no_kernel("corners_area"),
     }
 }
 
@@ -763,7 +763,7 @@ mod tests {
         let frame = Frame { origin: [1.0, 2.0, 3.0], x: X, y: Y };
         assert_eq!(in_frame(&frame, [4.0, 6.0, 3.0]), Ok([3.0, 4.0]));
         assert_eq!(from_frame(&frame, [3.0, 4.0]), Ok([4.0, 6.0, 3.0]));
-        let area = polygon_area(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 3.0, 0.0], [0.0, 3.0, 0.0]]);
+        let area = corners_area(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 3.0, 0.0], [0.0, 3.0, 0.0]]);
         assert!(area.as_ref().is_ok_and(|a| (a - 6.0).abs() < 1e-12), "{area:?}");
         let on = onto_cylinder([0.0; 3], Z, 2.0, [1.0, 0.0, 5.0]);
         assert!(on.as_ref().is_ok_and(|p| (p[0] - 2.0).abs() < 1e-12 && p[1].abs() < 1e-12 && (p[2] - 5.0).abs() < 1e-12), "{on:?}");
@@ -829,7 +829,7 @@ mod tests {
         assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
         assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
         assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));
-        assert!(said(polygon_area(&[]).map(drop)));
+        assert!(said(corners_area(&[]).map(drop)));
         assert!(said(onto_plane(&p, X).map(drop)));
         assert!(said(in_frame(&f, X).map(drop)));
         assert!(said(from_frame(&f, [0.0; 2]).map(drop)));
