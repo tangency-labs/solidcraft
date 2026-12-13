@@ -938,11 +938,16 @@ impl PatchEquation for ConicSection {
                     .combine(Scalar::near(axis.x), y, Scalar::near(axis.y))
                     .combine(Scalar::exact(1.0), z, Scalar::near(axis.z));
                 let one = Scalar::exact(1.0);
-                let rho2 = x
-                    .mul(x)
-                    .combine(one, &y.mul(y), one)
-                    .combine(one, &z.mul(z), one)
-                    .combine(one, &along.mul(&along), one.neg());
+                // rho^2 from the components square to the axis, never |x|^2 - along^2: there the
+                // radial part is the small difference of two large squares, and their rounding
+                // hides it (a strip far along the axis of a long, thin turn passed off its section,
+                // #30695 review). On an axis along a coordinate axis, `along` drops out of two of them.
+                let perp = |c: &Bounded, a: f64| c.combine(one, &along, Scalar::near(a).neg());
+                let (px, py, pz) = (perp(x, axis.x), perp(y, axis.y), perp(z, axis.z));
+                let rho2 =
+                    px.mul(&px)
+                        .combine(one, &py.mul(&py), one)
+                        .combine(one, &pz.mul(&pz), one);
                 let [[a0, b0, c0], [a1, b1, c1], [a2, b2, c2]] =
                     turn_forms.map(|f| f.map(|v| Scalar::exact(m).mul(v)));
                 // t_i = a_i rho + M_i, M_i = b_i z + c_i W
@@ -6364,6 +6369,35 @@ mod tests {
             !lies_on_conic(&strip, &section).unwrap(),
             "off, light end 1/64"
         );
+    }
+
+    /// #30695 review: a unit-weight bilinear strip at x in [2, 3], y = 0, z in [-D/2, D/2] is off
+    /// the turn `rho^2 + (z / D)^2 = 1` about Z (its residual is at least 3 at any D). With
+    /// rho^2 taken as |x|^2 - along^2, at D = 2^40 the two axial squares' rounding was larger
+    /// than the whole radial signal, and the strip was certified. The sphere octant (D = 1, on
+    /// the section) stays certified.
+    #[test]
+    fn a_turn_check_keeps_the_radial_signal_of_a_long_thin_turn() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        for d in [1.0, det::powi(2.0, 20), det::powi(2.0, 40)] {
+            let turn = ConicSection::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                forms: [[0.0, -1.0 / d, 1.0], [1.0, 1.0 / d, -1.0], [-1.0, 0.0, 1.0]],
+                weight: w,
+            };
+            let (lo, hi) = (-d / 2.0, d / 2.0);
+            let strip = bilinear([
+                [2.0, 0.0, lo],
+                [2.0, 0.0, hi],
+                [3.0, 0.0, lo],
+                [3.0, 0.0, hi],
+            ]);
+            assert!(
+                !lies_on_conic(&strip, &turn).unwrap(),
+                "strip off the turn, D = {d:e}"
+            );
+        }
     }
 
     /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
