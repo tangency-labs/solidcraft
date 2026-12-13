@@ -1152,6 +1152,12 @@ impl HeldBody for Loopback {
         )))
     }
 
+    fn point_classes(&self, points: &[[f64; 3]]) -> Option<Result<Vec<solidcraft_kernel_api::body_values::PointClass>, BackendError>> {
+        // solidcore's classification of its own body, all at once: the same as the record's.
+        let points: Vec<solidcore_record::Vec3> = points.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])).collect();
+        Some(self.body.classify_points(&points).map_err(BackendError::from))
+    }
+
     fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
@@ -1599,8 +1605,9 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
-    /// Which side of a held body a point lies on, and where a point lies on one of its faces, are
-    /// its kernel's answers ([`HeldBody::point_class`], [`HeldBody::point_on_face`],
+    /// Which side of a held body a point lies on (one point or many at once), and where a point
+    /// lies on one of its faces, are its kernel's answers ([`HeldBody::point_class`],
+    /// [`HeldBody::point_classes`], [`HeldBody::point_on_face`],
     /// [`HeldBody::point_within_face_outline`]), the same as solidcore's on its own body, with no
     /// record made: points inside, outside, in the hole and on the faces of a drilled box.
     #[test]
@@ -1623,6 +1630,8 @@ mod tests {
             assert_eq!(held.classify_point(p).unwrap(), want, "{p:?}");
         }
         assert_eq!(kinds.len(), 3, "inside, outside and on the boundary: {kinds:?}");
+        // All of them at once ([`HeldBody::point_classes`]): solidcore's batch, in order.
+        assert_eq!(held.classify_points(&points).unwrap(), drilled.classify_points(&points).unwrap());
         // On a face, near one, over the hole's mouth: every face's answers are solidcore's.
         let bits = |p: Option<Vec3>| p.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
         let (mut on, mut within) = (0, 0);
