@@ -3611,6 +3611,49 @@ mod tests {
         assert!((got - 9.1e-6).abs() < 1e-8, "{got}");
     }
 
+    /// A NURB of a whole turn keeps its whole turn where the interval it is given is short of
+    /// one by the rounding of its coordinates (solidcraft#29879). On the rim of a hole 1e-4
+    /// across its radius, 2e5 from the origin, 5.8e-11 of rounding is 3.3e-5 degrees: the
+    /// interval's end and the NURB's are one point to rounding, and taking the interval's end
+    /// opened the circle.
+    #[test]
+    fn a_whole_turn_keeps_its_ends_beside_an_interval_short_by_rounding() {
+        let k = kernel();
+        let rounding = 5.8e-11_f64;
+        for centre in [
+            Vec3::new(12_345.6, -789.0, 4_321.0),
+            Vec3::new(1.0e5, -2.0e5, 5.0e4),
+        ] {
+            for radius in [1.0e-4, 3.0e-4] {
+                let make = |end: f64, nurb: Option<&BSplineCurve>| {
+                    Ellipse::new(
+                        &k,
+                        centre,
+                        Vec3::X,
+                        Vec3::Y,
+                        Extent1d::from_min_max(0.0, end),
+                        radius,
+                        radius,
+                        &EllipseOptions {
+                            nurb,
+                            ..EllipseOptions::default()
+                        },
+                    )
+                    .expect("circle")
+                };
+                let whole = make(360.0, None);
+                let short = 360.0 - rad_to_deg(rounding / radius);
+                let step = make(short, Some(whole.base())).step_interval();
+                assert!(
+                    (step.length() - 360.0).abs() < 1e-9,
+                    "at {centre:?}, radius {radius}: [{}, {}] from [0, {short}]",
+                    step.min(),
+                    step.max()
+                );
+            }
+        }
+    }
+
     /// An arc of the very long section ellipse trimmed inside its interval: its STEP domain,
     /// set from its NURB ends' own angles, puts its STEP points on its NURB points. With the
     /// affine angle those ends were taken micrometres along the curve from where they are.
