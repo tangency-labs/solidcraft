@@ -473,6 +473,14 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::stitch(&own, tol))
     }
 
+    fn join_pieces(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<Body> = bodies.iter().map(|b| Self::own(*b).cloned()).collect::<Option<_>>()?;
+        match crate::join_apart(&own) {
+            Ok(made) => Self::held(Ok(made?)),
+            Err(e) => Some(Err(BackendError::from(e))),
+        }
+    }
+
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
     }
