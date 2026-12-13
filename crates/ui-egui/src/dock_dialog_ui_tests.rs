@@ -565,3 +565,64 @@ fn default_right_preserves_floating_sketch_options() {
     let zone = h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone();
     assert_eq!(zone, Zone::Floating, "default DialogSide::Right must keep manually floated Sketch options floating");
 }
+
+#[test]
+fn default_right_preserves_left_docked_sketch_options_on_sketch_and_image_tool() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::panels::{
+        Destination, InstanceId, LayoutAction, Mutation, RelativePlacement, Size, Zone, next_column_id, next_section_id,
+    };
+
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    assert_eq!(h.app.preferences.dialog_side, crate::prefs::DialogSide::Right);
+
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(8);
+
+    // User manually docks Sketch options on the left while Dialog side stays at the default Right.
+    let instance = InstanceId::new(crate::sketch_palette::INSTANCE_ID).unwrap();
+    let browser_id = InstanceId::new("browser").unwrap();
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let browser = layout.containing(&browser_id).unwrap().clone();
+    let destination = Destination::Relative {
+        section: browser.id,
+        placement: RelativePlacement::AfterColumn,
+        new_section: next_section_id(&layout).unwrap(),
+        new_column: Some(next_column_id(&layout).unwrap()),
+        size: Size { width: 260.0, height: 320.0 },
+    };
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move { instance: instance.clone(), destination }],
+        })
+        .unwrap();
+    h.frames(6);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "setup: Sketch options should be docked on the left"
+    );
+
+    // Starting a new sketch must keep Sketch options docked on the left.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(6);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(8);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "default DialogSide::Right must keep left-docked Sketch options on the left on sketch start"
+    );
+
+    // Starting an image tool (Canvas) must also keep Sketch options docked on the left.
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.insert", "picture.png".into());
+    h.frames(8);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "default DialogSide::Right must keep left-docked Sketch options on the left when starting Canvas"
+    );
+}
