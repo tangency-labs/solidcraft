@@ -1064,8 +1064,8 @@ impl std::fmt::Debug for OutlinePrep {
 }
 
 /// Boundary samples per curve piece of the faces' trims when a body is prepared for its outline
-/// ([`Body::outline_prepared`]).
-pub const OUTLINE_TRIM_SAMPLES: usize = 1024;
+/// ([`Body::outline_prepared`]): kernel-api's, so a build without solidcore names it too.
+pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 
 /// The relative accuracy [`Body::face_area`] asks solidcore for. Its estimate is cautious: on a
 /// cut sphere 1e-6 already lands within 1e-15 of the exact area; 1e-8 keeps a margin for other
@@ -1295,8 +1295,9 @@ impl Body {
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
-    /// any mesh from outside is, an error when they do not hold together.
-    fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
+    /// any mesh from outside is, an error when they do not hold together. Its edges carry the
+    /// seams and smooth joins its kernel flags.
+    pub(crate) fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
@@ -1691,7 +1692,13 @@ impl Body {
                     })
                     .collect::<Result<_>>()?,
             };
-            crate::topology::renumber_history(&given, result, self.topology(), &numberings)
+            // The operands' own topologies, for a history that names faces only: its edges are
+            // read from the faces on each side.
+            let topologies: Vec<Option<crate::topology::BodyTopology<'_>>> = match operands {
+                None => vec![None; given.operands],
+                Some(bodies) => bodies.iter().map(|b| Some(b.topology())).collect(),
+            };
+            crate::topology::renumber_history(&given, result, self.topology(), &numberings, &topologies)
         })())
     }
 

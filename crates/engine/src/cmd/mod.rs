@@ -302,6 +302,8 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
@@ -348,6 +350,8 @@ pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
+#[cfg(test)]
+mod save_refresh_tests;
 #[cfg(test)]
 mod script_tests;
 mod sheet;
