@@ -202,7 +202,9 @@ pub mod result_versions;
 pub mod rigor;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
-pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
+pub use report::{
+    KernelRoute, active_backend, kernel_route, persistent_cache_backend, persistent_cache_kernel, route_spelling, route_spelling_words,
+};
 pub mod sections;
 #[cfg(feature = "solidcore")]
 mod sheets;
