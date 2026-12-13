@@ -2905,6 +2905,18 @@ pub fn graphics_backend_label(backend: &str) -> String {
     }
 }
 
+/// Whether `saved`, the graphics card named in Preferences › Graphics, is `listed`, a card the
+/// graphics API lists. One card has another name under each API: OpenGL adds the driver's
+/// suffix after a slash (`NVIDIA GeForce RTX 3080/PCIe/SSE2`) where Direct3D 12 and Vulkan
+/// don't, so a card chosen under one API is still found after switching to the other. Case is
+/// ignored, as the start-up choice does; a part of a name is never enough.
+pub fn same_graphics_card(saved: &str, listed: &str) -> bool {
+    fn card(name: &str) -> &str {
+        name.split('/').next().unwrap_or(name).trim()
+    }
+    saved.eq_ignore_ascii_case(listed) || (!card(saved).is_empty() && card(saved).eq_ignore_ascii_case(card(listed)))
+}
+
 /// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
 /// isn't a mass unit reads as kilograms, the mass kind's default, and a mass that isn't a number as a dash.
 pub fn show_mass(app: &SolveApp, grams: f64) -> String {
@@ -12159,6 +12171,43 @@ mod tests {
         h.step(&json!({"click":{"handle":"prefs:graphics_card"}})).unwrap();
         h.step(&json!({"click":{"handle":"dialog:list:graphics_card:auto"}})).unwrap();
         assert!(h.app.preferences.graphics_adapter.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card has another name under each graphics API (OpenGL adds `/PCIe/SSE2`): one chosen
+    /// under OpenGL is still the chosen card under Direct3D 12, without the "unavailable" or
+    /// "not used" notice. A card that is really gone still reads Automatic, with the notice.
+    #[test]
+    fn graphics_card_chosen_under_another_api_stays_chosen() {
+        let dx12 = vec![
+            ("Intel(R) UHD Graphics 630".to_string(), "Intel(R) UHD Graphics 630 (IntegratedGpu, Dx12)".to_string()),
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+        ];
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3080/PCIe/SSE2"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "nvidia geforce rtx 3080"), Some(1));
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce RTX 3090/PCIe/SSE2"), None);
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, "NVIDIA GeForce"), None, "a part of the name is not the card");
+        assert_eq!(super::graphics::saved_graphics_card(&dx12, ""), None);
+        let gl = vec![("NVIDIA GeForce RTX 3080/PCIe/SSE2".to_string(), "NVIDIA GeForce RTX 3080/PCIe/SSE2 (DiscreteGpu, Gl)".to_string())];
+        assert_eq!(super::graphics::saved_graphics_card(&gl, "NVIDIA GeForce RTX 3080"), Some(0));
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = dx12;
+        h.app.viewport.adapter = "Dx12 · NVIDIA GeForce RTX 3080".into();
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)"), "the card is shown as chosen: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("is unavailable") || t.contains("was not used")), "no notice: {texts:?}");
+
+        h.app.preferences.graphics_adapter = "Removed GPU".into();
+        let texts = painted_texts(&mut h);
+        assert!(texts.iter().any(|t| t == "Automatic"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("The saved graphics card is unavailable")), "{texts:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
