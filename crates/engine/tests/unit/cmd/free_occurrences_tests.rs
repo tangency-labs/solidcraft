@@ -128,3 +128,67 @@ fn a_design_with_nothing_free_lists_nothing() {
     assert_eq!(r["occurrences"], json!([]), "{r}");
     assert_eq!(r["summary"], json!({"free": 0, "unseated_fasteners": 0}), "{r}");
 }
+
+fn listed(reply: &Value, key: &str) -> Vec<u64> {
+    reply[key].as_array().map(|l| l.iter().filter_map(|o| o["occurrence"].as_u64()).collect()).unwrap_or_default()
+}
+
+/// The mirror image of the rigidly held bracket has no joint of its own, but it follows the
+/// bracket: it is listed apart, with the occurrence it follows, not as free.
+#[test]
+fn a_mirror_image_that_follows_its_source_is_driven_not_free() {
+    let mut s = assembly();
+    let before = run(&mut s, "inspect.free_occurrences", json!({}));
+    assert!(before.get("driven").is_none(), "nothing follows another yet: {before}");
+    let r = run(&mut s, "component.mirror", json!({"components": ["Bracket"], "plane": "YZ"}));
+    let image = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let name = s.doc.occurrences.iter().find(|o| o.id == image).map(|o| o.name.clone()).unwrap();
+
+    let r = run(&mut s, "inspect.free_occurrences", json!({}));
+    assert!(!listed(&r, "occurrences").contains(&image), "the mirror image is not free: {r}");
+    assert_eq!(r["summary"], json!({"free": 3, "unseated_fasteners": 1}), "{r}");
+    assert_eq!(
+        r["driven"],
+        json!([{"occurrence": image, "name": name, "follows": occ(&s, "Bracket"), "follows_name": "Bracket:1", "by": "mirror"}]),
+        "{r}"
+    );
+    // Asked for by name, it is still apart.
+    let r = run(&mut s, "inspect.free_occurrences", json!({"occurrences": [image]}));
+    assert_eq!(r["occurrences"], json!([]), "{r}");
+    assert_eq!(listed(&r, "driven"), vec![image], "{r}");
+}
+
+/// The copies of a component pattern move with their seed: only the seed is free. An occurrence
+/// deleted with `selection.delete` is listed nowhere.
+#[test]
+fn pattern_copies_follow_their_seed_and_deleted_occurrences_are_not_listed() {
+    let mut s = assembly();
+    let loose = occ(&s, "Loose");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Loose"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20}));
+    let copies: Vec<u64> = r["occurrences"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(copies.len(), 2, "{r}");
+
+    let r = run(&mut s, "inspect.free_occurrences", json!({}));
+    let free = listed(&r, "occurrences");
+    assert!(free.contains(&loose), "{r}");
+    assert!(copies.iter().all(|c| !free.contains(c)), "the pattern's copies are not free: {r}");
+    assert_eq!(r["summary"]["free"], 3, "{r}");
+    let mut driven = listed(&r, "driven");
+    driven.sort_unstable();
+    assert_eq!(driven, copies, "{r}");
+    for d in r["driven"].as_array().unwrap() {
+        assert_eq!(d["follows"], json!(loose), "{r}");
+        assert_eq!(d["follows_name"], "Loose:1", "{r}");
+        assert_eq!(d["by"], "pattern", "{r}");
+    }
+
+    // A copy and a free nut deleted: neither is listed any more.
+    let nut = occ(&s, "Nut free");
+    run(&mut s, "selection.delete", json!({"occurrences": [copies[0], nut]}));
+    let r = run(&mut s, "inspect.free_occurrences", json!({}));
+    let everywhere: Vec<u64> = listed(&r, "occurrences").into_iter().chain(listed(&r, "driven")).collect();
+    assert!(!everywhere.contains(&copies[0]) && !everywhere.contains(&nut), "deleted occurrences are not listed: {r}");
+    let free_names: Vec<&str> = r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["name"].as_str()).collect();
+    assert_eq!(free_names.iter().filter(|n| n.starts_with("Loose:")).count(), 1, "{r}");
+    assert!(!free_names.contains(&"Nut free:1"), "{r}");
+}
