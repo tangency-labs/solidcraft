@@ -202,7 +202,9 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         h.app
             .session
             .edit_drawing("drawing.sheet.set", |drawing| {
-                std::sync::Arc::make_mut(&mut drawing.sheets[0]).border = None;
+                let sheet = std::sync::Arc::make_mut(&mut drawing.sheets[0]);
+                sheet.set_title_block(None);
+                sheet.border = None;
                 Ok(())
             })
             .unwrap();
