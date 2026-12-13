@@ -260,6 +260,11 @@ pub fn revolve_joining_arcs_and_curves(
 /// ten-thousandth of a millimetre is far below any shape someone draws on purpose.
 const AXIS_SNAP: f64 = 1e-4;
 
+/// How near the axis a point is on it once snapped: the axis edges of adjacent profiles join
+/// where their ends are this near it, and an end [`cad_geom::sketch::loop_ends_onto_line`]
+/// moves lands this near.
+const ON_AXIS: f64 = 1e-9;
+
 enum RevolveProfile<'a> {
     AsDrawn,
     JoinArcs,
@@ -335,6 +340,16 @@ fn revolved<T>(
     let mut out = Vec::new();
     for r in regions {
         region_ok(r)?;
+        // The profile's segments as drawn, numbered as below: whether two segments are one
+        // curve is asked of these, as moving an end onto the axis leaves a span the caller's
+        // curves no longer hold.
+        let drawn: Vec<Seg2> = numbered::profile_loops(std::slice::from_ref(r)).flat_map(|l| l.segs.iter().copied()).collect();
+        // An ellipse's or arc's end the sketch solver left a hair past the axis goes onto it
+        // (tangency-labs/solidcore#3598).
+        let r = &Region2 {
+            outer: Loop2 { segs: cad_geom::sketch::loop_ends_onto_line(&r.outer.segs, axis_origin, d, AXIS_SNAP, ON_AXIS) },
+            holes: r.holes.clone(),
+        };
         // Points on the axis go exactly onto it, so the sweep does not create hair-thin faces.
         // An arc's end moves only within solver tolerance, since moving it would leave a gap
         // next to the arc. A corner between two lines moves within AXIS_SNAP (#17528).
@@ -359,7 +374,7 @@ fn revolved<T>(
         // Adjacent profiles revolved together leave the axis edge split where they met: one
         // edge again, so the builders for a profile with an edge on the axis take it (swept
         // pieces of the axis are zero-area faces that booleans fail on).
-        let on_axis = |p: Vec2| d.cross(p - axis_origin).abs() < 1e-9;
+        let on_axis = |p: Vec2| d.cross(p - axis_origin).abs() < ON_AXIS;
         let axis_run = |s: &Seg2, t: &Seg2| {
             let (a, b, c) = (s.start(), s.end(), t.end());
             on_axis(a) && on_axis(b) && on_axis(c) && (b - a).dot(c - b) > 0.0
@@ -391,15 +406,38 @@ fn revolved<T>(
             out.push(each(RevolutionPlan { pieces, origin: o, axis, angle })?);
             continue;
         };
-        // Pieces of one curve: free-form segments of one degree that the caller says are one curve. Each loop
-        // starts where such a run starts, so no run wraps round its end.
+        // Pieces of one curve: free-form segments of one degree that the caller says are one curve,
+        // asked of each segment as drawn (run the way the loop now runs). Each loop starts where
+        // such a run starts, so no run wraps round its end.
         let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
-        let numbered = given.oriented().map_loops(|l| l.starting_a_run(joins));
-        let mut swept = crate::smlib_sweeps::pieces(numbered.loops());
+        let as_drawn = |l: &NumberedLoop, reversed: bool| NumberedLoop {
+            lp: Loop2 {
+                segs: (l.lp.segs.iter().enumerate())
+                    .map(|(i, s)| match (l.numbers(i), reversed) {
+                        ([n], false) => drawn.get(*n).copied().unwrap_or(*s),
+                        ([n], true) => drawn.get(*n).map_or(*s, |d| d.reversed()),
+                        _ => *s,
+                    })
+                    .collect(),
+            },
+            from: l.from.clone(),
+        };
+        // Which loops orienting runs the other way ([`NumberedLoop::oriented`]).
+        let reversed: Vec<bool> = std::iter::once(!given.outer.lp.is_ccw()).chain(given.holes.iter().map(|h| h.lp.is_ccw())).collect();
+        let mut loops = Vec::new();
+        for (l, reversed) in given.oriented().loops().zip(reversed) {
+            let (mut swept, mut seen) = (l.clone(), as_drawn(l, reversed));
+            if let Some(k) = seen.run_start(joins) {
+                swept.rotate_left(k);
+                seen.rotate_left(k);
+            }
+            loops.push((swept, seen));
+        }
+        let mut swept = crate::smlib_sweeps::pieces(loops.iter().map(|(l, _)| l));
         let mut k = 0;
-        for l in numbered.loops() {
+        for (l, seen) in &loops {
             for i in 1..l.lp.segs.len() {
-                if let (Some(s), Some(t)) = (l.lp.segs.get(i - 1), l.lp.segs.get(i))
+                if let (Some(s), Some(t)) = (seen.lp.segs.get(i - 1), seen.lp.segs.get(i))
                     && let Some(x) = swept.get_mut(k + i)
                 {
                     x.joins_previous = joins(s, t);
@@ -1307,8 +1345,8 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// `joins` as [`LoftJoins`] says. Without rails, each run of one curve that the sections' matching
 /// keeps (`solidcore_ops::sweep::match_loft_section_runs`) is skinned as one curve, so points pair
 /// by that curve's own parameter and the walls are as smooth as the sections; with one or two
-/// guide rails, the stations are made from those runs too. Along three or more rails the pieces
-/// stay curves of their own, as [`loft_with_rails`] takes them.
+/// guide rails, the stations are made from those runs too, and along three or more rails
+/// solidcore's railed skin takes those runs (#25084).
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default())
 }
@@ -1349,11 +1387,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
         }
-        // Along three or more rails every piece stays a curve of its own, as before #17014:
-        // solidcore's railed skin fails on a closed section given as one curve ("decompose_to_bez:
-        // index out of range" for the fuselage of `a_fuselage_lofted_along_four_rails_can_be_shelled`).
-        let (_, _, loops, first) = loft_start(sections, None, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
+        // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
+        // one curve (#25084).
+        let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some());
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are

@@ -26,15 +26,42 @@ use crate::params::{self, MAX_STRING_LIST, json_brief};
 #[schemars(deny_unknown_fields)]
 pub struct ConfigTableParams {}
 
+/// Read the configuration table, optionally leaving out its cell values and rules.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigTableReadParams {
+    /// `short` returns column keys, row ids and names, the row count and active row. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
 /// Switch to a configuration row: its parameter values, suppressions, materials and appearances
-/// are set, and its rules run. Refused, with nothing changed, when a feature that builds now
-/// would fail in it.
+/// are set, and its rules run. Always switched to, so a row can be opened and fixed whatever
+/// fails in it (#28994): failing features in `errors`, and on the row (`failures`, `warnings`,
+/// `sketches`) also the joints it breaks, the face colours it can't place, and sketches that
+/// keep their last shape. `refuse_failures` refuses such a row instead, changing nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRowParams {
     /// The row, by name or by id.
     #[serde(deserialize_with = "row")]
     pub row: RowRef,
+    /// Refuse the switch, changing nothing, when a feature or sketch that builds now would fail
+    /// in the row, as switching did before #28994. For a caller that must not leave the design
+    /// on a row that fails, such as finishing an edit in place.
+    #[serde(default)]
+    pub refuse_failures: bool,
+}
+
+/// Activate a configuration, optionally returning only its active row, errors and body changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigActivateParams {
+    #[serde(flatten)]
+    pub row: ConfigRowParams,
+    /// `short` omits the table, rule trace and style records. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
 }
 
 /// Take the design's current values into a configuration row: each of its cells becomes what the
@@ -210,14 +237,14 @@ pub struct ConfigRowEditParams {
     pub reply: Option<RowReplyKind>,
 }
 
-/// How `config.row` replies.
+/// How configuration commands reply.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RowReplyKind {
-    /// The whole table, as `config.table` gives it.
+    /// The command's complete result.
     #[default]
     Full,
-    /// An acknowledgment of the row edited.
+    /// A compact summary of the result.
     Short,
 }
 
@@ -799,6 +826,33 @@ pub struct ConfigTableRow {
     pub name: String,
     /// Its cell for each column, by column key.
     pub values: BTreeMap<String, String>,
+    /// What went wrong the last time it was built in this session.
+    #[serde(flatten)]
+    pub problems: RowProblems,
+}
+
+/// What a configuration row's rebuild left wrong, `<name>: <message>` each, from the last time
+/// the row was built in this session: switched to, previewed or rebuilt with
+/// `config.rebuild_all`, and for the active row while the design matches it. A list empties
+/// once the row builds without that kind of problem; never saved (#28994).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+pub struct RowProblems {
+    /// Features and sketches that failed: nothing built.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+    /// Features that built with a warning, such as a fillet reduced to fit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Sketches that couldn't be solved and kept their last shape, or have a warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketches: Vec<String>,
+}
+
+impl RowProblems {
+    /// Nothing went wrong.
+    pub fn is_empty(&self) -> bool {
+        self.failures.is_empty() && self.warnings.is_empty() && self.sketches.is_empty()
+    }
 }
 
 /// What `config.row` returns: the whole table, or with `reply: short` an acknowledgment of the row.
@@ -825,12 +879,91 @@ pub struct ConfigRowReply {
     pub param_warnings: Vec<String>,
 }
 
+/// Rebuild every configuration row on a copy of the design, one after another, and remember on
+/// each row the features and sketches that fail in it (the table's `failures`). The design and
+/// its history are unchanged.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigRebuildAllParams {}
+
+/// What `config.rebuild_all` returns: the table with each row's `failures`, `warnings` and
+/// `sketches`, and how many rows have failures and how many other problems only.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRebuildAll {
+    #[serde(flatten)]
+    pub table: ConfigTable,
+    /// How many rows fail to rebuild.
+    pub failed: usize,
+    /// How many rows build, but with feature warnings or unsolved sketches.
+    pub warned: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` and `config.rules` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTableReply {
     #[serde(flatten)]
     pub table: ConfigTable,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `config.table` returns: the full table by default, or its row and column names.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigTableOutput {
+    Full(ConfigTableReply),
+    Short(ConfigTableSummary),
+}
+
+/// A configuration table without cells, rules, rebuild problems or style records.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigTableSummary {
+    pub columns: Vec<String>,
+    pub rows: Vec<ConfigRowSummary>,
+    pub row_count: usize,
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A row's fixed id and name, in table order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowSummary {
+    pub id: u64,
+    pub name: String,
+}
+
+/// What `config.activate` returns: the full activation by default, or its essential results.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigActivationOutput {
+    Full(ConfigActivation),
+    Short(ConfigActivationSummary),
+}
+
+/// The activated row and its failures, without repeating the configuration table.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigActivationSummary {
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    pub row_count: usize,
+    /// The same feature failures as the full activation reply.
+    pub errors: Vec<String>,
+    /// The active row's failures (including joints and face colours), warnings and sketch problems.
+    #[serde(flatten)]
+    pub problems: RowProblems,
+    /// Why the style columns could not be applied, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style_error: Option<String>,
+    pub created_bodies: Vec<String>,
+    /// Existing solids whose exact geometry or topology differs, and mesh bodies whose held shape was replaced.
+    pub changed_bodies: Vec<String>,
+    pub removed_bodies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

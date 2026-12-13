@@ -25,6 +25,23 @@ pub(super) fn shell_offset(
     open: &[FaceId],
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
+    let cavity = private_cavity(kernel, source, options, open)?;
+    adopt(cavity, caller)
+}
+
+/// The cavity of `source` (`open` kept) under private notifications: it carries the
+/// source's attributes and names its geometry by its own private identities, and is not
+/// yet registered with any caller ([`adopt`]).
+///
+/// # Errors
+///
+/// Those of the offset and of the attribute stores.
+pub(super) fn private_cavity(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -57,6 +74,11 @@ pub(super) fn shell_offset(
     };
     let outcome = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
+        attributes::clear_offset_roles_in_store(
+            source,
+            private.original_key_of,
+            private.attributes,
+        )?;
         let mut executive = configured_shell_executive(source, options, open);
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
@@ -70,6 +92,17 @@ pub(super) fn shell_offset(
     let mut cavity = outcome?;
     attributes::write_back_attributes(&mut cavity, &attributes::result_key, &store)?;
     attributes::record_result_owners(&mut cavity, &attributes::result_key)?;
+    Ok(cavity)
+}
+
+/// Registers the finished private `cavity` in `caller`'s reserved result namespace: its
+/// geometry owners are rebound from the identities it names them by, and its records and
+/// attributes are seeded under the caller's result keys.
+///
+/// # Errors
+///
+/// Those of the attribute stores.
+pub(super) fn adopt(mut cavity: Brep, caller: &mut OffsetNotifications<'_>) -> Result<Brep> {
     let owners: BTreeMap<_, _> = attributes::live_entities(&cavity)
         .into_iter()
         .map(|entity| (entity, cavity.owner_identity(entity)))

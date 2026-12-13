@@ -54,6 +54,7 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
+use crate::geom::tol::scaled_zero2;
 use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -388,6 +389,35 @@ fn tangent_circle_at_axis(
     )?)))
 }
 
+/// Axial parameters of line endpoints that already bound the profile on the axis.
+/// A circular end near one of these joints represents the same pole. The small
+/// radius of a circular end alone does not distinguish a pole from a narrow bore.
+fn axis_joints(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    origin: Point3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<Vec<f64>> {
+    let mut joints = Vec::new();
+    for curve in curves.iter().flatten() {
+        k.check_cancelled(OP)?;
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let start = ends.start - origin;
+        let end = ends.end - origin;
+        let zero = scaled_zero2(&start, &end).min(tolerance);
+        joints.extend([start, end].into_iter().filter_map(|point| {
+            let (distance, parameter) = line_point_distance(Point3::ZERO, axis, point);
+            (distance <= zero && parameter.is_finite()).then_some(parameter)
+        }));
+    }
+    joints.sort_by(f64::total_cmp);
+    Ok(joints)
+}
+
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
     match item {
         EntityRef::Region(i) => Ok(SweepEntity::Region(b, i)),
@@ -634,12 +664,20 @@ impl PrimitiveCreation {
                 PrimitiveFailure::AxisNormalToProfile,
             ));
         }
-        a.set_editing(brep, true)?;
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
         // profile too. Keep its seam unless a tangent circle needs it at the pole.
         let single_curve = curves.len() == 1;
+        let joints =
+            if curves.iter().flatten().any(
+                |curve| matches!(curve.kind(), CurveKind::Ellipse(arc) if arc.is_circle_class()),
+            ) {
+                axis_joints(a.kernel(brep)?, curves, axis_base, axis, tolerance)?
+            } else {
+                Vec::new()
+            };
+        a.set_editing(brep, true)?;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -653,14 +691,27 @@ impl PrimitiveCreation {
             let ends = curve.ends(a.kernel(brep)?)?;
             let (start_dist, _) = line_point_distance(axis_base, axis, ends.start);
             let (end_dist, _) = line_point_distance(axis_base, axis, ends.end);
+            // A full circle of radius r has 4-chord polygon length 4 * sqrt(2) * r (and 5-chord
+            // 10 * sin(pi/5) * r, circumference 2 * pi * r); once 4 * sqrt(2) * r < tolerance,
+            // make_face_with_curves drops the circle edge as shorter than tolerance, so a profile
+            // vertex that close to the axis closes onto the axis for a 360-degree revolution
+            // (#31024).
+            let axis_collapse = tolerance / (4.0 * std::f64::consts::SQRT_2);
             let length_scale = max4(start_dist, end_dist, length, EFF_ZERO_SQRT);
             let angle_tol = a.brep(brep)?.tolerance() / length_scale * (180.0 / PI);
             let mut face = None;
-            if curve.is_linear(a.kernel(brep)?, EFF_ZERO, false)?.linear {
+            let is_linear = curve.is_linear(a.kernel(brep)?, EFF_ZERO, false)?.linear;
+            if is_linear && start_dist < axis_collapse && end_dist < axis_collapse {
+                // Both ends lie within the collapsed axis band: the entire segment lies on the
+                // axis for the revolved solid and sweeps no wall.
+                *slot = None;
+                continue;
+            }
+            if is_linear {
                 let mut tangent = ends.end - ends.start;
                 tangent /= tangent.length();
                 if tangent.is_perpendicular_to(axis, angle_tol) {
-                    let zero = crate::geom::tol::scaled_zero2(&ends.start, &ends.end);
+                    let zero = scaled_zero2(&ends.start, &ends.end);
                     let param = line_closest_point(axis_base, axis, ends.start);
                     let origin = axis_base + param * axis;
                     if start_dist > end_dist {
@@ -669,7 +720,7 @@ impl PrimitiveCreation {
                     let mut frame = Axis2Placement::IDENTITY;
                     frame.set_canonical(origin, tangent, axis.cross(tangent))?;
                     let mut circles = Vec::new();
-                    if start_dist > zero {
+                    if start_dist > zero && start_dist >= axis_collapse {
                         circles.push(Curve::from(Ellipse::create_canonical_circle(
                             a.kernel(brep)?,
                             &frame,
@@ -678,7 +729,7 @@ impl PrimitiveCreation {
                             None,
                         )?));
                     }
-                    if end_dist > zero {
+                    if end_dist > zero && end_dist >= axis_collapse {
                         circles.push(Curve::from(Ellipse::create_canonical_circle(
                             a.kernel(brep)?,
                             &frame,
@@ -687,12 +738,19 @@ impl PrimitiveCreation {
                             None,
                         )?));
                     }
-                    let infinite = a
-                        .brep(brep)?
-                        .infinite_region()
-                        .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoRegion))?;
-                    let tolerance = a.brep(brep)?.tolerance();
-                    ignore_status(a.planar_face((brep, infinite), circles, tolerance, &mut face))?;
+                    if !circles.is_empty() {
+                        let infinite = a
+                            .brep(brep)?
+                            .infinite_region()
+                            .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoRegion))?;
+                        let tolerance = a.brep(brep)?.tolerance();
+                        ignore_status(a.planar_face(
+                            (brep, infinite),
+                            circles,
+                            tolerance,
+                            &mut face,
+                        ))?;
+                    }
                     *slot = None;
                 }
             }
@@ -701,6 +759,25 @@ impl PrimitiveCreation {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
                     let tolerance = a.brep(brep)?.tolerance();
+                    // A linear segment with one end inside the circle-collapse radius of the axis
+                    // closes to an exact apex on the axis before analytic recognition so its cone
+                    // has a true pole rather than a sub-tolerance rim dropped by
+                    // `make_face_with_curves` (#31024).
+                    let snapped_line = if is_linear
+                        && (start_dist < axis_collapse) != (end_dist < axis_collapse)
+                    {
+                        ends_on_axis(
+                            a.kernel(brep)?,
+                            curve,
+                            axis_base,
+                            axis,
+                            axis_collapse,
+                            &joints,
+                        )?
+                    } else {
+                        None
+                    };
+                    let curve = snapped_line.as_ref().unwrap_or(curve);
                     let reseamed = if single_curve {
                         tangent_circle_at_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
                     } else {
@@ -722,16 +799,21 @@ impl PrimitiveCreation {
                     let rev = if let Some(surface) = analytic {
                         Some(surface)
                     } else {
-                        // Not upstream (#17204): a B-spline end within the B-rep's
+                        // Not upstream (#17204): a spline or arc end within the B-rep's
                         // tolerance of the axis is on it for the body, so the surface
                         // of revolution turns the curve with that end's control point
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
                         let moved = match curve.kind() {
-                            CurveKind::BSpline(_) => {
-                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
-                            }
+                            CurveKind::BSpline(_) | CurveKind::Ellipse(_) => ends_on_axis(
+                                a.kernel(brep)?,
+                                curve,
+                                axis_base,
+                                axis,
+                                tolerance,
+                                &joints,
+                            )?,
                             _ => None,
                         };
                         let profile = moved.unwrap_or_else(|| curve.clone());
