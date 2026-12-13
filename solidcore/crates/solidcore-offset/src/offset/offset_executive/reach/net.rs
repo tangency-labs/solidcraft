@@ -297,13 +297,7 @@ impl Net {
         }
         if let Some(blend) = surface.procedural_blend() {
             if let Some(round) = blend.exact() {
-                match round.recertify(k, surface) {
-                    Ok(_) => {}
-                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                        return Err(e)
-                    }
-                    Err(_) => return Ok(None),
-                }
+                round.recertify(k, surface)?;
             } else if blend.draft().is_none() {
                 return Ok(None);
             }
