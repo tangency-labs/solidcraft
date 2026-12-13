@@ -415,6 +415,53 @@ fn a_profile_over_its_budget_fills_at_a_coarser_bound() {
     assert!(crate::sketch_display::display_region_within(&disc.region, &ss.plane, &proj, ppp, 3).is_none(), "three vertices can't fill a circle");
 }
 
+/// A piece that continues a loop is lent the vertex it shares with the piece before, so a
+/// boundary fits wherever the vertices it keeps do. A square of four lines keeps its four
+/// corners and the first again, where the loop closes: five vertices. It was refused at five,
+/// as the last line's first chord still asked for two with only one left; four can't hold it.
+#[test]
+fn a_profile_fills_within_exactly_the_vertices_it_keeps() {
+    let mut h = Harness::new();
+    let sid = circle(&mut h);
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let ppp = h.app.viewport.pixels_per_point();
+    let corners = [Vec2::new(-0.5, -0.5), Vec2::new(0.5, -0.5), Vec2::new(0.5, 0.5), Vec2::new(-0.5, 0.5)];
+    let square = cad_values::Region2 { outer: cad_values::Loop2::polygon(&corners), holes: Vec::new() };
+    let display = crate::sketch_display::display_region_within(&square, &ss.plane, &proj, ppp, 5).expect("the square fits in five vertices");
+    assert_eq!(display.outer.segs.len(), 4);
+    assert!(crate::sketch_display::display_region_within(&square, &ss.plane, &proj, ppp, 4).is_none(), "four can't hold the closing vertex");
+}
+
+/// Profiles too large to fill at any bound don't leave a sketch's curves undrawn: the fills
+/// are sampled first when the scene is cached, and those failing at every bound used the whole
+/// budget the curves share. Each such polygon of 20,000 lines, more than the 16,384 vertices a
+/// fill may take, visits nodes at every bound; the fills now stop at their share.
+#[test]
+fn fills_too_large_to_draw_leave_the_curves_their_budget() {
+    let mut h = Harness::new();
+    let sid = circle(&mut h);
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let ppp = h.app.viewport.pixels_per_point();
+    let n = 20_000;
+    let corners: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / n as f64;
+            Vec2::new(0.8 * angle.det_cos(), 0.8 * angle.det_sin())
+        })
+        .collect();
+    let huge = cad_values::Region2 { outer: cad_values::Loop2::polygon(&corners), holes: Vec::new() };
+    let mut budget = crate::sketch_display::Uncached::default();
+    for _ in 0..32 {
+        assert!(budget.profile(&huge, &ss.plane, &proj, ppp).is_none(), "a fill over its budget at every bound");
+    }
+    assert!(!ss.sketch.curves.is_empty());
+    assert!(!budget.curve(&ss.sketch, 0, &ss.plane, &proj, ppp).is_empty(), "the circle is still drawn");
+}
+
 /// T-5058: a curve's exact pieces are cut once per model state. Another view samples the curve
 /// again but keeps its pieces, the dash pattern drawn from them is the one cut on the spot, and a
 /// new state cuts them again. Cutting a projected 500-point rim on every frame the view moved

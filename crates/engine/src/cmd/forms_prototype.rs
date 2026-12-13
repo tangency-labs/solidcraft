@@ -2481,11 +2481,7 @@ mod tests {
             let support = state.body("Support").unwrap();
             let face = crate::kernel::face_geometry(&support.body, top).unwrap();
             let span = crate::kernel::face_parameter_span(&support.body, top).unwrap();
-            let eval = |u: f64, v: f64| {
-                solidcraft_geom::tess::from_kernel(
-                    face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0,
-                )
-            };
+            let eval = |u: f64, v: f64| face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0;
             // Native planar derivatives establish the expected physical frame
             // independently of Profile's finite-difference grid_frame helper.
             let native_u = (eval(1.0, 0.0) - eval(0.0, 0.0)).normalized().unwrap() * if reverse_u { -1.0 } else { 1.0 };
@@ -2593,9 +2589,8 @@ mod tests {
         for j in 0..=2 {
             for i in 0..=3 {
                 let uv = [1.0 - j as f64 / 2.0, i as f64 / 3.0];
-                let expected = solidcraft_geom::tess::from_kernel(
-                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0,
-                );
+                let expected =
+                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0;
                 assert!(profile.rest[j * 4 + i].dist(expected) < 1e-9);
             }
         }
@@ -2785,7 +2780,8 @@ mod tests {
         let finish = session.execute("form.prototype.commit", &json!({"operation":"cut","targets":["Stock"],"tolerance":0.05})).unwrap();
         let id = finish["feature"].as_u64().unwrap();
         let result = session.model.result(id).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result.warning);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some("the cut removes all of `Stock`"));
         assert!(result.state.bodies.is_empty());
         session.execute("edit.undo", &json!({})).unwrap();
         assert!(session.model.state().body("Stock").is_some());

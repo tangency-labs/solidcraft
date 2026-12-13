@@ -2409,3 +2409,39 @@ fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
         assert!(pages.contains_rect(row), "{handle} at {row:?} is inside the list {pages:?}");
     }
 }
+
+/// What a card reports it wanted beyond its room (`Panel::wanted_height`, which places a card
+/// docked by its bottom edge): the body the room cut off; nothing for a body held to a set height
+/// or row count, which hides the rest by design; nothing once the card is folded.
+#[test]
+fn a_card_wants_only_the_height_its_room_cut_off() {
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 300.0));
+    let side = crate::frame::Side::Right;
+    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+    let id = egui::Id::unique("wanted_height");
+    let draw = |shape: &dyn Fn(Panel<'static>) -> Panel<'static>, collapsed: bool| {
+        for _ in 0..3 {
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let panel = shape(Panel::new("Hole", id, anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side)));
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading =
+                        FeatureOptions { icon: "hole", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
+                    let mut folded = collapsed;
+                    panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
+                        for row in 0..40 {
+                            text(ui, &format!("Row {row}"), Text::Note("row"));
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
+                });
+            });
+        }
+        Panel::wanted_height(&ctx, id)
+    };
+    assert!(draw(&|p| p, false) > 100.0, "a long body in a short room wants the rest");
+    assert_eq!(draw(&|p| p, true), 0.0, "folded, it wants nothing");
+    assert!(draw(&|p| p, false) > 100.0);
+    assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
+    assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
+}

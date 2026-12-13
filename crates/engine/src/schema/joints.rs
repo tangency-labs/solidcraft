@@ -1033,7 +1033,8 @@ pub struct EditConstraintParams {
 /// Add a joint between two occurrences that stay where they are: its frame is a joint origin
 /// (`at`, default b's origin), and the joint starts with the origins coinciding as they are. An
 /// origin on a or b is kept on its face or hole there, so the joint follows it as the design
-/// changes. One undo step.
+/// changes; a circle's also takes the other part's hole or pin centred there on the same axis,
+/// when it has one, so the joint follows both. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = as_built_required)]
 pub struct AsBuiltJointParams {

@@ -669,6 +669,36 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
 }
 
+/// A motion study that keys a joint whose picked face is gone exports samples that all stand
+/// still. The export now lists that joint under `unmoved`, as `motion.play` does, and leaves the
+/// list out when every keyed joint can move.
+#[test]
+fn an_export_of_a_study_keying_a_joint_whose_face_is_gone_says_why_the_samples_stand_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 2, "keys": [{"joint": "Hinge", "points": [[0, 0], [2, 90]]}]}));
+    let moves = |r: &Value| {
+        let at = |k: usize| r["samples"][k]["positions"].to_string();
+        at(0) != at(2)
+    };
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(moves(&r) && r.get("unmoved").is_none(), "{r}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(!moves(&r), "the joint cannot turn B: {r}");
+    let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unmoved.len() == 1 && unmoved[0]["name"] == "Hinge" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("no longer exists")),
+        "{r}"
+    );
+}
+
 /// The session keeps what the last solve after a change said of each joint it left out, for the
 /// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
 /// joint, cleared by its undo, set again by the redo, gone with the joint.
@@ -703,6 +733,29 @@ fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
     run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
     s.accept_computed(copy).unwrap();
     assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+}
+
+/// A trace of a joint whose picked face is gone stood still and said nothing of why, where Drive
+/// Joints and Play give the reason and Sweep refuses with it. Its reply now lists the joint and
+/// why, as Play's `unmoved` does, and Keep Motion Trace names it when it refuses. A trace that
+/// moves lists nothing.
+#[test]
+fn a_trace_of_a_joint_whose_face_is_gone_says_why_the_point_stands_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let p = json!({"occurrence": "B", "point": [30, 10, 0], "joint": "Hinge", "from": 0, "to": 90, "samples": 3});
+    let moving = run(&mut s, "motion.trace", p.clone());
+    assert!(moving.get("unmoved").is_none(), "{moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let traced = run(&mut s, "motion.trace", p.clone());
+    assert_eq!(traced["unmoved"][0]["name"], "Hinge", "{traced}");
+    assert!(traced["unmoved"][0]["reason"].as_str().is_some_and(|r| r.contains("no longer exists")), "{traced}");
+    let refused = s.execute("motion.trace.keep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not move (Hinge: joint origin: the face") && refused.contains("no longer exists"), "{refused}");
 }
 
 #[test]
@@ -977,6 +1030,26 @@ fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
     assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
     assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
     assert!(!s.moved_uncaptured(), "the view still reads as shown");
+    // Still only the view shown, so a save keeps the design's model (#30315).
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive");
+}
+
+/// #30315: after a joint solve with a view shown, the followed entry can differ in its last bit
+/// from the view's placement worked out again (as for these numbers), so the view no longer reads
+/// as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_joint_solve_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0.3, 0, 0.13]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5.92}));
+    // The last bit depends on the platform's float results, so the mismatch is noted, not
+    // asserted: where the two agree, the save below must keep the cache all the same.
+    if crate::cmd::motion::shows_exploded_view(&s) {
+        eprintln!("note: on this platform the entry equals the view worked out again; the mismatch is not exercised");
+    }
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive-rounding");
 }
 
 #[test]
@@ -3099,8 +3172,6 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
-    // Author the study and route before driving any joint. In particular, a rebuild during
-    // authoring must not consume the new value stored by a drive that didn't move the turret.
     let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
     run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let fixed = Vec3::new(0.0, 0.0, 2.0);
@@ -3113,16 +3184,19 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         ]}),
     );
     assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
     assert!(r.get("dof").is_none() && r.get("fixed").is_none(), "quiet: {r}");
-    // The value is set and answered in degrees, as asked; the turret stays where it was.
-    assert!((r["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 30.0).abs() < 1e-9 && r["values"][0]["unit"] == "deg", "{r}");
+    // The joint started at zero and the drive could not turn it.
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(30.0), &json!(0.0)), "{r}");
+    assert_eq!(r["values"][0]["unit"], "deg");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "a refused drive changed the design");
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
-    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    // Editing a route changes no joint inputs.
     let placed = s.doc.occurrences.clone();
     run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
     assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
@@ -3138,6 +3212,11 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
     }
     assert_eq!(s.doc.cable_routes.len(), 1);
+    // #30841: an unrelated parameter forces a fresh solve, unlike a route rename.
+    run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1"}));
+    assert!(near(place(&s, "Turret", corner), start), "adding an unused parameter moved the turret");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(place(&reopened, "Turret", corner), start), "reopening moved the turret");
     // A study keying both joints moves the arm and says the turret can't move.
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
@@ -3148,6 +3227,9 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     // Playback and a sampled check must agree about the floating part after the
     // command's refresh, not just in the reply built before the refresh.
     assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let after_play = s.doc.occurrences.clone();
+    run(&mut s, "parameters.add", json!({"name": "another", "expression": "2"}));
+    assert_eq!(s.doc.occurrences, after_play, "a rebuild must keep both the driven arm and the floating turret in place");
     let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
     let lengths = checked["lengths_mm"].as_array().unwrap();
     assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
@@ -3168,6 +3250,29 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(r["moved"] == true && r.get("reason").is_none() && r.get("unconnected").is_none() && r["dof"].is_array(), "{r}");
     assert!(!near(place(&s, "Turret", corner), start));
     assert_eq!(run(&mut s, "joint.list", json!({}))["floating"], json!([]));
+}
+
+#[test]
+fn a_refused_drive_keeps_the_joint_expression_and_does_not_report_reaching_a_limit() {
+    let mut s = two_cubes();
+    pin(&mut s, "revolute", "Base", "A", "B", Vec3::ZERO, Vec3::Z);
+    part(&mut s, "Stand", [50.0, 0.0, 0.0]);
+    part(&mut s, "Dial", [50.0, 0.0, 2.0]);
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "15 deg"}));
+    let at = |name: &str| json!({"occurrence": name, "point": [51, 1, 2], "z": [0, 0, 1]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "name": "Pivot", "type": "revolute", "a": at("Stand"), "b": at("Dial"), "value": "tilt", "limits": [[-45, 45]]
+        }),
+    );
+    let r = run(&mut s, "joint.drive", json!({"joint": "Pivot", "index": 0, "value": 90}));
+    assert_eq!(r["unconnected"], "Stand:1", "{r}");
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(90.0), &json!(15.0)), "{r}");
+    assert!(r["held"].is_null() && r["warnings"].is_null(), "{r}");
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "25 deg"}));
+    assert!((values_of(&s, "Pivot")[0].to_degrees() - 25.0).abs() < 1e-9);
 }
 
 /// Two floating chains whose joints share a name: a filter keeps the chain of the joint it keeps,
@@ -5432,6 +5537,27 @@ fn a_changed_joint_type_keeps_only_its_own_slots() {
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 2);
     assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 1);
+}
+
+/// Effort, velocity, damping and friction are kept per value in N or N m, m/s or rad/s. A type
+/// change that turns a value's angle into a distance drops them, as it drops the value's limit: a
+/// hinge's 2 rad/s kept as a slider's 2 m/s went on to URDF, SDF, MJCF and the simulator.
+#[test]
+fn a_type_change_drops_the_dynamics_of_a_value_that_changes_unit() {
+    let mut s = sleeve();
+    let set = json!({"joint": "Sleeve", "effort": 4.0, "velocity": 2.0, "damping": 0.5, "friction": 0.1});
+    assert!(s.execute("joint.dynamics", &set).is_ok());
+    let velocity = |s: &Session| s.doc.assembly.joints[0].dynamics.first().copied().flatten().and_then(|d| d.velocity);
+    // A revolute's value is the sleeve's angle too: its dynamics stay.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
+    assert_eq!(velocity(&s), Some(2.0));
+    // A slider's is a distance: they go, and the list shows none.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "slider"})).is_ok());
+    assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none), "{:?}", s.doc.assembly.joints[0].dynamics);
+    let list = run(&mut s, "joint.list", json!({}));
+    let value = &list["joints"][0]["values"][0];
+    assert_eq!(value["name"], "distance", "{list}");
+    assert!(value["dynamics"].is_null(), "{list}");
 }
 
 #[test]
@@ -8030,4 +8156,19 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
     // The solve keeps one pair of them where it is; the others float.
     assert_eq!(floating.len(), 9_999);
     assert_eq!(floating[0], json!({"occurrences": ["O80001", "O80002"], "joints": ["J9999"]}));
+}
+
+/// A plane object given by a name that the root and a part both hold, neither of them the active
+/// one, is refused as the bare name is. It must not settle on the root's plane.
+#[test]
+fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Post", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Beam", "parent": "root", "activate": true}));
+    let why = s.execute("joint.origin", &json!({"name": "O", "plane": "Mid"})).unwrap_err().to_string();
+    assert!(why.contains("several planes or axes"), "{why}");
+    assert!(s.doc.assembly.origins.is_empty());
 }

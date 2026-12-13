@@ -406,12 +406,20 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         }
         let surface = match kind {
             SURFACE_PLANE => {
-                let f = frame(
-                    v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_AXIS), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?,
-                );
-                b::Surface::Plane { origin: f.origin, u_axis: f.x_axis, v_axis: f.y_axis }
+                let origin = v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?;
+                let u_axis = v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?;
+                let v_axis = v3(flat.f(FACE_PLANE_Y_AXIS), i, "plane")?;
+                let normal = v3(flat.f(FACE_PLANE_AXIS), i, "plane")?;
+                let derived_v_axis = cross(normal, u_axis);
+                // A coordinate-aligned normal can carry roundoff in its zero components.
+                // In that frame the old cross product can leave second-order terms at zero.
+                let axis_aligned = normal.iter().all(|n| n.abs() == 1.0 || n.abs() <= f64::EPSILON);
+                let use_derived = v_axis
+                    .into_iter()
+                    .zip(derived_v_axis)
+                    .all(|(stored, derived)| stored == derived || (axis_aligned && stored == 0.0 && derived.abs() <= f64::EPSILON * f64::EPSILON));
+                let v_axis = if use_derived { derived_v_axis } else { v_axis };
+                b::Surface::Plane { origin, u_axis, v_axis }
             }
             SURFACE_CYLINDER => b::Surface::Cylinder {
                 frame: frame(
@@ -1105,6 +1113,8 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     // Shells: SMLib's two runtime sides of a closed boundary become one record, its faces as the
     // side in the region that is not material uses them.
     let material = |r: usize| r > 0 && flat.i(REGION_TYPE).get(r) == Some(&0);
+    let any_material = (0..region_shells.len()).any(material);
+    let is_outer = |shell: usize, reg: usize| reg > 0 && region_shells.get(reg).is_some_and(|b| b.start == shell);
     let mut region_of = vec![0usize; n_shells];
     for (r, shells) in region_shells.iter().enumerate() {
         for s in shells.clone() {
@@ -1144,8 +1154,17 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     let other = if *a == s { *b } else { *a };
                     let (here, there) = (region_of.get(s).copied().unwrap_or(0), region_of.get(other).copied().unwrap_or(0));
                     match (material(here), material(there)) {
-                        (false, true) => Side::Solid(other),
+                        (false, true) => Side::Closed(other),
                         (true, false) => continue,
+                        (false, false) if !any_material => match (is_outer(s, here), is_outer(other, there)) {
+                            (false, true) => Side::Closed(other),
+                            (true, false) => continue,
+                            (true, true) => return Err(unsupported("a face between two bounded void regions")),
+                            (false, false) => {
+                                omitted_faces.insert(f);
+                                continue;
+                            }
+                        },
                         (false, false) => {
                             omitted_faces.insert(f);
                             continue;
@@ -1213,8 +1232,9 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
 /// Which runtime shell a record shell is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The material side of a closed boundary.
-    Solid(usize),
+    /// The enclosed side of a closed boundary (a material region, or an enclosed void region of
+    /// an all-void closed sheet).
+    Closed(usize),
     /// A sheet's one shell, both uses of each face in it.
     Sheet(usize),
 }
@@ -1313,7 +1333,7 @@ fn record_regions(
         let list = |s: usize, listed: &mut Vec<u32>| -> Res<()> {
             for (g, group) in groups.iter().enumerate() {
                 let here = match group.side {
-                    Side::Solid(m) => m == s || group.empty.contains(&s),
+                    Side::Closed(m) => m == s || group.empty.contains(&s),
                     Side::Sheet(a) => a == s,
                 };
                 let id = index(g)?;

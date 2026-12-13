@@ -653,6 +653,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             half_turn_flanks: _,
+            drilled_then_sized: _,
             far: _,
             clearance: _,
         } => {
@@ -755,6 +756,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -1117,6 +1119,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         text_params,
         next_component_color_index: _,
         materials,
+        // Display only: which file colour shows over a material's look.
+        file_materials: _,
         print_faces,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,

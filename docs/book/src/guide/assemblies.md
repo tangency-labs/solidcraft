@@ -319,7 +319,10 @@ the exact faces and edges; the meshes only rule out pairs that are too far apart
 left are checked in parallel. `inspect.interference` remains for the overlaps alone: it clears
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
-not checked.
+not checked. `against: "*"` checks `bodies` against every other body. Each overlap
+says whether it is meant to be there (`intent`): `unintended`, or `intended:` and why, when a
+Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
+(`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
@@ -577,7 +580,9 @@ two (or `step` apart), and the first contact is bisected until no part moves mor
 (`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
-they start. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
+its bearing, stands as it started: it is not measured, and the pair is listed in
+`turning_in_place`. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
@@ -915,7 +920,8 @@ number of bodies, when they take the source's names. **Relink Source and Use Its
 the old names (materials, appearances, later features that name the body) follows each body to
 its new name, and the linked feature takes the source design's name when it still had its
 component's. The component's own name stays yours, and a body whose new name another body
-already has keeps its name and is reported in the warnings. Scripts pass `names: "keep"`
+already has takes the first free numbered name, `Name (2)`, as Insert Design would give it, and
+is reported in the warnings. Scripts pass `names: "keep"`
 (the default) or `names: "sync"`; it applies when the whole component is relinked, not to one
 placement shown by `occurrence`, which shows a component made from the new source.
 
