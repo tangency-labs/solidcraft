@@ -106,6 +106,7 @@ component.show_history            the History bar: which features it lists
 component.split_all               component links to part files: split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints in crates/engine/src/cmd/component_extract.rs
 component.unlock                  component locking
 component.update_links            component links
+config.rebuild_all                configuration rebuild bookkeeping; tested in crates/engine/src/cmd/config.rs
 config.update_from_design         configuration table bookkeeping; tested in crates/engine/src/cmd/config.rs
 construct.axis                    builds with the first construct.axis.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.plane                   builds with the first construct.plane.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
@@ -324,6 +325,7 @@ frame.cope                        a retained round-tube cope: geometry in closed
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
 frame.end_plate                   plates joining member ends to other members; tested in crates/engine/src/cmd/frame_tests.rs
 frame.end_plate.inspect           lists the free member ends an Endplate Connector fits: crates/engine/src/cmd/frame_tests.rs
+frame.end_plate.split             moves ends of an Endplate Connector to a new type, no geometry of its own: crates/engine/src/cmd/frame_tests.rs
 frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/src/cmd/frame_tests.rs
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
@@ -376,8 +378,19 @@ layout.reset                      application panel layout; no geometry (engine/
 layout.save                       application panel layout; no geometry (engine/UI/MCP tests)
 layout.workspace.select           application panel layout; no geometry (engine/UI/MCP tests)
 library.apply                     material and appearance libraries
+library.create                    material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.add                 material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.copy                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.edit                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.list                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.remove              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
+library.places.add                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.list               material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.refresh            material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.remove             material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.set                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
 markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs
@@ -463,6 +476,7 @@ plugin.edit                       plugins: reads an existing plugin operation's 
 plugin.grants                     plugins: lists the stored approvals, no geometry; apps/solidcraft-cli/tests/run_results.rs
 plugin.inspect                    plugins: a package's manifest and entries, no geometry; crates/engine/src/plugin/tests.rs
 plugin.install                    plugins: unpacks a plugin .zip into the plugins folder, no geometry; crates/engine/src/plugin/tests.rs
+plugin.last_failure               plugins: the calling plugin's last failed run, no geometry; crates/engine/src/plugin/tests.rs
 plugin.list                       plugins: the installed plugins and their declared inputs; crates/engine/src/plugin/tests.rs
 plugin.precompile                 plugins: compiles an installed plugin into the compile cache, no geometry; crates/craft-plugin-wasm/src/native/tests.rs
 plugin.preview                    plugins: whether the plugin run under way is a dialog's live preview, no geometry; crates/engine/src/plugin/tests.rs
@@ -844,6 +858,7 @@ view.visual_style                 the view: camera, layout, display
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/doc/src/weld_*_tests.rs, and laid on the model in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
+weld.edit                         sets the manufacturing data of weld records, no geometry: crates/engine/src/schema/weld.rs::tests::weld_edit_sets_the_data_of_several_welds_at_once
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
 weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
 weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs

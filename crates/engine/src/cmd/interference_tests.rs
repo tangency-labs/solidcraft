@@ -11,8 +11,8 @@ use solidcraft_geom::Aabb3;
 use solidcraft_kernel::profile::KernelTimes;
 
 use super::{
-    Answer, DEFAULT_BUDGET_S, Job, MAX_BUDGET_S, MAX_CACHED, MAX_INTERFERENCE_PAIRS, MESH_NOT_CHECKED, MassSlot, OPEN_BODY_NOT_CHECKED, Outcome,
-    SLOWEST, Side, excluded_pairs, round_ms, run_jobs,
+    Answer, DEFAULT_BUDGET_S, DeclaredOverlap, Intents, Job, MAX_BUDGET_S, MAX_CACHED, MAX_INTERFERENCE_PAIRS, MESH_NOT_CHECKED, MassSlot,
+    OPEN_BODY_NOT_CHECKED, Outcome, SLOWEST, Side, excluded_pairs, intent_text, round_ms, run_jobs,
 };
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::Unchecked;
@@ -962,6 +962,187 @@ fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
     assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
 }
 
+/// A box moved into another (#overlap check): the step's delta hints the check of the moved box
+/// against the rest, and the check names both boxes with the shared 5 mm cube, where it is and
+/// that nothing says it is meant to be there. Declared with a reason it is intended from then on,
+/// and so is a pair a Combine takes, wherever the Combine stands.
+#[test]
+fn a_box_moved_into_another_is_hinted_named_and_told_unintended() {
+    use crate::step_delta::StepState;
+    let mut s = Session::default();
+    cube(&mut s, "Box1", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Box2", 10.0, [20.0, 0.0, 0.0]);
+    let before = StepState::take(&s, None);
+    run(&mut s, "solid.move", json!({"bodies": ["Box2"], "translate": [-15, 5, 5]}));
+    let delta = before.delta(&StepState::take(&s, Some(&before)));
+    assert_eq!(
+        delta["hint"],
+        r#"Box2 was added or moved; pictures cannot show whether parts overlap: check fit with inspect.interference {"against":"*","bodies":["Box2"]}"#,
+        "{delta}"
+    );
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Box2"], "against": "*"}));
+    assert_eq!(hit_pairs(&i), vec![pair_of("Box1", "Box2")], "{i}");
+    let hit = &i["interferences"][0];
+    assert!((f(&hit["volume_mm3"]) - 125.0).abs() < 1e-6, "5 x 5 x 5 mm: {hit}");
+    for (k, want) in [7.5, 7.5, 7.5].into_iter().enumerate() {
+        assert!((f(&hit["center"][k]) - want).abs() < 1e-6, "{hit}");
+    }
+    assert_eq!(hit["intent"], "unintended", "{hit}");
+    // The whole design says the same.
+    assert_eq!(run(&mut s, "inspect.interference", json!({}))["interferences"][0]["intent"], "unintended");
+
+    // Declared with a reason: left out of this call as any excluded pair, intended from then on.
+    let declared = run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Box2", "Box1", "press fit of the bush"]]}));
+    assert_eq!((declared["count"].as_u64(), declared["pairs_excluded"].as_u64()), (Some(0), Some(1)), "{declared}");
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "intended: declared (press fit of the bush)", "{i}");
+    for bad in [json!([["Box1", "Box2", ""]]), json!([["Box1", "Box2", 3]]), json!([["Box1", "Box2", "x", "y"]])] {
+        assert!(s.execute("inspect.interference", &json!({"exclude_pairs": bad})).is_err(), "{bad}");
+    }
+
+    // A Combine that keeps its tool takes both boxes: their overlap is the one it joins.
+    let mut s = Session::default();
+    cube(&mut s, "Box1", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Box2", 10.0, [5.0, 5.0, 5.0]);
+    cube(&mut s, "Box3", 10.0, [12.0, 12.0, 12.0]);
+    run(&mut s, "solid.combine", json!({"operation": "join", "target": "Box1", "tools": ["Box2"], "keep_tools": true}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let intents: Vec<(String, String)> = i["interferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+            p.sort();
+            (p.join("+"), h["intent"].as_str().unwrap_or("").to_string())
+        })
+        .collect();
+    assert!(intents.contains(&("Box1+Box2".into(), "intended: combined by Combine1".into())), "{i}");
+    assert!(intents.contains(&("Box2+Box3".into(), "unintended".into())), "{i}");
+}
+
+// `inspect.interference` lets go of the kernel forms it makes, as `inspect.clearance` does: the
+// exact box of a body placed with a turn is measured on its SMLib form, which the body kept until
+// the scene changed.
+//
+// Bench: `cargo test -p solidcraft-engine --lib cmd::interference::tests::turned_bodies_kernel_forms_bench -- --ignored --nocapture`.
+
+/// A 20 x 20 x 6 mm plate with four holes as the part `Plate`, placed `cols` x `rows` times turned
+/// 30 degrees about Z: 21 mm apart along X, where neighbours overlap, and 24 mm apart along Y,
+/// where only their boxes meet.
+fn turned_plates(cols: usize, rows: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for at in [[5, 5], [15, 5], [5, 15], [15, 15]] {
+        run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 8, "base": [at[0], at[1], -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for _ in 1..cols * rows {
+        run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [0, 0, 0]}));
+    }
+    // The cosine and sine of 30 degrees.
+    let (c, n) = (0.866_025_403_784_438_6, 0.5);
+    let mut doc = (*s.doc).clone();
+    assert_eq!(doc.occurrences.len(), cols * rows);
+    for (k, o) in doc.occurrences.iter_mut().enumerate() {
+        let (x, y) = ((k % cols) as f64 * 21.0, (k / cols) as f64 * 24.0);
+        o.transform = [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    }
+    Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
+}
+
+/// The bodies of the scene that keep a kernel form.
+fn holding_forms(s: &Session) -> Vec<String> {
+    s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
+}
+
+/// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
+/// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
+/// the forms again.
+#[test]
+fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
+    let p = json!({});
+    let mut s = turned_plates(3, 2);
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 6);
+    let warm = world.bodies[0].name.clone();
+    assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
+    world.bodies[0].body.exact_bounds().unwrap();
+    assert_eq!(holding_forms(&s), vec![warm.clone()]);
+
+    let first = now(&mut s, &p);
+    let reference = old(&mut turned_plates(3, 2), &p);
+    assert_eq!(answer(&first), answer(&reference));
+    assert_eq!(first["count"].as_u64(), Some(4), "{first}");
+    assert_eq!(holding_forms(&s), vec![warm], "only the form held before the call is kept");
+
+    // Without the pairs it kept, the call checks them again on forms made afresh.
+    if let Ok(mut cache) = s.interference_cache.lock() {
+        cache.clear();
+    }
+    assert_eq!(answer(&now(&mut s, &p)), answer(&reference));
+}
+
+/// The resident memory of this process (KiB), 0 where it cannot be read.
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// FNV-1a of `text`, to compare replies to the bit across runs.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
+/// is over every form is let go, then made again on this thread, and the resident memory that
+/// takes is read (indicative: the allocator does not hand freed memory back, so the release
+/// itself shows nothing). The times: `cold_ms` a first call on a scene of its own, kept to the
+/// end; `ms` the measured call, on a second scene; `release_ms` letting go after it of the forms
+/// the call kept; `remake_ms` making them all again. Run with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn turned_bodies_kernel_forms_bench() {
+    let elapsed_ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut first = turned_plates(8, 6);
+    let t = std::time::Instant::now();
+    now(&mut first, &json!({}));
+    let cold_ms = elapsed_ms(t);
+    let mut s = turned_plates(8, 6);
+    let bodies = s.world_state().unwrap().bodies.len();
+    let held_before = holding_forms(&s).len();
+    let rss_before = rss_kib();
+    let t = std::time::Instant::now();
+    let r = now(&mut s, &json!({}));
+    let ms = elapsed_ms(t);
+    let held_after = holding_forms(&s).len();
+    let rss_after = rss_kib();
+    let world = s.world_state().unwrap();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        b.body.release_kernel_form();
+    }
+    let release_ms = elapsed_ms(t);
+    let rss_released = rss_kib();
+    let t = std::time::Instant::now();
+    for b in &world.bodies {
+        assert!(b.body.smlib_refusal().is_none(), "{}", b.name);
+    }
+    let remake_ms = elapsed_ms(t);
+    let forms_kib = rss_kib().saturating_sub(rss_released);
+    println!(
+        "INTERFERENCE_KERNEL_FORMS bodies={bodies} held_before={held_before} held_after={held_after} overlaps={} intersected={} answer_fnv={:016x} forms_kib={forms_kib} kept_kib={} rss_growth_kib={} cold_ms={cold_ms:.1} ms={ms:.1} release_ms={release_ms:.2} remake_ms={remake_ms:.1}",
+        r["count"],
+        r["pairs_intersected"],
+        fnv(&answer(&r)),
+        forms_kib * held_after as u64 / bodies.max(1) as u64,
+        rss_after.saturating_sub(rss_before),
+    );
+    drop(first);
+}
+
 // `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
 // one that answered a pair answers it as checking it again would, without the pair's contact
 // test or boolean. The handler as it was before the cache is kept here as the reference, and
@@ -985,7 +1166,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
     // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing.
-    let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
+    let against_all = p.get("against").and_then(Value::as_str) == Some(super::AGAINST_ALL);
+    let against = if against_all || p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
     let skip = crate::cmd::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = crate::cmd::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = crate::cmd::thread_engagement::ignore_requested(p, cmd)?;
@@ -1002,7 +1184,11 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         if use_envelopes { names.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { names }
     };
     let want: Vec<String> = stand(want);
-    let against: Option<Vec<String>> = against.map(stand);
+    let against: Option<Vec<String>> = if against_all && !want.is_empty() {
+        Some(st.bodies.iter().map(|b| b.name.clone()).filter(|n| envelopes.by_default(n, use_envelopes)).collect())
+    } else {
+        against.map(stand)
+    };
     let in_against = |name: &String| against.as_ref().is_some_and(|a| a.contains(name));
     // Without `bodies`, every body but those in `against`; a body named in both is in both.
     let is_subject = |name: &String| {
@@ -1049,7 +1235,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
         // An envelope around the other body is no finding.
         envelopes.encloses(&a.name, &b.name)
-            || excluded.iter().any(|(x, y)| (matches(x, &a.name) && matches(y, &b.name)) || (matches(x, &b.name) && matches(y, &a.name)))
+            || excluded.iter().any(|e| (matches(&e.a, &a.name) && matches(&e.b, &b.name)) || (matches(&e.a, &b.name) && matches(&e.b, &a.name)))
     };
     let before = pairs.len();
     let pairs: Vec<(usize, usize)> = pairs.into_iter().filter(|&(i, j)| !left_out(i, j)).collect();
@@ -1144,7 +1330,9 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         };
         timed.push((d.ms, time));
         match d.outcome {
-            Outcome::Hit(overlap) => hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap }),
+            Outcome::Hit(overlap) => {
+                hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() })
+            }
             Outcome::Clear => {}
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -1160,15 +1348,22 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
     let mut thread_engagements = Vec::new();
-    let hits = crate::cmd::thread_engagement::ThreadIndex::new(&st).sift(
-        hits,
-        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
-        ignore_engaged,
-        &mut thread_engagements,
-    );
+    let thread_index = crate::cmd::thread_engagement::ThreadIndex::new(&st);
+    let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
+    let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
+    let mut hits = hits;
+    {
+        let intents = Intents::new(s, &st);
+        for h in &mut hits {
+            h.intent = intent_text(intents.why(&h.overlap.a, &h.overlap.b).as_deref());
+        }
+    }
+    s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
+        thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
         checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },
