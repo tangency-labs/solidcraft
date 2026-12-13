@@ -620,7 +620,13 @@ ball sections at its crossings, and the last piece runs on past the end face, wh
 the merge from the rail end on the fixed face to the rail end on the reached face. The rule is
 the definition's: no ball of the round crosses a face of the body. A plan that cannot be
 certified, or a case outside the reach above (an end face that crosses a ball section at a
-smooth edge among them), is not planned and is built as before. Tests:
+smooth edge among them), is not planned and is built as before. Two of the certificates: an
+edge is read as straight only where its curve is proved to be (an analytic line, or a spline
+whose control points lie on its chord), never from samples of it; and the end face is clear of
+a ball section only where the largest distance of the section's whole arc past it, the
+circle's extremum along the face's normal or a foot's, is behind it by more than the
+tolerance, so an end face that passes within the tolerance of a section between its feet is
+not planned either. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
 and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
