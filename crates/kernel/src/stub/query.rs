@@ -155,6 +155,14 @@ impl FaceSurface {
         Err(QueryRefused(NO_KERNEL.into()))
     }
 
+    /// Face `face` of `body`'s surface.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn of_body(_body: &crate::Body, _face: usize) -> Result<FaceSurface, QueryRefused> {
+        Err(QueryRefused(NO_KERNEL.into()))
+    }
+
     /// The surface's parameter domain.
     #[must_use]
     pub fn domain(&self) -> [[f64; 2]; 2] {

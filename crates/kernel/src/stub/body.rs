@@ -2355,6 +2355,7 @@ mod tests {
             angle: 0.0,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
+        assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());
     }
 
     fn export_mesh_refuses(body: &Body) -> bool {
