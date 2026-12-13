@@ -188,11 +188,19 @@ mod imp {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
         }
         let chord = (body.size() * 2e-3).max(1e-3);
-        let mesh = body.mesh(&crate::MeshTolerance::chord(chord))?;
+        let tolerance = crate::MeshTolerance::chord(chord);
+        // A body another kernel holds and meshes: its edges are flagged as its kernel flags them,
+        // and no record of it is made to measure them again.
+        let held = body.held_mesh(&tolerance);
+        let flagged = held.is_some() || body.mesh_flagged_for_itself();
+        let mesh = match held {
+            Some(mesh) => mesh?,
+            None => body.mesh(&tolerance)?,
+        };
         // A B-rep body's mesh comes with its edges flagged for this body ([`Body::flag_mesh_edges`]):
         // the same seams and smooth joins, which measured every edge of the body again on each of
         // the five resolves a fillet makes.
-        let (seams, smooth) = if body.mesh_flagged_for_itself() {
+        let (seams, smooth) = if flagged {
             (mesh.seams.clone(), mesh.smooth_edges.clone())
         } else {
             (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0)
@@ -240,10 +248,7 @@ mod imp {
     /// curve to sample.
     pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
         const SAMPLES: usize = 512;
-        let record = body.kernel_record();
-        let e = record.edges.get(i)?;
-        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
-        let [t0, t1] = e.interval;
+        let (eval, [t0, t1]) = edge_curve(body, i)?;
         let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
         let mut best = f64::INFINITY;
         let mut last = at(0)?;
@@ -263,12 +268,23 @@ mod imp {
     /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
     /// polyline's middle.
     fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
-        // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
+        let (eval, [t0, t1]) = edge_curve(body, i)?;
+        eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
+    /// Edge `i`'s curve to evaluate (its B-spline form where it has one) and its interval in that
+    /// curve's parameter: from the record SMLib blends, or for a body another kernel holds, the
+    /// exact curve its kernel gives ([`Body::edge_exact`]), so no record of it is made.
+    fn edge_curve(body: &Body, i: usize) -> Option<(solidcore_ops::eval_curve::ExactCurve, [f64; 2])> {
+        if body.held_body().is_some() {
+            let e = body.edge_exact(i)?;
+            let eval = solidcore_ops::eval_curve::ExactCurve::read(e.form.as_ref().unwrap_or(&e.curve)).ok()?;
+            return Some((eval, e.interval));
+        }
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
-        let [t0, t1] = e.interval;
-        eval.point(t0 + (t1 - t0) * 0.5)
+        Some((eval, e.interval))
     }
 
     pub(super) struct Picked {
@@ -789,7 +805,7 @@ mod imp {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
-                SmError::TooLarge { size, kind, at, face, why, builds } => {
+                SmError::TooLarge { size, kind, at, face, why, builds, below } => {
                     let mut beside = match at {
                         Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                         None => String::new(),
@@ -805,7 +821,10 @@ mod imp {
                     // A size solidcore built at is named as one it builds at; else its estimate of
                     // the largest that fits, or none where that estimate was built and refused (0).
                     let fits = match kind {
-                        _ if !(size > 0.0) => String::new(),
+                        _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
+                            "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
+                            kind.word(), crate::blend::trimmed_mm(limit)
+                        )).unwrap_or_default(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
                         kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
                         kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
