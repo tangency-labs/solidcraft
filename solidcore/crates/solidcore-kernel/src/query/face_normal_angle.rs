@@ -25,7 +25,11 @@
 //! stays on one nappe, one circle about the axis bounds the outward normals more tightly.
 //! These bounds also cover full rings whose boxes reach the axis. On a cylinder the ball may
 //! give a loose bound or reach the axis. The exact surface net over the proved UV box can
-//! tighten the bound or supply one where the ball could not.
+//! tighten the bound or supply one where the ball could not. Where neither the ball nor a
+//! one-nappe box gives a bound in the face's own sense on a cylinder or cone (a whole turn, a
+//! side that runs to its apex), every outward normal of a face on one nappe makes one angle
+//! with the axis, which bounds the angle from any direction (`axial_interval`); the net or
+//! either-sense bound still narrows it.
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -46,11 +50,11 @@
 //! definition's), an extrusion of another generator, a net whose normal vanishes on the box
 //! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
 //! quarter turn by the last split, a face whose box is needed but not proved (no loop, a trim
-//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn or wider
-//! with no tighter net bound (for example, a large spherical cap), a ball patch whose net
-//! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
-//! or of unknown orientation, a direction of no length, or a construction the kernel refuses
-//! on the way (a refusal is not an error here).
+//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn
+//! or wider with no tighter net bound or axial bound (for example, a large spherical cap), a
+//! ball patch whose net is not certified on its sphere, no candidate point with a normal, a
+//! faceuse of another face or of unknown orientation, a direction of no length, or a
+//! construction the kernel refuses on the way (a refusal is not an error here).
 //!
 //! What it gives: where the interval's upper end is below a quarter turn, the projection of
 //! the face along the direction is a local diffeomorphism (near each point, the lines along
@@ -106,6 +110,57 @@ pub fn normal_angle_interval(
     Ok(native_failure(interval(k, b, f, fu, direction))?.flatten())
 }
 
+/// [`normal_angle_interval`] narrowed, for a cylinder face less than a whole turn, by the arc of
+/// its own normals ([`cylinder_arc_interval`], exact but for rounding, where the closed forms
+/// reach some 0.0175° past a quarter round's): for a caller that needs the tighter bound (the
+/// pull-side query, `query::pull_side`). [`normal_angle_interval`] itself is left as it was, so
+/// what other features read from it (an overhang report, a weld's footprint) does not change.
+///
+/// # Errors
+///
+/// Those of [`normal_angle_interval`].
+pub fn normal_angle_interval_on_arc(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let base = normal_angle_interval(k, b, f, fu, direction)?;
+    let arc = native_failure(arc_interval(k, b, f, fu, direction))?.flatten();
+    Ok(intersect_intervals(base, arc))
+}
+
+/// [`cylinder_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
+/// cylinder whose net isn't fitted; `None` for any other face, a direction with no length or a
+/// use that isn't the face's.
+fn arc_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    match surface.kind() {
+        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() => {
+            cylinder_arc_interval(k, b, f, fu, surface, d)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// [`normal_angle_interval`], a construction's refusal as an error.
 fn interval(
     k: &Kernel,
@@ -140,8 +195,13 @@ fn interval(
             } else {
                 ConeNormalCircle::of(c)
             };
+            // where neither the ball nor a one-nappe box proves an oriented bound (a whole turn
+            // of a cylinder, a side that runs to its apex), the axial bound of the face's nappe
             let oriented =
-                native_failure(closed_form_interval(k, b, f, fu, surface, d, circle))?.flatten();
+                match native_failure(closed_form_interval(k, b, f, fu, surface, d, circle))? {
+                    Some(Some(bound)) => Some(bound),
+                    _ => native_failure(axial_interval(k, b, f, fu, surface, d))?.flatten(),
+                };
             let other = if c.semi_angle_deg() == 0.0 {
                 native_failure(net_interval(k, b, f, fu, surface, d))?
                     .flatten()
@@ -164,6 +224,260 @@ fn intersect_intervals(first: Option<[f64; 2]>, second: Option<[f64; 2]>) -> Opt
         }
         (first, second) => first.or(second),
     }
+}
+
+/// [`interval`] of a face on one nappe of a cone or on a cylinder, whatever part of a turn
+/// it covers: every normal line of a right circular cone `r = r0 + h tan(a)` makes the same
+/// angle with its axis, `atan2(1, -tan(a) sign(r))` (`pi / 2` on a cylinder), so the
+/// outward normals of a face whose proved box keeps one sign of `r` all lie on one circle
+/// of directions at that angle `beta`, or at `pi - beta`, from the axis, the outward normal
+/// at one point deciding which. From a `d` at `theta` to the axis the circle's angles run
+/// from `|theta - beta|` to `min(theta + beta, 2 pi - theta - beta)`. `None` where the box
+/// is not proved or reaches past the apex, or where the circle gives the whole `0..=pi`.
+fn axial_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    let position = &c.rev().position;
+    let (o, a) = (position.origin(), position.z_axis());
+    let a_len = a.length();
+    if !(a_len.is_finite() && above(a_len, 0.0)) {
+        return Ok(None);
+    }
+    let a = a / a_len;
+    let (r0, slope) = (c.base_radius(), c.tan_semi_angle());
+    // the generator runs straight, so the radius is affine along it and the corners of the
+    // face's proved UV box bound it over the face
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let mut corners = Vec::with_capacity(4);
+    for (nx, ny) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        corners.push(
+            match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+                Ok(p) => p,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        );
+    }
+    let e = gamma(64)
+        * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
+    // the face may reach the apex, a point with no normal, but not past it into the other
+    // nappe
+    let radii: Vec<f64> = corners
+        .iter()
+        .map(|&p| r0 + slope * (p - o).dot(a))
+        .collect();
+    let m = slope.abs() * 2.0 * e + e;
+    let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
+        1.0
+    } else if radii.iter().all(|&r| r < m) && radii.iter().any(|&r| r < -m) {
+        -1.0
+    } else {
+        return Ok(None);
+    };
+    let s = slope * sign;
+    let line = det::atan2(1.0, -s);
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    for uv in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let q = v - a * v.dot(a);
+        let q_len = q.length();
+        if !(q_len.is_finite() && above(q_len, 0.0)) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, uv, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot(q / q_len - a * s);
+        if !(sense.is_finite() && above(sense.abs(), 0.0)) {
+            continue;
+        }
+        let beta = if sense > 0.0 { line } else { PI - line };
+        let theta = det::atan2(a.cross(d).length(), a.dot(d));
+        if !(beta.is_finite() && theta.is_finite()) {
+            return Ok(None);
+        }
+        let g = gamma(8);
+        let lo = (theta - beta).abs() * (1.0 - g) - g;
+        let hi = (theta + beta).min(2.0 * PI - theta - beta) * (1.0 + g) + g;
+        let (lo, hi) = (lo.max(0.0), hi.min(PI));
+        // the whole range proves nothing
+        return Ok((lo > 0.0 || hi < PI).then_some([lo, hi]));
+    }
+    Ok(None)
+}
+
+/// How many even steps [`cylinder_arc_interval`] reads a cylinder face's sweep in: each turns
+/// less than half a turn, as a circle's parameter turns at most a quarter in each eighth.
+const ARC_STEPS: u32 = 8;
+
+/// [`interval`] of a face on a cylinder that covers less than a whole turn: its outward normals
+/// are the radial directions over one arc of angles about the axis, `sigma (cos(phi) X + sin(phi)
+/// Y)` (`X`, `Y` the placement's axes, `sigma` the face's sense), so the cosine of their angle to
+/// `d` is `sigma s cos(phi - phi_d)`, `s` the length of `d` square to the axis and `phi_d` its
+/// angle. Over the arc that cosine runs between its values at the arc's ends, and reaches `s`
+/// or `-s` where the arc holds `phi_d` or `phi_d + pi`. The arc is read from the surface, not
+/// its parameters: the angles about the axis of the surface's points at nine even steps across
+/// the face's proved box in its angular parameter, unwrapped step by step into its signed
+/// sweep, so a whole turn, whose two ends can be one point, is told from an arc of no width
+/// (and gives no arc bound). The net's bound reaches past an arc's own normals by its
+/// pieces' cones (a quarter round across `d` by about 0.0175°); this one by rounding only.
+/// `None` where the box is not proved or covers a whole turn, a point does not evaluate or
+/// lies on the axis, the placement's axes are not orthonormal, no point gives the sense, or the
+/// bound is the whole `0..=pi`.
+fn cylinder_arc_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    let rev = c.rev();
+    let (o, x, y) = rev.position().canonical();
+    let unit = |v: Vec3| (v.length() - 1.0).abs() <= gamma(8);
+    if !(rev.planar_generator() && unit(x) && unit(y) && x.dot(y).abs() <= gamma(8)) {
+        return Ok(None);
+    }
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    // the angle about the axis of the surface's point at the box's fractions (nx, ny), and
+    // how far it lies from the axis
+    let angle_at = |nx: f64, ny: f64| -> Result<Option<(f64, f64, Vec3)>> {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let (px, py) = (v.dot(x), v.dot(y));
+        let r = Vec3::new(px, py, 0.0).length();
+        Ok((r.is_finite() && above(r, 0.0)).then(|| (det::atan2(py, px), r, p)))
+    };
+    // the angular parameter runs along v when the surface's parameters are swapped
+    let at = |t: f64| {
+        if rev.swap_uv() {
+            angle_at(0.5, t)
+        } else {
+            angle_at(t, 0.5)
+        }
+    };
+    let turn = 2.0 * PI;
+    // The sweep unwrapped step by step along the box's angular parameter: each step turns less
+    // than half a turn (a circle's parameter turns at most a quarter in each eighth), so the
+    // steps add to the arc's signed sweep, whole turns included, which its two ends alone can't
+    // tell from no sweep at all (they can evaluate to one point).
+    let mut start = None;
+    let (mut prev, mut sweep) = (0.0, 0.0);
+    let (mut least_r, mut farthest) = (f64::INFINITY, 0.0_f64);
+    for i in 0..=ARC_STEPS {
+        let Some((angle, r, p)) = at(f64::from(i) / f64::from(ARC_STEPS))? else {
+            return Ok(None);
+        };
+        if start.is_some() {
+            sweep += (angle - prev + PI).rem_euclid(turn) - PI;
+        } else {
+            start = Some(angle);
+        }
+        prev = angle;
+        least_r = least_r.min(r);
+        farthest = farthest.max(p.length());
+    }
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    // the arc from `lo` over `width` (radians), counter-clockwise about X x Y
+    let (lo, width) = if sweep >= 0.0 {
+        (start, sweep)
+    } else {
+        (start + sweep, -sweep)
+    };
+    let ccw = |from: f64, to: f64| (to - from).rem_euclid(turn);
+    // how far the angles may be off: the points' rounding over the radius, the box's ends
+    // included
+    let m = gamma(64) * (2.0 * farthest + o.length() + least_r) / least_r;
+    if !(m.is_finite() && width.is_finite() && width + 2.0 * m < turn) {
+        return Ok(None);
+    }
+    // the sense: the outward normal against the radial direction at a point of the face
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    let mut sigma = None;
+    for q in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), q) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let radial = x * v.dot(x) + y * v.dot(y);
+        let len = radial.length();
+        if !(len.is_finite() && above(len, 0.0)) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, q, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot(radial / len);
+        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) {
+            sigma = Some(sense.signum());
+            break;
+        }
+    }
+    let Some(sigma) = sigma else {
+        return Ok(None);
+    };
+    let (dx, dy) = (d.dot(x), d.dot(y));
+    let s = Vec3::new(dx, dy, 0.0).length();
+    let phi = det::atan2(dy, dx);
+    if !(s.is_finite() && phi.is_finite()) {
+        return Ok(None);
+    }
+    // the range of cos(angle - phi) over the arc, widened by the angles' error
+    let holds = |a: f64| {
+        let t = ccw(lo, a);
+        t <= width + m || t >= turn - m
+    };
+    let ends = [det::cos(lo - phi), det::cos(lo + width - phi)];
+    let most = if holds(phi) {
+        1.0
+    } else {
+        (ends[0].max(ends[1]) + m).min(1.0)
+    };
+    let least = if holds(phi + PI) {
+        -1.0
+    } else {
+        (ends[0].min(ends[1]) - m).max(-1.0)
+    };
+    // the cosine of the outward normals' angle to d, then the angles
+    let g = gamma(16);
+    let (cos_lo, cos_hi) = if sigma > 0.0 {
+        (s * least, s * most)
+    } else {
+        (-s * most, -s * least)
+    };
+    let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
+    let g = gamma(8);
+    let lo = (det::acos(cos_hi) * (1.0 - g) - g).max(0.0);
+    let hi = (det::acos(cos_lo) * (1.0 + g) + g).min(PI);
+    Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
 }
 
 /// A bound whose orientation is proved from a point in the ball or the one-nappe box.
@@ -599,6 +913,157 @@ mod tests {
                 (0.5 * PI + side..=0.5 * PI + side + 0.05).contains(&hi),
                 "{hi}"
             );
+        }
+    }
+
+    /// Each sense's [`normal_angle_interval_on_arc`] of a sheet of `surface` from `d`, sorted by
+    /// its least angle: checked to hold the normals at a grid of points and to come within
+    /// `slack` of the grid's range, as [`sheet_intervals`] checks [`normal_angle_interval`]'s, and
+    /// never wider than [`normal_angle_interval`] for the same use.
+    fn arc_sheet_intervals(k: &mut Kernel, surface: Surface, d: Vec3, slack: f64) -> [[f64; 2]; 2] {
+        let (b, f) = sheet_on(k, surface, 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        let bx = fp2::surface(&b, f)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(k)
+            .unwrap();
+        let mut got = Vec::new();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let sense = b.faceuse(fu).unwrap().orientation;
+            let [lo, hi] = normal_angle_interval_on_arc(k, &b, f, fu, d)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sense:?}: no interval"));
+            if let Some([wlo, whi]) = normal_angle_interval(k, &b, f, fu, d).unwrap() {
+                assert!(
+                    lo >= wlo - 1e-12 && hi <= whi + 1e-12,
+                    "{sense:?}: [{lo}, {hi}] wider than [{wlo}, {whi}]"
+                );
+            }
+            let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..=10 {
+                for j in 0..=10 {
+                    let (s, t) = (f64::from(i) / 10.0, f64::from(j) / 10.0);
+                    let uv = Point2::new(
+                        bx.min().x + s * (bx.max().x - bx.min().x),
+                        bx.min().y + t * (bx.max().y - bx.min().y),
+                    );
+                    let Some(n) = outward_at(k, &b, f, uv, fu).unwrap() else {
+                        continue;
+                    };
+                    let a = angle(n.value, d);
+                    let off = 2.0 * n.bound + 1e-12;
+                    assert!(
+                        (lo - off..=hi + off).contains(&a),
+                        "{sense:?} at {uv:?}: {a} outside [{lo}, {hi}]"
+                    );
+                    least = least.min(a);
+                    most = most.max(a);
+                }
+            }
+            assert!(
+                lo >= least - slack && hi <= most + slack,
+                "{sense:?}: [{lo}, {hi}] against the grid's [{least}, {most}]"
+            );
+            got.push([lo, hi]);
+        }
+        got.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        [got[0], got[1]]
+    }
+
+    /// A cylinder face less than a whole turn bounds its normals by their own arc, to rounding
+    /// (the net's pieces reached about 0.0175° past a quarter round's, more than a draft's
+    /// undercut slack): about the axis `Z`, over the angles `[a0, a1]`, from `d` with
+    /// `s = |d square to Z|`, one use's normals run over `acos(s cos(phi - phi_d))` on the
+    /// arc, the other's `pi` less those, swapped parameters or not.
+    #[test]
+    fn a_partial_cylinder_bounds_its_normals_by_their_own_arc() {
+        let sheet_intervals = arc_sheet_intervals;
+        let mut k = Kernel::default();
+        let deg = PI / 180.0;
+        let acos = |c: f64| det::acos(c);
+        for swap in [false, true] {
+            for (a0, a1, d, want) in [
+                // a quarter round seen across its axis from one end of the arc
+                (0.0, 90.0, Vec3::X, [0.0, 0.5 * PI]),
+                // an arc that holds neither phi_d nor its opposite: its ends bound it
+                (30.0, 60.0, Vec3::X, [30.0 * deg, 60.0 * deg]),
+                // phi_d inside the arc: the least angle is 0
+                (
+                    0.0,
+                    90.0,
+                    Vec3::new(1.0, 1.0, 0.0) * det::sqrt(0.5),
+                    [0.0, 45.0 * deg],
+                ),
+                // d tilted toward the axis: s = 0.6
+                (0.0, 90.0, Vec3::new(0.6, 0.0, 0.8), [acos(0.6), 0.5 * PI]),
+            ] {
+                let cylinder = Cone::new_bounded(
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    2.0,
+                    2.0,
+                    a0,
+                    a1,
+                    1.0,
+                    swap,
+                    false,
+                    false,
+                );
+                let [out, inward] = sheet_intervals(&mut k, Surface::from(cylinder), d, 0.01);
+                let close = |got: [f64; 2], want: [f64; 2]| {
+                    (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9
+                };
+                assert!(
+                    close(out, want),
+                    "{swap} [{a0}, {a1}] {d:?}: {out:?}, want {want:?}"
+                );
+                let other = [PI - want[1], PI - want[0]];
+                assert!(
+                    close(inward, other),
+                    "{swap} [{a0}, {a1}] {d:?}: {inward:?}, want {other:?}"
+                );
+            }
+        }
+    }
+
+    /// A whole turn of a cylinder has no arc to bound its normals by: its normals face every
+    /// way square to its axis, so from a direction across the axis their angles run the whole
+    /// `0..=pi`, and any bound must hold them all (or prove nothing). Its parameters' two ends
+    /// can evaluate to one point, as about an axis at (0, 10, 0), which must not read as an arc
+    /// of no width.
+    #[test]
+    fn a_whole_turn_of_a_cylinder_is_not_bounded_as_an_arc() {
+        let mut k = Kernel::default();
+        for origin in [Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0)] {
+            for swap in [false, true] {
+                let cylinder = Cone::new_bounded(
+                    origin,
+                    Vec3::X,
+                    Vec3::Y,
+                    2.0,
+                    2.0,
+                    0.0,
+                    360.0,
+                    1.0,
+                    swap,
+                    false,
+                    false,
+                );
+                let (b, f) = sheet_on(&mut k, Surface::from(cylinder), 1e-6).unwrap();
+                let (one, other) = fp2::faceuses(&b, f).unwrap();
+                for fu in [one.unwrap(), other.unwrap()] {
+                    if let Some([lo, hi]) =
+                        normal_angle_interval_on_arc(&k, &b, f, fu, Vec3::X).unwrap()
+                    {
+                        assert!(
+                            lo <= 1e-9 && hi >= PI - 1e-9,
+                            "{origin:?} {swap}: [{lo}, {hi}] leaves normals out"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -37,10 +37,10 @@ else:
         path.write_text(f"#!{sys.executable}\n{source}")
         path.chmod(0o700)
 
-    def cli(self, script, binary, *files, optimized=False):
+    def cli(self, script, binary, *files, optimized=False, env=None):
         return subprocess.run(
             [sys.executable, *(("-O",) if optimized else ()), SCRIPTS / script, binary, *files],
-            cwd=self.work, capture_output=True, text=True, timeout=15)
+            cwd=self.work, env=env, capture_output=True, text=True, timeout=15)
 
     def pairs(self, subjects, suffix, *, relative=True):
         (self.work / "private-other-pairs.json").write_text(json.dumps([["shell-01", x] for x in subjects]))
@@ -66,6 +66,34 @@ else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid staged optical pair labels", result.stderr)
                 self.assertFalse((self.work / "pair-invalid.json").exists())
+
+    def test_bare_checker_names_still_consult_path(self):
+        bin_dir = self.work / "bin"
+        bin_dir.mkdir()
+        (self.work / "pair-check").rename(bin_dir / "pair-check")
+        (self.work / "component-check").rename(bin_dir / "component-check")
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        (self.work / "private-other-pairs.json").write_text(json.dumps([["shell-01", "other-999"]]))
+        result = self.cli("run_opus_optical_pair_audit.py", "pair-check", ".", "pair-path.json", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("run_opus_component_audit.py", "component-check", ".", "pair-path.json",
+                          "components-path.json", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outside_both"], 1)
+
+    def test_qualified_symlink_parent_is_resolved_as_traversed(self):
+        layout = self.work / "real"
+        (layout / "nested").mkdir(parents=True)
+        for checker in ("pair-check", "component-check"):
+            (self.work / checker).rename(layout / checker)
+        (self.work / "link").symlink_to(layout / "nested", target_is_directory=True)
+        (self.work / "private-other-pairs.json").write_text(json.dumps([["shell-01", "other-999"]]))
+        result = self.cli("run_opus_optical_pair_audit.py", "link/../pair-check", ".", "pair-link.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("run_opus_component_audit.py", "link/../component-check", ".", "pair-link.json",
+                          "components-link.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outside_both"], 1)
 
     def test_digest_mismatch_refused_with_and_without_optimization(self):
         result = self.pairs(["other-999"], "digest", relative=False)

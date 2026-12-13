@@ -68,7 +68,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn save_box(path: &Path, height: f64) {
-    let mut part = Session::default();
+    let mut part = crate::session();
     run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
     run(&mut part, "file.save", json!({"path": path}));
 }
