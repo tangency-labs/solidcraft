@@ -36,8 +36,22 @@ pub enum FlatFacesParam {
     /// As every curved face: points a set side apart, shaped to a smallest angle of 25 degrees.
     Shaped,
     /// From the face's boundary alone, as few triangles as it allows: a box is 12. Curved faces
-    /// are meshed as with `shaped`, and the mesh stays closed.
+    /// are meshed as `curved_faces` says, and the mesh stays closed.
     Compact,
+}
+
+/// How a mesh export meshes the faces that do not lie on a plane (#25950).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CurvedFacesParam {
+    /// Points a set side apart, refined to the chord, then shaped to a smallest angle of 25
+    /// degrees.
+    Shaped,
+    /// Refined to the chord and the side alone, with no shaping to an angle: within the chord
+    /// asked of the surface, in far fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long,
+    /// bent 60 degrees: 934 instead of 4,714). For 3D printing, where the count matters more
+    /// than the triangles' shape.
+    Chord,
 }
 
 /// What each 3MF object holds.
@@ -115,6 +129,10 @@ pub struct ExportStepParams {
     pub face_names: solidcraft_io::StepFaceNames,
     /// The file to write.
     pub path: String,
+    /// Name every exported face that `face_names` leaves out by its persistent name, the one
+    /// `model.faces` lists. Default: false.
+    #[serde(default)]
+    pub persistent_face_names: Option<bool>,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
@@ -166,6 +184,11 @@ pub struct ExportMeshParams {
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]
     pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
 }
 
 /// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
@@ -190,6 +213,11 @@ pub struct ExportStlParams {
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]
     pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together. Default: false, every body
@@ -238,6 +266,11 @@ pub struct Export3mfParams {
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]
     pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// What each object in the file holds. Default: body.
     #[serde(default)]
     pub objects: Option<ObjectsParam>,
@@ -535,6 +568,11 @@ pub struct ExportParams {
     /// other formats. Default: shaped.
     #[serde(default)]
     pub flat_faces: Option<FlatFacesParam>,
+    /// STL, 3MF and OBJ only: how the curved faces are meshed, shaped (refined to the chord,
+    /// then shaped to a smallest angle of 25 degrees) or chord (refined to the chord alone; far
+    /// fewer triangles on narrow or long faces); refused for the other formats. Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -746,6 +784,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             images: None,
             lay_on_print_faces: None,
             flat_faces: None,
+            curved_faces: None,
             hierarchy: None,
             solids: None,
             physics: None,
@@ -822,6 +861,21 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
+        // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
+        // handler refuses it for them.
+        out.curved_faces = match m.get("curved_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(CurvedFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "chord" && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(CurvedFacesParam::Chord)
+            }
+            Some(Value::String(v)) if v == "chord" => {
+                return Err(refuse("`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
+        };
         if format == Format::Mjcf {
             // MJCF reads the robot keys alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -1713,6 +1767,22 @@ pub enum OpenResult {
     File(OpenedFile),
     /// A file an importer plugin made into a new, unsaved design, with its loss report.
     Imported(crate::schema::plugin::ImportedDesign),
+}
+
+/// What `doc.open` replies: what it opened and, in the desktop window, whether the design opened
+/// behind the one shown. The engine never adds `background` or `note`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpenReply {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// True when the window opened the design behind the one shown: the in-app Assistant, with
+    /// Follow tabs opened by the Assistant off, goes on with it in its background tab, where
+    /// commands that need the design on screen are refused. Left out when the design is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background`: why the design is not shown and what that means for the next commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// List the designs that apps which crashed, or closed with unsaved changes, autosaved. Nothing is

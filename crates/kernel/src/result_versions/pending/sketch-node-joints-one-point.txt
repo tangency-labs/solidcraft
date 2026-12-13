@@ -1,1 +1,0 @@
-sketch: each node of a sketch closes its loops' corners at one point, so a polygon drawn a few nanometres off a circle shares its sides with the circle's loops and extrudes as one hole (#31100)
