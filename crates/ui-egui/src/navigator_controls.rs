@@ -1,4 +1,5 @@
-//! The orbit and roll arrows, Home button and view command shared by the custom body navigator.
+//! The orbit and roll arrows, Home and Level buttons and view command shared by the custom body
+//! navigator.
 use super::*;
 use crate::icons::navigation::{arrow, curved_arrow};
 
@@ -60,6 +61,10 @@ fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, de
             // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
             // button ignored a Home view the person had set (#25913).
             "home" => app.animate_view("home"),
+            // Level runs the Level View command (#29141): the roll goes, the direction stays.
+            "level" => {
+                let _ = app.run("view.level", json!({}));
+            }
             _ => navigate(app, Some(action), None, degrees, custom_pivot(app)),
         }
     }
@@ -174,6 +179,35 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
         "turn_around",
         "turn_around",
         tr!(app, "ui.navigator_turn_around"),
+    );
+}
+
+/// Whether the view is rolled, so up on the screen is not the world's up (or the design's own
+/// top): judged where a glide in flight is going, so a view on its way to level counts as level.
+pub(super) fn rolled(app: &SolveApp) -> bool {
+    let cam = app.cam_anim.map_or(app.cam, |a| a.end());
+    let roll = (cam.roll + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    roll.abs() > LEVEL_TOLERANCE
+}
+
+/// A roll smaller than this (radians, about 0.06°) is level: the Level button stays hidden.
+const LEVEL_TOLERANCE: f64 = 1e-3;
+
+/// The Level button at the bottom left of the custom navigator centred at `c`: it runs Level
+/// View, which turns a rolled view upright and keeps where it looks (#29141).
+pub(super) fn level(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
+    corner_button(
+        app,
+        ui,
+        painter,
+        c + vec2(-65.0, 65.0) * scale,
+        scale,
+        active,
+        t,
+        "axis_view:level",
+        "level",
+        "level_view",
+        tr!(app, "cmd.view_level"),
     );
 }
 
