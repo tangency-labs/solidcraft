@@ -329,6 +329,12 @@ pub(super) fn round_past_opening(
         }
     }
     let sizes = vec![radius; at.len()];
+    // the caller's judge is asked of the body it keeps, the openings cut again ([`done`]
+    // below), not of the filled part the round is built on
+    let inner = BlendOptions {
+        judge: None,
+        ..options
+    };
     let rounded = match blend_impl_in(
         &filled,
         None,
@@ -338,7 +344,7 @@ pub(super) fn round_past_opening(
         &[],
         &[],
         Corners::Filled,
-        options,
+        inner,
         InTurn::Yes,
     ) {
         Ok(made) => made.made,

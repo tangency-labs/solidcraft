@@ -3497,6 +3497,9 @@ fn blend_impl_in(
                     }
                 );
             if past_opening {
+                // the kernel error the refusal noted, put back where the attempt is given up:
+                // the refusal stands, with its own note
+                let note = crate::session::note();
                 match past_opening::round_past_opening(body, order, edges, &each, options) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -3508,7 +3511,7 @@ fn blend_impl_in(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => {}
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,

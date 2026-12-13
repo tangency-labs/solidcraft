@@ -32,14 +32,16 @@
 //!    the column is then the round on the part before the opening, and nothing of the fill is
 //!    left.
 //!
-//! The faces' kinds are read from the surfaces (exact, or a B-spline within its face's
-//! tolerance of a plane, cylinder or cone); the floor is the face the end face stands on whose
+//! The faces' kinds are read from the surfaces exactly (a plane, cylinder or cone, or a
+//! B-spline that is one: of the kind's standard structure, or on it to the rounding of its
+//! points; one only within its face's tolerance at sampled points does not decide it); the floor is the face the end face stands on whose
 //! boundary faces are all ruled along one direction ([`crate::blend::fill_past_rim::SQUARE`])
 //! and whose material faces down that direction, the end lying above it.
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::{
-    faces_profile, frame_square_to, implicit_of, ruling, seen, walls_direction, Piece, Ruling,
+    exact_implicit_of, exact_ruling, faces_profile, frame_square_to, seen, walls_direction, Piece,
+    Ruling,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::query::api_queries::face_bounding_box;
@@ -136,10 +138,14 @@ pub struct PastOpening {
     pub tolerance: f64,
 }
 
-/// The edges of `b` through `p`: those `p` lies on each face of, within `tol`.
+/// The edges of `b` through `p`: those `p` lies on, within `tol` of the edge's own trimmed
+/// curve and on each of its faces. Lying on both faces is not enough: two spans of one
+/// curve between the same two faces (parted by a rib across them) both have `p` on their
+/// faces, and only the span holding `p` is the edge meant.
 ///
 /// # Errors
-/// The kernel's errors reading the edges and classifying the point on their faces.
+/// The kernel's errors reading the edges, measuring the point from their curves and
+/// classifying it on their faces.
 pub fn edges_through(k: &Kernel, b: &mut Brep, p: Point3, tol: f64) -> Result<Vec<EdgeId>> {
     let mut out = Vec::new();
     for e in b.edge_list().to_vec() {
@@ -154,7 +160,7 @@ pub fn edges_through(k: &Kernel, b: &mut Brep, p: Point3, tol: f64) -> Result<Ve
                 break;
             }
         }
-        if on {
+        if on && crate::query::edge::closest_point(k, b, e, p)?.is_some_and(|c| c.distance <= tol) {
             out.push(e);
         }
     }
@@ -216,7 +222,7 @@ fn support(
     corners: &[Point3],
     reach: f64,
 ) -> Result<Option<Support>> {
-    let Some(implicit) = implicit_of(k, b, f)? else {
+    let Some(implicit) = exact_implicit_of(k, b, f)? else {
         return Ok(None);
     };
     let (_, n) = outward(k, b, u, t)?;
@@ -477,7 +483,7 @@ fn level_under(surface: &Implicit, p: Point3, d: Vec3, turn: f64) -> Option<f64>
 /// seam splits a face of it where the seam crosses it): one floor to the opening.
 fn floor_faces(k: &Kernel, b: &Brep, floor: FaceId, tol: f64, size: f64) -> Result<Vec<FaceId>> {
     let mut group = vec![floor];
-    let Some(own) = implicit_of(k, b, floor)? else {
+    let Some(own) = exact_implicit_of(k, b, floor)? else {
         return Ok(group);
     };
     let mut i = 0;
@@ -487,7 +493,7 @@ fn floor_faces(k: &Kernel, b: &Brep, floor: FaceId, tol: f64, size: f64) -> Resu
             if group.contains(&g) {
                 continue;
             }
-            if let Some(other) = implicit_of(k, b, g)? {
+            if let Some(other) = exact_implicit_of(k, b, g)? {
                 if same_implicit(&own, &other, tol, size) {
                     group.push(g);
                 }
@@ -522,7 +528,7 @@ fn plan_at(
         return Ok(None);
     };
     let wall = *wall;
-    let Some(wall_ruling) = ruling(k, b, wall)? else {
+    let Some(wall_ruling) = exact_ruling(k, b, wall)? else {
         return Ok(None);
     };
     let end = vertex::point(b, v)?;
@@ -561,7 +567,7 @@ fn plan_at(
         let mut rulings: Vec<Ruling> = Vec::new();
         let mut ruled = true;
         for g in neighbours_of(b, &floors)? {
-            let Some(r) = ruling(k, b, g)? else {
+            let Some(r) = exact_ruling(k, b, g)? else {
                 ruled = false;
                 break;
             };
@@ -603,7 +609,7 @@ fn plan_at(
         }
         let [_, wall_hi] = face_levels(k, b, wall, end, d)?;
         // the end stands above the floor
-        let under = match implicit_of(k, b, floor)? {
+        let under = match exact_implicit_of(k, b, floor)? {
             Some(i) => level_under(&i, end, d, near / size),
             None => None,
         };
@@ -651,7 +657,7 @@ fn plan_at(
         let walls = neighbours_of(b, &floors)?;
         let mut own = Vec::with_capacity(2);
         for f in [s0, s1] {
-            if let Some(i) = implicit_of(k, b, f)? {
+            if let Some(i) = exact_implicit_of(k, b, f)? {
                 own.push(i);
             }
         }
@@ -669,7 +675,7 @@ fn plan_at(
                     {
                         continue;
                     }
-                    if let Some(i) = implicit_of(k, b, h)? {
+                    if let Some(i) = exact_implicit_of(k, b, h)? {
                         if own.iter().any(|o| same_implicit(o, &i, near, size)) {
                             continue;
                         }

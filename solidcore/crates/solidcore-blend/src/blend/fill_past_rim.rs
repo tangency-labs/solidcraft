@@ -402,8 +402,32 @@ pub(crate) fn implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Impl
     Ok(analytic_of(k, surface, within)?.map(|r| r.implicit))
 }
 
+/// [`implicit_of`] where the face's surface is that surface exactly
+/// (`surface::recognise::Recognised::exact`: its own kind, a B-spline of the kind's standard
+/// structure, or one on it to the rounding of its stored points), not only within the face's
+/// tolerance at the samples checked: for a model decision read off the kind. `None` otherwise.
+pub(crate) fn exact_implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let within = crate::topology::face::p2::tolerance(b, f)?;
+    Ok(analytic_of(k, surface, within)?
+        .filter(|r| r.exact)
+        .map(|r| r.implicit))
+}
+
 pub(crate) fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
-    Ok(match implicit_of(k, b, f)? {
+    Ok(ruling_of(implicit_of(k, b, f)?))
+}
+
+/// [`ruling`] of a face read by [`exact_implicit_of`].
+pub(crate) fn exact_ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
+    Ok(ruling_of(exact_implicit_of(k, b, f)?))
+}
+
+/// The ruling of a face on the surface `implicit`: a plane's, or a cylinder's axis.
+fn ruling_of(implicit: Option<Implicit>) -> Option<Ruling> {
+    match implicit {
         Some(Implicit::Plane { origin, normal }) => Some(Ruling::Plane { normal, origin }),
         Some(Implicit::Cone {
             origin,
@@ -416,7 +440,7 @@ pub(crate) fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> 
             radius,
         }),
         _ => None,
-    })
+    }
 }
 
 /// The direction the walls are ruled along: a cylinder wall's axis; else the line two planar
@@ -680,7 +704,7 @@ pub(crate) fn faces_profile(
             let Some(&w) = beside.iter().find(|g| !faces.contains(g)) else {
                 return Ok(None);
             };
-            let Some(r) = ruling(k, b, w)? else {
+            let Some(r) = exact_ruling(k, b, w)? else {
                 return Ok(None);
             };
             if !r.holds(d) {
