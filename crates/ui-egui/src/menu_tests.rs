@@ -708,6 +708,9 @@ fn a_selected_arc_offers_an_arc_length_dimension() {
     select(&mut app, &ids[0]);
     let item = find(&context_menu::items(&app, &Target::Viewport), "Arc Length Dimension");
     assert!(item.enabled);
+    // #31378: D is Sketch Dimension's key, which makes a radius, so the row shows no key
+    assert!(item.shortcut.is_empty(), "{:?}", item.shortcut);
+    assert!(!find(&context_menu::items(&app, &Target::Viewport), "Sketch Dimension").shortcut.is_empty());
     context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
     let st = app.session.model.state();
     let ss = st.sketch(app.session.active_sketch.unwrap()).unwrap();
@@ -970,6 +973,46 @@ fn placement_export_and_mesh_take_every_selected_placement() {
     }
     let (both, own) = (json!(["Base", "Lid"]), json!(["Pin"]));
     assert_eq!(seen, [both.clone(), both.clone(), both, own.clone(), own.clone(), own]);
+}
+
+/// Physical Material, Export, Save As Mesh and Send to Slicer on a component row among several
+/// picked components take the bodies of every picked component, as Show/Hide does; a row outside
+/// the selection takes its own, and Export names the file after the component only then.
+#[test]
+fn component_material_and_export_take_every_picked_component() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    app.tree.picked_components = ids[..2].to_vec();
+    let mut seen = Vec::new();
+    for row in [0, 2] {
+        let menu = context_menu::entries(&app, &Target::Component { id: ids[row] });
+        for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+            let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+            seen.push(item.params.clone().unwrap());
+        }
+    }
+    let (both, own) = (json!({"bodies": ["Base", "Lid"]}), json!({"bodies": ["Pin"]}));
+    let own_export = json!({"bodies": ["Pin"], "component": ids[2]});
+    assert_eq!(seen, [both.clone(), both.clone(), both.clone(), both, own.clone(), own_export, own.clone(), own]);
+
+    // Base placed a second time: the picked rows take the bodies of that placement too, as
+    // Show/Hide does, so none is left out of the exported file.
+    let base = app.session.doc.components.iter().find(|c| c.id == ids[0]).unwrap().name.clone();
+    app.run("occurrence.copy", json!({"component": base, "translate": [0, 30, 0]})).unwrap();
+    app.tree.picked_components = ids[..2].to_vec();
+    let shown = crate::browser::selected_component_bodies(&app, ids[0]);
+    assert!(shown.len() > 2, "{shown:?}");
+    let menu = context_menu::entries(&app, &Target::Component { id: ids[0] });
+    for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+        let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+        assert_eq!(item.params.as_ref().unwrap()["bodies"], json!(shown), "{id}");
+    }
 }
 
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
