@@ -57,7 +57,7 @@ use crate::fonts::{
     DEFAULT_FONT_FAMILY, FontData, check_family, drawing_symbols, face_at, face_family, find_style_in, font_data, font_dirs, normalize,
 };
 use crate::model::{Result, SketchError};
-use crate::text::{LaidLine, Laying, MAX_TEXT_CHARS, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
+use crate::text::{LaidLine, MAX_TEXT_CHARS, MixedLineError, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
 
 /// Most characters in one text on paper: as many as a note's or a cell's text holds
 /// ([`solidcraft_geom::cell::MAX_TEXT_BYTES`], at least a byte each), so any text a sheet keeps is set.
@@ -798,89 +798,14 @@ fn mixed_line(
     family: &str,
     on_the_web: bool,
 ) -> Result<LaidLine> {
-    let invalid = || SketchError::Invalid("a run of text the font can't shape".into());
-    let spans = font_spans(line, faces, found).map_err(|missing| {
-        let chars: String = missing.iter().map(|c| format!(" {c:?}")).collect();
-        let web = if on_the_web { format!(": {}", fallback::WEB_COVERS) } else { String::new() };
-        SketchError::Invalid(format!("the font {family} has no glyph for{chars}, and no other font here has one{web}"))
-    })?;
-    let info = unicode_bidi::BidiInfo::new(line, None);
-    let mut laying = Laying::default();
-    for paragraph in &info.paragraphs {
-        let (levels, level_runs) = info.visual_runs(paragraph, paragraph.range.clone());
-        for level_run in level_runs {
-            let rtl = levels.get(level_run.start).is_some_and(|level| level.is_rtl());
-            let cut = |(span, face): &(std::ops::Range<usize>, usize)| {
-                let (start, end) = (span.start.max(level_run.start), span.end.min(level_run.end));
-                (start < end).then_some((start..end, *face))
-            };
-            let mut pieces: Vec<(std::ops::Range<usize>, usize)> = spans.iter().filter_map(cut).collect();
-            if rtl {
-                pieces.reverse();
-            }
-            for (piece, face) in pieces {
-                let (metrics, k) = (*faces.get(face).ok_or_else(invalid)?, *scales.get(face).ok_or_else(invalid)?);
-                // Runs in the text's own font stay as sketch text sets them: unshaped for simple LTR, shaped for RTL or complex scripts.
-                let complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(crate::text::is_complex_script));
-                let set = match (face, rtl, complex) {
-                    (0, false, false) => metrics.plain_run(line, piece, k, face, &mut laying),
-                    (0, true, _) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
-                    (0, false, true) => {
-                        let Some(piece_str) = line.get(piece.clone()) else {
-                            return Err(invalid());
-                        };
-                        let mut ok = Some(());
-                        for sub in crate::text::split_script_runs(piece_str, piece.start) {
-                            let sub_complex = line.get(sub.clone()).is_some_and(|s| s.chars().any(crate::text::is_complex_script));
-                            ok = if sub_complex {
-                                metrics.shape_run(line, sub, false, Some(language), k, face, &mut laying)
-                            } else {
-                                metrics.plain_run(line, sub, k, face, &mut laying)
-                            };
-                            if ok.is_none() {
-                                break;
-                            }
-                        }
-                        ok
-                    }
-                    _ => metrics.shape_run(line, piece, rtl, Some(language), k, face, &mut laying),
-                };
-                set.ok_or_else(invalid)?;
-            }
+    crate::text::mixed_line(line, faces, found, scales, Some(language), true).map_err(|err| match err {
+        MixedLineError::Missing(missing) => {
+            let chars: String = missing.iter().map(|c| format!(" {c:?}")).collect();
+            let web = if on_the_web { format!(": {}", fallback::WEB_COVERS) } else { String::new() };
+            SketchError::Invalid(format!("the font {family} has no glyph for{chars}, and no other font here has one{web}"))
         }
-    }
-    Ok(laying.line())
-}
-
-/// Which font sets each stretch of `line`, in the line's order, or the characters no font has.
-fn font_spans(
-    line: &str,
-    faces: &[&TextMetrics],
-    found: &HashMap<char, usize>,
-) -> std::result::Result<Vec<(std::ops::Range<usize>, usize)>, Vec<char>> {
-    use unicode_bidi::BidiClass::{AL, BN, L, NSM, R};
-    let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
-    let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
-    let (mut spans, mut missing): (Vec<(std::ops::Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
-    for (at, ch) in line.char_indices() {
-        let current = spans.last().map(|(_, face)| *face);
-        let face = match unicode_bidi::bidi_class(ch) {
-            L | R | AL => own(ch),
-            // A mark never leaves its letter's font; a joiner is drawn by none, so one a shaper reads may lack it.
-            NSM => current.map_or_else(|| own(ch), |face| has(face, ch).then_some(face)),
-            BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
-            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
-        };
-        let Some(face) = face else {
-            missing.push(ch);
-            continue;
-        };
-        match spans.last_mut() {
-            Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
-            _ => spans.push((at..at + ch.len_utf8(), face)),
-        }
-    }
-    if missing.is_empty() { Ok(spans) } else { Err(missing) }
+        MixedLineError::Unshapable => SketchError::Invalid("a run of text the font can't shape".into()),
+    })
 }
 
 /// What `texts` fall back to, for a drawing's status ("Hebrew set in Liberation Sans", "Han set in
