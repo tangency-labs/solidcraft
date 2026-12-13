@@ -547,7 +547,44 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`group` must be true or false")),
     };
+    if !svg && want_3d(p, cmd)? {
+        let text = source_text(p, cmd, false)?;
+        let mut geom3 = solidcraft_io::read_dxf_3d(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        if let Some(names) = layer_names(p, cmd)? {
+            let have = solidcraft_io::layers_3d(&geom3);
+            let mut keep = Vec::new();
+            for n in &names {
+                match have.iter().find(|h| h.eq_ignore_ascii_case(n)) {
+                    Some(h) => keep.push(h.clone()),
+                    None => return Err(bad(cmd, format!("the drawing has no layer {n:?}; its layers are: {}", have.join(", ")))),
+                }
+            }
+            geom3.retain(|g| keep.contains(&g.layer));
+        }
+        if geom3.is_empty() {
+            return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
+        }
+        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+        let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
+        let k = num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0);
+        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer, (k, angle, off))?;
+        if flattened + left > 0
+            && let Some(w) = reply.get_mut("warnings").and_then(Value::as_array_mut)
+        {
+            w.push(json!(format!(
+                "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more and stay as measured"
+            )));
+        }
+        return Ok(reply);
+    }
     let (geom, (lo, hi), text, mut warnings) = read_drawing(p, cmd, svg)?;
+    if !svg && solidcraft_io::read_dxf_3d(&text).is_ok_and(|g| solidcraft_io::spans_z(&g, 1e-6)) {
+        warnings
+            .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
+    }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
     let drawing_span = (hi.x - lo.x).max(hi.y - lo.y);
@@ -698,10 +735,34 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
             created: None,
+            layers: Vec::new(),
             warnings,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The `layers` of a DXF insert: `None` when not given.
+fn layer_names(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
+    match p.get("layers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`layers` must list layer names")))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(_) => Err(bad(cmd, "`layers` must list layer names")),
+    }
+}
+
+/// Whether a DXF insert reads the drawing in 3D: only when `three_d` is `true`, so an insert
+/// that does not ask for it behaves as before.
+fn want_3d(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("three_d") {
+        Some(Value::Bool(b)) => Ok(*b),
+        None | Some(Value::Null) => Ok(false),
+        Some(_) => Err(bad(cmd, "`three_d` must be true or false")),
+    }
 }
 
 fn insert_dxf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1280,6 +1341,25 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    #[test]
+    fn a_dxf_that_leaves_the_plane_comes_in_as_a_3d_sketch_when_asked() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n\
+                   0\nPOLYLINE\n70\n8\n0\nVERTEX\n10\n10\n20\n0\n30\n7\n70\n32\n0\nVERTEX\n10\n10\n20\n10\n30\n-3\n70\n32\n0\nSEQEND\n\
+                   0\nPOINT\n10\n5\n20\n5\n30\n5\n0\nENDSEC\n0\nEOF\n";
+        // `three_d: true`: two lines and a point, in a new sketch with 3D Sketch on.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        // Without it the drawing is flattened onto the plane as before, and the reply says so.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
 
     #[test]
     fn dxf_and_svg_round_trip_into_sketches() {
