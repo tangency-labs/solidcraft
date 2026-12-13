@@ -12,15 +12,22 @@
 //! the two threaded stretches overlap along that axis. A modelled thread counts as a cosmetic one
 //! does, on either side of the pair (#27481): its groove and the other thread's ridge share the
 //! thread's volume by design too.
+//!
+//! A screw on the axis of a tapped hole of its size and pitch but of the other hand stays a
+//! collision: a right-hand screw does not go into a left-hand thread. Such a pair is listed apart
+//! (`thread_hand_mismatches`) so that the hand is given as the reason: a body mirror makes a
+//! mirror image of each thread, so the mirrored copy of a right-hand tapped part is tapped
+//! left-hand.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
+use solidcraft_doc::thread_forms::ThreadHand;
 use solidcraft_doc::{ModelState, ThreadInfo};
 
 use crate::Result;
 use crate::params::bad;
-use crate::schema::clearance::{IGNORE_THREAD_ENGAGEMENT_MESSAGE, ThreadEngagement};
+use crate::schema::clearance::{IGNORE_THREAD_ENGAGEMENT_MESSAGE, ThreadEngagement, ThreadHandMismatch};
 
 /// How far two thread axes may lie apart and still be one (mm).
 const AXIS_DISTANCE_TOL: f64 = 0.01;
@@ -59,23 +66,68 @@ impl<'a> ThreadIndex<'a> {
     /// other; its `a` is the body with the external thread. The longest, when there are several.
     pub(super) fn engagement(&self, a: &str, b: &str) -> Option<ThreadEngagement> {
         let mut best: Option<ThreadEngagement> = None;
-        for (outer, inner) in [(a, b), (b, a)] {
-            let (Some(screws), Some(holes)) = (self.by_body.get(outer), self.by_body.get(inner)) else { continue };
-            for screw in screws.iter().filter(|t| !t.internal) {
-                for hole in holes.iter().filter(|t| t.internal) {
-                    let length = engaged_length(screw, hole);
-                    if length > MIN_ENGAGEMENT_MM && best.as_ref().is_none_or(|e| length > e.engagement_length_mm) {
-                        best = Some(ThreadEngagement {
-                            a: outer.to_string(),
-                            b: inner.to_string(),
-                            designation: screw.designation.clone(),
-                            engagement_length_mm: length,
-                        });
-                    }
-                }
+        for (outer, inner, screw, hole) in self.facing(a, b) {
+            let length = engaged_length(screw, hole);
+            if length > MIN_ENGAGEMENT_MM && best.as_ref().is_none_or(|e| length > e.engagement_length_mm) {
+                best = Some(ThreadEngagement {
+                    a: outer.to_string(),
+                    b: inner.to_string(),
+                    designation: screw.designation.clone(),
+                    engagement_length_mm: length,
+                });
             }
         }
         best
+    }
+
+    /// When bodies `a` and `b` are no thread engagement but one is a screw on the axis of a tapped
+    /// hole of the other whose thread is the screw's in all but the hand: the pair, its `a` the
+    /// screw. The longest overlap along the axis, when there are several.
+    pub(super) fn hand_mismatch(&self, a: &str, b: &str) -> Option<ThreadHandMismatch> {
+        if self.engagement(a, b).is_some() {
+            return None;
+        }
+        let mut best: Option<ThreadHandMismatch> = None;
+        for (outer, inner, screw, hole) in self.facing(a, b) {
+            if screw.hand == hole.hand || !same_size(screw, hole) {
+                continue;
+            }
+            let length = axial_overlap(screw, hole);
+            if length > MIN_ENGAGEMENT_MM && best.as_ref().is_none_or(|m| length > m.overlap_length_mm) {
+                best = Some(ThreadHandMismatch {
+                    a: outer.to_string(),
+                    b: inner.to_string(),
+                    designation: screw.designation.clone(),
+                    screw_hand: hand_name(screw.hand).to_string(),
+                    hole_hand: hand_name(hole.hand).to_string(),
+                    overlap_length_mm: length,
+                });
+            }
+        }
+        best
+    }
+
+    /// The pairs of `pairs` (two bodies by name) that are a screw in a tapped hole of the other
+    /// hand ([`Self::hand_mismatch`]).
+    pub(super) fn hand_mismatches<'p>(&self, pairs: impl IntoIterator<Item = (&'p str, &'p str)>) -> Vec<ThreadHandMismatch> {
+        if self.by_body.is_empty() {
+            return Vec::new();
+        }
+        pairs.into_iter().filter_map(|(a, b)| self.hand_mismatch(a, b)).collect()
+    }
+
+    /// Each external thread on one of `a` and `b` with each internal thread on the other: the
+    /// screw's body, the tapped body, the screw's thread and the hole's.
+    fn facing<'s>(&'s self, a: &'s str, b: &'s str) -> impl Iterator<Item = (&'s str, &'s str, &'a ThreadInfo, &'a ThreadInfo)> + 's {
+        [(a, b), (b, a)].into_iter().flat_map(move |(outer, inner)| {
+            let screws = self.by_body.get(outer).map_or(&[][..], Vec::as_slice);
+            let holes = self.by_body.get(inner).map_or(&[][..], Vec::as_slice);
+            screws
+                .iter()
+                .copied()
+                .filter(|t| !t.internal)
+                .flat_map(move |screw| holes.iter().copied().filter(|t| t.internal).map(move |hole| (outer, inner, screw, hole)))
+        })
     }
 
     /// `items` (pairs of bodies, named by `names`) without the thread engagements when `ignore`;
@@ -103,14 +155,32 @@ impl<'a> ThreadIndex<'a> {
 /// How far an external thread `screw` and an internal thread `hole` overlap along their axis:
 /// 0 when they are not the same thread, or not on one axis.
 fn engaged_length(screw: &ThreadInfo, hole: &ThreadInfo) -> f64 {
-    let same = screw.series == hole.series
-        && screw.hand == hole.hand
-        && screw.starts == hole.starts
-        && (screw.major_diameter - hole.major_diameter).abs() <= SIZE_TOL
-        && (screw.pitch - hole.pitch).abs() <= SIZE_TOL;
-    if !same {
+    if screw.hand != hole.hand || !same_size(screw, hole) {
         return 0.0;
     }
+    axial_overlap(screw, hole)
+}
+
+/// Whether two threads are one size: series, starts, nominal diameter and pitch (not the hand).
+fn same_size(screw: &ThreadInfo, hole: &ThreadInfo) -> bool {
+    screw.series == hole.series
+        && screw.starts == hole.starts
+        && (screw.major_diameter - hole.major_diameter).abs() <= SIZE_TOL
+        && (screw.pitch - hole.pitch).abs() <= SIZE_TOL
+}
+
+/// How far two threaded stretches overlap along their common axis: 0 when they are not on one
+/// axis.
+fn axial_overlap(screw: &ThreadInfo, hole: &ThreadInfo) -> f64 {
     let axis = |t: &ThreadInfo| -> ([f64; 3], [f64; 3], (f64, f64)) { (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end)) };
     solidcraft_kernel::coaxial_overlap(axis(screw), axis(hole), AXIS_DISTANCE_TOL, AXIS_ANGLE_TOL)
+}
+
+/// A thread's hand as the replies write it.
+fn hand_name(hand: ThreadHand) -> &'static str {
+    match hand {
+        ThreadHand::Right => "right",
+        ThreadHand::Left => "left",
+        ThreadHand::Both => "both",
+    }
 }

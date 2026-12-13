@@ -310,7 +310,7 @@ fn a_face_crossing_itself() -> (EvalSurface, seam::Loop, size::Rules) {
             uv.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
         }
     }
-    let pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(|(p, _, _)| p)).collect();
+    let pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p)).collect();
     assert_eq!(pts.len(), uv.len());
     (s, seam::Loop { uv, pts }, size::Rules::new(0.05, 40.0, None))
 }
@@ -331,7 +331,7 @@ fn a_curved_face_crossing_itself_is_filled_on_its_surface() {
     // Each point inside the face on the surface where its parameters put it.
     let mesh = TessPlan { surfaces: vec![s.clone()], faces: vec![FacePlan { surface: Some(0), ..fp.clone() }], ..TessPlan::default() }.evaluate().0;
     for (q, p) in fp.uv.iter().zip(&mesh.positions).skip(fp.fixed.len()) {
-        let Some((on, _, _)) = s.derivs(q[0], q[1]) else { panic!("evaluates at {q:?}") };
+        let Some((on, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) else { panic!("evaluates at {q:?}") };
         assert!(on.dist(solidcore_convert::vec3(*p)) < 1e-9, "{q:?}");
     }
 }
@@ -433,7 +433,7 @@ fn sag_refinement_keeps_a_displaced_flat_boundary_without_splitting() {
     let fixed = corners.map(|[u, v]| Vec3::new(u, v, offset));
     let mut uv = corners.to_vec();
     let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
-    let face = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }, offset);
+    let face = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() }, offset);
     let poles = sag::Poles::new(&face, 1e-9);
     let refinement = sag::refine(&face, tol, &poles, &fixed, &mut uv, &mut triangles, sag::RefineLimits { points: 64, seam_periods: [None; 2] });
     assert!(!refinement.capped && refinement.boundary_has_residual(&face, tol, &poles, &fixed, &uv, &triangles));
@@ -865,7 +865,7 @@ mod refusals {
 fn a_sliver_whose_vertices_come_twice_is_still_drawn() {
     let (s, _, rules) = a_face_crossing_itself();
     let uv = vec![[0.40, 0.40], [0.40, 0.46], [0.42, 0.50], [0.42, 0.40], [0.45, 0.46], [0.45, 0.50]];
-    let mut pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(|(p, _, _)| p)).collect();
+    let mut pts: Vec<Vec3> = uv.iter().filter_map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p)).collect();
     assert_eq!(pts.len(), uv.len());
     // At this tolerance the sliver is three points in space, each sampled twice along the loop
     // with (u, v) apart: nodes 0 and 1 are one point, 2 and 3 another, 4 and 5 the third.
@@ -890,9 +890,9 @@ fn a_sliver_whose_vertices_come_twice_is_still_drawn() {
 fn crossing_refinement_keeps_the_crossing_parameter_near_an_end() {
     let s = poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     );
@@ -977,9 +977,9 @@ fn near_end_crossings_part_in_one_round_on_forward_and_reversed_uses() {
     let b = crate::fixtures::fixture("box_10x6x4");
     let evals = [poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     )];
@@ -1009,9 +1009,9 @@ fn two_faces_report_one_crossing_event_despite_metric_rounding() {
         .map(|_| {
             poles::Face::new(
                 EvalSurface::Plane {
-                    origin: Vec3::ZERO,
-                    du: Vec3::X,
-                    dv: Vec3::Y,
+                    origin: (Vec3::ZERO).into(),
+                    du: (Vec3::X).into(),
+                    dv: (Vec3::Y).into(),
                 },
                 0.0,
             )
@@ -1051,9 +1051,9 @@ fn terminal_touch_keeps_a_strictly_interior_near_end_node() {
         );
         let s = poles::Face::new(
             EvalSurface::Plane {
-                origin: Vec3::ZERO,
-                du: Vec3::X,
-                dv: Vec3::Y,
+                origin: (Vec3::ZERO).into(),
+                du: (Vec3::X).into(),
+                dv: (Vec3::Y).into(),
             },
             0.0,
         );
@@ -1073,9 +1073,9 @@ fn terminal_touch_keeps_a_strictly_interior_near_end_node() {
 fn chords_ending_on_one_vertex_never_cross() {
     let s = poles::Face::new(
         EvalSurface::Plane {
-            origin: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
+            origin: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
         },
         0.0,
     );
@@ -1193,7 +1193,7 @@ fn a_threads_crest_cut_off_obliquely_is_not_cut_into_patches() {
     uvs.extend(side(320, [1.0, a + cut], [1.0, b]));
     uvs.extend(side(24, [1.0, b], [0.0, b - cut]));
     uvs.extend(side(320, [0.0, b - cut], [0.0, a]));
-    let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+    let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
     let loops = vec![seam::Loop { uv: uvs, pts }];
     let size = 2.0 * radius * 2f64.sqrt();
     for t in [crate::MeshTolerance::chord(0.05), crate::MeshTolerance::display_of(size)] {
@@ -1251,7 +1251,7 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
     let rules = size::Rules::new(chord, size, turn);
     let face_size = size::face_size(&face, &uv::domain(&face), &rules);
     let sample_uv = |uvs: Vec<[f64; 2]>| {
-        let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+        let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
         seam::Loop { uv: uvs, pts }
     };
     // Outer loop along the parameter box [0, 1] x [0, 1].
@@ -1326,12 +1326,12 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
 fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
     let cylinder = || EvalSurface::Revolved {
         profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
-        origin: Vec3::ZERO,
-        axis: Vec3::Z,
+        origin: (Vec3::ZERO).into(),
+        axis: (Vec3::Z).into(),
         transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
         swap: false,
     };
-    let plane = || EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y };
+    let plane = || EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() };
     let q = std::f64::consts::FRAC_PI_2;
     let case = |s: EvalSurface, corners: [[f64; 2]; 4], segments: [u32; 2]| {
         let face = poles::Face::new(s, 1e-6);
@@ -1343,7 +1343,7 @@ fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
                 uv.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
             }
         }
-        let pts = uv.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+        let pts = uv.iter().map(|&[u, v]| face.derivs(u, v).map(crate::vec::k3).expect("evaluates").0).collect();
         let rules = size::Rules::new(0.01, 40.0, None);
         let size = size::face_size(&face, &uv::domain(&face), &rules);
         let before = face.evaluated();
@@ -1358,4 +1358,159 @@ fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
     assert_eq!(case(cylinder(), square, [4, 12]), ([1, 0], 1, 0), "lined up both ways");
     assert_eq!(case(cylinder(), mitred, [4, 12]), ([1, 0], 1, 0), "four corners");
     assert_eq!(case(plane(), [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], [1, 1]), ([0, 0], 0, 1), "flat");
+}
+
+/// #20804: `closed_boundary` accepts balanced exterior slits (opposite boundary sides of a thin
+/// face snapped onto one polyline with zero triangles on either side) while rejecting missing
+/// triangles beside interior slits and unbalanced multi-run boundary sides.
+#[test]
+fn closed_boundary_allows_exterior_slits_and_rejects_broken_interior_slits() {
+    // 1. Exterior slit whisker attached to a closed triangulated quad.
+    let uvs = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [3.0, 1.0],
+        [4.0, 1.0],
+        [3.0, 1.0],
+        [2.0, 1.0],
+        [0.0, 2.0],
+    ];
+    let fixed: Vec<Vec3> = uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    let uvs_range = std::slice::from_ref(&(0..8));
+    assert!(
+        closed_boundary(uvs_range, &fixed, &uvs, &[[0, 1, 2], [0, 2, 7]]),
+        "exterior slit whisker with m=0 beside closed interior triangles should pass"
+    );
+    // Missing interior triangle beside an exterior slit leaves interior edge (0, 2) with m=1.
+    assert!(
+        !closed_boundary(uvs_range, &fixed, &uvs, &[[0, 1, 2]]),
+        "missing triangle on non-boundary edge must still fail"
+    );
+
+    // 2. Purely collapsed thin face: loop runs out along a polyline and back to the start.
+    let collapsed = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [1.0, 0.0]];
+    let collapsed_fixed: Vec<Vec3> = collapsed.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    assert!(
+        closed_boundary(std::slice::from_ref(&(0..4)), &collapsed_fixed, &collapsed, &[]),
+        "purely collapsed exterior slit with zero triangles should pass"
+    );
+
+    // 3. Interior slit valid with both sides covered, rejected if adjacent interior triangles drop out.
+    let slit_uvs = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [2.0, 2.0],
+        [2.0, 1.0],
+        [2.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+    ];
+    let slit_fixed: Vec<Vec3> = slit_uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    let slit_range = std::slice::from_ref(&(0..9));
+    let full_slit_tris = [
+        [0, 1, 2],
+        [0, 2, 3],
+        [0, 3, 8],
+        [3, 7, 8],
+        [3, 4, 7],
+        [4, 6, 7],
+        [1, 6, 4],
+    ];
+    assert!(
+        closed_boundary(slit_range, &slit_fixed, &slit_uvs, &full_slit_tris),
+        "interior slit flanked by triangles on both sides should pass"
+    );
+    // Drop both triangles beside slit segment (2, 3), leaving non-boundary edges with m=1.
+    let broken_slit_tris = [[0, 1, 2], [0, 2, 8], [3, 7, 8], [4, 6, 7], [1, 6, 4]];
+    assert!(
+        !closed_boundary(slit_range, &slit_fixed, &slit_uvs, &broken_slit_tris),
+        "broken interior slit with m=1 on non-boundary edges must fail"
+    );
+
+    // 4. Unbalanced repeated boundary segment (same direction twice: fwd=2, bwd=0).
+    let fig8 = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [0.0, -1.0]];
+    let fig8_fixed: Vec<Vec3> = fig8.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    assert!(
+        !closed_boundary(std::slice::from_ref(&(0..6)), &fig8_fixed, &fig8, &[[0, 1, 2], [0, 5, 1]]),
+        "same-direction double boundary traversal must fail"
+    );
+}
+
+/// #20804: `inverted_exterior_pinch_cycles` catches non-crossing sub-tolerance pinched sub-cycles
+/// whose winding opposes their own loop area (outer CCW and inner CW), while ignoring valid
+/// figure-8 pinches, zero-area exterior slit whiskers, and slit-connected CW holes (`winding != 0`).
+#[test]
+fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
+    let plane = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() }, 0.0);
+    let make_boundary = |uv: &[[f64; 2]]| Boundary {
+        loops: vec![seam::Loop {
+            uv: uv.to_vec(),
+            pts: uv.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect(),
+        }],
+        segments: vec![vec![(0, 0); uv.len()]],
+        reach: 0.0,
+    };
+
+    // 1. Outer CCW loop (+8) pinched at (2, 2) with an inside-out CW 3-node lobe (-2).
+    let ccw_inverted = [[0.0, 0.0], [4.0, 0.0], [2.0, 2.0], [1.0, 3.0], [3.0, 3.0], [2.0, 2.0]];
+    let found = inverted_exterior_pinch_cycles(&plane, &make_boundary(&ccw_inverted), 10.0);
+    assert_eq!(found.len(), 1, "expected one inverted lobe: {found:?}");
+    assert_eq!(found[0].1.len(), 3, "expected 3-node inverted lobe: {found:?}");
+
+    // 2. Valid CCW figure-8 with two CCW lobes (+4 and +4).
+    let ccw_fig8 = [[0.0, 0.0], [2.0, 0.0], [1.0, 2.0], [0.0, 0.0], [-2.0, 0.0], [-1.0, -2.0]];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&ccw_fig8), 10.0).is_empty(),
+        "consistent figure-8 lobes must not be flagged"
+    );
+
+    // 3. Exterior slit whisker (2-node pinched polyline).
+    let whisker = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 2.0], [3.0, 2.0], [4.0, 2.0], [3.0, 2.0], [2.0, 2.0], [0.0, 4.0]];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&whisker), 10.0).is_empty(),
+        "2-node exterior slit whisker must not be flagged"
+    );
+
+    // 4. Inner CW hole loop (-8) pinched with a CCW 3-node lobe (+2).
+    let cw_inverted = [[2.0, 2.0], [3.0, 3.0], [1.0, 3.0], [2.0, 2.0], [4.0, 0.0], [0.0, 0.0]];
+    let hole_found = inverted_exterior_pinch_cycles(&plane, &make_boundary(&cw_inverted), 10.0);
+    assert_eq!(hole_found.len(), 1, "expected one inverted hole lobe: {hole_found:?}");
+    assert_eq!(hole_found[0].1.len(), 3, "expected 3-node inverted hole lobe: {hole_found:?}");
+
+    // 5. Annulus ring connected by an interior slit: outer CCW [-5,-5]..[5,5] + slit to inner
+    // CW hole [-2,-2]..[2,2] + slit back must NOT be flagged (winding number wrt outer is 1).
+    let annulus = [
+        [-5.0, -5.0],
+        [5.0, -5.0],
+        [5.0, 5.0],
+        [2.0, 0.0],
+        [2.0, -2.0],
+        [-2.0, -2.0],
+        [-2.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 0.0],
+        [5.0, 5.0],
+        [-5.0, 5.0],
+    ];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&annulus), 10.0).is_empty(),
+        "valid slit-connected CW hole inside outer CCW loop must not be flagged"
+    );
+
+    // 6. Non-convex polygon whose old closest-ear chord fell outside at winding 0 still gets
+    // a strictly interior point.
+    let recess = [
+        [0.0, 0.0],
+        [1.0, -100.0],
+        [0.1, -5.0],
+        [0.1, 5.0],
+        [0.8, 0.0],
+        [2.0, 8.0],
+        [1.0, 100.0],
+    ];
+    let pt = interior_point(&recess).expect("non-convex recess must produce an interior witness");
+    assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
 }

@@ -8,6 +8,126 @@ use crate::ui_kit::{NavigationEdge, NavigationKind, NavigationSize};
 use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
+fn bar_test_context() -> egui::Context {
+    // The catalog is process-wide. Install the application's labels before a
+    // kit-only fixture can claim it with its smaller set of test messages.
+    crate::test_support::host_data();
+    crate::ui_kit::test_support::context()
+}
+
+#[test]
+fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = ["visual_style", "separator", "pan", "separator", "fit"].map(str::to_owned).into();
+    h.settle();
+    let describe = |h: &mut crate::scenario::Harness| {
+        h.call("ui.describe", json!({}))["result"]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["role"] == "view_navigation")
+            .unwrap()
+            .clone()
+    };
+    let module = describe(&mut h);
+    assert_eq!(module["visible"], true);
+    let rows = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().take(5).map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["navigation/visual_style", "navigation/separator:1", "navigation/pan", "navigation/separator:2", "navigation/fit"]
+    );
+    let pan = &rows[2];
+    assert_eq!(pan["kind"]["action"]["action"]["command"], json!({"id":"view.tool","params":{"tool":"pan"}}));
+    let activate = |h: &mut crate::scenario::Harness, row: &serde_json::Value| {
+        let reply = h.call_queued("ui.intent", json!({"instance":module["instance"],"node":row["id"],"act":"activate","phase":"commit"})).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+    };
+    activate(&mut h, pan);
+    assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Pan));
+    let styles = rows[0]["kind"]["menu"]["children"].as_array().unwrap();
+    let wireframe = styles.iter().find(|row| row["kind"]["action"]["action"]["command"]["params"]["style"] == "wireframe").unwrap();
+    activate(&mut h, &rows[0]);
+    h.frames(2);
+    assert!(crate::scenario::rect_of("nav:style:wireframe").is_some());
+    activate(&mut h, wireframe);
+    assert_eq!(h.app.ui.visual_style, 2);
+    let after = describe(&mut h);
+    let slots = &after["root"]["kind"]["group"]["children"];
+    assert_eq!(slots[2]["kind"]["action"]["pressed"], true);
+    assert_eq!(slots[0]["kind"]["menu"]["icon"], "style_wireframe");
+    assert_eq!(
+        slots[0]["kind"]["menu"]["children"].as_array().unwrap().iter().find(|row| row["id"] == wireframe["id"]).unwrap()["kind"]["action"]["checked"],
+        true
+    );
+    let rows = slots[0]["kind"]["menu"]["children"].as_array().unwrap();
+    let tip = rows.iter().find(|row| row["kind"]["text"]["role"] == "hint").unwrap();
+    assert_eq!(
+        tip["kind"]["text"]["text"]["msg"],
+        json!({
+            "id": "navbar.value_tip",
+            "args": {
+                "name": {"text": h.app.tr_by_id("navbar.visual_style")},
+                "value": {"text": h.app.tr_by_id("navbar.style.wireframe")}
+            }
+        })
+    );
+}
+
+#[test]
+fn control_view_navigation_sets_the_display_checkbox_and_clicks_it_back() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["display".into()];
+    h.settle();
+    let result = h.call("ui.describe", json!({"module":"navigation"}));
+    let module = &result["result"]["modules"][0];
+    let menu = &module["root"]["kind"]["group"]["children"][0];
+    let row = menu["kind"]["menu"]["children"].as_array().unwrap().iter().find(|row| row["id"] == "navigation/display/tool_cursor").unwrap();
+    let before = h.app.ui.tool_cursor;
+    assert_eq!(row["kind"]["value"]["value"], json!({"bool":before}));
+    for _ in 0..2 {
+        let intent = json!({"instance":module["instance"], "node":row["id"], "act":{"set":{"bool":!before}}, "phase":"commit"});
+        let reply = h.call_queued("ui.intent", intent).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+        assert_eq!(h.app.ui.tool_cursor, !before);
+    }
+    crate::test_support::click(&mut h, "nav:slot:display");
+    h.frames(2);
+    crate::test_support::click(&mut h, "view:tool_cursor");
+    assert_eq!(h.app.ui.tool_cursor, before);
+}
+
+#[test]
+fn control_view_navigation_describes_isolate_as_disabled_without_a_selection() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["isolate".into()];
+    let reply = h.call("ui.describe", json!({"module":"navigation"}));
+    let slot = &reply["result"]["modules"][0]["root"]["kind"]["group"]["children"][0];
+    assert_eq!(slot["id"], "navigation/isolate");
+    assert!(slot["kind"]["action"]["availability"]["disabled"].is_object());
+    assert_eq!(slot["kind"]["action"]["pressed"], false);
+}
+
+#[test]
+fn view_navigation_reuses_idle_placement_and_refreshes_open_menu_choices() {
+    let mut h = crate::scenario::Harness::new();
+    let initial = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&initial, &h.app.navigation_placement(&h.ctx).unwrap()));
+    h.app.preferences.scale_bar = !h.app.preferences.scale_bar;
+    let updated = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&initial, &updated));
+    use crate::ui_kit::present::view_navigation::child;
+    let display = child(&updated.root, "display").unwrap();
+    let crate::ui_intent::NodeKind::Action(a) = &child(display, "scale_bar").unwrap().kind else { panic!("scale bar action") };
+    assert_eq!(a.checked, Some(h.app.preferences.scale_bar));
+    h.app.preferences.navigation_bar.slots = vec!["fit".into()];
+    let customised = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(child(&customised.root, "display").is_none());
+    assert!(child(&customised.root, "fit").is_some());
+}
+
 #[test]
 fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
     let mut h = crate::scenario::Harness::new();
@@ -267,7 +387,7 @@ fn navigation_slot_pointer_clicks_release_focus_and_leave_no_fill() {
     }
 
     for kind in [NavigationKind::Action, NavigationKind::Tool, NavigationKind::Toggle] {
-        let ctx = crate::ui_kit::test_support::context();
+        let ctx = bar_test_context();
         let bounds = Rect::from_min_size(pos2(20.0, 30.0), vec2(26.0, 26.0));
         let draw = |events, selected| {
             let mut focused = false;
@@ -471,7 +591,7 @@ fn navigation_board_metrics_and_state_colors_are_shared_in_both_themes() {
 fn navigation_board_popup_width_includes_its_border_and_padding() {
     crate::navigation_slots::install();
     use crate::ui_kit::*;
-    let ctx = crate::ui_kit::test_support::context();
+    let ctx = bar_test_context();
     for tokens in [solidcraft_theme::Tokens::light(), solidcraft_theme::Tokens::dark()] {
         let _theme = solidcraft_theme::scoped_tokens(tokens);
         for width in [NAV_POPUP_WIDTH, NAV_CONTEXT_WIDTH, NAV_MORE_WIDTH] {
@@ -512,7 +632,7 @@ fn a_long_menu_row_label_ends_in_an_ellipsis_inside_its_row() {
         ("Perspective while orbiting, ortho on faces", true, true),
         ("Show tool at cursor", true, false),
     ] {
-        let ctx = crate::ui_kit::test_support::context();
+        let ctx = bar_test_context();
         let mut row = Rect::NOTHING;
         let mut output = None;
         for _ in 0..2 {
