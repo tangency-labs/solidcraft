@@ -2820,7 +2820,31 @@ fn butt_bead(
             touching.push(parts[strip.part].1);
             let body = parts[strip.part].1;
             // the strip's face under the root: the one clicked, else its first flat face the root lies on
-            let faces = std::iter::once(strip.index).chain((0..body.face_count()).filter(|&f| f != strip.index && body.planar_face(f).is_some()));
+            // (each try is a whole groove build: the flat faces a plate lies on go first, read in
+            // one kernel pass a plate, so the strip's other faces are seldom tried)
+            let edges = body.edge_faces_and_points();
+            let corners: Vec<Vec3> = edges.iter().flat_map(|(_, pts)| pts.iter().copied()).collect();
+            let (da, db) = (parts[a].1.nearest_distances(&corners), parts[b].1.nearest_distances(&corners));
+            let mut touched = vec![false; body.face_count()];
+            let mut k = 0;
+            for (fs, pts) in &edges {
+                let hit = (k..k + pts.len()).any(|i| da.get(i).is_some_and(|&d| d <= TOUCH) || db.get(i).is_some_and(|&d| d <= TOUCH));
+                k += pts.len();
+                for &f in fs.iter().filter(|_| hit) {
+                    if let Some(t) = touched.get_mut(f as usize) {
+                        *t = true;
+                    }
+                }
+            }
+            // the clicked face (else face 0) first where a plate lies on it, else after those that do
+            let lying = |f: &usize| touched.get(*f).copied().unwrap_or(false);
+            let flat: Vec<usize> = (0..body.face_count()).filter(|&f| f != strip.index && body.planar_face(f).is_some()).collect();
+            let first = lying(&strip.index);
+            let faces = std::iter::once(strip.index)
+                .filter(|_| first)
+                .chain(flat.iter().copied().filter(lying))
+                .chain(std::iter::once(strip.index).filter(|_| !first))
+                .chain(flat.iter().copied().filter(|f| !lying(f)));
             let mut found = None;
             let mut refused = None;
             for face in faces {
@@ -3051,7 +3075,11 @@ fn looks_at(body: &Body, v: [f64; 3], n: [f64; 3]) -> bool {
 
 /// Whether `body` lies against `other`: one of its corners is on it.
 fn lies_against(body: &Body, other: &Body) -> bool {
-    body.edge_faces_and_points().iter().flat_map(|(_, pts)| pts.iter()).any(|v| distance_within(other, [v.x, v.y, v.z], TOUCH) <= TOUCH)
+    // the corners near the other body's box, then all of them in one kernel pass (a distance a
+    // corner was most of a backing strip's search)
+    let near: Vec<Vec3> =
+        body.edge_faces_and_points().iter().flat_map(|(_, pts)| pts.iter().copied()).filter(|v| !box_beyond(other, [v.x, v.y, v.z], TOUCH)).collect();
+    !near.is_empty() && other.nearest_distances(&near).iter().any(|&d| d <= TOUCH)
 }
 
 /// How far `p` is from `body`.
@@ -3545,6 +3573,7 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
     } else {
         // one click, or an edge: the path worked out from it
         let click = at(&lead)?;
+        let _path_span = solidcraft_profile::span("weld", "seam_path_found");
         // the part under the click: the one picked, else the first the click's line into the stack meets
         let web = area
             .iter()
@@ -4296,6 +4325,7 @@ const GROOVE_REACH: f64 = 60.0;
 type GrooveSide = (usize, Vec<usize>);
 
 /// What one plate shows of a groove.
+#[derive(Clone)]
 struct PlateRead {
     /// Each groove face with its edges' points and each point's distance from the other plate.
     gap: Vec<(usize, Vec<([f64; 3], f64)>)>,
@@ -4358,6 +4388,28 @@ const EDGE_SAMPLES: usize = 9;
 /// two large sides and do not reach the plate's far end. `None` where the plate shows no such
 /// face (plates touching, a T joint's through part) or the joint does not run straight.
 fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
+    // a preview reads each plate pair twice (its groove shape, then the build): the last few
+    // reads are kept with the bodies they were read from, held so none is dropped and its
+    // place taken by another
+    thread_local!(static READS: std::cell::RefCell<Vec<(Body, Body, Option<PlateRead>)>> = const { std::cell::RefCell::new(Vec::new()) });
+    if let Some(read) = READS.with_borrow(|reads| reads.iter().find(|(b, o, _)| b.same(body) && o.same(other)).map(|r| r.2.clone())) {
+        return read;
+    }
+    let read = read_plate_afresh(body, other);
+    READS.with_borrow_mut(|reads| {
+        if reads.len() >= READS_KEPT {
+            reads.remove(0);
+        }
+        reads.push((body.clone(), other.clone(), read.clone()));
+    });
+    read
+}
+
+/// The plate reads [`read_plate`] keeps: a butt joint's two, and the two of the joint before.
+const READS_KEPT: usize = 4;
+
+/// [`read_plate`], read afresh.
+fn read_plate_afresh(body: &Body, other: &Body) -> Option<PlateRead> {
     let _span = solidcraft_profile::span("weld", "read_plate");
     let adjacency = body.edge_faces_and_points();
     let count = body.face_count();
@@ -4405,32 +4457,39 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
     let sides = two_largest(body);
     // 1: a groove face; 2: a face lying against the other plate (a closed root), no groove face
     // itself but the groove faces above and below it are joined through it; 0: neither
-    let fits = |f: usize| -> u8 {
+    let candidate = |f: usize| -> Option<([f64; 3], [f64; 3])> {
         if sides.contains(&f) {
-            return 0;
+            return None;
         }
-        let Some(pts) = points.get(f) else { return 0 };
+        let pts = points.get(f)?;
         let reach = pts.iter().map(|(_, d)| *d).fold(f64::NEG_INFINITY, f64::max);
         let nearest = pts.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        if !(reach < far - margin && nearest <= GROOVE_REACH) {
-            return 0;
-        }
-        let Some((v, n)) = at_face(f) else { return 0 };
-        let d = distance(other, v);
-        if !d.is_finite() {
-            return 0;
-        }
-        if d <= TOUCH {
-            return 2;
-        }
+        (reach < far - margin && nearest <= GROOVE_REACH).then_some(())?;
+        at_face(f)
+    };
+    let candidates: Vec<(usize, [f64; 3], [f64; 3])> = (0..count).filter_map(|f| candidate(f).map(|(v, n)| (f, v, n))).collect();
+    // each candidate's distance from the other plate, then a short step out of it, each in one
+    // kernel pass (a pass a point was most of the read's time)
+    let near: Vec<Vec3> = candidates.iter().map(|(_, v, _)| (*v).into()).collect();
+    let dists = other.nearest_distances(&near);
+    let step_of = |d: f64| 0.5 * d.min(1.0);
+    let stepped: Vec<Vec3> = candidates.iter().zip(&dists).map(|((_, v, n), d)| vadd(*v, vscale(*n, step_of(*d))).into()).collect();
+    let stepped = other.nearest_distances(&stepped);
+    let mut class = vec![0u8; count];
+    for (((f, ..), &d), &s) in candidates.iter().zip(&dists).zip(&stepped) {
+        let Some(c) = class.get_mut(*f) else { continue };
         // it looks towards the other plate: a short step out of it comes nearer that plate
         // (measured to the plate itself, not to the face of it that is nearest: across a U or
         // a J the two plates' round faces lie on one cylinder, and the point is on that
         // cylinder but on none of the other plate's face)
-        let step = 0.5 * d.min(1.0);
-        u8::from(distance(other, vadd(v, vscale(n, step))) < d - 0.05 * step)
-    };
-    let class: Vec<u8> = (0..count).map(fits).collect();
+        *c = if !d.is_finite() {
+            0
+        } else if d <= TOUCH {
+            2
+        } else {
+            u8::from(s < d - 0.05 * step_of(d))
+        };
+    }
     let fitting: Vec<usize> = (0..count).filter(|&f| class.get(f) == Some(&1)).collect();
     let closed: Vec<usize> = (0..count).filter(|&f| class.get(f) == Some(&2)).collect();
     // from the one nearest the other plate, through the edges they share
