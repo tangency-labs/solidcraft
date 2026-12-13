@@ -26,6 +26,6 @@
     "ui.exportFaceDxf": "Gorde aurpegia DXF gisa…",
     "ui.insert_keep_z": "Mantendu Z (3D bozetoa)",
     "ui.insert_keep_z_tip": "DXFa 3Dn irakurtzen du: lerroek, puntuek eta polilerroek Z mantentzen dute eta 3D lerro gisa sartzen dira 3D bozeto batean, bozeto bat geruza bakoitzeko. Arkuak, zirkuluak, spline-ak eta testua baztertzen dira. Desaktibatuta, marrazkia bozetoaren planora lautzen da.",
-    "ui.weld.notice.stops_at_gap": "Bildua loturako hutsune batean gelditzen da (zulo, mozketa edo koska bat): {stretches} zatitan eraikia, guztira {length} mm."
+    "ui.weld.notice.stops_at_gap": "Kordoia loturako hutsune batean gelditzen da (zulo, mozketa edo koska bat): {stretches} zatitan eraikia, guztira {length} mm."
   }
 }
