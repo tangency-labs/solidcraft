@@ -277,7 +277,10 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
 /// not finite.
 pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
     match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.turn_between(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
