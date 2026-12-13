@@ -144,10 +144,18 @@ pub fn foot_on_surface(
         };
         let free = Point2::new(uv.x + du, uv.y + dv);
         let next = domain.as_ref().map_or(free, |d| d.clamp_point(free));
+        // a step the domain cut back to the iterate itself leaves it where it was: the held
+        // step was taken from there, and every later iterate is this one (#27669: a point on
+        // a round's side, its Newton step there 2.4e-16 along the side and -2.9e-33 across it,
+        // the rounding of a full step past the side the hold does not catch, cut to nothing
+        // 40 times over and the foot refused)
+        let stalled = next == uv;
         uv = next;
         // a step the domain cut short ends on a side the held step has not been taken from:
         // the next iterate takes it (the cut is no measure of how near the foot is)
-        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
+        if (next == free || stalled)
+            && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs())
+        {
             return Ok(Some(uv));
         }
     }

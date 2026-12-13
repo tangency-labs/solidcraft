@@ -284,11 +284,32 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A construction pick on a sketch or a body this paste copied is on the copy.
         kind.remap_pasted_picks(&sketches, &bodies)?;
-        let built: Vec<String> = s
-            .model
-            .result(f.id)
-            .map(|result| result.state.bodies.iter().filter(|body| body.feature == f.id).map(|body| body.name.clone()).collect())
-            .unwrap_or_default();
+        // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
+        // are named in its `kept_names`.
+        let bodies_made = |kept: bool| -> Vec<String> {
+            s.model
+                .result(f.id)
+                .map(|result| {
+                    result
+                        .state
+                        .bodies
+                        .iter()
+                        .filter(|body| body.feature == f.id && body.kept_removed == kept)
+                        .map(|body| body.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let built = bodies_made(false);
+        let kept_names: Vec<String> = bodies_made(true)
+            .into_iter()
+            .map(|shown| {
+                let name = solidcraft_doc::copy_name(&shown, |n| used.contains(n));
+                used.insert(name.clone());
+                bodies.insert(shown, name.clone());
+                name
+            })
+            .collect();
         let outputs = if f.body_names.is_empty() { built.clone() } else { f.body_names.clone() };
         // A later feature names a body as the model shows it, and that is not always the name stored
         // on the feature: solids that share a label are stored as `X`, `X`, `X` and shown as `X`,
@@ -363,6 +384,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // It keeps its own settings: a cut keeps the material it removes, a join its touching
+            // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
+            // design and Paste New keep them.
+            nf.keep_removed = f.keep_removed;
+            nf.kept_names = kept_names;
+            nf.touching = f.touching;
+            nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
                 parameters.insert(old.clone(), new.clone());
             }
@@ -499,6 +527,39 @@ mod tests {
         target.foreign_copy = s.foreign_copy.clone();
         let r = run(&mut target, "timeline.paste", json!({"from_design": true}));
         assert_eq!(r["pasted"][0]["name"], "Outline (2)");
+    }
+
+    /// A pasted feature keeps its own settings, as Paste New and a paste from another design
+    /// keep them: a cut that keeps the material it removes keeps it, a join that keeps touching
+    /// pieces one body keeps them so, and a suppressed feature stays suppressed.
+    #[test]
+    fn a_pasted_feature_keeps_its_kept_material_touching_and_suppression() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "PlateBox", "body_name": "Plate", "length": 40, "width": 10, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6, 4], "p1": [8, 6]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"sketch": "Hole", "distance": 10, "operation": "cut", "targets": ["Plate"], "name": "Core", "keep_removed": true, "body_name": "Slug"});
+        run(&mut s, "solid.extrude", cut);
+        run(&mut s, "solid.box", json!({"name": "BoxA", "length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"name": "BoxB", "length": 10, "width": 10, "height": 10, "corner": [10, 30, 0], "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": "one_body", "name": "J"}));
+        run(&mut s, "solid.box", json!({"name": "Off", "length": 2, "width": 2, "height": 2, "corner": [60, 0, 0], "body_name": "Nub"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": true}));
+        run(&mut s, "timeline.copy", json!({"features": ["PlateBox", "Hole", "Core", "BoxA", "BoxB", "J", "Off"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 0, 50]}));
+        let state = s.model.state();
+        let volume = |name: &str| state.body(name).map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN));
+        let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+        assert!(volume("Slug (2)").is_some_and(|v| (v - 40.0).abs() < 1e-6), "the copied cut keeps its slug: {names:?}");
+        assert!(volume("Plate (2)").is_some_and(|v| (v - 3960.0).abs() < 1e-6), "{names:?}");
+        assert!(volume("A (2)").is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the copied join keeps its pieces one body: {names:?}");
+        assert_eq!(names.len(), 6, "{names:?}");
+        let pasted = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap();
+        assert!(pasted("Off (2)").suppressed, "a suppressed feature pastes suppressed");
+        assert!(pasted("Core (2)").keep_removed);
+        assert_eq!(pasted("Core (2)").kept_names, ["Slug (2)"]);
+        assert!(pasted("Core (2)").body_names.is_empty(), "{:?}", pasted("Core (2)").body_names);
     }
 
     #[test]

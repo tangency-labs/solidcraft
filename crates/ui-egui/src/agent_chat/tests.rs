@@ -11522,6 +11522,65 @@ fn assistant_follow_opened_tabs_off_background_chat_opens_without_stealing_activ
     assert_eq!(app.session.document_id, doc_b, "user's active design remains shown and undisturbed");
 }
 
+/// `doc.open {new_tab: true}` that opens the design behind the shown one (Follow tabs opened by
+/// the Assistant off) says so: a plain ok let the agent take the new design for the shown one, and
+/// read a later `document.close` refusal as the save before it having changed the tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_open_reply_says_the_design_opened_behind() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-open-reply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.solidcraft");
+    let next_path = dir.join("next.solidcraft");
+    save_box_design(&first_path, 20.0);
+    save_box_design(&next_path, 90.0);
+
+    for (shared, follow) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.preferences.agent_follow_opened_tabs = follow;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        app.run("file.save_as", json!({"path": first_path})).unwrap();
+        let origin_doc = app.session.document_id.clone();
+
+        send(&mut app, &ctx, "open next in a new tab".into());
+        let resp = chat_tool(
+            &mut app,
+            &tx,
+            &ctx,
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": next_path, "new_tab": true}, "allow_paths": [&dir]}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(app.docs.count(), 2, "shared={shared} follow={follow}");
+        assert_eq!(resp["result"]["features"], 1, "the reply still says what opened: {resp}");
+        if follow {
+            assert_eq!(app.docs.active, 1, "the opened design is shown (shared={shared})");
+            assert!(
+                resp["result"].get("background").is_none() && resp["result"].get("note").is_none(),
+                "a design shown gets the reply it always got (shared={shared}): {resp}"
+            );
+        } else {
+            assert_eq!((app.docs.active, &app.session.document_id), (0, &origin_doc), "the shown design stays shown (shared={shared})");
+            assert_eq!(resp["result"]["background"], true, "the reply must say the design opened behind (shared={shared}): {resp}");
+            let note = resp["result"]["note"].as_str().unwrap_or_default();
+            assert!(note.contains("Follow tabs opened by the Assistant") && note.contains("component.insert_design"), "{resp}");
+            // What the note says: the turn goes on with the opened design, behind.
+            assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
+            assert_eq!(app.session.doc.features.len(), 1, "the shown design is untouched (shared={shared})");
+            assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "the opened design got the box (shared={shared})");
+        }
+        ended(&script, "");
+        frame(&mut app);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
@@ -11984,4 +12043,25 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[test]
+fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_tooltip() {
+    let uncapped = backend::Usage { input_tokens: Some(570_000), output_tokens: None, context_window: Some(1_000_000), compact_window: None };
+    let (short, tip) = panel::format_usage(uncapped);
+    assert_eq!(short, "570k / 1M (57%)");
+    assert!(tip.contains("Context window: 1000000"), "{tip}");
+
+    let capped = backend::Usage { compact_window: Some(600_000), ..uncapped };
+    let (short, tip) = panel::format_usage(capped);
+    assert_eq!(short, "570k / 600k (95%)");
+    assert!(tip.contains("Auto-compact window: 600000"), "{tip}");
+    assert!(tip.contains("Model context window: 1000000"), "{tip}");
+
+    // A compact window larger than or equal to the model's context window is ignored.
+    let smaller_model =
+        backend::Usage { input_tokens: Some(100_000), output_tokens: None, context_window: Some(200_000), compact_window: Some(600_000) };
+    let (short, tip) = panel::format_usage(smaller_model);
+    assert_eq!(short, "100k / 200k (50%)");
+    assert!(tip.contains("Context window: 200000"), "{tip}");
 }
