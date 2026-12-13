@@ -1,0 +1,1 @@
+exchange: a STEP solid with a line edge of no length whose LINE is wrapped in a SURFACE_CURVE, SEAM_CURVE, INTERSECTION_CURVE, BOUNDED_SURFACE_CURVE or TRIMMED_CURVE now imports as a closed solid too (#31758)

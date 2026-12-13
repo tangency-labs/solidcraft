@@ -191,6 +191,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
+    // feature-forms takes solidcore's Forms maths through the router (`form_services`)
+    &["kernel", "feature-forms"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],

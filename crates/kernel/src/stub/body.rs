@@ -154,6 +154,15 @@ impl Body {
         unanswered("Body::outline_prepared", None)
     }
 
+    /// Whether the body's kernel reads it as it will for measuring and every step after: a body
+    /// another kernel holds is that kernel's to read, so there is nothing to read here.
+    ///
+    /// # Errors
+    /// None: the stub holds only other kernels' bodies.
+    pub fn reads_back(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
     #[must_use]
     pub fn is_mesh(&self) -> bool {
@@ -658,6 +667,13 @@ impl Body {
             }
             None => unanswered("Body::edge_exact", None),
         }
+    }
+
+    /// Edge `edge` when its curve is one straight line: the stub build reads no line from a
+    /// curve, so none (counted).
+    #[must_use]
+    pub fn edge_line(&self, _edge: usize) -> Option<solidcraft_kernel_api::body_values::EdgeLine> {
+        unanswered("Body::edge_line", None)
     }
 
     /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
