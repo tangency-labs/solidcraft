@@ -2136,8 +2136,9 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = true;
         }
         // This placement's own Isolate, whatever the component's first placement shows; with
-        // more than one placement selected, Isolate keeps all of them.
-        "ui.isolate" => {
+        // more than one placement selected, Isolate keeps all of them. An empty component's
+        // entry is its first placement's (#31979), which may not be this one.
+        "ui.isolate" | "ui.isolateOccurrence" => {
             *item = isolate_occurrence_item(app, path);
             if selected_paths.len() > 1 {
                 item.params = Some(json!({"paths": selected_paths}));

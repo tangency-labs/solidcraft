@@ -1505,6 +1505,18 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     h.app.run("browser.unisolate", json!({})).unwrap();
     assert!(others.iter().all(|path| !h.app.session.occurrence_hidden(path)), "and back");
 
+    // A second placement of the empty part isolates itself, not the first; with both selected,
+    // either row's Isolate keeps both.
+    let second = h.app.run("occurrence.copy", json!({"occurrence": empty, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let isolate_of = |h: &Harness, path: &[u64]| {
+        let items = context_menu::items(&h.app, &Target::Occurrence { path: path.to_vec() });
+        items.iter().find(|i| i.id == "ui.isolateOccurrence").expect("Isolate").params.clone().unwrap()
+    };
+    assert_eq!(isolate_of(&h, &[second])["path"], json!([second]));
+    assert_eq!(isolate_of(&h, &[empty])["path"], json!([empty]));
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }, Sel::Occurrence { path: vec![second] }];
+    assert_eq!(isolate_of(&h, &[second])["paths"], json!([[empty], [second]]));
+
     // The key does the same on the selected placement.
     h.app.session.selection = vec![Sel::Occurrence { path: vec![empty] }];
     h.app.run("browser.isolate", json!({})).unwrap();
