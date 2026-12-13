@@ -1,4 +1,5 @@
 //! Thin presentation adapter: persistent effects and activation order belong to the session.
+use crate::ui_intent::{Arg, MessageId, Node, Text};
 use crate::{
     SolveApp,
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
@@ -136,38 +137,51 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
 }
 
 pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem> {
+    let (node, controls) = description(app, effect)?;
+    controls.item(node)
+}
+
+fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)> {
+    let formatted = |key: &str, arg: &str, value: String| Text::Msg { id: MessageId(key.into()), args: [(arg.into(), Arg::Text(value))].into() };
     if !allowed(app).contains(&effect.id) {
         return None;
     }
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
-        StatusSetting::Zebra { stripes } => tr!("ui.viewport_status_stripes", count = &stripes.to_string()),
+        StatusSetting::Zebra { stripes } => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
-            format!("{} · {angle_deg}°", direction(pull))
+            Text::User(format!("{} · {angle_deg}°", direction(pull)))
         }
-        StatusSetting::Environment => String::new(),
-        StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
-        StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
-        StatusSetting::Thickness { min_mm, max_mm } => match max_mm {
+        StatusSetting::Environment => Text::User(String::new()),
+        StatusSetting::Accessibility { direction: from } => formatted("ui.viewport_status_from", "direction", direction(from)),
+        StatusSetting::Curvature { radius_mm } => Text::User(format!("R {}", crate::prefs::show_mm(app, radius_mm, 1))),
+        StatusSetting::Thickness { min_mm, max_mm } => Text::User(match max_mm {
             Some(max) => format!("{} … {}", crate::prefs::show_mm(app, min_mm, 1), crate::prefs::show_mm(app, max, 1)),
             None => format!("≥ {}", crate::prefs::show_mm(app, min_mm, 1)),
-        },
-        StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
-        StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
-        StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
-        StatusSetting::ControlNet { face_count } => tr!("ui.viewport_status_faces", count = &face_count.to_string()),
+        }),
+        StatusSetting::Continuity { edge_count } => formatted("ui.viewport_status_edges", "count", edge_count.to_string()),
+        StatusSetting::Section { origin_mm, normal, .. } => Text::User(section_setting(app, origin_mm, normal)?),
+        StatusSetting::Isolate { hidden } => formatted("ui.viewport_status_hidden", "count", hidden.to_string()),
+        StatusSetting::ControlNet { face_count } => formatted("ui.viewport_status_faces", "count", face_count.to_string()),
     };
-    Some(StatusItem {
-        id: identity(effect),
-        kind: StatusKind::Mode,
-        // The pill names the state, "Isolation", rather than the command (#8120).
-        name: if effect.id == StatusId::Isolate { tr!(app, "ui.isolation").to_owned() } else { crate::toolbar::persistent_button_name(app, command) },
-        setting,
-        has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
-        editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
-        // Escape never ends an isolation; its own key does (#8120).
-        clear_key: (effect.id == StatusId::Isolate).then(|| crate::keymap::display_for(app, "browser.unisolate")).flatten(),
-    })
+    let id = identity(effect);
+    let name = if effect.id == StatusId::Isolate {
+        Text::Msg { id: MessageId("ui.isolation".into()), args: Default::default() }
+    } else {
+        Text::User(crate::toolbar::persistent_button_name(app, command))
+    };
+    let node = crate::modules::viewport_overlay::status_node(&id, name, setting, false, false)?;
+    Some((
+        node,
+        StatusControls {
+            id,
+            kind: StatusKind::Mode,
+            has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
+            editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
+            // Escape never ends an isolation; its own key does (#8120).
+            clear_key: (effect.id == StatusId::Isolate).then(|| crate::keymap::display_for(app, "browser.unisolate")).flatten(),
+        },
+    ))
 }
 
 fn clear(app: &mut SolveApp, effect: &Effect) {
@@ -268,6 +282,26 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport_status.suspend_summary(ctx, higher_owner);
 }
 
+type StatusControls = ui_kit::present::viewport_overlay::StatusControls;
+
+pub(crate) fn describe_item(item: &StatusItem, fixture: bool) -> Option<(crate::ui_intent::Node, StatusControls)> {
+    let node = crate::modules::viewport_overlay::status_node(
+        &item.id,
+        Text::User(item.name.clone()),
+        Text::User(item.setting.clone()),
+        item.kind == StatusKind::Attention,
+        fixture,
+    )?;
+    Some((
+        node,
+        StatusControls { id: item.id.clone(), kind: item.kind, has_key: item.has_key, editable: item.editable, clear_key: item.clear_key.clone() },
+    ))
+}
+
+pub(crate) fn described(app: &SolveApp) -> Vec<crate::ui_intent::Node> {
+    app.session.status_items().iter().filter_map(|effect| description(app, effect).map(|(node, _)| node)).collect()
+}
+
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     reconcile(app, ctx);
     // The Isolate pill shows with the analysis and section statuses off too; only it then.
@@ -280,7 +314,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     if !app.preferences.viewport_analysis_status && !app.preferences.viewport_section_status && !isolate_pill(app) {
         app.viewport_status.open_key = None;
     }
-    let items: Vec<_> = effects.iter().filter_map(|effect| presentation(app, effect)).collect();
+    let items: Vec<_> = effects.iter().filter_map(|effect| description(app, effect)).collect();
     if items.is_empty() {
         app.viewport_status = Default::default();
         return;
@@ -341,11 +375,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         }
     };
     let newest = app.session.newest_status_item(&eligible(app)).map(|effect| identity(&effect));
-    let actions = if summary {
-        ui_kit::viewport_status_summary(ctx, free, &items, newest.as_deref().unwrap_or_default(), &mut app.viewport_status, key_contents)
-    } else {
-        ui_kit::viewport_status_row(ctx, free, &items, &mut app.viewport_status, key_contents)
-    };
+    let actions = ui_kit::present::viewport_overlay::row(
+        ctx,
+        free,
+        items,
+        summary.then(|| newest.as_deref().unwrap_or_default()),
+        &mut app.viewport_status,
+        key_contents,
+    );
     dispatch(app, actions);
     for (owner, event) in edits {
         crate::viewport_details::dispatch(app, ctx, &owner, event);
