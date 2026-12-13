@@ -7191,6 +7191,10 @@ pub struct Document {
     /// to the model. A state of a deleted configuration is dropped with it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub config_display_states: std::collections::BTreeMap<u64, Vec<crate::display_state::NamedDisplayState>>,
+    /// The display state each configuration shows, by the row's id: the last one applied or saved
+    /// while it was active. Switching to the configuration brings that state back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub config_display_state_choice: std::collections::BTreeMap<u64, String>,
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
@@ -7704,6 +7708,7 @@ impl Document {
             view_frame: None,
             display_states: Vec::new(),
             config_display_states: std::collections::BTreeMap::new(),
+            config_display_state_choice: std::collections::BTreeMap::new(),
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),

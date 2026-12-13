@@ -896,7 +896,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
         Target::DisplayStates => display_save_items(app),
-        Target::DisplayState { name } => crate::browser::display_state_items(name),
+        Target::DisplayState { name } => crate::browser::display_state_items(app, name),
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),

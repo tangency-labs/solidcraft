@@ -31,6 +31,30 @@ pub enum DisplayScopeParam {
     Configuration,
 }
 
+/// Move a display state between every configuration's and the active configuration's own. One
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DisplayScopeParams {
+    /// The state to move, by name.
+    pub state: String,
+    /// `all`: every configuration offers it. `configuration`: only the active configuration does,
+    /// and it goes when that configuration is deleted.
+    pub scope: DisplayScopeParam,
+}
+
+/// What `display.scope` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DisplayScoped {
+    /// The state moved.
+    pub state: String,
+    /// Whose it is now.
+    pub scope: DisplayScopeParam,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `display.save` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DisplaySaved {

@@ -8327,6 +8327,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         saved_sections,
         display_states,
         config_display_states,
+        config_display_state_choice,
         notes,
         annotations,
         welds,
@@ -8395,6 +8396,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_order == b.browser_order
         && *display_states == b.display_states
         && *config_display_states == b.config_display_states
+        && *config_display_state_choice == b.config_display_state_choice
         && *named_views == b.named_views
         && *named_selections == b.named_selections
         && *home_view == b.home_view

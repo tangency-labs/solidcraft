@@ -12,7 +12,7 @@ use solidcraft_doc::display_state::{DisplayScope, NamedDisplayState};
 use crate::params::{bad, str_};
 use crate::schema::display::{
     DisplayApplied, DisplayApplyParams, DisplayDeleteParams, DisplayDeleted, DisplayListParams, DisplayListResult, DisplayRenameParams,
-    DisplayRenamed, DisplaySaveParams, DisplaySaved, DisplayScopeParam,
+    DisplayRenamed, DisplaySaveParams, DisplaySaved, DisplayScopeParam, DisplayScopeParams, DisplayScoped,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -21,6 +21,7 @@ const SAVE_CONTRACT: TypedContract<DisplaySaveParams> = TypedContract::new();
 const APPLY_CONTRACT: TypedContract<DisplayApplyParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<DisplayRenameParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<DisplayDeleteParams> = TypedContract::new();
+const SCOPE_CONTRACT: TypedContract<DisplayScopeParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<DisplayListParams> = TypedContract::new();
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
@@ -42,6 +43,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "state: name. Shows what the state shows (missing bodies are ignored, bodies added since are shown) and the looks it stored. The camera is not moved. Saved with the design and undone like browser.visibility, in one step",
     ),
+    CommandSpec::new("display.scope", "Display State Scope", crate::checked!("display.scope", scope))
+        .icon("list")
+        .contract(&SCOPE_CONTRACT)
+        .output(output_schema_for::<DisplayScoped>)
+        .params("state: name, scope (`all` or `configuration`: the active configuration's own). Moves the state between every configuration's and the active configuration's own"),
     CommandSpec::new("display.rename", "Rename Display State", crate::checked!("display.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -127,7 +133,40 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         None => list.push(state),
     }
     s.last_display_state = Some(name.clone());
+    remember_choice(s, &name);
     reply(cmd, DisplaySaved { state: name, scope: scope_param(scope), param_warnings: Vec::new() })
+}
+
+/// Put a display state on the design and remember it as the one the active configuration shows.
+/// The visibility goes where `browser.visibility` puts it (the session's own lists), and the
+/// looks into the design: the command's undo step covers both.
+pub(crate) fn show_state(s: &mut Session, state: &NamedDisplayState) {
+    s.apply_visibility(&state.snapshot);
+    if let Some(looks) = state.appearances.as_ref().filter(|a| **a != s.doc.appearances) {
+        s.doc_mut().appearances = looks.clone();
+    }
+    s.last_display_state = Some(state.name.clone());
+    remember_choice(s, &state.name);
+}
+
+/// The active configuration shows the state called `name` from now on.
+fn remember_choice(s: &mut Session, name: &str) {
+    if let Some(id) = s.doc.active_configuration_id() {
+        if s.doc.config_display_state_choice.get(&id).is_none_or(|c| c != name) {
+            s.doc_mut().config_display_state_choice.insert(id, name.to_string());
+        }
+    }
+}
+
+/// Switching to a configuration brings back the display state it showed last, when that state is
+/// still on offer there. A configuration that showed none leaves the view as it is.
+pub(crate) fn show_remembered_state(s: &mut Session) {
+    let Some(id) = s.doc.active_configuration_id() else { return };
+    let Some(name) = s.doc.config_display_state_choice.get(&id).cloned() else { return };
+    if let Some((_, state)) = s.doc.find_display_state(&name) {
+        let state = state.clone();
+        show_state(s, &state);
+    }
 }
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
@@ -137,14 +176,39 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         DisplayScope::All => s.doc.display_states[i].clone(),
         DisplayScope::Configuration(id) => s.doc.config_display_states[&id][i].clone(),
     };
-    // The visibility goes where `browser.visibility` puts it (the session's own lists), and the
-    // looks into the design: the command's undo step covers both.
-    s.apply_visibility(&state.snapshot);
-    if let Some(looks) = state.appearances.as_ref().filter(|a| **a != s.doc.appearances) {
-        s.doc_mut().appearances = looks.clone();
-    }
-    s.last_display_state = Some(state.name.clone());
+    show_state(s, &state);
     reply(cmd, DisplayApplied { state: state.name, param_warnings: Vec::new() })
+}
+
+fn scope(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "display.scope";
+    let want = p
+        .get("scope")
+        .and_then(|v| serde_json::from_value::<DisplayScopeParam>(v.clone()).ok())
+        .ok_or_else(|| bad(cmd, "`scope` must be `all` or `configuration`"))?;
+    let (have, i) = state_at(s, p, cmd)?;
+    let to = match want {
+        DisplayScopeParam::All => DisplayScope::All,
+        DisplayScopeParam::Configuration => DisplayScope::Configuration(
+            s.doc.active_configuration_id().ok_or_else(|| bad(cmd, "`scope: configuration` needs an active configuration"))?,
+        ),
+    };
+    if scope_param(have) == want {
+        let k = str_(p, "state").unwrap_or_default();
+        return reply(cmd, DisplayScoped { state: k.to_string(), scope: want, param_warnings: Vec::new() });
+    }
+    let state = s.doc_mut().display_states_mut(have).remove(i);
+    if let DisplayScope::Configuration(id) = have {
+        if s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty) {
+            s.doc_mut().config_display_states.remove(&id);
+        }
+    }
+    // Other configurations no longer offer it: they stop showing it.
+    let active = s.doc.active_configuration_id();
+    s.doc_mut().config_display_state_choice.retain(|id, c| *c != state.name || Some(*id) == active);
+    let name = state.name.clone();
+    s.doc_mut().display_states_mut(to).push(state);
+    reply(cmd, DisplayScoped { state: name, scope: want, param_warnings: Vec::new() })
 }
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -160,6 +224,10 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = s.doc_mut().display_states_mut(scope).get_mut(i) {
         v.name = name.to_string();
     }
+    let followed: Vec<u64> = s.doc.config_display_state_choice.iter().filter(|(_, c)| Some(*c) == old.as_ref()).map(|(id, _)| *id).collect();
+    for id in followed {
+        s.doc_mut().config_display_state_choice.insert(id, name.to_string());
+    }
     if s.last_display_state == old {
         s.last_display_state = Some(name.to_string());
     }
@@ -170,6 +238,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "display.delete";
     let (scope, i) = state_at(s, p, cmd)?;
     let v = s.doc_mut().display_states_mut(scope).remove(i);
+    s.doc_mut().config_display_state_choice.retain(|_, c| *c != v.name);
     // An empty list of a configuration is no list.
     if let DisplayScope::Configuration(id) = scope {
         if s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty) {

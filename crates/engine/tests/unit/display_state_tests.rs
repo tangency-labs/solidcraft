@@ -232,7 +232,7 @@ fn listed(s: &mut Session) -> (Vec<String>, Vec<String>) {
 }
 
 /// A configuration's own state is offered and applied only while that configuration is active;
-/// switching configuration neither applies nor drops it.
+/// switching configuration does not drop it.
 #[test]
 fn a_configuration_has_display_states_of_its_own() {
     let (mut s, n) = two_configurations();
@@ -347,4 +347,66 @@ fn of_two_states_that_show_the_same_the_last_used_is_active() {
     assert_eq!(s.active_display_state(), Some("Copy"));
     s.execute("display.rename", &json!({"state": "Copy", "name": "Renamed"})).unwrap();
     assert_eq!(s.active_display_state(), Some("Renamed"));
+}
+
+/// Each configuration shows the state it showed last: switching to it brings that state back,
+/// a configuration that showed none leaves the view alone, and one undo reverses the switch and
+/// the view together.
+#[test]
+fn a_configuration_brings_back_the_state_it_showed() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    hide(&mut s, &[&n[1]]);
+    s.execute("display.save", &json!({"name": "Lid off", "scope": "configuration"})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    assert_eq!(hidden(&s), vec![n[1].clone()], "B showed no state: the view stays as it is");
+
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+    s.execute("display.save", &json!({"name": "Everything"})).unwrap();
+    assert!(hidden(&s).is_empty());
+
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    assert_eq!(hidden(&s), vec![n[1].clone()], "A brings back `Lid off`");
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    assert!(hidden(&s).is_empty(), "B brings back `Everything`");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.configs.active.as_deref(), Some("A"), "one undo returns to A ...");
+    assert_eq!(hidden(&s), vec![n[1].clone()], "... and to A's view");
+
+    // The choice is saved with the design and follows renames and deletes.
+    assert_eq!(s.doc.config_display_state_choice.len(), 2);
+    s.execute("display.rename", &json!({"state": "Everything", "name": "All shown"})).unwrap();
+    assert!(s.doc.config_display_state_choice.values().any(|c| c == "All shown"));
+    s.execute("display.delete", &json!({"state": "All shown"})).unwrap();
+    assert_eq!(s.doc.config_display_state_choice.len(), 1);
+    let back: solidcraft_doc::Document = serde_json::from_value(serde_json::to_value(&s.doc).unwrap()).unwrap();
+    assert_eq!(back.config_display_state_choice, s.doc.config_display_state_choice);
+}
+
+/// A state moves between every configuration's and the active configuration's own.
+#[test]
+fn a_state_moves_between_every_configuration_and_one() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    hide(&mut s, &[&n[1]]);
+    s.execute("display.save", &json!({"name": "Lid off"})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    s.execute("display.save", &json!({"name": "B view"})).unwrap();
+
+    s.execute("display.scope", &json!({"state": "Lid off", "scope": "configuration"})).unwrap();
+    assert_eq!(listed(&mut s), (vec!["B view".to_string()], vec!["Lid off".to_string()]));
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    assert_eq!(listed(&mut s), (vec!["B view".to_string()], vec![]), "A no longer offers it");
+    assert!(
+        !s.doc
+            .config_display_state_choice
+            .values()
+            .any(|c| c == "Lid off" && s.doc.active_configuration_id().is_some_and(|id| s.doc.config_display_state_choice.get(&id) == Some(c)))
+    );
+
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    s.execute("display.scope", &json!({"state": "Lid off", "scope": "all"})).unwrap();
+    assert_eq!(listed(&mut s), (vec!["B view".to_string(), "Lid off".to_string()], vec![]));
+    assert!(s.doc.config_display_states.is_empty(), "an empty list is no list");
 }

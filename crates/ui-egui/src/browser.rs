@@ -3319,10 +3319,23 @@ pub fn save_display_state_in(app: &mut SolveApp, name: Option<&str>, configurati
 }
 
 /// The menu of a display state.
-pub fn display_state_items(name: &str) -> Vec<Item> {
+pub fn display_state_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    // Whose the state is, and the move to the other kind (only while a configuration is active).
+    let own = matches!(app.session.doc.find_display_state(name), Some((solidcraft_engine::doc::display_state::DisplayScope::Configuration(_), _)));
+    let (label, scope) = if own {
+        (solidcraft_ui_text::tr("ui.displayForAllConfigurations"), "all")
+    } else {
+        (solidcraft_ui_text::tr("ui.displayForThisConfiguration"), "configuration")
+    };
+    let move_item = Item::action("display.scope", label, "list").with(json!({ "state": name, "scope": scope })).on(app
+        .session
+        .doc
+        .active_configuration_id()
+        .is_some());
     vec![
         Item::action("ui.displayApply", solidcraft_ui_text::tr("ui.apply"), "activate").with(json!({ "state": name })),
         Item::action("ui.displayUpdate", solidcraft_ui_text::tr("ui.displayUpdate"), "update").with(json!({ "state": name })),
+        move_item,
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").with(json!({ "display_state": name })),
         Item::action("display.delete", "Delete", "delete").with(json!({ "state": name })),
