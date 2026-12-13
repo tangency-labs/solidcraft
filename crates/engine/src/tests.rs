@@ -583,6 +583,29 @@ fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
     assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
 }
 
+/// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
+/// `blk (1)`, takes the body's physical material and appearance too. Before, it came out in the
+/// default colour.
+#[test]
+fn pieces_of_a_split_body_keep_its_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#ffffff", "name": "white"}));
+    let r = run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
+    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(pieces, ["blk", "blk (1)"], "{r}");
+    let look = s.doc.appearances.bodies.get("blk").cloned();
+    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
+    for piece in &pieces {
+        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
+        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
+    }
+    // Undone, the split takes the new piece's material and look with it.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
+}
+
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
 /// one that keeps the body's name first (the issue's bar and slot: a 600 mm³ offcut and the
 /// 19,000 mm³ part). A cut that splits nothing has no such note.
@@ -1082,6 +1105,28 @@ fn join_of_two_overlapping_equal_spheres_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+/// Refs #7112: the default cylinder cuts the upper half from a centred sphere.
+#[test]
+fn cylinder_cut_at_sphere_equator_leaves_a_valid_hemisphere() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"diameter": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "20 mm", "height": "20 mm", "operation": "cut"}));
+    // Cylinder radius 10 covers every sphere section above z=0. The lower half
+    // remains: V = (2/3) pi r^3, with centroid z = -3r/8.
+    let got = volume(&mut s);
+    let want = 2.0 * PI * 1000.0 / 3.0;
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.bbox.min.z + 10.0).abs() < 1e-6);
+    assert!(measured.bbox.max.z.abs() < 1e-6);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., -5.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    assert_eq!(body.classify_point(Vec3::new(0., 0., 5.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+}
+
 /// Area two discs of radii `r1`, `r2` with centres `d` apart have in common.
 fn disc_overlap(r1: f64, r2: f64, d: f64) -> f64 {
     if d >= r1 + r2 {
@@ -1148,6 +1193,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 mod barrel_join;
 mod blend_fit;
 mod component_frames;
+mod curvature_radius;
 mod curved_seam_round;
 mod flush_join_loft;
 mod gltf_import;
@@ -4336,6 +4382,23 @@ fn press_pull_pushes_in_by_a_formula() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
 }
 
+/// A sketch pasted from another design into a component takes a number when that component has
+/// a sketch of the name in other letter case. Only the root component was looked at.
+#[test]
+fn a_sketch_pasted_into_a_component_skips_a_name_it_has_in_other_case() {
+    let mut source = Session::default();
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0.0, 0.0], "p1": [10.0, 5.0]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "timeline.copy", json!({"features": ["Outline"]}));
+    let mut s = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "outline"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = run(&mut s, "timeline.paste", json!({"from_design": true, "component": "A"}));
+    assert_eq!(out["pasted"][0]["name"], "Outline (2)", "{out}");
+}
+
 /// Press Pull picks cut or join from the distance as the extrude reads it. In an inch design
 /// `=1-w` with `w` = 10 mm is 15.4 mm out; it was read as 9 mm in and cut.
 #[test]
@@ -5285,7 +5348,7 @@ fn bent_strip_with_micrometre_cuts_passes_the_check_after_a_step_round_trip() {
     let st = s.world_state().unwrap();
     assert_eq!(st.bodies.len(), 1);
     let source = &st.bodies[0].body;
-    assert_eq!(solidcraft_kernel::failing_check(source).unwrap(), None, "the body as built");
+    assert_eq!(solidcraft_kernel::failing_check(source).unwrap(), solidcraft_kernel::Checked::Passed, "the body as built");
     let p = std::env::temp_dir().join(format!("solidcraft-22579-{}.step", std::process::id()));
     run(&mut s, "file.export", json!({"path": p.to_string_lossy()}));
     let text = std::fs::read_to_string(&p).unwrap();
@@ -5293,7 +5356,7 @@ fn bent_strip_with_micrometre_cuts_passes_the_check_after_a_step_round_trip() {
     let imp = solidcraft_kernel::step_import(&text).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let back = &imp.bodies[0].body;
-    assert_eq!(solidcraft_kernel::failing_check(back).unwrap(), None, "read back: {:?}", imp.warnings);
+    assert_eq!(solidcraft_kernel::failing_check(back).unwrap(), solidcraft_kernel::Checked::Passed, "read back: {:?}", imp.warnings);
     let (ma, mb) = (solidcraft_kernel::measure(source).unwrap(), solidcraft_kernel::measure(back).unwrap());
     assert!(rel(mb.volume, ma.volume) < 1e-6, "{} vs {}", mb.volume, ma.volume);
     assert_eq!(back.face_count(), source.face_count());
@@ -6237,6 +6300,29 @@ fn a_look_with_any_name_assignment_keeps_can_be_picked_up_copied_and_pasted() {
         let shown = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| !step["look"].is_null()));
         assert_eq!(shown.map(|step| &step["look"]), Some(&picked["look"]), "{name:?}: {chain}");
     }
+}
+
+/// Paste Look on a face of a moved and turned part puts the copied look on that face: the face
+/// is picked where the part is shown, as Assign takes it, not refused as "no face".
+#[test]
+fn a_look_pasted_on_a_face_of_a_moved_part_goes_on_that_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let c = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 4, "height": 6, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // A quarter turn about X, then 30 along X and 50 along Y: the pin's bottom (z = 0 in its
+    // frame) now faces +Y at y = 50, and (50, 50, 2) is on it.
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "translate": [30, 50, 0]}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    run(&mut s, "appearance.copy", json!({"target": {"body": "Plate"}}));
+    // As the viewport sends a picked face: its body and the point picked on it.
+    let reply = run(&mut s, "appearance.paste", json!({"faces": [{"body": "PinBody", "point": [50, 50, 2]}]}));
+    assert_eq!(reply["faces"][0]["body"], "PinBody", "{reply}");
+    let painted: Vec<(String, Option<String>)> = s.doc.appearances.faces.iter().map(|f| (f.body.clone(), f.name.clone())).collect();
+    assert_eq!(painted.len(), 1, "{painted:?}");
+    assert_eq!(painted[0].0, "PinBody", "{painted:?}");
+    assert!(painted[0].1.as_deref().is_some_and(|n| n.ends_with(":-z")), "the pin's bottom face: {painted:?}");
 }
 
 /// Appearances on faces, bodies and components: face > body > component > material.
@@ -13645,4 +13731,84 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.len(), 4);
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
+}
+
+pub(crate) fn w23_sheet_of(s: &Session) -> String {
+    solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
+}
+
+pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+    solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
+}
+
+/// Use the same first-level parts list layout as the on-sheet AS-03 recipe.
+pub(crate) fn w23_add_parts_list(s: &mut Session, sheet: Value) -> Value {
+    let contract: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let recipe = contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap();
+    let step = recipe["steps"].as_array().unwrap().iter().find(|c| c["do"] == "drawing.table.add").unwrap();
+    let mut params = step["params"].clone();
+    params["sheet"] = sheet;
+    {
+        let reply = s.execute("drawing.table.add", &params).unwrap();
+        let schema = crate::schema::output_schema_for::<crate::schema::drawing_table::TableResult>();
+        assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+        reply
+    }
+}
+
+/// Check the fixture's hand-counted fields and the actual words placed in their cells.
+/// The W23 parts list explicitly prints its part-number column.
+pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected: &[Vec<String>]) {
+    use crate::drawing_table_paper::{drawing_space, place};
+    use solidcraft_geom::cell::HAlign;
+    use solidcraft_geom::paper::Item;
+    use solidcraft_sketch::PaperFonts;
+
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    let state = built.tables.iter().find(|t| t.table == table).unwrap();
+    assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
+    let record = d.tables.by_id(table).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
+    let default_columns: &[&str] = if columns.contains(&"part_number") {
+        &["item", "quantity", "part_number", "name", "description", "material", "mass"]
+    } else {
+        &["revision", "description", "designer", "checker", "date"]
+    };
+    assert_eq!(printed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), default_columns);
+    assert_eq!(placed.rows.len(), expected.len());
+    assert_eq!(placed.layout.rows.len(), expected.len());
+    for (layout, want) in placed.layout.rows.iter().zip(expected) {
+        let row = placed.rows.iter().find(|r| layout.key.as_deref() == Some(r.key.as_str())).unwrap();
+        assert_eq!(want.len(), columns.len());
+        for (column, value) in columns.iter().zip(want) {
+            assert_eq!(row.fields.get(*column), Some(value), "{column}: {row:?}");
+            if let Some(i) = printed.iter().position(|c| c.name == *column) {
+                let text = layout.cells[i].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
+                assert_eq!(&text, value, "{column}: {layout:?}");
+            }
+        }
+    }
+    let group = built.scene.groups.iter().find(|g| g.object == table).unwrap();
+    let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    for cell in std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells) {
+        let along = match cell.align {
+            HAlign::Left => 0.0,
+            HAlign::Centre => 0.5,
+            HAlign::Right => 1.0,
+        };
+        for line in &cell.lines {
+            let at = runs
+                .iter()
+                .position(|run| {
+                    run.text == line.text && (run.origin.y - line.at.y).abs() < 1e-9 && (run.origin.x + run.reach() * along - line.at.x).abs() < 1e-9
+                })
+                .unwrap_or_else(|| panic!("missing word {:?} in table {table}", line.text));
+            assert_eq!(runs.swap_remove(at).angle, 0.0);
+        }
+    }
+    assert!(runs.is_empty(), "unexpected words on table {table}");
+    assert!(!built.scene.fonts.is_empty());
 }

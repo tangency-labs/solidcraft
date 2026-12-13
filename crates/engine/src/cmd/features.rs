@@ -146,7 +146,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
         "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
-        "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, or two kept planes almost parallel (within 1e-6 rad) that the rails size differently across and along (stretch)); ",
+        "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
         "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
         "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
@@ -374,7 +374,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
-            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
+            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; a depth past the wall it reaches threads that whole wall, with a warning); ",
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
@@ -1293,8 +1293,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
-    let mut given_names =
-        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    // `body_names` takes one name as well as a list, so both forms are checked.
+    // A value of the wrong type is refused where the names are read below, after the other
+    // parameters, so which error comes first does not change.
+    let given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
+    let mut given_names = str_(p, "body_name").into_iter().chain(given.iter().map(String::as_str));
     if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
         return Err(EngineError::Other(format!(
             "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
@@ -4386,6 +4389,9 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
         q["occurrence"] = json!(occurrence);
         q["path"] = json!(path);
         q["space"] = json!("world");
+        // The bodies were named on purpose; a rigid group lifts the move to the grounded assembly
+        // holding them (#31152), which stays grounded.
+        q["move_grounded"] = json!(true);
         spec.run_nested(s, &q)?;
         moved.push(occurrence);
     }
@@ -4810,6 +4816,20 @@ fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Puts the occurrences a pattern of components placed in its `reply`, and when it placed none
+/// for a reason, that reason as a warning: the copies are placed when the session refreshes,
+/// which keeps the design as it was when they can't be, and says nothing.
+fn placed_occurrences(s: &Session, reply: &mut Value) {
+    let made = pattern_occurrences_of(s, reply);
+    if made.is_empty() {
+        let mut doc = (*s.doc).clone();
+        if let Err(e) = solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
+            append_reply_warning(reply, &format!("no copy was placed: {e}"));
+        }
+    }
+    reply["occurrences"] = json!(made);
+}
+
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
 /// do picked placements that are each their component's first, root-level one (#29369). Other
@@ -4911,7 +4931,7 @@ fn finish_pattern(
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
         }
         if is_comp_pattern {
-            reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
+            placed_occurrences(s, &mut reply);
         }
         if let Some(note) = warning {
             append_reply_warning(&mut reply, &note);
@@ -4972,7 +4992,7 @@ fn finish_pattern(
                 blend_copies_together,
             },
         )?;
-        reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
+        placed_occurrences(s, &mut reply);
         return Ok(reply);
     }
     // Any other placement picked by its path is placed again beside itself, in the component
@@ -6286,7 +6306,7 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
     // Through a point, or at a distance along the base's normal.
     let through = match p.get("through").filter(|t| !t.is_null()) {
         Some(_) if p.get("offset").is_some_and(|o| !o.is_null()) => return Err(bad(cmd, "give `offset` or `through`, not both")),
-        Some(t) => Some(super::construct::geo(s, Some(t), cmd, "through")?),
+        Some(t) => Some(super::construct::pick_ref(s, Some(t), cmd, "through")?),
         None => None,
     };
     let distance = match &through {
@@ -6367,7 +6387,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let pivot = match p.get("pivot").filter(|t| !t.is_null()) {
         Some(_) if !direction_only => return Err(bad(cmd, "`pivot` needs `direction_only`: true")),
-        Some(t) => Some(Box::new(super::construct::geo(s, Some(t), cmd, "pivot")?)),
+        Some(t) => Some(Box::new(super::construct::pick_ref(s, Some(t), cmd, "pivot")?)),
         None => None,
     };
     if p.get("through_axis").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
@@ -6395,7 +6415,8 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let face = match line.as_deref() {
                 Some(edge @ solidcraft_doc::construct::GeoRef::Edge { .. }) => {
-                    solidcraft_doc::construct::flat_face_at_edge(&s.model.state(), edge).map_err(|e| bad(cmd, e.to_string()))?
+                    // In the world, where the edge was named and where the face pick below is read.
+                    solidcraft_doc::construct::flat_face_at_edge(&*s.world_state()?, edge).map_err(|e| bad(cmd, e.to_string()))?
                 }
                 _ => return Err(bad(cmd, "`base` is required unless `axis` is a body edge: give the plane the angle is measured from")),
             };
@@ -6408,10 +6429,16 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
     if base.get("face").is_some() {
         let face = base;
-        let base = super::sketch::face::capture(s, face, cmd)?;
-        super::sketch::face::capture_positions(s, &base)?;
-        // The capture is already in the authoring frame.
-        return add_feature_in(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) }, false);
+        let captured = super::sketch::face::capture(s, face, cmd)?;
+        super::sketch::face::capture_positions(s, &captured)?;
+        // The capture is already in the authoring frame, but the axis and the pivot are still
+        // world geometry (#30211): move the plane without its base, then put the capture back.
+        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }) };
+        super::component::to_active_frame(s, &mut kind);
+        if let FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, .. } } = &mut kind {
+            **base = captured;
+        }
+        return add_feature_in(s, p, kind, false);
     }
     let base = plane_param(s, Some(base), cmd)?;
     add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })
@@ -6510,7 +6537,27 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     add_face_feature(&picked, s, p, kind)
 }
 
+/// Split Body: the pieces past the first, new bodies of their own, take the body's physical
+/// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let reply = split_body_feature(s, p)?;
+    if let Some(body) = str_(p, "body") {
+        let pieces: Vec<(String, String)> = reply
+            .get("created_bodies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|piece| *piece != body)
+            .map(|piece| (piece.to_string(), body.to_string()))
+            .collect();
+        carry_looks(s, &pieces);
+    }
+    Ok(reply)
+}
+
+/// The Split Body feature `p` asks for, added to the timeline.
+fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_body";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     if s.model.state().body(&body).is_none() {
@@ -7106,7 +7153,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                     _ => &named,
                 };
                 let st = s.model.state();
-                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| bad(cmd, "no face at `position`; give `direction`"))?;
+                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
+                    // A mesh body has no faces: name it and the way out, not `direction` (#31200).
+                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, position);
+                    bad(cmd, why.as_deref().unwrap_or("no face at `position`; give `direction`"))
+                })?;
                 (solidcraft_doc::dir_expr(d), d)
             }
         },
@@ -7138,6 +7189,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),
         (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
     };
+    // A bare diameter is in the design's unit, as the hole keeps it: the drill is checked at that size.
+    let diameter: Expr = s.doc.with_design_unit(&diameter, Kind::Length).into();
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     // A tapped hole drilled to another size than the thread service's drill, a `diameter` given or
     // a bolt's `clearance` hole: one the thread takes in the hole's tolerance class, the drills the
@@ -7268,6 +7321,17 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let to = match to.map(|t| t.0) {
         Some(point) if to_ref.is_none() && position_in_component && crate::frames::mapped() => {
             let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid hole component frame"))?;
+            Some(solidcraft_doc::apply_point(&inverse, point))
+        }
+        // A position picked on a placed body reaches here in that body's frame: the point it
+        // drills to, given in the world as the pick was, goes into the same frame.
+        Some(point)
+            if to_ref.is_none()
+                && !position_in_component
+                && crate::frames::mapped()
+                && let Some(frame) = crate::frames::picked_frame(position) =>
+        {
+            let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid hole body frame"))?;
             Some(solidcraft_doc::apply_point(&inverse, point))
         }
         other => other,
@@ -7794,9 +7858,13 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 }
 
 /// [`add_feature`] for a feature on picked faces: its result warns when a pick was shared by
-/// bodies touching flush ([`super::face::FacesBody::warn`]).
+/// bodies touching flush ([`super::face::FacesBody::warn`]), and a refusal that lost the face
+/// because of that says so ([`super::face::FacesBody::explain`]).
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
-    add_feature(s, p, kind).map(|out| picked.warn(out))
+    match add_feature(s, p, kind) {
+        Ok(out) => Ok(picked.warn(out)),
+        Err(e) => Err(picked.explain(s, e)),
+    }
 }
 
 fn shell(s: &mut Session, p: &Value) -> Result<Value> {
