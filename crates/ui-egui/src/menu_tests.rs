@@ -1266,6 +1266,28 @@ fn show_all_sketches_returns_the_sketch_an_extrude_consumed() {
     assert!(solidcraft_engine::view::sketch_shown(&app.session, sketch), "Show All Sketches brings it back");
 }
 
+/// #31623 review: the history rolled back before the sketch leaves the model without it, and the
+/// command restores only what the model holds — so the menu keeps Show All Sketches away instead of
+/// offering an entry that succeeds without changing anything. Rolled forward again, the consumed
+/// sketch is targetable and the way back comes.
+#[test]
+fn show_all_sketches_skips_a_sketch_the_history_rolled_back_before() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.features.last().unwrap().id;
+    app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    let root = Target::Component { id: 0 };
+    app.run("timeline.roll_to", json!({"position": 0})).unwrap();
+    assert!(app.session.model.state().sketches.is_empty(), "the rolled-back model holds no sketches");
+    assert!(!context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    app.run("timeline.roll_to", json!({"position": "end"})).unwrap();
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &root, "Show All Sketches");
+    assert!(solidcraft_engine::view::sketch_shown(&app.session, sketch), "Show All Sketches brings it back");
+}
+
 #[test]
 fn delete_key_handles_every_kind_and_asks_about_dependents() {
     use solidcraft_engine::Sel;
