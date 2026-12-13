@@ -11,17 +11,24 @@ use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{Backend, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
+mod axes;
+mod checks;
 mod curves;
+pub(crate) mod datum;
 mod developables;
 mod dxf;
 pub(crate) mod exchange;
 mod foot_blend;
 mod hatch;
 mod lines;
+mod measure;
+mod mesh_fit;
 mod modelling;
 mod nets;
 #[cfg(feature = "backend-occt")]
 mod occt;
+mod picks;
+mod pipe;
 mod planar;
 mod points;
 mod probe;

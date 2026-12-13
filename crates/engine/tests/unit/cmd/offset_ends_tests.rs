@@ -32,7 +32,7 @@ fn joined(sk: &Sketch, a: usize, b: usize) -> bool {
 
 #[test]
 fn lines_drawn_from_offset_spline_ends_get_their_own_coincident_points() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (id, output) = offset_spline(&mut s);
     // Close the shape between the spline and its offset at both ends.
     run(&mut s, "sketch.line", json!({"points":["s1.start", format!("{output}.start")],"ids":["l1"]}));
@@ -66,7 +66,7 @@ fn lines_drawn_from_offset_spline_ends_get_their_own_coincident_points() {
 
 #[test]
 fn an_arc_from_an_offset_end_is_drawn_and_undone_atomically() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (id, output) = offset_spline(&mut s);
     let before = s.doc.to_json();
     run(&mut s, "sketch.arc.three_point", json!({"start":format!("{output}.end"),"through":[33,3],"end":"s1.end"}));
@@ -82,7 +82,7 @@ fn an_arc_from_an_offset_end_is_drawn_and_undone_atomically() {
 
 #[test]
 fn an_open_offset_spline_shows_only_its_ends() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (id, output) = offset_spline(&mut s);
     let sk = solved(&s, id);
     let o = sk.curve_index(&output).unwrap();

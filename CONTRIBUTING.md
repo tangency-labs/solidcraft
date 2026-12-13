@@ -401,6 +401,24 @@ files into `crates/doc/src/format/v<N>/` and fixes that number for good (see
 follow the same rules with their own numbers, from 1, in `crates/doc/src/drawing/format/` (see its
 `pending/README.md`), and the same script folds them.
 
+## Changing a kernel result
+
+A saved design keeps each feature's result, tagged with the number of every kernel family the
+feature used (make, boolean, blend, offset, split, exchange). If your kernel change makes a
+family's operations give another result for the same input, raise that family's number. **Add one
+file, and edit nothing shared:**
+
+1. Create `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`.
+2. Write one line in it: `<family>: <why>`, for example
+   `boolean: a cut whose flat end grazes a cylindrical face keeps the face whole (#27975)`.
+3. Don't touch `BASE` or `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`.
+
+The build gives each family its base number plus its pending files, so two pull requests that
+change one family merge without a conflict and each raises the number. The rig tells you when a
+case gives another result with the same number, and which family to raise.
+`crates/kernel/src/result_versions/pending/README.md` has the details. **At release time**
+`scripts/fold-format-pending.sh` also folds these files into the base table.
+
 ## Lists many changes add to
 
 Some files gain an item in many pull requests at once. They are kept so that two changes that
@@ -461,9 +479,10 @@ and a fresh CI run:
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
    and why (`--all` runs everything). A change that can make geometry slower or worse (the
-   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf`: the kernel
-   rig's cases on your build and on main's, side by side. CI runs the same comparison and fails
-   a case made more than 2× and 0.25 s slower, or with a worse output
+   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf --area <area>`
+   (or `--ladder`): the kernel rig's cases on your build and on main's, side by side. Run it before
+   you push a kernel speed change: CI does not time pull requests, it compares main nightly and
+   opens an issue for a case made more than 2× and 0.25 s slower, or with a worse output
    ([tests/kernel-cases/README.md](tests/kernel-cases/README.md), "The speed and quality gate"); a
    slowdown worth its price is a maintainer's decision, with the `slowdown-accepted` label. The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and

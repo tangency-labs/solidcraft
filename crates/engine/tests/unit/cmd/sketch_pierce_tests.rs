@@ -27,7 +27,7 @@ fn point(si: &Value, id: &str) -> Value {
 /// this sketch's plane (#3599): the point of the XY sketch sits on the XZ sketch's line.
 #[test]
 fn a_pierce_constraint_holds_a_point_where_another_sketches_curve_crosses_this_plane() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let other = other_sketch(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -55,7 +55,7 @@ fn a_pierce_constraint_holds_a_point_where_another_sketches_curve_crosses_this_p
 /// The point follows the other sketch: the curve moves, the pierced point moves with it.
 #[test]
 fn a_pierced_point_follows_the_curve_of_the_other_sketch() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let other = other_sketch(&mut s);
     let pierced = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -77,7 +77,7 @@ fn a_pierced_point_follows_the_curve_of_the_other_sketch() {
 /// A Pierce constraint needs a curve of another sketch: anything else is refused.
 #[test]
 fn a_pierce_constraint_needs_a_curve_of_another_sketch() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
     let e = s.execute("sketch.constraint.pierce", &json!({"point": "p1", "curve": {"sketch": "p1"}})).unwrap_err().to_string();
@@ -89,7 +89,7 @@ fn a_pierce_constraint_needs_a_curve_of_another_sketch() {
 /// x = 55 (it was held at 5), while editing and after the sketch is rebuilt.
 #[test]
 fn a_pierced_curve_in_a_moved_component_is_read_where_the_component_puts_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part", "activate": true}));
     let other = other_sketch(&mut s);
     run(&mut s, "component.activate", json!({"component": "root"}));
