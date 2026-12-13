@@ -825,6 +825,13 @@ fn loft_crown_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// One sketch curve chain that defines the centerline of a loft.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct LoftCenterline {
+    pub sketch: SketchRef,
+    pub curves: super::types::StringList,
+}
+
 /// A loft's guide `rails`, as `features::guide_rails` reads them before it looks the sketches up,
 /// with its messages: a list of `{sketch, curves}`. Kept as given, for the handler, which also
 /// checks how many rails a loft takes.
@@ -967,6 +974,18 @@ pub struct SurfaceLoftParams {
     /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// Adapt the guide copy at planar G1/G2 ends. Default: false.
+    #[serde(default)]
+    pub adapt_guide: Option<bool>,
+    /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
+    #[serde(default)]
+    pub guide_alignment: Option<[bool; 2]>,
+    /// One sketch chain of lines and arcs the loft follows. Requires closed planar sketch sections at G0 and no guide rails.
+    #[serde(default)]
+    pub centerline: Option<LoftCenterline>,
+    /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
+    #[serde(default)]
+    pub merge_tangent: Option<bool>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned

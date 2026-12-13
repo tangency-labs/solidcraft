@@ -3760,6 +3760,18 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// Adapt a guide copy to the planar supports at its conditioned ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adapt_guide: bool,
+        /// Match the guide's derivatives at the selected supports, in section order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide_alignment: Option<[bool; 2]>,
+        /// The spine followed by the loft, instead of rails through the outlines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
+        /// Join tangent runs made from separately drawn section curves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merge_tangent: bool,
         /// The walls through planar sketch sections face the side Surface Extrude's would at the
         /// first section: out of the region closed sections bound, as a solid loft's faces do,
         /// and along an open section's direction crossed with its sketch normal. New surface

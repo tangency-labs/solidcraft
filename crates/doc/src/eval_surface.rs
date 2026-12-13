@@ -910,7 +910,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            continuity,
+            crown,
+            rails,
+            rail_fit,
+            adapt_guide,
+            guide_alignment,
+            centerline,
+            merge_tangent,
+            faced,
+            stays_surface,
+            connectors,
+            leave,
+            sampled_ends,
+        } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -918,6 +933,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
+            if centerline.is_some() && (!planar || !rails.is_empty() || *continuity != [G0; 2] || !connectors.is_empty() || leaving || *merge_tangent)
+            {
+                return Err(DocError::Invalid(
+                    "a surface loft with a centerline needs closed planar sketch sections, G0 ends, and no rails, connectors or tangent edge merge"
+                        .into(),
+                ));
+            }
+            if *merge_tangent && (!planar || !rails.is_empty() || *continuity != [G0; 2]) {
+                return Err(DocError::Invalid("merging tangent edges needs planar sketch sections, G0 ends and no guide".into()));
+            }
             if !connectors.is_empty() || leaving {
                 if !planar {
                     return Err(DocError::Invalid(
@@ -940,7 +965,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     ));
                 }
             }
-            let plain = planar && *continuity == [G0, G0];
+            let at_g0 = *continuity == [G0, G0];
+            let plain = planar && at_g0;
             // Ends above g0 through planar sketch sections are square to the sections' planes,
             // exactly, as a solid loft's (#20545); designs saved before keep their sampled ends.
             // A section that is one straight run has no plane of its own for solidcore's square
@@ -965,19 +991,30 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Ok(());
                 }
             }
-            let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
                 _ => None,
             };
-            if !plain && !space_railed && !rails.is_empty() {
-                return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
+            if !at_g0 && !rails.is_empty() {
+                if !rail_fit.is_scale() {
+                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit".into()));
+                }
+                let body = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, (*adapt_guide, *guide_alignment))?;
+                push_sheet(st, f, numbered(body));
+                stays_a_surface(st, *stays_surface);
+                return Ok(());
             }
-            if space_railed {
+            if !planar && !rails.is_empty() {
                 let mut secs = Vec::with_capacity(sections.len());
                 let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
+                    if let Some(name) = sec.body.as_deref() {
+                        let body = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                        secs.push(kernel::SpaceLoftSection::from_edges(&body.body, &crate::plain(&sec.edges))?);
+                        joins.push(Vec::new());
+                        continue;
+                    }
                     let raw = loft_section_sketch(doc, st, sec)?;
                     if section_in_space(st, sec) {
                         if sec.profiles.is_some() {
@@ -994,13 +1031,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
                     }
                 }
-                let start = secs
-                    .first()
-                    .and_then(|s| match s {
-                        kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
-                        kernel::SpaceLoftSection::Space(path) => path.points().first().copied(),
-                    })
-                    .unwrap_or_default();
+                let start = secs.first().and_then(kernel::SpaceLoftSection::start).unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 // The pieces of one drawn curve are one curve for the loft (#17014).
@@ -1028,7 +1059,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
-            let body = if let Some((at, end_crown)) = tangent_end {
+            let body = if let Some(line) = centerline {
+                if !secs.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
+                    return Err(DocError::Invalid("a loft with a centerline needs closed sections".into()));
+                }
+                let loops: Vec<_> = secs.iter().map(|(p, c)| (*p, cad_values::Loop2 { segs: c.clone() })).collect();
+                let start = loops.first().map_or(Vec3::ZERO, |(p, l)| p.to_world(l.centroid()));
+                kernel::loft_sheet_along_centerline(&loops, &super::centerline_segments(doc, st, line, f.component, start)?)?
+            } else if let Some((at, end_crown)) = tangent_end {
                 let pair: &[(Plane, Vec<Seg2>); 2] =
                     secs.as_slice().try_into().map_err(|_| DocError::Invalid("a G1 loft needs two sections".into()))?;
                 if !pair.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
@@ -1053,7 +1091,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                if *merge_tangent {
+                    kernel::loft_sheet_merge_tangent(&secs, &joins, *faced, &shape)?
+                } else {
+                    kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                }
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
@@ -2059,6 +2101,116 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
     Ok((ss, chain))
+}
+
+/// A guided blend is a curve network, with the original guide curves crossing the
+/// sections. Its Hermite conditions enforce continuity where the guides meet the supports.
+fn guided_continuity_loft(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
+    rails: &[crate::SweepRail],
+    alignment: (bool, Option<[bool; 2]>),
+) -> Result<kernel::Body> {
+    let (resolved, path) = guided_loft_inputs(doc, st, f, sections, continuity, crown, rails, alignment)?;
+    let guide = kernel::BoundaryCurve {
+        label: "Guide".into(),
+        source: kernel::CurveSource::ExactPath(&path),
+        continuity: kernel::Continuity::G0,
+        strength: 1.0,
+    };
+    Ok(kernel::boundary_surface(&network_curves(&resolved), &[guide])?)
+}
+
+/// Display points of the exact adapted rail, resolved from the state before the loft.
+pub fn adapted_loft_guide(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<Vec<Vec3>>> {
+    let FeatureKind::SurfaceLoft { sections, continuity, crown, rails, adapt_guide, guide_alignment, .. } = &f.kind else {
+        return Ok(None);
+    };
+    if !guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)) {
+        return Ok(None);
+    }
+    let (_, path) = guided_loft_inputs(doc, st, f, sections, *continuity, *crown, rails, (*adapt_guide, *guide_alignment))?;
+    Ok(Some(path.points()))
+}
+
+fn guided_loft_inputs(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
+    rails: &[crate::SweepRail],
+    alignment: (bool, Option<[bool; 2]>),
+) -> Result<(Vec<Resolved>, kernel::PointPath)> {
+    use kernel::Continuity::{G0, G1, G2};
+    let mut resolved = Vec::with_capacity(sections.len());
+    for (index, section) in sections.iter().enumerate() {
+        let label = format!("Section {}", index + 1);
+        let order = if index == 0 {
+            continuity[0]
+        } else if index + 1 == sections.len() {
+            continuity[1]
+        } else {
+            G0
+        };
+        if !matches!(order, G0 | G1 | G2) {
+            return Err(DocError::Invalid(format!("{label}: guided surface lofts support G0, G1 and G2")));
+        }
+        let source = if let Some(name) = section.body.as_deref() {
+            let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            NetSource::Edges(b.body.clone(), crate::plain(&section.edges))
+        } else {
+            if order != G0 {
+                return Err(DocError::Invalid(format!("{label}: G1 and G2 need an open edge of a surface")));
+            }
+            let raw = loft_section_sketch(doc, st, section)?;
+            if section_in_space(st, section) {
+                if section.profiles.is_some() {
+                    return Err(loft_section_chain_error());
+                }
+                let mapped = path_in_frame(doc, raw, f.component)?;
+                let start = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+                NetSource::Path(path_points(&curves_in(mapped.as_ref(), &section.curves), start)?.ok_or_else(loft_section_chain_error)?)
+            } else {
+                let (ss, chain) = planar_loft_section(doc, raw, f, section)?;
+                NetSource::Sketch(ss.plane, chain)
+            }
+        };
+        // The network scales its first derivative by strength and its normal second
+        // derivative by strength squared, preserving the selected continuity.
+        let strength = match order {
+            G0 => 1.0,
+            _ if index == 0 => 1.0 + crown[0],
+            _ => 1.0 + crown[1],
+        };
+        if !strength.is_finite() || !(kernel::MIN_TANGENT_STRENGTH - f64::EPSILON..=kernel::MAX_TANGENT_STRENGTH).contains(&strength) {
+            return Err(DocError::Invalid(format!("{label}: guided loft bulge must be between -0.9 and 2")));
+        }
+        let strength = strength.max(kernel::MIN_TANGENT_STRENGTH);
+        resolved.push((label, source, order, strength));
+    }
+    let rails = super::rail_curves(doc, st, rails, f.component)?;
+    // Multiple crossing curves bound a network and can trim the section ends. The loft
+    // must keep each section whole.
+    let [curves] = rails.as_slice() else {
+        return Err(DocError::Invalid("a G1/G2 surface loft supports one guide rail".into()));
+    };
+    let start = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let path = match path_points(curves, start)? {
+        Some(path) => path,
+        None => kernel::PointPath { pieces: vec![kernel::PathPiece::Segs(super::path_segments_at(curves, start, None)?)] },
+    };
+    let path = match alignment {
+        (_, Some(ends)) if ends.contains(&true) => kernel::align_boundary_guide(&path, &network_curves(&resolved), ends)?,
+        (true, None) => kernel::adapt_boundary_guide(&path, &network_curves(&resolved))?,
+        _ => path,
+    };
+    Ok((resolved, path))
 }
 
 /// A multi-section blend: every section as frames, the body ones read off the face their edge

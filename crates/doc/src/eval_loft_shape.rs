@@ -610,7 +610,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, centerline, .. } => {
+            if centerline.is_some() {
+                return Err(DocError::Invalid("a surface loft with a centerline has no connectors or end arrows".into()));
+            }
             let mut found = Vec::with_capacity(sections.len());
             for sec in sections {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {

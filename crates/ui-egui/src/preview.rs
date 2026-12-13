@@ -201,6 +201,8 @@ pub struct Built {
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -391,6 +393,8 @@ pub struct PreviewState {
     pub mirror_decided: Option<u64>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -621,6 +625,7 @@ impl PreviewState {
         self.mirror_decided = None;
         self.points.clear();
         self.centrelines.clear();
+        self.loft_guides.clear();
         self.flange_corners.clear();
         self.sketches.clear();
         self.busy = false;
@@ -747,6 +752,7 @@ impl PreviewState {
                 self.points = b.points;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.loft_guides = b.loft_guides;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -800,6 +806,7 @@ impl PreviewState {
                 self.points.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.loft_guides.clear();
             }
         }
     }
@@ -1624,6 +1631,13 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
+    for id in features() {
+        let Some(f) = p.doc.feature(id) else { continue };
+        let Ok(Some(points)) = solidcraft_engine::doc::adapted_loft_guide(&p.doc, &p.model.state_before(id), f) else { continue };
+        for body in p.after.bodies.iter().filter(|body| body.feature == id) {
+            b.loft_guides.push(points.iter().map(|&point| solidcraft_engine::doc::apply_point(&body.source_transform, point)).collect());
+        }
+    }
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     if let Some((command, params)) = cmds.first() {
@@ -1845,6 +1859,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         plugin_view: None,
         align_motion: None,
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
     }
@@ -1945,6 +1960,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         plugin_view: None,
         align_motion: None,
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
     }
@@ -2381,6 +2397,7 @@ fn build_scene(
         plugin_view: None,
         align_motion: None,
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
     }
@@ -2986,6 +3003,7 @@ mod tests {
             plugin_view: None,
             align_motion: None,
             centrelines: Vec::new(),
+            loft_guides: Vec::new(),
             routes: None,
             evaluated: None,
         }

@@ -361,6 +361,7 @@ impl MovePreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            loft_guides: Vec::new(),
             routes: None,
             evaluated: None,
             report: None,

@@ -38,6 +38,15 @@ fn piece(seg: &PathSeg) -> Result<Piece> {
 /// of lines and arcs meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
 pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+    loft_centerline(sections, centerline, true)
+}
+
+/// The centerline loft's uncapped surface through closed planar sections.
+pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+    loft_centerline(sections, centerline, false)
+}
+
+fn loft_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], cap: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
     if centerline.is_empty() || centerline.len() > 1000 {
         return Err(KernelError::Invalid("a loft's centerline needs 1…1000 curves".into()));
@@ -64,7 +73,7 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
             planes.get(given).map(|p| (*p, section)).ok_or_else(|| KernelError::Invalid("loft sections".into()))
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::smlib_sweeps::loft_centerline(&matched, first, &pieces)
+    crate::smlib_sweeps::loft_centerline(&matched, first, &pieces, cap)
 }
 
 /// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops

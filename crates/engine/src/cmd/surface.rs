@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft at G0; guided G1/G2 needs one guide, open sections, a surface edge at each conditioned end, Scale fit, and crown from -0.9 to 2 at conditioned ends); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -626,11 +626,68 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
+    let adapt_guide = match p.get("adapt_guide") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`adapt_guide` must be true or false"))?,
+    };
+    let guide_alignment = p
+        .get("guide_alignment")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<[bool; 2]>(value.clone()).map_err(|_| bad(cmd, "`guide_alignment` must be [first, last] booleans")))
+        .transpose()?;
+    if adapt_guide && guide_alignment.is_none() && (rails.is_empty() || continuity == [Continuity::G0; 2]) {
+        return Err(bad(cmd, "guide adaptation needs a guide and a G1 or G2 end"));
+    }
+    if let Some(alignment) = guide_alignment
+        && alignment
+            .into_iter()
+            .zip(continuity)
+            .any(|(align, order)| align && (rails.len() != 1 || !matches!(order, Continuity::G1 | Continuity::G2)))
+    {
+        return Err(bad(cmd, "guide alignment needs one guide and G1 or G2 at each aligned end"));
+    }
+    let centerline = super::features::loft_centerline(s, p, cmd)?;
+    let merge_tangent = match p.get("merge_tangent") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`merge_tangent` must be true or false"))?,
+    };
+    let sketch_sections = sections.iter().all(|section| section.body.is_none());
+    if centerline.is_some()
+        && (!sketch_sections
+            || !rails.is_empty()
+            || continuity != [Continuity::G0; 2]
+            || !connectors.is_empty()
+            || solidcraft_doc::LoftEndLeave::any_set(&leave)
+            || merge_tangent)
+    {
+        return Err(bad(
+            cmd,
+            "a surface loft with a centerline needs closed planar sketch sections, G0 ends, and no rails, connectors or tangent edge merge",
+        ));
+    }
+    if merge_tangent && (!sketch_sections || !rails.is_empty() || continuity != [Continuity::G0; 2]) {
+        return Err(bad(cmd, "merging tangent edges needs planar sketch sections, G0 ends and no guide"));
+    }
     let sampled_ends = match p.get("sampled_ends") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
     };
-    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
+    Ok(FeatureKind::SurfaceLoft {
+        sections,
+        continuity,
+        crown,
+        rails,
+        rail_fit,
+        adapt_guide,
+        guide_alignment,
+        centerline,
+        merge_tangent,
+        faced,
+        stays_surface,
+        connectors,
+        leave,
+        sampled_ends,
+    })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {

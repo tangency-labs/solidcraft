@@ -3002,12 +3002,13 @@ mod imp {
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
     /// that follows `centerline`: solidcore's
-    /// ([`solidcore_ops::sweep::centerline::loft_centerline`]), capped into a solid. The
-    /// sections' curves are brought to one form first, as a loft along rails brings them.
+    /// ([`solidcore_ops::sweep::centerline::loft_centerline`]), optionally capped into a solid.
+    /// The sections' curves are brought to one form first, as a loft along rails brings them.
     pub(crate) fn loft_centerline(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         centerline: &[solidcore_ops::sweep::controlled::Piece],
+        cap: bool,
     ) -> Result<Body> {
         let planar = skin_sections(&matched(sections)?)?
             .into_iter()
@@ -3016,9 +3017,10 @@ mod imp {
                 Ok(solidcore_ops::sweep::railed::RailSection { origin, normal, curves: s.curves })
             })
             .collect::<Result<Vec<_>>>()?;
-        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, cap).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
-        loft_roles(body_from_record(&record, "loft")?, sections, first)
+        let body = body_from_record(&record, "loft")?;
+        if cap { loft_roles(body, sections, first) } else { Ok(body) }
     }
 
     /// Refused unless a loft has 1…[`crate::MAX_LOFT_RAILS`] guide rails.

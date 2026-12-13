@@ -1,0 +1,12 @@
+{
+  "en": {
+    "ui.surface_loft_end_tangent_weight": "End tangency weight",
+    "ui.surface_loft_merge_tangent": "Merge tangent edges",
+    "ui.surface_loft_start_tangent_weight": "Start tangency weight"
+  },
+  "it": {
+    "ui.surface_loft_end_tangent_weight": "Spessore di tangenza finale",
+    "ui.surface_loft_merge_tangent": "Unisci spigoli tangenti",
+    "ui.surface_loft_start_tangent_weight": "Spessore di tangenza iniziale"
+  }
+}

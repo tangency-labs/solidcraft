@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.surface_loft_align_end_guide": "Align guide to end surface",
+    "ui.surface_loft_align_start_guide": "Align guide to start surface"
+  },
+  "it": {
+    "ui.surface_loft_align_end_guide": "Allinea guida alla superficie finale",
+    "ui.surface_loft_align_start_guide": "Allinea guida alla superficie iniziale"
+  }
+}

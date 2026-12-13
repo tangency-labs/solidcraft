@@ -60,6 +60,17 @@ fn equal_circles_along_a_quarter_circle_make_a_quarter_torus() {
     assert!(d <= 1e-3, "{d}");
 }
 
+#[test]
+fn the_surface_loft_follows_a_bend_without_end_caps() {
+    let sections = [(standing(Vec3::new(R, 0.0, 0.0), Vec3::X), circle(5.0)), (standing(Vec3::new(0.0, R, 0.0), Vec3::Y), circle(5.0))];
+    let path = bend(PI / 2.0);
+    let solid = loft_along_centerline(&sections, &path).unwrap();
+    let sheet = crate::loft_sheet_along_centerline(&sections, &path).unwrap();
+    assert!(sheet.is_surface());
+    assert!(sheet.open_edge_count().unwrap() >= 2);
+    assert_eq!(sheet.face_count() + 2, solid.face_count());
+}
+
 /// A U bend: both circles are drawn on the same plane, 40 apart, and the centerline is the
 /// half circle between their middles. In space the two sections face opposite ways along the
 /// centerline; paired along the straightened centerline they make half of the torus,

@@ -8495,13 +8495,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceLoft { sections, rails, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, centerline, .. } => {
             for sec in sections {
                 if sec.body.is_none() {
                     read_mapped_sketch(&mut reads, sec.sketch.0);
                 }
             }
-            for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
+            for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
@@ -21790,6 +21790,16 @@ pub(crate) fn kernel_rail_fit(fit: crate::RailFit) -> kernel::RailFit {
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_curves(doc, st, rails, consumer)?
+        .iter()
+        .map(|curves| match path_points(curves, start)? {
+            Some(path) => Ok(path.points()),
+            None => Ok(kernel::path_polyline(&path_segments_at(curves, start, None)?)?),
+        })
+        .collect()
+}
+
+pub(crate) fn rail_curves(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64) -> Result<Vec<Vec<PathCurve>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -21810,17 +21820,20 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
-            match path_points(&curves, start)? {
-                Some(path) => Ok(path.points()),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
-            }
+            Ok(curves)
         })
         .collect()
 }
 
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's
 /// curves, from the end nearest `start` (the first section's middle).
-fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail, consumer: u64, start: Vec3) -> Result<Vec<kernel::PathSeg>> {
+pub(super) fn centerline_segments(
+    doc: &Document,
+    st: &ModelState,
+    line: &crate::SweepRail,
+    consumer: u64,
+    start: Vec3,
+) -> Result<Vec<kernel::PathSeg>> {
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
@@ -28739,7 +28752,7 @@ mod shaft_spline;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
-pub use surface::refined_symmetric_uses_half_walls;
+pub use surface::{adapted_loft_guide, refined_symmetric_uses_half_walls};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
