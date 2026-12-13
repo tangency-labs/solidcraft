@@ -1295,8 +1295,9 @@ impl Body {
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
-    /// any mesh from outside is, an error when they do not hold together.
-    fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
+    /// any mesh from outside is, an error when they do not hold together. Its edges carry the
+    /// seams and smooth joins its kernel flags.
+    pub(crate) fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
