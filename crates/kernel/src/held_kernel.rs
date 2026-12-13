@@ -198,7 +198,7 @@ fn asked<T>(
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
     may_refuse: bool,
 ) -> Option<crate::Result<T>> {
-    use solidcraft_kernel_api::asked::{Outcome, counted};
+    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     FAILED.with(|f| f.borrow_mut().take());
     let name = kernel.backend().0;
@@ -211,13 +211,13 @@ fn asked<T>(
             return Some(Ok(made));
         }
         Ok(None) => {
-            counted(what, name, Outcome::Declined);
+            counted_with(what, name, Outcome::Declined, Some("does not take it"));
             fell_back(&format!("{what}: {name} does not take it"));
             "does not take it".to_owned()
         }
         Err(e) => {
             log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
-            counted(what, name, Outcome::Failed);
+            counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
             let fallback_kind = format!("{what}: {name} failed");
             fell_back(&fallback_kind);
             let refuse = may_refuse && fallback() == Fallback::Refuse;
@@ -258,7 +258,7 @@ impl Operand<'_> {
 /// refuses solidcore's answer ([`Fallback::Refuse`], [`crate::KernelError::Refused`]), else `None`.
 #[cfg(feature = "solidcore")]
 pub(crate) fn holds_all<'a>(bodies: &[&'a crate::Body], what: &str) -> Option<crate::Result<Vec<Operand<'a>>>> {
-    use solidcraft_kernel_api::asked::{Outcome, counted};
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     let name = kernel.backend();
     let mut operands = Vec::with_capacity(bodies.len());
@@ -271,7 +271,7 @@ pub(crate) fn holds_all<'a>(bodies: &[&'a crate::Body], what: &str) -> Option<cr
             Ok(None) => whose(body),
             Err(e) => format!("{}, and importing it failed: {e}", whose(body)),
         };
-        counted(what, name.0, Outcome::NotHeld);
+        counted_with(what, name.0, Outcome::NotHeld, Some(&format!("does not hold its operand (it is {why})")));
         fell_back(&format!("{what}: {name} does not hold its operand ({})", why.split(',').next().unwrap_or_default()));
         return (fallback() == Fallback::Refuse).then(|| {
             Err(crate::KernelError::Refused {

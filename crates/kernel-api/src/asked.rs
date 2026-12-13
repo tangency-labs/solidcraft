@@ -216,6 +216,12 @@ static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::
 
 /// Counts one ask of `kernel` for operation `op` and its outcome.
 pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
+    counted_with(op, kernel, outcome, None);
+}
+
+/// [`counted`], with the router's words for why solidcore ran it (`does not take it`,
+/// `failed (<error>)`, `does not hold its operand (<why>)`), for the op sink ([`OpEvent::reason`]).
+pub fn counted_with(op: &str, kernel: &str, outcome: Outcome, reason: Option<&str>) {
     {
         let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
         let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
@@ -228,7 +234,9 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
         }
     }
     if let Some(sink) = OP_SINK.get() {
-        FEATURE.with(|f| sink(&OpEvent { feature: f.borrow().as_deref(), op, kernel, outcome }));
+        // Taken out first, so a sink that opens a feature scope itself does not meet the borrow.
+        let feature = FEATURE.with(|f| f.borrow().clone());
+        sink(&OpEvent { feature: feature.as_deref(), op, kernel, outcome, reason });
     }
 }
 
@@ -237,7 +245,8 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpEvent<'a> {
     /// The feature being built on this thread when it was asked ([`feature_scope`]), if any. Work
-    /// a feature hands to other threads is reported without one.
+    /// a feature hands to other threads is reported without one. It is the user's own name for
+    /// the feature: a sink that reports anything off the machine leaves it out.
     pub feature: Option<&'a str>,
     /// The operation, as the counts name it (`fillet`, `boolean`, `join pieces`).
     pub op: &'a str,
@@ -245,6 +254,10 @@ pub struct OpEvent<'a> {
     pub kernel: &'a str,
     /// What it did: made it, or solidcore ran it and why ([`Outcome`]).
     pub outcome: Outcome,
+    /// When solidcore ran it, the router's words for why: `does not take it`, `failed (<error>)`,
+    /// `does not hold its operand (<why>)`. `None` when the kernel made it, or for a count with no
+    /// words ([`counted`]).
+    pub reason: Option<&'a str>,
 }
 
 /// Where each operation asked of a registered kernel is reported ([`set_op_sink`]).
@@ -465,6 +478,9 @@ mod tests {
         let sink: OpSink = Box::new(move |e: &OpEvent<'_>| {
             if e.op.starts_with("asked::tests sink") {
                 into.lock().unwrap().push((e.feature.map(str::to_owned), e.outcome));
+                if let Some(reason) = e.reason {
+                    into.lock().unwrap().push((Some(reason.to_owned()), e.outcome));
+                }
             }
         });
         // Another test may have set it in this process: then this one's checks still hold.
@@ -480,7 +496,7 @@ mod tests {
                 let _inner = feature_scope("Shell2");
                 counted("asked::tests sink c", "probe", Outcome::NotHeld);
             }
-            counted("asked::tests sink d", "probe", Outcome::Failed);
+            counted_with("asked::tests sink d", "probe", Outcome::Failed, Some("failed (no)"));
         }
         counted("asked::tests sink e", "probe", Outcome::Made);
         let feature = |f: &str| Some(f.to_owned());
@@ -492,6 +508,7 @@ mod tests {
                 (feature("Fillet1"), Outcome::Declined),
                 (feature("Shell2"), Outcome::NotHeld),
                 (feature("Fillet1"), Outcome::Failed),
+                (feature("failed (no)"), Outcome::Failed),
                 (None, Outcome::Made)
             ]
         );
