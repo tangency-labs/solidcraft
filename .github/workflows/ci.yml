@@ -942,15 +942,16 @@ jobs:
           cargo clippy "${scope[@]}" --all-targets --profile ci --locked -- -D warnings
       # docs/design/kernel-layer.md §3, the acceptance test: every composition root builds with the
       # stub kernel and without solidcore, and so do the tests of the crates between them and the
-      # router. One more cargo check pass in this job, on the same warm target/ disk (main's run
-      # seals the stub build's artifacts with the rest), so main can't drift back to naming
-      # solidcore outside its adapter. About 2-3 minutes warm; about 9 more on a cold disk, which
-      # the job's timeout (40, was 30) allows for.
+      # router, the app root and its UI. One more cargo check pass in this job, on the same warm
+      # target/ disk (main's run seals the stub build's artifacts with the rest), so main can't
+      # drift back to naming solidcore outside its adapter. About 2-3 minutes warm; about 9 more on
+      # a cold disk, which the job's timeout (40, was 30) allows for.
       - name: Stub kernel build
         run: |
           cargo xtask kernel-stub
           cargo check -p solidcraft-kernel -p solidcraft-doc -p solidcraft-io -p solidcraft-exchange -p solidcraft-engine -p solidcraft-cli \
-            --no-default-features --features solidcraft-cli/kernel-stub --tests --locked
+            -p solidcraft -p solidcraft-ui-egui \
+            --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
