@@ -76,7 +76,7 @@ use crate::error::{Result, SolidError};
 use crate::geom::nurbs_enclosure::{knot_cuts, partials_over_piece, Shift};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::Vec3;
+use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_srf::{decompose_srf, srf_band_bezier};
@@ -670,7 +670,8 @@ impl PoleSide {
 /// Detects a single collapsed boundary side (pole) of `patch` whose boundary control points
 /// `P_k / w_k` coincide at one point `pole` to floating-point rounding (`gamma(8)` of the
 /// coordinate magnitude, matching `eval::collapse`). Returns `None` if no side collapses or
-/// more than one side collapses.
+/// more than one side collapses, or where the side is only very short: its own normal is not
+/// negligible there ([`negligible_on_side`], #28777 review).
 fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
     let [px, py, pz] = &patch.p;
     let (du, dv) = px.degrees();
@@ -744,7 +745,37 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
             found = Some((side, pole));
         }
     }
-    found
+    found.filter(|&(side, pole)| negligible_on_side(patch, side, pole))
+}
+
+/// Whether the normal the patch has on its side `side`, whose control points coincide with
+/// `pole` to rounding, is negligible beside the pole's limit: `|N0| <= 10 EFF_ZERO |N1|`, the
+/// condition the evaluator takes the limit under (`OffsetSurface`, over the patch's own span
+/// across the side here). `N0` is the reduced normal ([`reduced_normal`]) on the side and `N1`
+/// its derivative across it, each by its largest coefficient, about the pole so that their
+/// rounding follows the patch's size. A side that is one point exactly has `N0 = 0`; one that is
+/// merely very short keeps its own normal, which may point the other way from `N1`, and is no
+/// pole to factor out (#28777 review).
+fn negligible_on_side(patch: &Patch, side: PoleSide, pole: Vec3) -> bool {
+    static BINOMIALS: std::sync::LazyLock<Binomials> = std::sync::LazyLock::new(Binomials::new);
+    let normal = || -> Result<Bernstein3> {
+        let (p, _) = moved_by(patch, pole)?;
+        let moved = Patch {
+            p: unbounded3(p),
+            ..patch.clone()
+        };
+        Ok(side.to_v1_vec(&reduced_normal(&moved, &BINOMIALS)?))
+    };
+    let Ok(n) = normal() else {
+        return false;
+    };
+    let on_side = |f: &Bernstein3| {
+        let edge = restrict3(f, 0.0, 1.0, 1.0, 1.0);
+        edge.iter()
+            .map(Bernstein2::max_abs_coefficient)
+            .fold(0.0, f64::max)
+    };
+    on_side(&n) <= 10.0 * EFF_ZERO * on_side(&deriv_v3(&n))
 }
 
 /// Shifts `patch.p` by `-pole * w` (in the patch's own `(u, v)` coordinates) and zeroes the
@@ -6284,6 +6315,47 @@ mod tests {
                 certify_regular(&Kernel::default(), &s, d, None).unwrap(),
                 Regularity::Regular
             );
+        }
+    }
+
+    /// #28777 (review): a side that is merely very short is not factored out as a pole, though its
+    /// control points coincide to rounding. On `S(u, v) = (1 + u f(v), v, 0)`, `f(v) = 2^-48 -
+    /// 2^-23 v + 4 v^2 > 0`, the normal is `+Z` everywhere and the side `v = 0` is `2^-48` long,
+    /// its pole's limit `-Z`: the offset by `+1` is the plane `z = 1`, and a net for it that is
+    /// made at all lies there, at the side too.
+    #[test]
+    fn a_very_short_side_is_not_factored_out_as_a_pole() {
+        let (a, b, c) = (det::powi(2.0, -48), -det::powi(2.0, -23), 4.0);
+        let f = [a, a + 0.5 * b, a + b + c];
+        let row = |u: f64| {
+            (0..3)
+                .map(|j| CPoint::new(1.0 + u * f[j], [0.0, 0.5, 1.0][j], 0.0, NOW))
+                .collect::<Vec<_>>()
+        };
+        let s = Nurb::new(
+            vec![row(0.0), row(1.0)],
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        let (_, _, ps) = patches(&s).unwrap();
+        assert_eq!(detect_pole(&ps[0][0]), None);
+        let uv_box = [0.0, 1.0, 0.0, 1.0];
+        assert_eq!(
+            collapsed_on_side(&k, &s, uv_box, PoleSide::V0).unwrap(),
+            None
+        );
+        match certified_offset(&k, &s, 1.0, 1e-6) {
+            Ok(made) => {
+                for i in 0..=made.surface.n() {
+                    let at = made.surface.cpt(i, 0).unwrap();
+                    assert!((at.z - 1.0).abs() <= 1e-6, "{i}: {at:?}");
+                }
+            }
+            Err(e) => assert!(!e.is_cancelled(), "{e:?}"),
         }
     }
 

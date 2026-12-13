@@ -1792,10 +1792,11 @@ impl OffsetSurface {
         //    (`sheets::collapsed_on_side`), so a short boundary that does not collapse keeps
         //    the normal of its actual tangents;
         // 4. the first-order cross limit `N1` does not vanish; and
-        // 5. (#28777 review) `|bu x bv|` is negligible beside it (`<= 10 * EFF_ZERO * |N1| *
-        //    inward_span`, the domain's length across the boundary), as the collapse test's
-        //    tolerance, relative to the coordinates, also passes a boundary that is merely very
-        //    short, whose normal is then that of its actual tangents.
+        // 5. (#28777 review) the point's own tangents give no normal: `bu x bv` is zero, or
+        //    negligible beside `N1` (`<= 10 * EFF_ZERO * |N1| * inward_span`, the domain's length
+        //    across the boundary, `|N1| >= tol`), as the collapse test's tolerance, relative to
+        //    the coordinates, also passes a boundary that is merely very short, whose normal is
+        //    then that of its actual tangents.
         // (#28777 review) The limits hold whether the normal turns along the boundary or not
         // (a cone's apex, a fan whose leaving tangents leave a plane): its derivative along the
         // boundary is the exact `n'`, zero only where the normal is constant there. A pole of
@@ -4218,11 +4219,11 @@ fn proved_base_normal(
 /// boundary's control points coincide to rounding, so the boundary is one point and every
 /// derivative along it vanishes), not a tolerance on the derivatives (a short boundary that
 /// does not collapse passes those, its normal then flipped), and (#28777 review) the cross
-/// product `n0_len = |bu x bv|` there must be negligible beside `|N1|` over the domain's span
-/// across the boundary (`n0_len <= 10 EFF_ZERO |N1| span`), as the collapse test's tolerance,
-/// relative to the coordinates, also passes a boundary that is merely very short. The limit is
-/// `s N1 / |N1|`, `N1` the first-order cross limit, which must not vanish (a pole of higher
-/// order is `None`); it
+/// product `n0_len = |bu x bv|` there must be zero, or negligible beside `|N1|` over the
+/// domain's span across the boundary (`n0_len <= 10 EFF_ZERO |N1| span`, `|N1| >= tol`), as the
+/// collapse test's tolerance, relative to the coordinates, also passes a boundary that is merely
+/// very short. The limit is `s N1 / |N1|`, `N1` the first-order cross limit, which must not
+/// vanish (a pole of higher order is `None`); it
 /// may turn along the boundary (#28777 review: its derivative there is the exact `n'`, not a
 /// zero a constant normal would give, so no proof that it is constant is asked, and the test
 /// is linear in the boundary's patches). `None` where any condition fails or where an
@@ -4299,12 +4300,16 @@ fn collapsed_pole_limit(
     else {
         return Ok(None);
     };
-    // (#28777 review) the limit holds only where `|bu x bv|` is negligible beside the first-order
-    // cross limit over the span across the boundary (`|N0| <= 10 EFF_ZERO |N1| span`, upstream's
-    // condition): a boundary that is merely very short passes the collapse test, yet its true
-    // normal is that of its actual tangents, and the limit may point the other way
-    Ok(PoleLimit::of(m3, [bu, bv], u_degen, s)?
-        .filter(|pole| n0_len <= 10.0 * EFF_ZERO * pole.n1_len * inward_span))
+    // (#28777 review) the limit is taken where the point's own tangents give no normal: their
+    // cross product is zero, or negligible beside the first-order cross limit over the span
+    // across the boundary (`|N0| <= 10 EFF_ZERO |N1| span`), that limit no shorter than the
+    // tolerance, upstream's two conditions. A boundary that is merely very short passes the
+    // collapse test, yet its normal is that of its actual tangents, and the limit may point the
+    // other way. Where `N0` is zero the limit is the only normal, however short `N1`
+    Ok(PoleLimit::of(m3, [bu, bv], u_degen, s)?.filter(|pole| {
+        n0_len == 0.0
+            || (pole.n1_len >= tol && n0_len <= 10.0 * EFF_ZERO * pole.n1_len * inward_span)
+    }))
 }
 
 impl PoleLimit {
