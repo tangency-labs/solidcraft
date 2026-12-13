@@ -118,9 +118,14 @@ fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
 
 /// Slot `slot`, at `index` of the stored list, as the bar component draws it.
 fn preview_slot(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect, editing: (NavCaps, bool)) -> SlotView<'static> {
-    // The editor's Render preview picks through Render's own filter, as Render does.
+    // The editor's Render preview picks through Render's own filter, as Render does;
+    // sheet_zoom appears only on a drawing sheet, so both Design and Render previews dim it.
     let (caps, render) = editing;
-    let hidden = (!shows(slot, caps, render)).then_some(if render { "navbar.custom.hidden_render" } else { "navbar.custom.hidden_design" });
+    let hidden = (!shows(slot, caps, render) || slot.id == SHEET_ZOOM).then_some(if render {
+        "navbar.custom.hidden_render"
+    } else {
+        "navbar.custom.hidden_design"
+    });
     let key = slot.command.and_then(|id| crate::keymap::display_for(app, id));
     let value = slot.kind == NavigationKind::Menu && app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue;
     SlotView {
@@ -349,8 +354,14 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
         "visual_style" => Some(current_style(app)),
         "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
         crate::navigation_slots::DRAG_SCOPE => Some(app.tr_by_id(crate::drag_scope::label_id(app.ui.drag_scope))),
+        SHEET_ZOOM => Some("100 %"),
         _ => None,
     }
+}
+
+/// Whether `slot` is a value menu whose Preferences inspector offers "Icon and value" / "Icon only".
+pub(crate) fn has_value_display(slot: &Slot) -> bool {
+    !slot.value_icons.is_empty() || slot.id == SHEET_ZOOM
 }
 
 pub(crate) fn slot_text<'a>(app: &'a SolveApp, slot: &Slot) -> &'a str {
@@ -445,6 +456,36 @@ mod tests {
             assert_eq!(view.hidden, render);
             assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
         }
+    }
+
+    /// `sheet_zoom` only appears on a drawing sheet, so both Design and Render previews dim it
+    /// with the matching hover reason, show the compact `"100 %"` value instead of its full
+    /// catalogue label, and respect `IconOnly` when chosen in the inspector.
+    #[test]
+    fn the_editors_preview_dims_sheet_zoom_and_uses_compact_percent_value() {
+        crate::navigation_slots::install();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.navigation_bar.slots.push(SHEET_ZOOM.into());
+        let slot = find(SHEET_ZOOM).unwrap();
+        assert!(has_value_display(slot));
+        assert!(!has_value_display(find("display").unwrap()));
+        assert_eq!(slot_text(&app, slot), "100 %");
+
+        let content = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0));
+        let bar = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        for render in [false, true] {
+            let caps = if render { NavCaps::RENDER } else { NavCaps::MODEL };
+            let view = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == SHEET_ZOOM).unwrap();
+            assert!(view.hidden, "sheet_zoom is hidden in Design and Render previews (render={render})");
+            assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { tr!(app, "navbar.custom.hidden_design") }, "{render}");
+            assert_eq!(view.text, "100 %");
+            assert!(view.show_text, "value menu shows its compact value by default");
+        }
+
+        app.preferences.navigation_bar.slot_options.insert(SHEET_ZOOM.into(), SlotOptions { shows: MenuDisplay::IconOnly });
+        let bar_icon = measure(content, &app.preferences.navigation_bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
+        let view_icon = preview_slots(&app, &bar_icon, (NavCaps::MODEL, false)).into_iter().find(|view| view.id == SHEET_ZOOM).unwrap();
+        assert!(!view_icon.show_text, "IconOnly hides the value text in the preview");
     }
 
     #[test]
