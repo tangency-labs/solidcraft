@@ -466,8 +466,14 @@ fn a_ball_as_wide_as_the_bspline_along_part_of_the_edge_is_refused_with_its_fit(
 /// and 3.568: wider than the ball, so no offset collapses where the ball rolls. It was refused
 /// as wide as the ball along part of the edge (`OffsetCollapses`, naming 2.236), judged at the
 /// edge, not at the contact. It builds as the round R2 does, which no station refuses (2 is
-/// under 2.236): Level 2 clean, a manifold solid, with the same faces, edges, vertices and
-/// rounds by their definition.
+/// under 2.236): Level 2 clean, a manifold solid. Each round has the same topology. The 5 top
+/// edges become 5 rounds (12 faces; the walls are B-splines, so each round is a procedural
+/// blend), each edge two rails and an edge between two rounds at each of the 5 top vertices
+/// (25 edges, 15 vertices). The two sharp corners where a leaning wall meets an upright one
+/// (the front's right end, the back's left end) add one vertex and one edge each: the upright
+/// wall's rail meets the corner's vertical edge r below the top, the leaning wall's only
+/// r (1 - sin) below it, so the piece of that edge between them is a new edge. 27 edges, 17
+/// vertices; V - E + F = 2.
 #[test]
 fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
     let mut k = kernel();
@@ -485,10 +491,14 @@ fn a_ball_wider_than_the_bspline_at_the_edge_only_rolls_where_it_touches() {
             .lines();
         assert!(lines.is_empty(), "R{r}: {lines:?}");
         assert!(is_manifold_solid(&b).unwrap(), "R{r}");
-        built.push(counts(&b));
+        built.push((counts(&b), removed));
     }
-    assert!(built[0].3 >= 5, "{built:?}");
-    assert_eq!(built[1], built[0]);
+    let [(at_2, removed_2), (at_2_5, removed_2_5)] = built[..] else {
+        panic!("{built:?}");
+    };
+    assert_eq!([at_2, at_2_5], [(12, 27, 17, 5); 2]);
+    // the larger ball takes more away: R2.5 is not built as R2
+    assert!(removed_2_5 > removed_2, "{built:?}");
 }
 
 /// A part's faces, edges and vertices, and its faces that are rounds by their definition.
