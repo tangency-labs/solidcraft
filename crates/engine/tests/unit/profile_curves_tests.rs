@@ -1,6 +1,7 @@
 //! Profiles picked by the curves around them stay the same region when a parameter moves the
 //! sketch, where a pick by point can land in another region.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -798,4 +799,31 @@ fn a_rectangle_corner_bounded_by_a_parabolic_conic_extrudes() {
     assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
     let measured = solidcraft_kernel::measure(&bodies[0].body).unwrap();
     assert!((measured.volume - 500.0 / 3.0).abs() < 1e-6, "{}", measured.volume);
+}
+
+/// A simple closed outline of 1000 lines, extruded with every profile, gives one body and no note
+/// about a crossing, within a loose time bound: in the `ci` profile the extrude takes about 1 s
+/// (1.7 s when every pair of its lines was searched for a crossing), and the bound is ten times
+/// that, so a slower machine passes it.
+#[test]
+fn an_extrude_of_every_profile_of_a_large_simple_outline_is_quiet() {
+    let n = 1000;
+    let points: Vec<Value> = (0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            json!([100.0 * t.det_cos(), 100.0 * t.det_sin()])
+        })
+        .collect();
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let started = std::time::Instant::now();
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+    let elapsed = started.elapsed();
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    assert_eq!(last_error(&s), None);
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
+    assert!(elapsed < std::time::Duration::from_secs(10), "extrude of every profile of a {n}-line outline took {elapsed:?}");
 }

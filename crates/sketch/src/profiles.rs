@@ -1133,8 +1133,9 @@ const MAX_CROSSING_LOOP_CURVES: usize = 1000;
 /// touches itself is not one: a corner on another of its curves, two corners at one point (that
 /// end then meets more than one other end), or a curve tangent to another. Construction,
 /// centerline, infinite and linked curves, circles and free-form curves are left out. Computes no
-/// geometry of its own: the crossings are [`intersections`] inside both curves
-/// ([`Shape::param_on`]), and tangent curves are told by [`crate::curves_tangent_within`].
+/// geometry of its own: two curves whose boxes ([`solidcraft_geom::Seg2Geom::bounds`], widened by
+/// [`ENDPOINT_JOIN_TOL`]) are apart can't cross, the crossings are [`intersections`] inside both
+/// curves ([`Shape::param_on`]), and tangent curves are told by [`crate::curves_tangent_within`].
 pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
     let mut pieces: Vec<(usize, Shape, usize, usize)> = Vec::new();
     for (ci, c) in sk.curves.iter().enumerate() {
@@ -1187,9 +1188,13 @@ pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
     }
     let two = |c: usize| degree.get(c) == Some(&2);
     let id = |k: usize| pieces.get(k).and_then(|p| sk.curves.get(p.0)).map(|c| c.id.clone()).unwrap_or_default();
+    // Each piece's box, widened so that an axis-parallel line's box has an inside.
+    let boxes: Vec<Option<Aabb2>> = pieces.iter().map(|p| sk.line_or_arc_seg(p.0).map(|s| s.bounds().inflated(ENDPOINT_JOIN_TOL))).collect();
+    let apart = |x: usize, y: usize| matches!((boxes.get(x), boxes.get(y)), (Some(Some(bx)), Some(Some(by))) if !bx.overlaps(by));
     let cross = |x: usize, y: usize| {
         let (Some(px), Some(py)) = (pieces.get(x), pieces.get(y)) else { return false };
-        !crate::curves_tangent_within(sk, &id(x), &id(y), ENDPOINT_JOIN_TOL)
+        !apart(x, y)
+            && !crate::shape::curves_tangent_at(sk, px.0, py.0, ENDPOINT_JOIN_TOL)
             && intersections(&px.1, &py.1)
                 .into_iter()
                 .any(|p| px.1.param_on(p, ENDPOINT_JOIN_TOL).is_some() && py.1.param_on(p, ENDPOINT_JOIN_TOL).is_some())

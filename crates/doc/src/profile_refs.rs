@@ -203,13 +203,18 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     if !matches!(selection, ProfileSel::All) {
         return Vec::new();
     }
+    // The profiles "every profile" takes (`select_profiles`).
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let taken = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
+    // A note needs a loop that bounds more than one taken profile, so a single simple outline
+    // (one profile) needs no search for crossings.
+    if taken.len() < 2 {
+        return Vec::new();
+    }
     let loops = solidcraft_sketch::crossing_loops(&ss.sketch);
     if loops.is_empty() {
         return Vec::new();
     }
-    // The profiles "every profile" takes (`select_profiles`).
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let taken = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
     let verb = match &feature.kind {
         crate::FeatureKind::Extrude { .. } => "extrudes",
         crate::FeatureKind::Revolve { .. } => "revolves",
