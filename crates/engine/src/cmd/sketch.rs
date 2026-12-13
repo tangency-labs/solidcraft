@@ -20,7 +20,9 @@ use crate::schema::sketch::{
     EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
     MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
 };
-use crate::schema::sketch_dimension::{DimensionResult, DimensionToleranceParams, DimensionToleranceResult, RoleParam, SketchDimensionParams};
+use crate::schema::sketch_dimension::{
+    DimensionResult, DimensionToleranceParams, DimensionToleranceResult, FAR_FORM, RoleParam, SketchDimensionParams,
+};
 use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedResult};
 use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, CurveGroupKind,
@@ -279,7 +281,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_CONTRACT)
         .output(output_schema_for::<DimensionResult>)
         .params(concat!(
-        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle, value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two lines: the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [ids] of circles or arcs among the entities to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg), and scaled: the factor when the sketch was scaled",
+        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle, value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two lines: the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [refs] of circles or arcs among the entities (an id, or a model edge as entities names it) to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg), and scaled: the factor when the sketch was scaled",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.constraint.horizontal_vertical", "Horizontal/Vertical", crate::checked!("sketch.constraint.horizontal_vertical", c_horizontal_vertical))
@@ -2983,12 +2985,31 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 /// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
 /// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
 /// expressions in mm.
+/// For a length kept in a parameter [`drawn_unit`] makes (a radius, a slot's width, an offset, a
+/// fillet): a bare area or volume follows the design's length too, as that parameter reads it
+/// (`sqrt(w*w + 1)` adds 1 in², not 1 mm²). Any other value is read as [`rebuilt_value`] reads it.
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
-    if paper || solidcraft_doc::expr::references(e).is_empty() {
-        doc.eval(e, kind)
-    } else {
-        solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
+    use solidcraft_doc::expr;
+    if paper || kind != Kind::Length || expr::references(e).is_empty() {
+        return rebuilt_value(doc, e, kind, paper);
     }
+    let scale = expr::unit_info(doc.units.trim()).map_or(1.0, |(_, scale)| scale);
+    let defaults = expr::Defaults::for_unit(&drawn_unit(doc, e), scale);
+    let (values, _) = doc.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults)
+}
+
+/// What `e` comes to as the rebuild reads a value kept on the sketch itself rather than in a
+/// parameter (a text's position, height, angle and spacing, read again by the document's
+/// `apply_text_values`): a bare number beside a parameter is in the design's units, and a bare
+/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
+/// drawing sheet (`paper`) reads its own expressions in mm.
+pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    if paper || solidcraft_doc::expr::references(e).is_empty() {
+        return doc.eval(e, kind);
+    }
+    solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
 }
 
 /// The unit of the parameter that holds a typed radius or offset: the design's, when the
@@ -5399,6 +5420,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // A dimension may measure model geometry (#7912): an `{edge: [x,y,z], body?}` or a
     // `{vertex: [x,y,z], body?}` among its entities is projected into the sketch first, as
     // `sketch.project` does, and stands for the projected curve (or point) there.
+    let asked = p.get("entities");
     let p = &super::sketch_project::project_entities(s, p, cmd)?;
     let ents = string_list(cmd, p, "entities")?;
     if ents.is_empty() || ents.len() > 2 {
@@ -5463,14 +5485,23 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let scale_about_origin = bool_(p, "scale_about_origin").unwrap_or(false);
     let previous_axis = str_(p, "previous_axis").map(str::to_ascii_lowercase);
     // The circles or arcs measured to their far edge, the side that faces away from the other
-    // entity (#26202). The Dimension tool names the ones clicked on that side.
+    // entity (#26202). The Dimension tool names the ones clicked on that side. A model edge is
+    // named as `entities` names it, and stands for the same projected curve.
     let far_ids: Vec<String> = match p.get("far") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(list)) => list
             .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`far` must list the ids of circles or arcs among `entities`")))
+            .map(|v| match v.as_str() {
+                Some(id) => Ok(id.to_string()),
+                None if super::sketch_project::model_ref(v) => asked
+                    .and_then(Value::as_array)
+                    .and_then(|asked| asked.iter().position(|e| e == v))
+                    .and_then(|i| ents.get(i).cloned())
+                    .ok_or_else(|| bad(cmd, format!("`far` names {}, which is not one of the `entities`", crate::params::json_brief(v)))),
+                None => Err(bad(cmd, FAR_FORM)),
+            })
             .collect::<Result<_>>()?,
-        Some(_) => return Err(bad(cmd, "`far` must list the ids of circles or arcs among `entities`")),
+        Some(_) => return Err(bad(cmd, FAR_FORM)),
     };
     if let Some(stray) = far_ids.iter().find(|id| !ents.contains(*id)) {
         return Err(bad(cmd, format!("`far` names `{stray}`, which is not one of the `entities`")));
@@ -6043,6 +6074,10 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             if let Some(o) = q.as_object_mut() {
                 o.remove("if_redundant");
                 o.remove("value");
+            }
+            // As in `entities`, a model edge is by now the curve it projects to.
+            if !far_ids.is_empty() {
+                q["far"] = json!(far_ids);
             }
             let mut out = dimension_result(s, &q)?;
             out.redundant = Some(true);
@@ -7360,7 +7395,9 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({
             "status": solved.report.status,
             "dof": solved.report.shown_dof(),
+            "planar_dof": solved.report.dof,
             "failing": solved.report.failing,
+            "wires_solve": Value::Null,
             "profiles": profiles,
         }));
     }

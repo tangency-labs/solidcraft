@@ -1165,6 +1165,37 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.vertex_members.get(&root).map_or(1, Vec::len)
     }
 
+    /// The two VERTEX_POINTs of the EDGE_CURVE that oriented edge `id` uses (through ORIENTED_EDGEs
+    /// nested to [`MAX_NESTING`]), where that edge lies on a LINE and its two vertices are
+    /// different records written at one point ([`Builder::at_one_point`]): an edge of no length.
+    /// `None` for any other edge.
+    fn line_of_no_length(&self, id: u64) -> Option<(u64, u64)> {
+        let mut e = entity(self.ex, id).ok()?;
+        for _ in 0..=MAX_NESTING {
+            if e.name() != "ORIENTED_EDGE" {
+                break;
+            }
+            e = entity(self.ex, rid(e.params().get(3), "oriented edge element").ok()?).ok()?;
+        }
+        if e.name() != "EDGE_CURVE" {
+            return None;
+        }
+        let p = e.params();
+        let (a, z) = (rid(p.get(1), "edge start").ok()?, rid(p.get(2), "edge end").ok()?);
+        let mut curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
+        // Wrapped as `edge_geometry` unwraps it: a surface curve by its 3D curve, a trimmed one by
+        // its basis.
+        for _ in 0..=MAX_NESTING {
+            if curve.is_complex()
+                || !matches!(curve.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE")
+            {
+                break;
+            }
+            curve = entity(self.ex, rid(curve.params().get(1), "wrapped curve").ok()?).ok()?;
+        }
+        (a != z && !curve.is_complex() && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
+    }
+
     /// Whether VERTEX_POINTs `a` and `z` of the file are written at one point (their
     /// CARTESIAN_POINTs' coordinates equal). An EDGE_CURVE between two such vertices is a closed
     /// edge written with two vertices: [`Builder::edge`] reads it as the edge with one.
@@ -1350,7 +1381,19 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 let mut uses = Vec::with_capacity(ids.len());
                 for oe in ids {
+                    // An edge on a LINE between two vertices at one point has no length: the
+                    // loop runs on without it, its two vertices joined, and so does every other
+                    // loop that has it (#31758). Read as an edge it is refused ([`map_line`]).
+                    if let Some((a, z)) = self.line_of_no_length(oe) {
+                        let (va, vz) = (self.vertex(a)?, self.vertex(z)?);
+                        if self.meet(va, vz)? {
+                            continue;
+                        }
+                    }
                     uses.push(self.oriented_edge(oe, 0)?);
+                }
+                if uses.is_empty() {
+                    return Err(format!("edge loop #{lp_id} has only edges of no length"));
                 }
                 // Connected and closed, as the loop is written.
                 let mut last = None;

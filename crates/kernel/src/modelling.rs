@@ -274,11 +274,39 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// The union of `bodies` in one operation, its history over `bodies` in order; at least one
+/// body. Made by the registered kernel the route asks first for booleans when it holds (or
+/// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's
+/// ([`solidcraft_kernel_solidcore::union_all`]).
+///
+/// # Errors
+/// The run was cancelled, no bodies, or the kernel's refusal (too many bodies, a result its
+/// check refuses).
+pub fn union_all(bodies: &[&Body]) -> Result<Body> {
+    if bodies.len() >= 2 && !solidcraft_kernel_solidcore::watch::cancelled() && !bodies.iter().any(|b| b.is_mesh()) {
+        let what = OpKind::Boolean.name();
+        let operands = match crate::held_kernel::holds_all(bodies, what) {
+            Some(Ok(operands)) => Some(operands),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        if let Some(operands) = operands {
+            let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = operands.iter().map(crate::held_kernel::Operand::held).collect();
+            if let Some(made) = crate::held_kernel::ask(what, |k| k.union_all(&held)) {
+                return made.and_then(|made| adopt::union_all(made, bodies));
+            }
+        }
+    }
+    crate::held_kernel::reran(OpKind::Boolean.name(), || solidcraft_kernel_solidcore::union_all(bodies))
+}
+
 /// The boolean of two bodies the registered kernel the route asks first holds, made by that
 /// kernel and adopted (`adopt::boolean`). A tool apart from the body is no kernel's work
 /// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
 /// does not take the boolean: solidcore runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    // Marked whoever makes it: a held kernel's result is of the family too.
+    crate::result_versions::mark(OpKind::Boolean);
     let what = OpKind::Boolean.name();
     // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
     let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
@@ -306,6 +334,7 @@ fn held_one<T>(
         &dyn HeldBody,
     ) -> Option<std::result::Result<(std::sync::Arc<dyn HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -322,6 +351,7 @@ fn held_body_as(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(std::sync::Arc<dyn HeldBody>) -> Result<Body>,
 ) -> Option<Result<Body>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -610,6 +640,7 @@ fn held_as<M, T>(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(M) -> Result<T>,
 ) -> Option<Result<T>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -1326,6 +1357,36 @@ mod tests {
         assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
     }
 
+    /// With the loopback registered, a union of several bodies it holds in one operation is
+    /// made by it, held by it, with solidcore's shape, history over every operand and the
+    /// operands' construction roles; no operand's record is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_unites_the_bodies_it_holds_at_once() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let v = Vec3::new;
+        let make = || {
+            let bodies = [
+                box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap(),
+                box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap(),
+                cylinder(v(25.0, 10.0, 0.0), v(0.0, 0.0, 1.0), 4.0, 20.0).unwrap(),
+            ];
+            let refs: Vec<&Body> = bodies.iter().collect();
+            (union_all(&refs).unwrap(), bodies)
+        };
+        let (want, _) = make();
+        let (got, operands) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the union");
+        assert_eq!(got.record(), want.record(), "solidcore's shape, to the bit");
+        assert!(want.history().is_some_and(|h| h.operands == 3), "solidcore's union has its history over all three");
+        assert_eq!(got.history(), want.history(), "solidcore's history");
+        assert!(want.face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the union keeps the boxes' roles");
+        assert_eq!(got.face_sources(), want.face_sources(), "solidcore's construction sources");
+        for operand in &operands {
+            assert!(!operand.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
     /// With no kernel registered, every routed fillet and chamfer is solidcore's own: the same
     /// record (and, for [`fillet_removing`], the same picks left out).
     #[test]
@@ -1581,6 +1642,47 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert_eq!(got[0].1.face_sources(), want[0].1.face_sources(), "shell: solidcore's wall roles");
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A body the registered kernel holds is cut at a plane, and by several planes at once, by
+    /// that kernel ([`crate::half_space`], [`crate::behind_planes`]: the intersection with
+    /// solidcore's box or region is the router's boolean): held by it, with solidcore's faces
+    /// and history, renumbered. A plane the body lies wholly on one side of keeps all of it or
+    /// none. No record of the body is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_cuts_the_bodies_it_holds_at_planes() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let v = Vec3::new;
+        let solid = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let held = hold(solid.clone());
+        // Normals +z, +z and (1, 1, 0) / sqrt 2 (x cross y).
+        let across = Plane { origin: v(0.0, 0.0, 12.0), ..Plane::XY };
+        let past = Plane { origin: v(0.0, 0.0, 40.0), ..Plane::XY };
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let slanted = Plane { origin: v(5.0, 10.0, 0.0), x: v(-h, h, 0.0), y: v(0.0, 0.0, 1.0) };
+        let make = |b: &Body| {
+            [
+                ("half above", crate::half_space(b, &across, true).unwrap().0),
+                ("half below", crate::half_space(b, &across, false).unwrap().0),
+                ("half past the body", crate::half_space(b, &past, true).unwrap().0),
+                ("half the whole body", crate::half_space(b, &past, false).unwrap().0),
+                ("behind two planes", crate::behind_planes(b, &[across, slanted]).unwrap().0),
+            ]
+        };
+        let want = make(&solid);
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || make(&held));
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            let (Some(got), Some(want)) = (got, want) else {
+                assert_eq!(got.is_none(), want.is_none(), "{what}: kept as solidcore keeps it");
+                continue;
+            };
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(got[2].1.is_none() && got[3].1.is_some(), "nothing past the body, all of it on its side");
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 

@@ -12,7 +12,6 @@ use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
-#[cfg(feature = "solidcore")]
 use crate::Body;
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -122,23 +121,35 @@ pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f
     }
 }
 
-/// Whether `point` still lies on face `face` of `record`, on its surface and within its trims,
-/// to a thousandth of the body's box diagonal.
-pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+/// Whether `point` still lies on face `face` of `body`, on its surface and within its trims,
+/// to a thousandth of the body's box diagonal: a stored face pick still names that face. A mesh
+/// body has no exact faces: `false`. A body another kernel holds has its record read (counted)
+/// until that kernel answers this.
+#[track_caller]
+pub fn stored_face(body: &Body, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    if body.is_mesh() {
+        return Ok(false);
+    }
     match which(OpKind::Points) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.stored_face(record, face, point),
+        Which::Solidcore => Solidcore.stored_face(body.record(), face, point),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
-/// Whether `point` still lies on edge `edge` of `record`, its closest-point distance within a
-/// thousandth of the body's box diagonal.
-pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+/// Whether `point` still lies on edge `edge` of `body`, its closest-point distance within a
+/// thousandth of the body's box diagonal: a stored edge pick still names that edge. A mesh body
+/// has no exact edges: `false`. A body another kernel holds has its record read (counted) until
+/// that kernel answers this.
+#[track_caller]
+pub fn stored_edge(body: &Body, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    if body.is_mesh() {
+        return Ok(false);
+    }
     match which(OpKind::Points) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+        Which::Solidcore => Solidcore.stored_edge(body.record(), edge, point),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
