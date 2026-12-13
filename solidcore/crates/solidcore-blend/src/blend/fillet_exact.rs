@@ -2217,15 +2217,21 @@ fn exact_fillet_geom_of_class(
     let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
     if conic {
         // Setbacks along the faces and along their section rays coincide when
-        // both supports are straight in the section plane.
+        // both supports are straight in the section plane: two planes on a line, and on a circle
+        // a plane with a cylinder or a cone around the circle's axis (#15243).
         let supports = blend.faces.map(|face| face.kind);
         let supported = matches!(
             (blend.spine, supports),
             (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
                 | (
                     BlendSpine::Circle,
-                    [QuadricKind::Plane, QuadricKind::Cylinder]
-                        | [QuadricKind::Cylinder, QuadricKind::Plane]
+                    [
+                        QuadricKind::Plane,
+                        QuadricKind::Cylinder | QuadricKind::Cone
+                    ] | [
+                        QuadricKind::Cylinder | QuadricKind::Cone,
+                        QuadricKind::Plane
+                    ]
                 )
         );
         if !supported {

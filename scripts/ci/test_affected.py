@@ -136,11 +136,17 @@ class RealWorkspace(unittest.TestCase):
         self.assertGreater(len(pk), 1)
         self.assertNotIn("solidcraft-kernel", pk)
 
-    def test_app_only_change_tests_the_app_without_lib(self):
-        # #30801: only apps/solidcraft changed; `--lib` made cargo refuse the bin-only package.
+    def test_bin_only_change_tests_without_lib(self):
+        # #30801: only a bin-only package changed; `--lib` made cargo refuse it. xtask is the
+        # workspace's bin-only package since the desktop app became a library too.
+        full, pk = affected.select(self.meta, ["xtask/src/main.rs"])
+        self.assertEqual((full, pk), (False, ["xtask"]))
+        self.assertEqual(affected.test_target_flags(self.meta, pk), ["--bins", "--tests"])
+
+    def test_app_only_change_tests_the_app_with_its_lib(self):
         full, pk = affected.select(self.meta, ["apps/solidcraft/src/gpu_probe.rs"])
         self.assertEqual((full, pk), (False, ["solidcraft"]))
-        self.assertEqual(affected.test_target_flags(self.meta, pk), ["--bins", "--tests"])
+        self.assertEqual(affected.test_target_flags(self.meta, pk), ["--lib", "--bins", "--tests"])
 
     def test_library_change_keeps_the_lib_flag(self):
         full, pk = affected.select(self.meta, ["crates/render/src/lib.rs"])
