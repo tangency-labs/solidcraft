@@ -34,6 +34,12 @@ use solidcore_record::brep::{Brep as Record, Curve2, Loop, Surface};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const L: f64 = 10.0;
+const STOCK_VOLUME: f64 = 3.0 * 6.0 * 8.0;
+// Every rotated square is centrally symmetric. The stock contains exactly half
+// of its 4 mm² section at each height between z = 1 and z = 9.
+const OVERLAP_VOLUME: f64 = 2.0 * 8.0;
+const CUT_VOLUME: f64 = STOCK_VOLUME - OVERLAP_VOLUME;
+const VOLUME_TOL: f64 = 1e-5;
 
 /// The square of side 2 about the origin in z = 0, counter-clockwise from (-1, -1).
 fn square() -> Vec<Curve> {
@@ -297,9 +303,7 @@ fn opposite_axial_twists_cut_a_profile_touching_the_cylinder() {
 }
 
 /// One side of a square has a smooth change of parameter speed at x = -1/4.
-/// Twisting the square carries that knot through the stock's side x = 0.
-#[test]
-fn twisted_sweep_cuts_across_a_smooth_knot() {
+fn square_sweep_with_a_smooth_knot(degrees: f64) -> Body {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let mut profile = square();
     profile[0] = Curve::Nurbs {
@@ -311,26 +315,52 @@ fn twisted_sweep_cuts_across_a_smooth_knot() {
         ],
         knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
     };
-    let twist = PI / 6.0;
-    let (tool, _) = sweep_controlled(
+    sweep_controlled(
         &profile,
         [0.0, 0.0, 1.0],
         &up(L),
         &ControlledSweep {
-            twist,
+            twist: degrees.to_radians(),
             ..ControlledSweep::default()
         },
     )
-    .unwrap();
-    let knot_height = L * det::atan2(0.25, 1.0) / twist;
+    .unwrap_or_else(|e| panic!("{degrees} degrees: sweep: {e:?}"))
+    .0
+}
+
+fn boolean_with_swept_square(tool: Body, op: BooleanOp) -> Body {
+    let stock = make_box([-3.0, -3.0, 1.0], [3.0, 6.0, 8.0]).unwrap();
+    boolean(stock, tool, op).unwrap().unwrap()
+}
+
+fn check_solid_volume(body: &Body, expected: f64) -> f64 {
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let volume = body.volume(1e-8).unwrap();
+    assert!(
+        (volume - expected).abs() <= VOLUME_TOL,
+        "volume {volume}, expected {expected}"
+    );
+    volume
+}
+
+fn cut_with_twisted_square(degrees: f64) -> Body {
+    let tool = square_sweep_with_a_smooth_knot(degrees);
+    let cut = boolean_with_swept_square(tool, BooleanOp::Subtract);
+    check_solid_volume(&cut, CUT_VOLUME);
+    cut
+}
+
+/// A 30-degree twist carries the knot through the stock's side x = 0.
+#[test]
+fn twisted_sweep_cuts_across_a_smooth_knot() {
+    let twist = 30.0_f64;
+    let knot_height = L * det::atan2(0.25, 1.0) / twist.to_radians();
     assert!(1.0 < knot_height && knot_height < 9.0);
 
-    let stock = make_box([-3.0, -3.0, 1.0], [3.0, 6.0, 8.0]).unwrap();
-    let cut = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
-    let report = cut.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    assert!(cut.is_manifold_solid().unwrap());
-    assert_eq!(cut.solid_count().unwrap(), 1);
+    let cut = cut_with_twisted_square(twist);
     // The slot splits the stock's side into two faces, contributes three tool walls,
     // and adds four vertices on each of the two ends. Euler's formula gives 24 edges.
     assert_eq!(cut.counts().unwrap(), [10, 24, 16]);
@@ -341,14 +371,56 @@ fn twisted_sweep_cuts_across_a_smooth_knot() {
         has_trim_knot_at(&record, crossing),
         "expected a trim knot at {crossing:?}"
     );
-    // Rotation preserves area and central symmetry. The stock contains exactly half of
-    // the square at each height, so the cut removes 2 mm² throughout its 8 mm height.
-    let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
-    let volume = cut.volume(1e-8).unwrap();
+}
+
+#[test]
+fn twisted_sweep_cut_at_10_degrees() {
+    cut_with_twisted_square(10.0);
+}
+
+#[test]
+fn twisted_sweep_cut_at_45_degrees() {
+    cut_with_twisted_square(45.0);
+}
+
+#[test]
+fn twisted_sweep_cut_at_90_degrees() {
+    cut_with_twisted_square(90.0);
+}
+
+#[test]
+fn twisted_sweep_cut_at_180_degrees() {
+    cut_with_twisted_square(180.0);
+}
+
+#[test]
+fn twisted_sweep_cut_at_360_degrees() {
+    cut_with_twisted_square(360.0);
+}
+
+#[test]
+fn twisted_sweep_joins_stock() {
+    let tool = square_sweep_with_a_smooth_knot(180.0);
+    let joined = boolean_with_swept_square(tool, BooleanOp::Union);
+    check_solid_volume(&joined, STOCK_VOLUME + 4.0 * L - OVERLAP_VOLUME);
+}
+
+#[test]
+fn twisted_sweep_new_body_then_combine_cut_matches_direct_cut() {
+    let direct = cut_with_twisted_square(180.0);
+    let tool = square_sweep_with_a_smooth_knot(180.0);
+    check_solid_volume(&tool, 4.0 * L);
+    // Keep the new body as a B-rep operand before subtracting it in Combine Cut.
+    let (record, _) = tool.to_record().unwrap();
+    let (recorded_tool, _) = Body::from_record(&record, true).unwrap();
+    let combined = boolean_with_swept_square(recorded_tool, BooleanOp::Subtract);
+    let combined_volume = check_solid_volume(&combined, CUT_VOLUME);
+    let direct_volume = direct.volume(1e-8).unwrap();
     assert!(
-        (volume - expected).abs() <= 1e-5,
-        "volume {volume}, expected {expected}"
+        (combined_volume - direct_volume).abs() <= VOLUME_TOL,
+        "Combine Cut volume {combined_volume}, direct Cut volume {direct_volume}"
     );
+    assert_eq!(combined.counts().unwrap(), direct.counts().unwrap());
 }
 
 fn has_trim_knot_at(record: &Record, crossing: Vec3) -> bool {
