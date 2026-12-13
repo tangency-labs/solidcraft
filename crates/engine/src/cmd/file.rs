@@ -11501,4 +11501,20 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!((other.model.recomputed > 0, read), (true, 1), "a kept model not taken: the stale cache is read and compared");
         assert_eq!(volumes(&other), volumes(&first));
     }
+
+    /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
+    /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
+    /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
+    /// axis meets the cut face. Opening it beside a window says the body came out differently and
+    /// keeps the saved one, instead of showing the 0.62.0 hole until an edit rebuilds it with
+    /// nothing said. Holes with a To Object rebuild once (a salt in their fingerprint), so a
+    /// file from a build whose kernel result numbers are this one's says so too.
+    #[test]
+    fn a_hole_to_a_split_cut_face_saved_by_0_62_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-to-split-cut-face-0.62.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    }
 }

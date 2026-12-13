@@ -5486,6 +5486,27 @@ fn a_changed_joint_type_keeps_only_its_own_slots() {
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 1);
 }
 
+/// Effort, velocity, damping and friction are kept per value in N or N m, m/s or rad/s. A type
+/// change that turns a value's angle into a distance drops them, as it drops the value's limit: a
+/// hinge's 2 rad/s kept as a slider's 2 m/s went on to URDF, SDF, MJCF and the simulator.
+#[test]
+fn a_type_change_drops_the_dynamics_of_a_value_that_changes_unit() {
+    let mut s = sleeve();
+    let set = json!({"joint": "Sleeve", "effort": 4.0, "velocity": 2.0, "damping": 0.5, "friction": 0.1});
+    assert!(s.execute("joint.dynamics", &set).is_ok());
+    let velocity = |s: &Session| s.doc.assembly.joints[0].dynamics.first().copied().flatten().and_then(|d| d.velocity);
+    // A revolute's value is the sleeve's angle too: its dynamics stay.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
+    assert_eq!(velocity(&s), Some(2.0));
+    // A slider's is a distance: they go, and the list shows none.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "slider"})).is_ok());
+    assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none), "{:?}", s.doc.assembly.joints[0].dynamics);
+    let list = run(&mut s, "joint.list", json!({}));
+    let value = &list["joints"][0]["values"][0];
+    assert_eq!(value["name"], "distance", "{list}");
+    assert!(value["dynamics"].is_null(), "{list}");
+}
+
 #[test]
 fn joint_dynamics_are_reported_by_the_joint_list() {
     let mut s = sleeve();
