@@ -3978,6 +3978,13 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
         }
     }
     j.dynamics.truncate(k.dofs().len());
+    // A value's effort, velocity, damping and friction go with its unit too: they are kept in N or
+    // N m, m/s or rad/s, and a turn's 2 rad/s was kept as a slide's 2 m/s.
+    for (i, d) in j.dynamics.iter_mut().enumerate() {
+        if was.is_angle(i) != k.is_angle(i) {
+            *d = None;
+        }
+    }
     j.exprs.values.truncate(k.dofs().len());
     j.exprs.limits.truncate(k.dofs().len());
     // A value that changes unit with the type (a slide becoming a turn) drops its expression,
