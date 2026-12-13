@@ -3914,6 +3914,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // their modelled place rather than where they are shown (#31348): they rebuild once.
         "thicken-cut-join-shown-31348".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Hole { to: Some(_), .. } | FeatureKind::Hole { to_ref: Some(_), .. }) {
+        // Saved holes with a To Object, built before the depth search went on past a body whose
+        // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
+        // rebuild once.
+        "hole-to-depth-31265".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
@@ -3922,6 +3928,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Emboss { face: None, .. }) {
+        // Saved embosses with no picked face predating their profiles meeting a body of another,
+        // moved component where it is shown rebuild once.
+        "emboss-tools-where-shown".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
         // Saved sheet-metal recognitions predating profile areas and centres summed about a
@@ -4029,6 +4040,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved lofts through a section of another component, read in the loft's own frame
         // before #26197, rebuild once.
         "loft-section-frame-26197".hash(&mut h);
+    }
+    if matches!(
+        &f.kind,
+        FeatureKind::Sweep { path_body: Some(_), .. }
+            | FeatureKind::SurfaceSweep { path_body: Some(_), .. }
+            | FeatureKind::Pipe { path_body: Some(_), .. }
+            | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: Some(_), .. }, .. }
+    ) {
+        // Saved features along a body's edges, which read a body of another, moved component
+        // where it is modelled rather than where it is shown, rebuild once (#31386).
+        "edge-path-shown-frame-31386".hash(&mut h);
     }
     // A sketch on a face reads its projection again from a piece of its face, or makes it again
     // from an outline it cannot be matched to, only while nothing outside it names its curves,
@@ -8305,8 +8327,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
     }
     match &f.kind {
+        // A path along a body's edges is read where that body is placed relative to the feature.
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
-            if path_body.is_none() {
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+                read_mapped_sketch(&mut reads, sketch.0);
+            } else {
                 read_mapped_sketch(&mut reads, path_sketch.0);
                 for entry in path {
                     read_mapped_sketch(&mut reads, entry.split(*path_sketch).0.0);
@@ -8318,7 +8344,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
         }
         FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, .. } => {
-            if path_body.is_none() {
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+                read_mapped_sketch(&mut reads, sketch.0);
+            } else {
                 read_mapped_sketch(&mut reads, path_sketch.0);
                 read_mapped_sketch(&mut reads, sketch.0);
             }
@@ -8326,8 +8355,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::Pipe { path_sketch, .. } | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, .. }, .. } => {
+        FeatureKind::Pipe { path_sketch, path_body, .. }
+        | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, path_body, .. }, .. } => {
             read_mapped_sketch(&mut reads, path_sketch.0);
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+            }
         }
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
@@ -8680,6 +8713,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::Rib { sketch, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
+        }
+        // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
+        // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
+        FeatureKind::Emboss { sketch, face: None, targets, .. } => {
+            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            match st {
+                Some(st) => reads.targets(st, f, &crate::plain(targets)),
+                None => reads.all = true,
+            }
         }
         FeatureKind::FramePlate { plane, .. } => {
             if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
@@ -17618,15 +17660,17 @@ pub(crate) fn hole_depth_to(
         }
     };
     let mut d = (*t - *at).dot(dir);
-    // The face at the To point, met along the axis.
+    // The face at the To point, met along the axis. A body whose axis meets something else first
+    // does not end the search: another body may have a face at the point too (both halves of a
+    // split keep the cut face, #31138), and the axis may meet that one.
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let Some(fi) = crate::appearance::face_index_at(b, *t) else { continue };
         if let Some((h, hit_face)) = ray_face(b, *at + dir * 1e-6, dir)
             && hit_face == fi
         {
             d = h + 1e-6;
+            break;
         }
-        break;
     }
     hole_depth_ahead(d)
 }
@@ -17644,6 +17688,12 @@ fn moved_object(at: &crate::construct::ObjectAt, m: &crate::Mat, carried: Option
             ObjectAt::Plane(placed_plane(m, &plane)?)
         }
     })
+}
+
+/// Whether face slot `k` of `kind` is a hole's To face: after its position when the position is a
+/// pick, first for a hole at sketch points, which picks no position.
+fn hole_to_slot(kind: &FeatureKind, k: usize) -> bool {
+    matches!(kind, FeatureKind::Hole { to: Some(_), to_ref: None, points, .. } if k == usize::from(points.is_none()))
 }
 
 /// A To Object depth `d` along the hole: refused unless it lies ahead of the hole.
@@ -17930,6 +17980,36 @@ fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, sa
     Ok(saved.clone())
 }
 
+/// The radius a hole with a modelled thread is drilled to: the size its thread then sets its wall
+/// to ([`thread::sized_face`]), a parallel thread's minor diameter, at the middle of its class's
+/// limits with a class, so its thread needs no face move. The hole drilled at its drill `diameter`
+/// and its wall then moved there is the same solid, but the move is refused where the wall comes
+/// to the radius of a hole it crosses, as a second tapped hole across the first one does: the two
+/// walls' crossing curve pinches there, and the move would change their faces (#28931). The
+/// thread is then planned on the wall at size, which meets a drill point a little lower than the
+/// drilled wall did when it is narrower, higher when it is wider. `None`, and the hole drilled at its drill, for a cosmetic
+/// thread, one kept as drawn, one of an older design (`drilled_then_sized`), a taper or pipe
+/// thread (its hole keeps its drill), and a drill the thread does not fit or whose size the thread
+/// service does not give: the thread refuses those, as before.
+fn tapped_bore(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, diameter: &crate::Expr) -> Option<f64> {
+    let FeatureKind::Hole { thread: Some(source), modeled: true, face_as_drawn: false, drilled_then_sized: false, thread_class, .. } = &f.kind else {
+        return None;
+    };
+    let thread = crate::tapped_thread(&doc.eval_thread_designation(source, vals)).ok()?;
+    if thread.taper.is_some() || thread.group == crate::thread_forms::ThreadGroup::Pipe {
+        return None;
+    }
+    if let Some(class) = thread_class.as_deref() {
+        thread.check_tapped_class(class).ok()?;
+    }
+    let drill = val(vals, diameter, Kind::Length).ok()?;
+    if !thread.fits(true, drill).ok()? {
+        return None;
+    }
+    let crest = thread.modelled_crest_diameter(true, thread_class.as_deref()).ok()?;
+    (crest.is_finite() && crest > 0.0).then_some(crest / 2.0)
+}
+
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
 /// straight cylinder (see [`hole_tools_reaching`]). Any snap is measured in the frame of
 /// the cutting tools, against the bodies where the hole meets them. `known`: the spots and
@@ -17946,6 +18026,7 @@ fn hole_feature_tools(
         return Err(DocError::Invalid("not a hole".into()));
     };
     let diameter = hole_diameter(doc, vals, f, diameter)?;
+    let bore = tapped_bore(doc, vals, f, &diameter);
     // A hole at sketch points is drilled in its sketch's frame: the bodies it cuts are met where
     // they are shown, so a body of another, moved component is drilled only where the hole
     // reaches it there (#17623).
@@ -17993,13 +18074,13 @@ fn hole_feature_tools(
         let hole = &hole_kind_shifted(vals, hole, shift)?;
         let prefix = spot.point.map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
-        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside)?;
+        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, bore)?;
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
         // face: judged on the hole itself (its radius), never on the size of the bodies about it.
         if depth.is_some() && reach.bottom.abs() <= shallow {
             report.shallow += 1;
         }
-        let spot_tools = hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?;
+        let spot_tools = hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, far.map(|f| f.seat), &reach, bore)?;
         if !spot_tools.is_empty() {
             let count = spot_tools.len();
             slot_stride = Some(match slot_stride {
@@ -18382,7 +18463,9 @@ impl HoleReach {
 /// may stay inside the part (a sketch on a plane through it, #11538), which then starts there.
 /// `from_position` (`Some`) when the tools start at `position` itself, with no run-on above it:
 /// a through hole then reaches past the bodies it names, the given ones. `starts_inside` when a
-/// free start stays inside a body: its tools start there too, with no run-on above it.
+/// free start stays inside a body: its tools start there too, with no run-on above it. `bore`: the
+/// radius the bore is cut to when it is not the drill's ([`tapped_bore`]); the run-on above the
+/// entry and past the exit then clears the wider of the two, so it never cuts material beside it.
 #[allow(clippy::too_many_arguments)]
 fn hole_reach(
     vals: &BTreeMap<String, Value>,
@@ -18397,11 +18480,15 @@ fn hole_reach(
     mesh_scope: &[String],
     from_position: Option<&[String]>,
     starts_inside: bool,
+    bore: Option<f64>,
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
         return Err(DocError::Invalid("hole diameter must be positive".into()));
     }
+    // The bore's radius, where it is cut wider than the drill (#28931): material within it is
+    // the bore's to cut, so the run-on keeps clear of it there too.
+    let r = bore.map_or(r, |rb| r.max(rb));
     let size = hole_axis_size(st, position, dir);
     let mut top = (size * 0.01).max(0.1);
     // A hole whose spot stays inside the part (`kept_inside`: a sketch on a plane through it,
@@ -18658,11 +18745,16 @@ fn hole_tools_reaching(
     hole: &HoleKind,
     far: Option<&crate::HoleSeat>,
     reach: &HoleReach,
+    bore: Option<f64>,
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
     let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, far: ref far_reach } = *reach;
     let r = val(vals, diameter, Kind::Length)? / 2.0;
+    // The bore's radius: the drill's, or a modelled tapped hole's thread's size ([`tapped_bore`]),
+    // its drill point then left where the drill's is, so the hole is the one drilled at the drill
+    // with its wall moved to that size.
+    let rb = bore.unwrap_or(r);
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     // Each tool's circle seam at its own angle, so seams don't line up between tools.
     let seam = std::cell::Cell::new(0.0);
@@ -18688,7 +18780,9 @@ fn hole_tools_reaching(
                 let up = -dir;
                 let side = up.any_perp();
                 let rp = Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-                let pts = [Vec2::new(0.0, top), Vec2::new(r, top), Vec2::new(r, bottom), Vec2::new(0.0, bottom - tip)];
+                // The bore meets the drill point where the point's cone is the bore's radius.
+                let shoulder = bottom - (r - rb) / half.det_tan();
+                let pts = [Vec2::new(0.0, top), Vec2::new(rb, top), Vec2::new(rb, shoulder), Vec2::new(0.0, bottom - tip)];
                 let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
                 return Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
                     .into_iter()
@@ -18696,7 +18790,7 @@ fn hole_tools_reaching(
                     .collect());
             }
         }
-        Ok(vec![cyl(r, bore_end, top, "bore")?])
+        Ok(vec![cyl(rb, bore_end, top, "bore")?])
     };
     let mut tools = Vec::new();
     match hole {
@@ -18757,7 +18851,7 @@ fn hole_tools_reaching(
             // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
-            let reach = (rc - r * 0.9) / half.det_tan();
+            let reach = (rc - r.min(rb) * 0.9) / half.det_tan();
             let len = reach.min((-bottom - hc).max(0.0));
             let r_end = rc - len * half.det_tan();
             let z_rim = 0.0 - hc;
@@ -18787,7 +18881,7 @@ fn hole_tools_reaching(
     // are in a frame turned about: its run-on goes on past that face, never into what lies beyond.
     if let (Some(seat), Some(fr)) = (far, far_reach) {
         let exit_at = *position + dir * fr.exit;
-        let far_tools = far_seat_tools(vals, &exit_at, dir, r, seat, fr)?;
+        let far_tools = far_seat_tools(vals, &exit_at, dir, r, rb, seat, fr)?;
         // Each seat is shallower than the hole, and so must both be together: seats that meet cut
         // the bore away, leaving a hole only as wide as they are.
         let cone = |rc: f64, half: f64| (rc - r) / half.det_tan();
@@ -18895,6 +18989,7 @@ fn far_seat_tools(
     exit_at: &Vec3,
     dir: Vec3,
     r: f64,
+    rb: f64,
     seat: &crate::HoleSeat,
     fr: &FarReach,
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
@@ -18932,8 +19027,9 @@ fn far_seat_tools(
                 return Err(DocError::Invalid("the far countersink must be wider than the hole".into()));
             }
             // As the entry's countersink: the cone from its rim on the face to just inside the
-            // hole radius, no longer than the hole, and past the face the rim's cylinder.
-            let len = ((rc - r * 0.9) / half.det_tan()).min(fr.exit);
+            // hole radius (the bore's, `rb`, where it is narrower), no longer than the hole, and
+            // past the face the rim's cylinder.
+            let len = ((rc - r.min(rb) * 0.9) / half.det_tan()).min(fr.exit);
             let r_end = rc - len * half.det_tan();
             let rp = Plane::new(*exit_at, dir.any_perp(), dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
             let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, fr.top), Vec2::new(rc, fr.top)];
@@ -21386,10 +21482,14 @@ fn feature_tools_with_constructor(
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
+                // The profile joins the path where both are shown: in the feature's frame, as
+                // `edge_path_segments` reads the path's body (#31386).
+                let profile = sketch_in_feature_frame(doc, ss, f.component)?;
+                let ss = &profile;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
                 let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-                let segs = edge_path_segments(st, body, path_edges, start, Some(&ss.plane))?;
+                let segs = edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
@@ -21438,7 +21538,7 @@ fn feature_tools_with_constructor(
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
             // curves of a sketch.
             let segs = match path_body {
-                Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
+                Some(body) => edge_path_segments(doc, st, f.component, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
                     let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
                     let mapped = path_in_frame(doc, ps, f.component)?;
@@ -21939,13 +22039,27 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
 /// closed chain begins at the profile instead: the edge the profile's plane crosses there
 /// split in two, the chain rejoined from that point.
 pub(crate) fn edge_path_segments(
+    doc: &Document,
     st: &ModelState,
+    comp: u64,
     body: &crate::BodyName,
     edges: &[crate::Position],
     start: Vec3,
     profile: Option<&Plane>,
 ) -> Result<Vec<kernel::PathSeg>> {
-    let Some(b) = st.body(&body.0) else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+    let Some(found) = st.body(&body.0) else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+    // The edges are picked, and the path is followed, in the frame of the feature's component
+    // `comp`: a body of another component, moved or turned, is read where it is shown.
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let m = body_frame_in(doc, comp, &frame, &inv, &[], found);
+    let placed;
+    let b = if crate::is_identity(&m) {
+        found
+    } else {
+        placed = st.body_in_frame(found, &m)?;
+        &placed
+    };
     let points: Vec<Vec3> = crate::plain(edges);
     if points.is_empty() {
         return Err(DocError::Invalid("the path needs at least one edge".into()));
@@ -24343,7 +24457,7 @@ fn source_pattern_transforms(
             let (mut segs, normal) = match path_body {
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
-                    let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
+                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, start, None)?);
                     let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
@@ -25431,9 +25545,19 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // one plane (the cut face both halves of a split keep, #31138): either stands for where the
         // extrude ends, and the point on it for where the revolve turns to.
         let hit = match (hit, k, hole_axis) {
+            // A hole's To face named on two bodies at its point, on one plane (#31138): either, as
+            // only where the axis meets that plane counts. For a hole at sketch points it is the
+            // first slot, as such a hole picks no start face.
+            // The first slot keeps the start-face lookup it had (a name on two bodies at the
+            // point, flat or curved, as a Combine that keeps a round tool leaves it).
+            (None, ..) if hole_to_slot(&f.kind, k) => crate::name_lookup::coplanar_level_face(input, n, from)
+                .or_else(|| if k == 0 { hole_axis.and_then(|axis| crate::name_lookup::hole_entry_face(input, n, from, axis)) } else { None }),
             (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
             (None, ..) if matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) => {
-                crate::name_lookup::coplanar_level_face(input, n, from)
+                // Or, for an extrude, the edit moved that face off the point (#31231): the one still under it.
+                crate::name_lookup::coplanar_level_face(input, n, from).or_else(|| {
+                    if matches!(f.kind, FeatureKind::Extrude { .. }) { crate::name_lookup::face_moved_along_normal(input, n, from) } else { None }
+                })
             }
             (hit, ..) => hit,
         };
@@ -26707,6 +26831,7 @@ fn replay_planned(
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
+            let bore = tapped_bore(doc, vals, src, &diameter);
             // A hole is drilled again at each copy of its spot (found on the surface there), so
             // a blind hole's depth counts from the face at the copy, not from the bottom of the
             // original hole under the original spot. It meets its bodies where its sketch's frame
@@ -26844,7 +26969,7 @@ fn replay_planned(
                     let shifted = hole_kind_shifted(vals, hole, shift)?;
                     let hole = &shifted;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, bore)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);
@@ -26854,10 +26979,11 @@ fn replay_planned(
                                 .collect::<Result<Vec<_>>>()?
                         }
                         None => {
-                            let tools: Vec<Traced> = hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
-                                .into_iter()
-                                .map(|(tool, _)| tool)
-                                .collect();
+                            let tools: Vec<Traced> =
+                                hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.map(|f| f.seat), &reach, bore)?
+                                    .into_iter()
+                                    .map(|(tool, _)| tool)
+                                    .collect();
                             if movable {
                                 built = Some(HoleBuilt { at, dir: d, depth: depth.clone(), reach, tools: tools.clone() });
                             }
@@ -28217,7 +28343,10 @@ fn hole_threads(
     let thread_depth = thread_depth.as_ref().map(|d| val(vals, d, Kind::Length)).transpose()?;
     // Find the bore beyond any entry recess, including shallow and through holes.
     let diameter = hole_diameter(doc, vals, src, diameter)?;
-    let r = val(vals, &diameter, Kind::Length)? / 2.0;
+    // The drill's radius, and the bore's: a modelled tapped hole's is drilled to its thread's size
+    // ([`tapped_bore`]).
+    let drill = val(vals, &diameter, Kind::Length)? / 2.0;
+    let r = tapped_bore(doc, vals, src, &diameter).unwrap_or(drill);
     // A pipe thread's wall (the thread service's pipe and sealing threads) must be found: no
     // fallback place on a guessed wall.
     let pipe = crate::read_thread(d).is_ok_and(|t| t.group == crate::thread_forms::ThreadGroup::Pipe);
@@ -28237,7 +28366,7 @@ fn hole_threads(
             thread_on(st, id, wall, ask).map_err(|e| match e {
                 DocError::Invalid(why) if guessed && why == thread::NO_CYLINDER => DocError::Invalid(format!(
                     "the hole leaves no wall to thread: no Ø{} mm cylindrical wall is left around it, as when the part is narrower than the drill there",
-                    show_mm(2.0 * r)
+                    show_mm(2.0 * drill)
                 )),
                 other => other,
             })
@@ -30925,9 +31054,10 @@ fn eval_feature_kind(
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
             // (#18373: a 0.06 mm hollow of a tiny lens left a face whose NURBS form isn't its
-            // surface). Refused here, the body stays as it was. The reading is kept on the body.
+            // surface). Refused here, the body stays as it was. The reading is kept on the body;
+            // a body another kernel holds is that kernel's to read.
             if !nb.body.is_mesh()
-                && let Err(e) = nb.body.smlib()
+                && let Err(e) = nb.body.reads_back()
             {
                 return Err(DocError::Invalid(format!("the shell made walls that can't be used afterwards ({e})")));
             }
@@ -33402,13 +33532,17 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 
 /// The component whose frame a feature's drawn tools are made in: its own for a feature with
 /// drawn tools (see [`drawn_tools_change_bodies`]), and its sketch's for a hole at sketch points,
-/// whose points are kept in that sketch's frame (#17623), and for a rib (#17655). `None` for every other feature: a hole
+/// whose points are kept in that sketch's frame (#17623), for a rib (#17655) and for an Emboss
+/// with no picked face. `None` for every other feature: a hole
 /// at a picked position is kept in the frame of the body it was picked on. A free position is in
 /// the hole feature's own frame.
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
         FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
+        // An Emboss with no picked face raises its profiles from its sketch's plane, in that
+        // sketch's frame; one on a picked face places them on the face itself.
+        FeatureKind::Emboss { sketch, face: None, .. } => doc.feature(sketch.0).map(|s| s.component),
         kind if drawn_tools_change_bodies(kind) => Some(f.component),
         _ => None,
     }
