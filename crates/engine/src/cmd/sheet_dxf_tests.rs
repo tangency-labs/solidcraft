@@ -820,7 +820,11 @@ fn bad_export_options_are_refused_not_ignored() {
 fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     // (Windows writes the separator it adds as `\`.)
     let names = |path: &str, bodies: &[&str]| -> Vec<String> {
-        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>()).into_iter().map(|p| p.replace('\\', "/")).collect()
+        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
     };
     assert_eq!(names("out/panel.dxf", &["Lid", "Side Wall"]), ["out/panel-Lid.dxf", "out/panel-Side Wall.dxf"]);
     // The extension is the path's, and .dxf when it has none.
@@ -840,6 +844,7 @@ fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
 fn per_body_file_names_are_distinct_on_a_disk_that_folds_unicode_and_fit_a_file_name() {
     let names = |bodies: &[&str]| -> Vec<String> {
         super::body_paths("p.dxf", &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
             .into_iter()
             .map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
             .collect()
@@ -856,6 +861,41 @@ fn per_body_file_names_are_distinct_on_a_disk_that_folds_unicode_and_fit_a_file_
     assert_ne!(files[0].to_lowercase(), files[1].to_lowercase());
     let wide = "\u{5757}".repeat(100);
     assert!(names(&[&wide])[0].len() <= 255);
+    // A name whose whole file name fits is kept, however long the body's part is.
+    let fits = "b".repeat(249);
+    assert_eq!(names(&[&fits]), [format!("p-{fits}.dxf")]);
+    // The path's own name and the number count too: a 200-byte stem leaves 50 bytes.
+    let of = |stem: usize, bodies: &[&str]| {
+        super::body_paths(&format!("{}.dxf", "s".repeat(stem)), &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+    };
+    let body = "b".repeat(101);
+    let files = of(200, &["A", &body, &body]).unwrap_or_default();
+    assert_eq!(files.iter().map(String::len).collect::<Vec<_>>(), [206, 255, 255], "{files:?}");
+    assert_ne!(files[1], files[2]);
+    // A path name with no room left for a body's name is refused.
+    assert!(of(249, &["A"]).is_some());
+    assert!(of(250, &["A"]).is_none());
+    assert!(of(249, &["A", "a"]).is_none(), "no room for `_2`");
+}
+
+/// The refusal comes before the first file is written.
+#[test]
+fn a_path_too_long_for_the_bodies_names_writes_no_file() {
+    let mut s = lid_and_wall();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-dxf-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    // 250 bytes of stem and `-.dxf` leave no byte for a body's name.
+    let path = dir.join(format!("{}.dxf", "s".repeat(250))).to_string_lossy().to_string();
+    let refused = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map(|_| ()).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("too long")), "{refused:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(99), 0);
+    // With room for part of each name, every file is written, not the first one only.
+    let path = dir.join(format!("{}.dxf", "s".repeat(245))).to_string_lossy().to_string();
+    let r = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map_err(|e| e.to_string());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #4314: a cutter that cuts every line gets a file without the bend lines, or with everything
