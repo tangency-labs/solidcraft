@@ -326,6 +326,23 @@ impl Ivl {
         }
     }
 
+    /// Square roots of the non-negative part, one ulp outward, without the absolute
+    /// widening floor of [`Ivl::sqrt`]. An exact zero stays zero.
+    #[must_use]
+    pub fn sqrt_ulp(self) -> Self {
+        if !self.is_finite() || self.hi < 0.0 {
+            return Self::whole();
+        }
+        if self.hi == 0.0 {
+            return Self::from(0.0);
+        }
+        let root = Self::outward_ulp(
+            crate::vector::non_negative_sqrt(self.lo),
+            crate::vector::non_negative_sqrt(self.hi),
+        );
+        Self::new(root.lo.max(0.0), root.hi)
+    }
+
     /// `self + b` rounded one ulp outward ([`Ivl::outward_ulp`]). Adding an exact 0 is
     /// exact in IEEE arithmetic and is returned unwidened. Not finite: the whole line.
     #[must_use]
@@ -412,6 +429,31 @@ impl Ivl {
             quotients.into_iter().fold(f64::NEG_INFINITY, f64::max),
         )
     }
+}
+
+/// Upper bound on a three-vector's Euclidean length, or infinity if no finite
+/// bound is obtained. Scaling before squaring keeps extreme lengths
+/// in range; directed operations enclose positive results that round to zero.
+#[must_use]
+pub fn norm3_upper(v: [f64; 3]) -> f64 {
+    if !v.iter().all(|x| x.is_finite()) {
+        return f64::INFINITY;
+    }
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if m == 0.0 {
+        return 0.0;
+    }
+    let scale = Ivl::from(m);
+    let squared = |x: f64| {
+        let t = Ivl::from(x.abs()).div_ulp(scale);
+        t.mul_ulp(t)
+    };
+    squared(v[0])
+        .add_ulp(squared(v[1]))
+        .add_ulp(squared(v[2]))
+        .sqrt_ulp()
+        .mul_ulp(scale)
+        .hi
 }
 
 impl Add for Ivl {
@@ -851,6 +893,24 @@ mod tests {
     fn square_leaves_undefined_bounds_unbounded() {
         assert_eq!(Ivl::new(1.0, f64::NAN).square(), Ivl::whole());
         assert_eq!(Ivl::new(2.0, 1.0).square(), Ivl::whole());
+    }
+
+    #[test]
+    fn tight_root_and_norm_keep_extreme_magnitudes() {
+        assert_eq!(Ivl::from(0.0).sqrt_ulp(), Ivl::from(0.0));
+        assert_eq!(Ivl::new(-2.0, -1.0).sqrt_ulp(), Ivl::whole());
+        let min = f64::from_bits(1);
+        let root = Ivl::from(min).sqrt_ulp();
+        let exact = f64::from_bits(486_u64 << 52); // 2^-537
+        assert!(root.lo <= exact && exact <= root.hi);
+        for e in [423_u64, 1023, 1623] {
+            let x = f64::from_bits(e << 52);
+            let len = norm3_upper([3.0 * x, 4.0 * x, 0.0]);
+            assert!(5.0 * x <= len && len < (5.0 + 1.0e-13) * x);
+        }
+        assert!(norm3_upper([min, 0.0, 0.0]) >= min);
+        assert_eq!(norm3_upper([0.0; 3]), 0.0);
+        assert_eq!(norm3_upper([f64::NAN, 1.0, 1.0]), f64::INFINITY);
     }
 
     #[test]
