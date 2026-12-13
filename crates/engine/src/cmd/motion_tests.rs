@@ -3990,6 +3990,91 @@ fn route_check_judges_each_pose_on_its_own_spans() {
     assert!(checked["rounded"].get("length").is_none(), "{checked}");
 }
 
+/// `routed_mm` is the cable along the path the route lays, bends included, beside the anchor
+/// polyline `lengths_mm`: two 10 mm legs rounded at R5 lay 10 + 5π/2 of cable where the
+/// polyline is 20, and a pose whose arcs do not fit lays none.
+#[test]
+fn route_check_gives_the_routed_length_of_a_rounded_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), 2, "{checked}");
+    for length in routed {
+        assert!((length.as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+
+    // The pose whose outgoing leg is too short for its arc has no routed length.
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let fits = checked["rounded"]["samples"][0]["length_mm"].as_f64().expect("the first pose fits");
+    assert_eq!(checked["routed_mm"], json!([fits, null]), "{checked}");
+}
+
+/// A route with lengths lays the cable its shape solves: `routed_mm` is that cable's length at
+/// each pose it solves, not the anchors' chord, and `null` where the cable is too short.
+#[test]
+fn route_check_gives_the_routed_length_of_a_cable_of_set_length() {
+    let mut s = lid();
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    let open = json!([
+        {"occurrence": "Lid", "point": [0.0, 30.0 * (-0.5) - 6.0 * 0.75f64.sqrt(), 30.0 * 0.75f64.sqrt() + 6.0 * (-0.5)]},
+        {"occurrence": "Base", "point": [10, -25, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"anchors": open, "lengths": [45.0]}));
+    let checked = run(&mut s, "route.check", json!({"route": made["route"], "joint": "Hinge", "from": 120, "to": 0, "samples": 13}));
+    let samples = checked["shape"]["samples"].as_array().unwrap();
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), samples.len(), "{checked}");
+    assert!(checked["lengths_mm"][0].as_f64().is_some_and(|chord| chord < 40.0), "{checked}");
+    for (sample, length) in samples.iter().zip(routed) {
+        if sample["result"] == "solved" {
+            assert!((length.as_f64().unwrap_or(f64::NAN) - 45.0).abs() < 1e-6, "{checked}");
+        } else {
+            assert!(length.is_null(), "{checked}");
+        }
+    }
+    assert!(samples.iter().any(|k| k["result"] == "too_short"), "{checked}");
+}
+
+/// Without lengths or rounded corners the route's path is its polyline: `routed_mm` is
+/// `lengths_mm`, sample by sample.
+#[test]
+fn route_check_gives_the_polyline_as_the_routed_length_of_a_plain_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert_eq!(checked["routed_mm"], checked["lengths_mm"], "{checked}");
+    assert_eq!(checked["routed_mm"].as_array().map(Vec::len), Some(5), "{checked}");
+}
+
 /// `round` on an end of the route, or on a corner with no radius to round at, is refused
 /// before the motion is walked.
 #[test]

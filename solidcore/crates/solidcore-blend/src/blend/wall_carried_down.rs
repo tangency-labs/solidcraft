@@ -26,7 +26,11 @@
 //! reduced case). So a small wedge about each touch point is left out of the booleans and built
 //! by the executives instead, on a local model of the three surfaces that meet there, long
 //! enough for the contact line to come out from under the wall within one edge: the piece of
-//! that model's round inside the wedge is the piece of the result there.
+//! that model's round inside the wedge is the piece of the result there. The wedge holds the
+//! touch point: it starts a little behind it, along the wall, where the round is not, as a face
+//! through the touch point would meet the round's tip at a grazing angle there; behind the
+//! touch point the local model follows the body's own side, which may be another face than the
+//! wall's ahead of it.
 //!
 //! [`plan`] decides whether the event holds and lays out the construction's tools:
 //! - the face's level and normal, the slabs that cut the body about it and the move that
@@ -91,6 +95,15 @@ const TURN: f64 = 1.5;
 /// The wedge's length along the edge, as a share of the radius, where the edges allow it.
 const WEDGE: f64 = 0.5;
 
+/// How far behind the touch point, along the wall, a wedge starts, as a share of its length.
+/// The round's tip touches the wall at the touch point, tangent to it, so a face of the wedge
+/// through that point would be crossed by the round there at a grazing angle, and the booleans
+/// that cut the wedge out and put its piece back would find crossings a few tolerances apart
+/// along the wall's edge there (a 1e-12 change of the walls moves them, and the merge can fail).
+/// Started behind it, the wedge holds the tip, and its faces cross the walls where the round
+/// is not.
+const LEAD: f64 = 0.5;
+
 /// How far past its walls and its face's band a wedge reaches, as a share of the radius.
 const PAST: f64 = 0.25;
 
@@ -144,15 +157,16 @@ pub struct Prism {
 pub struct TangentEnd {
     /// The touch point.
     pub touch: Point3,
-    /// The local model below the face: the wall's trace behind the touch point, the edge's
-    /// ahead of it, closed inwards, swept down from the face.
+    /// The local model below the face: the trace of the body's side below the face behind the
+    /// touch point, the edge's ahead of it, closed inwards, swept down from the face.
     pub lower: Prism,
-    /// The local model above the face: the wall's trace through the touch point, closed
-    /// inwards, swept up from the face.
+    /// The local model above the face: the trace of the body's side above the face behind the
+    /// touch point, the wall's ahead of it, closed inwards, swept up from the face.
     pub upper: Prism,
     /// The ends of the local model's edge to round: the touch point, and the far end.
     pub edge: [Point3; 2],
-    /// The wedge, from the touch point's section along the edge, below the face: where the
+    /// The wedge, from a little behind the touch point along the wall to a section of the edge
+    /// ahead of it, below the face: where the
     /// local model's round is the result.
     pub wedge: Prism,
     /// The wedge through both sides of the face: where the body has to be the local model.
@@ -894,7 +908,6 @@ fn tangent_end(
     let width = WIDTH * size;
     if !(edge_trace.follows(ahead_by)
         && wall_trace.follows(ahead_by)
-        && wall_trace.follows(behind_by)
         && edge_trace.takes_band(touch, inward, size)
         && wall_trace.takes_band(touch, inward, size))
     {
@@ -910,25 +923,54 @@ fn tangent_end(
         return Ok(None);
     }
     let behind = -ahead;
-    let back = wall_trace.walk(touch, up, behind, behind_by);
-    let edge_end = edge_trace.walk(touch, up, ahead, ahead_by);
-    let wall_end = wall_trace.walk(touch, up, ahead, ahead_by);
-    let cut = edge_trace.walk(touch, up, ahead, wedge_length);
-    let (Some(n_back), Some(n_edge_end), Some(n_wall_end), Some(n_touch), Some(n_cut)) = (
-        wall_trace.normal(back, up, inward),
-        edge_trace.normal(edge_end, up, inward),
-        wall_trace.normal(wall_end, up, inward),
-        edge_trace.normal(touch, up, inward),
-        edge_trace.normal(cut, up, inward),
+    let lead = LEAD * wedge_length;
+    // behind the touch point the wedge holds the body's own side, below the face and above it
+    // (the wall's face goes on there, or the faces it meets at the touch point's vertex)
+    let (Some(below), Some(above)) = (
+        side_behind(k, b, v, top, touch, up, behind, lead, -size, tol)?,
+        side_behind(k, b, v, top, touch, up, behind, lead, size, tol)?,
     ) else {
         return Ok(None);
     };
-    let back_in = back + n_back * width;
+    if !(below.follows(behind_by)
+        && above.follows(behind_by)
+        && below.takes_band(touch, inward, size)
+        && above.takes_band(touch, inward, size))
+    {
+        return Ok(None);
+    }
+    let back_below = below.walk(touch, up, behind, behind_by);
+    let back_above = above.walk(touch, up, behind, behind_by);
+    let edge_end = edge_trace.walk(touch, up, ahead, ahead_by);
+    let wall_end = wall_trace.walk(touch, up, ahead, ahead_by);
+    let cut = edge_trace.walk(touch, up, ahead, wedge_length);
+    let start = below.walk(touch, up, behind, lead);
+    let (
+        Some(n_back_below),
+        Some(n_back_above),
+        Some(n_edge_end),
+        Some(n_wall_end),
+        Some(n_start),
+        Some(n_cut),
+    ) = (
+        below.normal(back_below, up, inward),
+        above.normal(back_above, up, inward),
+        edge_trace.normal(edge_end, up, inward),
+        wall_trace.normal(wall_end, up, inward),
+        below.normal(start, up, inward),
+        edge_trace.normal(cut, up, inward),
+    )
+    else {
+        return Ok(None);
+    };
+    let back_in_below = back_below + n_back_below * width;
+    let back_in_above = back_above + n_back_above * width;
     let edge_in = edge_end + n_edge_end * width;
     let wall_in = wall_end + n_wall_end * width;
     let (outside, inside) = (PAST * size, (1.0 + PAST) * size);
-    let (Some(behind_touch), Some(along_edge), Some(along_wall)) = (
-        wall_trace.stroke(back, touch, up),
+    let (Some(behind_below), Some(behind_above), Some(along_edge), Some(along_wall)) = (
+        below.stroke(back_below, touch, up),
+        above.stroke(back_above, touch, up),
         edge_trace.stroke(touch, edge_end, up),
         wall_trace.stroke(touch, wall_end, up),
     ) else {
@@ -937,8 +979,8 @@ fn tangent_end(
     let line = |start: Point3, end: Point3| Stroke::Line { start, end };
     let depth = DEPTH * size;
     let wedge = [
-        touch - n_touch * outside,
-        touch + n_touch * inside,
+        start - n_start * outside,
+        start + n_start * inside,
         cut + n_cut * inside,
         cut - n_cut * outside,
     ];
@@ -947,22 +989,22 @@ fn tangent_end(
             touch,
             lower: Prism {
                 profile: vec![
-                    behind_touch,
+                    behind_below,
                     along_edge,
                     line(edge_end, edge_in),
-                    line(edge_in, back_in),
-                    line(back_in, back),
+                    line(edge_in, back_in_below),
+                    line(back_in_below, back_below),
                 ],
                 direction: -up,
                 distance: MODEL * size,
             },
             upper: Prism {
                 profile: vec![
-                    behind_touch,
+                    behind_above,
                     along_wall,
                     line(wall_end, wall_in),
-                    line(wall_in, back_in),
-                    line(back_in, back),
+                    line(wall_in, back_in_above),
+                    line(back_in_above, back_above),
                 ],
                 direction: up,
                 distance: MODEL * size,
@@ -981,6 +1023,40 @@ fn tangent_end(
         },
         wall_trace,
     )))
+}
+
+/// The trace of the body's side behind the touch point `touch` (the vertex `v`), `height` above
+/// the face `top` (below it where negative): of the upright face at `v` that holds the point
+/// `lead` behind the touch point along its own trace, that far above the face. The wall's face
+/// where it goes on past the touch point; where the touch point is a vertex of the wall's
+/// outline, or of the side's below the face, the face that meets it there. `None` where no
+/// upright plane or cylinder at `v` holds it.
+#[allow(clippy::too_many_arguments)] // the touch point, its frame and the point looked for
+fn side_behind(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    top: FaceId,
+    touch: Point3,
+    up: Vec3,
+    behind: Vec3,
+    lead: f64,
+    height: f64,
+    tol: f64,
+) -> Result<Option<Trace>> {
+    for f in vertex::faces(b, v)? {
+        if f == top || !upright(b, f, up)? {
+            continue;
+        }
+        let Some(trace) = Trace::of(b, f, touch, up, tol)? else {
+            continue;
+        };
+        let at = trace.walk(touch, up, behind, lead) + up * height;
+        if point_on_face(k, b, f, at, tol)?.is_some() {
+            return Ok(Some(trace));
+        }
+    }
+    Ok(None)
 }
 
 /// The edge the chain goes on along from picked edge `e` at its vertex `v`: not picked, on the
