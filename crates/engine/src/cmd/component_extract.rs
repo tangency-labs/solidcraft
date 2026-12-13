@@ -1110,7 +1110,7 @@ impl Before {
 /// design's mesh bodies, which the Mesh Import feature beside them holds. A component with fewer
 /// bodies is no copy of it.
 fn linked_bodies<'a>(s: &Session, state: &'a ModelState, linked: u64, link: &DesignLink) -> Vec<&'a ModelBody> {
-    let meshes = link_mesh_feature(s, linked, link.feature).map(|(id, _)| id);
+    let meshes = link_mesh_feature(s, linked, link).map(|(id, _)| id);
     state.bodies.iter().filter(|b| b.feature == link.feature || Some(b.feature) == meshes).collect()
 }
 
@@ -1428,12 +1428,16 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         let before = Before::take(s)?;
         clear_history(s, &sc);
         let d = s.doc_mut();
-        // Named as the linked component's next placements, as add_occurrence names them
+        // Named as the linked component's next placements, as add_occurrence names them: the
+        // next number, else the first one no other placement's name has.
         let mut k = d.occurrences.iter().filter(|o| o.component == linked).count();
+        let mut taken: BTreeSet<String> = d.occurrences.iter().filter(|o| o.component != t).map(|o| o.name.clone()).collect();
         for o in d.occurrences.iter_mut().filter(|o| o.component == t) {
             k += 1;
+            let name = std::iter::once(k).chain(1..).map(|n| format!("{lname}:{n}")).find(|name| !taken.contains(name)).unwrap_or_default();
+            taken.insert(name.clone());
             o.component = linked;
-            o.name = format!("{lname}:{k}");
+            o.name = name;
         }
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
@@ -1687,7 +1691,7 @@ fn bring_history(
     };
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     let old_state = s.model.state();
-    let mesh = link_mesh_feature(s, comp, link.feature).map(|(f, _)| f);
+    let mesh = link_mesh_feature(s, comp, link).map(|(f, _)| f);
     let linked = |b: &ModelBody| b.feature == link.feature || Some(b.feature) == mesh;
     let old_bodies: Vec<&ModelBody> = old_state.bodies.iter().filter(|b| linked(b)).collect();
     if s.doc.feature(link.feature).is_some_and(|f| f.made_component.is_some()) {
@@ -3413,6 +3417,29 @@ mod tests {
         assert_eq!(s.doc.components.len(), components - 1);
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.id).collect::<Vec<_>>(), [plate_occ]);
         assert_eq!(shapes(&s), shapes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A placement Replace with Link moves onto the linked component takes a name no other
+    /// placement has, as a new placement does: after the link's first placement was deleted,
+    /// `plate:2` is still taken.
+    #[test]
+    fn replace_with_link_names_each_placement_apart_from_the_others() {
+        let dir = folder("replace-names");
+        let file = dir.join("plate.solidcraft");
+        save_part(&file, "20 mm");
+        let mut s = Session::default();
+        let first = run(&mut s, "component.insert_design", json!({"path": file}));
+        let linked = first["component"].as_u64().unwrap();
+        run(&mut s, "component.insert_design", json!({"path": file, "reuse": true, "translate": [50, 0, 0]}));
+        run(&mut s, "selection.delete", json!({"occurrences": [first["occurrence"]]}));
+        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
+        let mut names: Vec<&str> = s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["plate:1", "plate:2"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

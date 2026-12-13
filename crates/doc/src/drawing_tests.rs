@@ -117,6 +117,7 @@ pub(crate) fn plate() -> Drawing {
             last_good: None,
             from_model: None,
             text_height: None,
+            length_format: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -1058,6 +1059,49 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     assert!(said.iter().any(|what| what.contains("parts/bolt.sc")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["sources"].as_array().unwrap().last(), Some(&bolt));
+}
+
+#[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
+    profile.number.trailing_zeros = false;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
 }
 
 #[test]
