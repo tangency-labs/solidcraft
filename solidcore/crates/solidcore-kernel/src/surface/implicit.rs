@@ -293,7 +293,8 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         }
         // Every coefficient's rounding is set at the scale of the heavy end of a patch, while
         // at its light end the coefficient is `W^d F`, `d` the residual's degree in the
-        // weights (2 for a sweep, 4 for a turn's quartic): with weights 1e-20 and 1 the strip
+        // weights (2 for a sweep, 4 for a turn's quartic; a turn even in rho, as a sphere's,
+        // checks the quadratic `G` and is held to the same, stricter cap): with weights 1e-20 and 1 the strip
         // of the test below, 4 off the section at its light end, read `1e-40 x 4` against a
         // radius of 1e-31 and passed (#30695 review). What the check accepts at the light end
         // is the heavy end's rounding times `(wmax / least)^d`. That factor is capped at 2^13,
@@ -6247,7 +6248,8 @@ mod tests {
     /// reparametrisation (the same points, the same surface).
     /// - Swept: at t = 8 the ratio is 64 (amplification 4096) and the net is still
     ///   certified; at t = 16 it is 256 (65536) and is refused, though on the section.
-    /// - Turned (the sphere's octant, the section reparametrised): at t = 2 the net's
+    /// - Turned (the sphere's octant, the section reparametrised; a sphere's turn is even in
+    ///   rho, so its residual is the quadratic `G`, held to the turn's cap): at t = 2 the net's
     ///   ratio is 5.7 (amplification about 1024) and it is certified; at t = 4 it is 22.6
     ///   and is refused.
     /// - Below the cap, an off-section net is still refused by the residual itself: the strip
