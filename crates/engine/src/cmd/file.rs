@@ -2628,7 +2628,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if !kept_taken {
         read_stale(&mut file.stale, &mut unread);
     }
-    let keep = kept.and_then(|kept| kept.prepare(&opened));
+    // Another build's model taken as it is is never kept as this build's, even when it evaluated
+    // the features whose state a thinned file left out: its rebuild beside the window decides.
+    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
@@ -2711,8 +2713,8 @@ impl OpenedEvaluation {
         Some(OpenedEvaluation { cache, key, model, current })
     }
 
-    /// The model of `opened` to keep, when it was evaluated here (it took no kept model), taken
-    /// before anything changes it. Not one whose evaluation was cancelled: it may have been cut
+    /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
+    /// another build's: the caller does not ask for one), taken before anything changes it. Not one whose evaluation was cancelled: it may have been cut
     /// short.
     pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
