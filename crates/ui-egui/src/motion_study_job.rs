@@ -17,7 +17,7 @@ use solidcraft_engine::doc::{Document, Mat};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::dialogs_motion::{Mo, StudyPose};
+use crate::dialogs_motion::{Mo, Played, StudyPose};
 
 /// The operations-panel row's key: one Motion Study dialog is open at a time, and the steps it
 /// solves one after another during playback keep one row.
@@ -30,7 +30,7 @@ pub(crate) const POLL: std::time::Duration = std::time::Duration::from_millis(30
 /// flash a row on every frame of playback.
 const SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 
-type Answer = Arc<Mutex<Option<Result<StudyPose, String>>>>;
+type Answer = Arc<Mutex<Option<Result<(StudyPose, Played), String>>>>;
 
 /// A step of the dialog's study solving on a worker.
 pub struct Solve {
@@ -40,6 +40,9 @@ pub struct Solve {
     /// The dialog's key for the study and the design it solves (see `motion_study_rows`): an
     /// answer for another is not shown.
     pub(crate) key: u64,
+    /// The design of the dialog's copy the step was played from: where the step leaves it is kept
+    /// for the next step only while that copy is the dialog's.
+    pub(crate) origin: Arc<Document>,
     progress: Arc<Progress>,
     answer: Answer,
     started: web_time::Instant,
@@ -70,10 +73,20 @@ impl Solve {
     /// showing the result over `base` from where `design` has the parts
     /// ([`crate::dialogs_motion::play_pose`]). In the browser, which has no threads, the step is
     /// solved here and its answer waits for the next frame like a worker's.
-    pub(crate) fn start(sc: Session, study: Value, step: u32, total: u32, key: u64, design: Arc<Document>, base: BTreeMap<u64, Mat>) -> Solve {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        sc: Session,
+        study: Value,
+        step: u32,
+        total: u32,
+        key: u64,
+        origin: Arc<Document>,
+        design: Arc<Document>,
+        base: BTreeMap<u64, Mat>,
+    ) -> Solve {
         let progress = Arc::new(Progress::default());
         let answer: Answer = Arc::default();
-        let job = Solve { step, total, key, progress: progress.clone(), answer: answer.clone(), started: web_time::Instant::now() };
+        let job = Solve { step, total, key, origin, progress: progress.clone(), answer: answer.clone(), started: web_time::Instant::now() };
         let work = move || {
             let unanswered = Unanswered(answer);
             let pose = solidcraft_engine::doc::progress::watch(progress, || crate::dialogs_motion::play_pose(sc, &study, step, &design, &base));
@@ -96,7 +109,7 @@ impl Solve {
     }
 
     /// The answer, once the worker has given it (taken: it is shown once).
-    pub(crate) fn take_answer(&self) -> Option<Result<StudyPose, String>> {
+    pub(crate) fn take_answer(&self) -> Option<Result<(StudyPose, Played), String>> {
         self.answer.lock().ok()?.take()
     }
 

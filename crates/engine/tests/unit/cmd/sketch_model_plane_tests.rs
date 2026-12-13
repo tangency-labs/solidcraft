@@ -47,7 +47,7 @@ fn no_trouble(s: &Session) {
 
 #[test]
 fn project_onto_a_plane_built_from_a_sketch_line_follows_the_parameter() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sloped_plane(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "P", "name": "B"}));
     let r = run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "point": "s.end"}, {"sketch": "A", "curve": "s"}]}));
@@ -78,7 +78,7 @@ fn project_onto_a_plane_built_from_a_sketch_line_follows_the_parameter() {
         assert!(world_point(s, "B", "c1.center").dist(end) < 1e-9);
     };
     check(&s);
-    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    check(&crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
     // Editing the sketch again after the change refreshes its links on the moved plane.
     run(&mut s, "sketch.edit", json!({"sketch": "B"}));
     run(&mut s, "sketch.point", json!({"point": [10, 10]}));
@@ -88,7 +88,7 @@ fn project_onto_a_plane_built_from_a_sketch_line_follows_the_parameter() {
 
 #[test]
 fn text_on_a_plane_built_from_a_sketch_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sloped_plane(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "P", "name": "B"}));
     let r = run(&mut s, "sketch.text", json!({"text": "AB", "at": [10, 10], "height": 5}));
@@ -102,7 +102,7 @@ fn text_on_a_plane_built_from_a_sketch_line() {
 
 #[test]
 fn intersect_and_include_on_planes_built_from_the_model() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     sloped_plane(&mut s);
     run(&mut s, "solid.box", json!({"corner": [-10, 20, -5], "length": 20, "width": 30, "height": 80, "body_name": "Post"}));
     // The plane through three sketch points and the midplane of two faces are built from the model too.
@@ -151,7 +151,7 @@ fn intersect_and_include_on_planes_built_from_the_model() {
 /// refused with the design unchanged.
 #[test]
 fn a_sketch_on_a_plane_with_an_origin_given_as_expressions_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "station", "expression": "10 mm"}));
     let plane = |origin: Value| json!({"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
     let id = run(&mut s, "sketch.create", json!({"plane": plane(json!(["5 mm", "station + 2 mm", 0]))}))["sketch"].as_u64().unwrap();
@@ -172,7 +172,7 @@ fn a_sketch_on_a_plane_with_an_origin_given_as_expressions_follows_its_parameter
     assert!(cold.model.state().sketch(id).unwrap().plane.origin.dist(Vec3::new(5.0, 52.0, 0.0)) < 1e-9);
 
     // Numbers, and text that names no parameter, keep working as before and need no parameter.
-    let mut n = Session::default();
+    let mut n = crate::session();
     let id = run(&mut n, "sketch.create", json!({"plane": plane(json!(["5 mm", 12, 0]))}))["sketch"].as_u64().unwrap();
     assert!(n.model.state().sketch(id).unwrap().plane.origin.dist(Vec3::new(5.0, 12.0, 0.0)) < 1e-9);
     assert!(matches!(n.doc.features[0].kind, solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Custom { .. }, .. }));
@@ -188,7 +188,7 @@ fn a_sketch_on_a_plane_with_an_origin_given_as_expressions_follows_its_parameter
 #[test]
 fn an_expression_in_a_plane_direction_is_named_not_reported_as_missing() {
     // #19965: `x_dir` was there, so "plane needs x_dir" misled; only `origin` takes expressions.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "a", "expression": "30 deg", "unit": "deg"}));
     let refused = |s: &mut Session, plane: Value| {
         s.execute("sketch.create", &json!({"plane": plane, "name": "S"})).err().map(|e| e.to_string()).unwrap_or_default()

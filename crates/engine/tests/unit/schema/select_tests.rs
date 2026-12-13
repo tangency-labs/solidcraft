@@ -27,7 +27,7 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn the_filter_answers_the_mode_it_was_given() {
     let input = input_schema_for::<SelectFilterParams>().as_value().clone();
-    let described = Session::default().execute("engine.describe", &json!({"command": "select.filter"})).unwrap();
+    let described = crate::session().execute("engine.describe", &json!({"command": "select.filter"})).unwrap();
     assert_eq!(described["input"]["required"], json!(["mode"]), "the handler refuses a call without it");
     assert_eq!(described["input"]["additionalProperties"], false);
     // The words are published as the mode's own schema, inline or through a `$ref`.

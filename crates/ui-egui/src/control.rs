@@ -24,7 +24,7 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
@@ -224,6 +224,7 @@ fn dialog_state(app: &SolveApp) -> Value {
 /// The windows open beside the model (#9087), each named by what opens it: the command
 /// `ui.start` takes, or the `ui.help` item.
 fn open_windows(app: &SolveApp) -> Vec<&'static str> {
+    let configuration_options = app.insert_design_options.as_ref();
     [
         (app.params.is_some(), "parameters.change"),
         (app.design_properties.is_some(), "document.metadata"),
@@ -231,6 +232,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),
+        (configuration_options.is_some(), configuration_options.map_or("", crate::insert_design_options::Ask::window_id)),
         (app.help.about, "about"),
         (app.updater.open, "updates"),
         (app.keymap.open, "shortcuts"),
@@ -330,6 +332,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.previous_tab"
             | "view.layout"
             | "view.navigate"
+            | "view.level"
             | "view.ambient_occlusion"
             | "view.isolate_others"
             | "view.perspective"
@@ -899,9 +902,19 @@ fn origin_shown_for(session: &solidcraft_engine::Session, preferences: &crate::p
     }
     match preferences.hide_origin {
         crate::prefs::OriginDisplay::Shown => true,
-        crate::prefs::OriginDisplay::Automatic => session.model.state().bodies.is_empty(),
+        crate::prefs::OriginDisplay::Automatic => automatic_origin_shown(session),
         crate::prefs::OriginDisplay::Hidden => false,
     }
+}
+
+/// The Automatic Origin: shown until the first sketch starts or the design has a body. Cancelling
+/// that sketch removes its feature, which is what shows the Origin again.
+pub(crate) fn automatic_origin_shown(session: &solidcraft_engine::Session) -> bool {
+    use solidcraft_engine::doc::FeatureKind;
+    let reach = session.doc.marker.unwrap_or(usize::MAX);
+    session.model.state().bodies.is_empty()
+        && session.active_sketch.is_none()
+        && !session.doc.features.iter().take(reach).any(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
 }
 
 /// [`view_png`] for a background design tab.
@@ -932,6 +945,63 @@ pub(crate) fn background_screenshot_refusal() -> Value {
 }
 
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    as_agent_request(app, req, |app| handle_request(app, ctx, req))
+}
+
+/// [`handle`], except that an agent's `file.save` or `file.save_as` on the desktop is written on
+/// the `save` worker the window's own Save uses (`save_job`, #29137): `Outcome::Deferred`, and
+/// `save_job::tick` answers once the save is taken up. A save the window would not start there
+/// at once runs here, as [`handle`] runs it.
+pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    let Some(command) = save_off_thread(app, req) else { return handle(app, ctx, req) };
+    as_agent_request(
+        app,
+        req,
+        |app| if crate::save_job::start_control(app, command, req) { Outcome::Deferred } else { handle_request(app, ctx, req) },
+    )
+}
+
+/// The save command an agent's request runs, when the desktop writes it on the `save` worker:
+/// only where [`SolveApp::run`] would go straight to writing it, so every refusal and wait it has
+/// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
+/// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
+fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
+    if cfg!(target_arch = "wasm32")
+        || app.services.persist_design.is_some()
+        || app.apply_off_thread.is_none()
+        || !app.preferences.agent_off_thread
+        || !matches!(req.method.as_str(), "engine.execute" | "command")
+    {
+        return None;
+    }
+    let id = save_command(&req.params)?;
+    let session = &app.session;
+    let waits = app.file_load_holds()
+        || app.file_picker.is_some()
+        || app.saving.is_some()
+        || crate::edit_in_place::saving_finish_host(app)
+        || session.forms_prototype.is_some()
+        || session.provisional
+        || session.rechecking();
+    (!waits).then_some(id)
+}
+
+/// The reply to an agent's save written off the window thread, as `dispatch` and
+/// `dispatch_checked` give it for one written here.
+pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck>) -> Value {
+    let mut reply = match wrap(result) {
+        Outcome::Done(reply) => reply,
+        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
+    };
+    if let (Some(level), Value::Object(o)) = (level, &mut reply) {
+        o.insert("param_check".into(), json!(level.name()));
+    }
+    reply
+}
+
+/// Run `run` as an agent's request: counted as the agent's, with the feature checks settled
+/// first, within its chat turn.
+fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
@@ -941,10 +1011,12 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // refuses a feature fails it as it does for a command from the window).
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
-    // checks the window left running end first, and its own evaluations wait for theirs.
+    // checks the window left running end first, and its own evaluations wait for theirs. A
+    // request from the control channel waits for them held, not here (`SolveApp::control_checks_wait`,
+    // #29136): it gets here once a frame has settled them.
     let background = app.session.background_checks();
     app.session.set_background_checks(false);
     app.session.settle_feature_checks(true);
@@ -952,7 +1024,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
-    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
     }
@@ -963,7 +1035,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
 
 /// Whether agents' requests leave feature checks running as the window's commands do
 /// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`): off by default, so a reply has every feature checked.
-fn agent_background_checks() -> bool {
+pub(crate) fn agent_background_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_on(std::env::var("SOLIDCRAFT_AGENT_BACKGROUND_CHECKS").ok().as_deref()))
 }
@@ -1608,7 +1680,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "ui": ui_state(app),
         "visibility": app.session.visibility,
         "viewport": app.viewport.rect.map(|r| json!([r.left(), r.top(), r.width(), r.height()])),
-        "camera": app.cam,
+        "camera": app.cam.captured(),
         "tool": app.tool.as_ref().map(|t| t.cmd),
         "dialog": dialog_state(app),
         "windows": open_windows(app),
@@ -1845,7 +1917,7 @@ fn ui_view(app: &mut SolveApp, ctx: &egui::Context, q: params::View) -> Outcome 
             }
         }
     }
-    ok(json!(app.cam))
+    ok(json!(app.cam.captured()))
 }
 
 /// `ui.start {command, params?}`: like clicking the toolbar button. `params`: what the dialog
@@ -1932,7 +2004,8 @@ fn ui_click(app: &mut SolveApp, q: params::Click) -> Outcome {
     let (pos, button, modifiers) = (q.at.0, q.button.egui(), q.mods.press());
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(pos));
-    // `double: true` sends two clicks in one frame, which egui reads as a double-click.
+    // `double: true` sends two clicks. Their events reach egui one a frame, on queued input's own 60 Hz
+    // clock (`synthetic_input`), so egui reads them as a double-click however slowly the window draws.
     for _ in 0..if q.double { 2 } else { 1 } {
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
@@ -2145,10 +2218,8 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
     )
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?}`: a headless render of the view.
+/// `ui.render`: a model render of the active view.
 fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
     let shown = window_guides(app);
@@ -2161,19 +2232,35 @@ fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, &app.cam, w, h) {
-        Ok(png) => png,
+    render_model(&app.session, &app.cam, scene, q)
+}
+
+fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
+    use solidcraft_engine::capture;
+    let w = q.width.clamp(16.0, 8192.0) as u32;
+    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let captured = match q.labels {
+        Some(params::RenderLabels::Bodies) => {
+            capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
+        }
+        None => capture::png(&scene, cam, w, h).map(|png| (png, None)),
+    };
+    let (png, labels) = match captured {
+        Ok(captured) => captured,
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    if let Some(path) = q.path {
+        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+            return err(e);
+        }
+        reply["path"] = json!(path);
     }
+    if let Some(labels) = labels {
+        labels.write_to(&mut reply);
+    }
+    ok(reply)
 }
 
 /// `app.quit {force?}`: quit, asking about unsaved designs unless forced.
@@ -2187,11 +2274,12 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if q.force {
         if !q.ask {
             // An explicit noninteractive discard also drops the recovery copies at shutdown.
-            app.session.mark_saved();
+            app.session.discard_unsaved();
             for slot in app.docs.background_mut() {
-                slot.session.mark_saved();
+                slot.session.discard_unsaved();
             }
         }
+        app.docs.quit_chosen = true;
         app.quit_requested = true;
     } else {
         crate::documents::request_quit(app);
@@ -2203,8 +2291,10 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
 }
 
 /// `ui.camera`: the viewport's orbit camera (`target`, `yaw`, `pitch`, `roll` in radians,
-/// `distance` in mm, `fov`, `up`), or a new one. A field left out keeps its value, so a reply
-/// passed back sets the same view again. `fov` is the angle the window draws with (see [`drawn`]). `fit`: frame the listed occurrences (ids or names;
+/// `distance` in mm, `fov`, `up`, and `frame`: the design frame the angles are in, null for none),
+/// or a new one. A field left out keeps its value, so a reply passed back sets the same view
+/// again, even after the design's frame changed; angles given without `frame` are in the active
+/// frame. `fov` is the angle the window draws with (see [`drawn`]). `fit`: frame the listed occurrences (ids or names;
 /// `root`: the bodies outside every component), or everything (`true`), keeping the direction;
 /// `false` frames nothing.
 /// Nothing changes when a field is refused.
@@ -2219,6 +2309,9 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("unknown camera field `{k}` (it takes {})", FIELDS.join(", ")));
     }
+    // A `frame` key says the frame the angles are in (null: none); a bad one is refused, as the
+    // view commands refuse it (#6455).
+    let stated = solidcraft_viewport::stated_frame(p)?;
     let mut cam = drawn(app);
     let sets = o.keys().any(|k| k != "fit");
     if sets {
@@ -2227,9 +2320,11 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             v[k] = x.clone();
         }
         cam = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
-        // A reply from another frame turns into this design's frame, keeping the view it shows; a
-        // camera without one is read in this design's frame.
-        let given = if o.get("frame").is_some_and(|f| !f.is_null()) { cam.frame.or(app.cam.frame) } else { app.cam.frame };
+        // A reply (which always says its frame, null included) from another frame turns into the
+        // active frame, keeping the view it was captured at; a partial update with no `frame` is
+        // read in the active frame. A partial update that does set `frame` reads the fields it
+        // leaves out (the current angles) as if they were in that frame too.
+        let given = stated.unwrap_or(app.cam.frame);
         if given == app.cam.frame {
             cam.frame = app.cam.frame;
         } else {
@@ -2269,7 +2364,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     };
     // A read leaves a view change that is animating alone.
     if !sets && fit.is_none() {
-        return serde_json::to_value(drawn(app)).map_err(|e| e.to_string());
+        return serde_json::to_value(drawn(app).captured()).map_err(|e| e.to_string());
     }
     app.cancel_view_animation();
     app.viewport.orbit_free = None;
@@ -2279,12 +2374,12 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         Some(Some(b)) => app.fit_bounds(b),
         None => {}
     }
-    serde_json::to_value(drawn(app)).map_err(|e| e.to_string())
+    serde_json::to_value(drawn(app).captured()).map_err(|e| e.to_string())
 }
 
 /// The camera as the window draws it: with the view's angle ([`SolveApp::view_fov`]), or in Render
 /// with the Render camera's own.
-fn drawn(app: &SolveApp) -> Camera {
+pub(crate) fn drawn(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
     if !crate::render_workspace::active(app) {
         cam.fov = app.view_fov();
@@ -2536,8 +2631,6 @@ fn dispatch_background(
 }
 
 fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
@@ -2549,18 +2642,7 @@ fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: 
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, cam, w, h) {
-        Ok(png) => png,
-        Err(e) => return err(format!("render failed: {e}")),
-    };
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-    }
+    render_model(session, cam, scene, q)
 }
 
 fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg: &BackgroundContext<'_>, q: params::View) -> Outcome {
@@ -2920,6 +3002,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn control_selection_filter_describes_and_toggles_an_entity_kind() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"nav:slot:selection_mode"}})).unwrap();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let reply = h.call("ui.describe", json!({}));
+            reply["result"]["modules"].as_array().unwrap().iter().find(|module| module["role"] == "selection_filter").unwrap().clone()
+        };
+        let module = describe(&mut h);
+        assert_eq!(module["visible"], true);
+        let edges = |module: &Value| {
+            module["root"]["kind"]["group"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "selection_filter/filter:edges")
+                .unwrap()
+                .clone()
+        };
+        let node = edges(&module);
+        assert_eq!(node["kind"]["action"]["availability"], "enabled");
+        assert_eq!(node["kind"]["action"]["checked"], true);
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":node["id"], "instance":module["instance"], "act":"activate", "phase":"commit"}));
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
+        assert!(h.app.ui.pick_off.iter().any(|key| key == "edges"));
+        assert_eq!(edges(&describe(&mut h))["kind"]["action"]["checked"], false);
+    }
+
+    #[test]
     fn control_describe_status_visibility_and_translated_action() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -2959,6 +3071,61 @@ pub(crate) mod tests {
         let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
         assert_eq!(status["visible"], false);
         assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_notices_activate_and_dismiss_the_described_message() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":4,"width":3,"height":2})).unwrap();
+        h.app.set_status("Box created", false);
+        h.app.status_undo = true;
+        h.frame();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+            assert!(modules.iter().any(|m| m["role"] == "viewport_overlay"));
+            modules.into_iter().find(|m| m["role"] == "notices").unwrap()
+        };
+        let status = |module: &Value, text: &str| {
+            module["root"]["kind"]["feed"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["kind"]["notice"]["text"]["user"] == text)
+                .unwrap()
+                .clone()
+        };
+        let module = describe(&mut h);
+        let first = status(&module, "Box created");
+        assert_eq!(first["hints"]["anchor"], json!({"viewport":"bottom_trailing"}));
+        let actions = first["kind"]["notice"]["actions"].as_array().unwrap();
+        let undo = actions.iter().find(|a| a["kind"]["action"]["action"]["command"]["id"] == "edit.undo").unwrap();
+        let post = |h: &mut crate::scenario::Harness, target: &Value, act: &str| {
+            h.call_queued(
+                "ui.intent",
+                json!({
+                    "node":target,"instance":module["instance"],"act":act,"phase":"commit"
+                }),
+            )
+            .0["result"]["results"][0]["outcome"]
+                .clone()
+        };
+        let before = h.app.session.doc.features.len();
+        assert_eq!(post(&mut h, &undo["id"], "activate"), "handled");
+        assert!(h.app.session.doc.features.len() < before);
+        h.app.set_status("Second message", true);
+        let next = status(&describe(&mut h), "Second message");
+        assert_ne!(first["id"], next["id"]);
+        assert_eq!(post(&mut h, &first["id"], "dismiss"), "unroutable");
+        assert_eq!(next["kind"]["notice"]["severity"], "error");
+        let close = next["kind"]["notice"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"]["action"]["action"]["ui"].get("dismiss").is_some())
+            .unwrap();
+        assert_eq!(post(&mut h, &close["id"], "activate"), "handled");
+        assert!(h.app.status.is_none());
     }
 
     #[test]
@@ -3515,7 +3682,7 @@ pub(crate) mod tests {
         let finish = json!({"action": "finish", "movement": movement});
         let r = joint_drive(&mut h, &other, json!({"action": "update", "movement": movement, "value": 15}));
         assert_eq!(r["ok"], true, "{r}");
-        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         crate::documents::switch(&mut h.app, 0);
         assert_eq!(h.app.session.document_id, document_id);
         assert_eq!(joint_drive(&mut h, &other, finish)["ok"], false);
@@ -3912,7 +4079,7 @@ pub(crate) mod tests {
             let evaluations = app.session.evaluation_count();
             let undo = app.session.undo.len();
             let before = crate::panel_runtime::inspect_host_specimen(app).unwrap();
-            let command = solidcraft_engine::find_command("panel.focus.next").unwrap();
+            let command = solidcraft_engine_app::find_command("panel.focus.next").unwrap();
             let interactive = crate::render_workspace::interactive_command_info(app, command);
             let commands = execute(app, "engine.commands", json!({})).unwrap();
             let row = commands.as_array().unwrap().iter().find(|row| row["id"] == "panel.focus.next").unwrap();
@@ -4820,11 +4987,11 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-design-events-tabs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let second = dir.join("second.solidcraft");
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         other.execute("file.save_as", &json!({"path": second.to_string_lossy()})).unwrap();
         let opened = || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("doc.open", &json!({"path": second.to_string_lossy()})).unwrap();
             s
         };
@@ -5046,7 +5213,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-recover-prompt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // An app that crashed with an unsaved box: its autosave is left unlocked.
-        let mut crashed = Session::default();
+        let mut crashed = solidcraft_engine_app::session();
         crashed.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let mut a = Autosaver::new(&dir, std::time::Duration::from_secs(3600)).unwrap();
         assert!(a.save(&crashed).unwrap());
@@ -5074,7 +5241,7 @@ pub(crate) mod tests {
         use solidcraft_engine::recovery::{Autosaver, orphans};
         let dir = std::env::temp_dir().join(format!("solidcraft-recover-refuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut crashed = Session::default();
+        let mut crashed = solidcraft_engine_app::session();
         crashed.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let mut a = Autosaver::new(&dir, std::time::Duration::from_secs(3600)).unwrap();
         assert!(a.save(&crashed).unwrap());
@@ -5118,7 +5285,7 @@ pub(crate) mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         let dir = std::env::temp_dir().join(format!("solidcraft-render-theme-{}", std::process::id()));
@@ -5153,13 +5320,13 @@ pub(crate) mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         let dir = std::env::temp_dir().join(format!("solidcraft-render-section-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let whole = render(&mut app, &dir.join("whole.png"));
-        app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         app.start("inspect.section");
         let Some(crate::dialogs::Kind::Section { offset, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no section dialog") };
         *offset = "15 mm".into();
@@ -5181,7 +5348,7 @@ pub(crate) mod tests {
             for hatch in [false, true] {
                 app.session.section_hatch = hatch;
                 assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
-                app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+                app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
                 app.start("inspect.section");
                 let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
                     panic!("no section dialog")
@@ -5223,9 +5390,10 @@ pub(crate) mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [10, -15, -10]})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.cam.set_view(solidcraft_viewport::StandardView::Front);
         let dir = std::env::temp_dir().join(format!("solidcraft-render-guides-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -5337,7 +5505,7 @@ pub(crate) mod tests {
     #[test]
     fn excluded_control_view_commands_leave_a_cold_component_world_unplaced() {
         for id in ["view.grid", "VIEW.GRID", "view.tool.zoom", "VIEW.TOOL.ZOOM"] {
-            let mut saved = Session::default();
+            let mut saved = solidcraft_engine_app::session();
             saved.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Cube"})).unwrap();
             saved.execute("component.from_bodies", &json!({"bodies":["Cube"]})).unwrap();
             let mut h = crate::scenario::Harness::new();
@@ -5988,7 +6156,7 @@ pub(crate) mod tests {
         let (root, out) = (base.join("root"), base.join("out"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&out).unwrap();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         for d in [&root, &out] {
             std::fs::write(d.join("part.solidcraft"), solidcraft_engine::io::write_design(&s.doc).unwrap()).unwrap();
@@ -6026,7 +6194,7 @@ pub(crate) mod tests {
 
     #[test]
     fn existing_single_body_control_queries_keep_the_current_camera_and_history() {
-        let mut saved = Session::default();
+        let mut saved = solidcraft_engine_app::session();
         saved.execute("solid.box", &json!({"length":80,"width":50,"height":12,"body_name":"Subject"})).unwrap();
         let mut h = crate::scenario::Harness::new();
         crate::documents::open_tab(&mut h.app, Session::opened((*saved.doc).clone(), None)).unwrap();
@@ -6097,7 +6265,7 @@ pub(crate) mod tests {
             h.frames(4);
             let part_path = h.dir.join("part.sc");
             let assembly_path = h.dir.join("assembly.sc");
-            let mut part = Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length":80,"width":50,"height":12,"body_name":"Subject"})).unwrap();
             part.execute("file.save", &json!({"path":part_path})).unwrap();
             let component = h.app.run("component.insert_design", json!({"path":part_path})).unwrap()["component"].as_u64().unwrap();
@@ -6178,7 +6346,7 @@ pub(crate) mod tests {
     /// those folders; the same request without it, like the user's own dialogs, is unconfined.
     #[test]
     fn requests_with_allow_paths_stay_inside_them() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         let base = vfs::temp_dir().join(format!("solidcraft-control-scope-{}", std::process::id()));
@@ -6271,7 +6439,7 @@ pub(crate) mod tests {
     /// `vfs::MAX_DESIGN_FOLDERS` folders is refused.
     #[test]
     fn a_requests_design_folders_count_as_the_open_designs() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         let base = vfs::temp_dir().join(format!("solidcraft-control-design-folders-{}", std::process::id()));
@@ -6490,7 +6658,7 @@ pub(crate) mod tests {
     /// changes nothing.
     #[test]
     fn ui_camera_reads_sets_and_replays_the_view() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 100)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -6523,7 +6691,8 @@ pub(crate) mod tests {
             (r["result"].clone(), h.app.cam)
         };
         let (start, now) = cam(json!({}));
-        assert_eq!(start, json!(now));
+        // Test change: a reply always says its frame, null for none (#6455).
+        assert_eq!(start, json!(now.captured()));
         let (set, _) = cam(json!({"target": [5, 6, 7], "yaw": 0.5, "pitch": -0.25, "distance": 300}));
         assert_eq!(
             (set["target"].clone(), set["yaw"].clone(), set["pitch"].clone(), set["distance"].clone()),
@@ -6533,7 +6702,8 @@ pub(crate) mod tests {
         let (top, _) = cam(json!({"pitch": std::f64::consts::FRAC_PI_2}));
         assert!(top["pitch"].as_f64().unwrap() < std::f64::consts::FRAC_PI_2, "straight down keeps a heading: {top}");
         let (again, now) = cam(set.clone());
-        assert_eq!((again, json!(now)), (set.clone(), set.clone()), "the reply sets the same view again");
+        // Test change: a reply always says its frame, null for none (#6455).
+        assert_eq!((again, json!(now.captured())), (set.clone(), set.clone()), "the reply sets the same view again");
         let (fit, _) = cam(json!({"fit": ["B"]}));
         let t: Vec<f64> = fit["target"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
         // Framed as Fit frames (the viewport's panels shift the target a little): on B, not A.
@@ -6588,7 +6758,7 @@ pub(crate) mod tests {
     /// the given values, driving nothing yet. A param it doesn't take is refused and closes it.
     #[test]
     fn ui_start_params_open_drive_joints_where_asked() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30), ("C", 60)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -6636,7 +6806,7 @@ pub(crate) mod tests {
     /// tool windows (Parameters, Bill of Materials) are reported by the command that opens them.
     #[test]
     fn dialogs_and_tool_windows_are_reported_as_data() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut h = crate::scenario::Harness::new();
         *h.app = SolveApp::new(s, Services::default());
@@ -6782,6 +6952,47 @@ pub(crate) mod tests {
         assert!(gap < 1e-9, "the replay looks {after:?}; the reply looked {before:?}");
     }
 
+    /// A full ui.camera reply taken before the design had its own frame says so (`frame: null`), and
+    /// replayed after Set as it goes back to the view it was taken at. A partial update stays in
+    /// the active frame, and a bad `frame` is refused, as the view commands refuse it.
+    #[test]
+    fn a_reply_taken_before_the_frame_was_set_replays_to_its_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5}}));
+        h.call("ui.view", json!({"view": "right"}));
+        h.frames(3);
+        let read = h.call("ui.camera", Value::Null)["result"].clone();
+        assert_eq!(read["frame"], Value::Null, "a reply always says its frame: {read}");
+        let before = h.app.cam.back();
+        let mut front = solidcraft_viewport::Camera::default();
+        front.set_view(solidcraft_viewport::StandardView::Front);
+        h.call("engine.execute", json!({"command": "view.frame", "params": {"set": "top", "camera": front}}));
+        h.frames(3);
+        let frame = h.app.session.doc.view_frame;
+        assert!(frame.is_some() && h.app.cam.frame == frame);
+        let again = h.call("ui.camera", read.clone());
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["result"]["frame"], serde_json::to_value(frame).unwrap(), "{again}");
+        h.frames(3);
+        let after = h.app.cam.back();
+        let gap = (before.x - after.x).abs() + (before.y - after.y).abs() + (before.z - after.z).abs();
+        assert!(gap < 1e-9, "the replay looks {after:?}; the reply looked {before:?}");
+        // A partial update is in the active frame.
+        let r = h.call("ui.camera", json!({"yaw": 0.25}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!((h.app.cam.frame, h.app.cam.yaw), (frame, 0.25));
+        // A bad frame is refused and changes nothing.
+        let kept = h.app.cam;
+        for bad in
+            [json!({"front": [0.9, 0.1, 0.0], "top": [0.0, 0.0, 1.0]}), json!({"front": [1.0, 0.0, 0.0], "top": [1.0, 0.0, 0.0]}), json!("front")]
+        {
+            let r = h.call("ui.camera", json!({"yaw": 1.0, "frame": bad}));
+            assert_eq!(r["ok"], false, "{bad}: {r}");
+            assert!(r.to_string().contains("frame"), "{r}");
+            assert_eq!(h.app.cam, kept);
+        }
+    }
+
     /// Home is the design's own Home in the design's orientation everywhere: after Set Home and a Set
     /// as Front, Home animates to it without the frame change cutting the animation short, and
     /// ui.view home replies with the design's frame.
@@ -6812,6 +7023,31 @@ pub(crate) mod tests {
         h.call("ui.view", json!({"view": "front"}));
         let reply = h.call("ui.view", json!({"view": "home"}));
         assert_eq!(reply["result"]["frame"], serde_json::to_value(h.app.session.doc.view_frame).unwrap(), "{reply}");
+    }
+
+    /// `ui.click` with `double: true` is one double-click to egui in a slow window too (safe
+    /// graphics, half a second a frame): its events still come one a frame, and those frames are
+    /// a 60 Hz step apart on egui's clock. On the window's clock the second click came past egui's
+    /// double-click delay, so a double-click on a title block or a Browser row opened nothing.
+    #[test]
+    fn a_double_click_reaches_egui_in_a_slow_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.frame_seconds = 0.5;
+        // Not through h.call: it settles, and the clicks would be used up inside the call.
+        let (req, _rx) = ControlRequest::new("ui.click", json!({"x": 200, "y": 150, "double": true}));
+        let _ = handle(&mut h.app, &h.ctx, &req);
+        // Each frame with a button event: (its presses, its releases, whether egui read a double-click).
+        let mut buttons = Vec::new();
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+            let count =
+                |down: bool| h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::PointerButton { pressed, .. } if *pressed == down)).count();
+            let (presses, releases) = (count(true), count(false));
+            if presses + releases > 0 {
+                buttons.push((presses, releases, h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))));
+            }
+        }
+        assert_eq!(buttons, [(1, 0, false), (0, 1, false), (1, 0, false), (0, 1, true)]);
     }
 
     /// External `document.selection` calls expose validated, active composer context pills (even

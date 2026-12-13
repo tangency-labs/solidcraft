@@ -768,7 +768,3 @@ pub struct CanvasTraced {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "canvas_tests.rs"]
-mod tests;

@@ -97,6 +97,23 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
 }
 
+/// The body and outward normal of the mesh body's facet at the world point `p` of `st`; `None`
+/// when the face there belongs to a B-rep body, or is not near `p`.
+pub(crate) fn mesh_facet(st: &solidcraft_doc::ModelState, p: Vec3) -> Option<(String, Vec3)> {
+    let (m, f, d, name) = face_at_state(st, p, None).ok().flatten()?;
+    if !near_face(&m, d) || !st.body(&name)?.body.is_mesh() {
+        return None;
+    }
+    let normal = m
+        .triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
+    normal.map(|n| (name, n))
+}
+
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
 /// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
 /// one way.
@@ -263,6 +280,30 @@ impl FacesBody {
         }
         out
     }
+
+    /// `err`, the refusal of a feature on the picks, said for a pick on coincident faces of
+    /// several bodies. Two bodies that hold a face under one name (the halves of a split both
+    /// keep the cut face) leave the pick unable to say which to use, and the feature then lost
+    /// "the reference ... as it was picked"; it names the bodies and `body` instead. Only when
+    /// the reference that was lost is the tied pick's own face: another pick's lost reference
+    /// keeps its message, as the tied bodies are not what failed.
+    pub fn explain(&self, s: &Session, err: crate::EngineError) -> crate::EngineError {
+        let Some((pt, tied)) = &self.tie else { return err };
+        let text = err.to_string();
+        let Some((_, lost)) = solidcraft_doc::reselect_parts(&text) else { return err };
+        let st = s.model.state();
+        let holds = |name: &str| lost == name || lost.strip_prefix(name).is_some_and(|rest| rest.starts_with('#') || rest.starts_with('['));
+        let tied_face_lost =
+            tied.iter().any(|b| st.body(b).and_then(|b| solidcraft_doc::naming::face_name_at_body(b, *pt)).is_some_and(|name| holds(&name)));
+        if !tied_face_lost {
+            return err;
+        }
+        let at = [pt.x, pt.y, pt.z].map(short_number).join(", ");
+        crate::EngineError::Other(format!(
+            "the face at [{at}] is on {} at once and they hold a face of the same name there (the halves of a split, for one), so the pick cannot say which to use: name one with `body`",
+            and_list(tied)
+        ))
+    }
 }
 
 /// A coordinate for a message: at most three decimals, without trailing zeros.
@@ -336,6 +377,13 @@ pub(super) fn face_at_state(st: &solidcraft_doc::ModelState, p: Vec3, only: Opti
     let mut best: Option<FacePick> = None;
     let mut tied: Vec<String> = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        // A body out of reach of the best face so far, ties included, holds no face as near: its
+        // triangles are not read.
+        if best.as_ref().is_some_and(|x| super::features::out_of_pick_reach(&b.mesh_bounds(), p, x.2 + 1e-8)) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_body_scan();
         let m = b.mesh();
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
