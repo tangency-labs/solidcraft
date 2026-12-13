@@ -501,6 +501,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The plane a sketch on face `face` (its id in [`HeldBody::topology`]) lies in, for New
+    /// Sketch's picker: [`HeldBody::face_plane`]'s answer, and also a blend or a surface of
+    /// revolution the kernel finds flat (a disc kept as a revolution), which that query leaves
+    /// out so its other callers keep their answers. `Some(Ok(None))`: not flat. `None`: the
+    /// router reads the record's (and when the kernel was stopped before it decided).
+    fn sketch_plane(&self, _face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        None
+    }
+
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {

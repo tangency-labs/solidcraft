@@ -930,6 +930,20 @@ impl HeldBody for Loopback {
         Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
     }
 
+    fn sketch_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices. Undecided (stopped
+        // before it decided) is left to the router.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        match self.body.sketch_plane_of_face(face) {
+            crate::body::SketchPlane::Flat(p) => Some(Ok(Some(HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) }))),
+            crate::body::SketchPlane::NotFlat => Some(Ok(None)),
+            crate::body::SketchPlane::Undecided => None,
+        }
+    }
+
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
         let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
         Some(
@@ -1452,6 +1466,23 @@ mod tests {
             let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
             assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
         }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The plane a sketch on a held body's face lies in is its kernel's answer
+    /// ([`HeldBody::sketch_plane`]), the same as solidcore's on its own body, with no record made:
+    /// every face of a box with a rounded edge (planes and the round, not flat).
+    #[test]
+    fn a_held_bodys_sketch_planes_are_its_kernels_with_no_record() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let mut flat = 0;
+        for f in 0..rounded.face_count() {
+            let want = rounded.sketch_plane_of_face(f);
+            flat += usize::from(matches!(want, crate::body::SketchPlane::Flat(_)));
+            assert_eq!(held.sketch_plane_of_face(f), want, "face {f}");
+        }
+        assert_eq!(flat, rounded.face_count() - 1, "every face but the round");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
