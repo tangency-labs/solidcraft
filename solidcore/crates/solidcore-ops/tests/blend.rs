@@ -23637,7 +23637,7 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
     const SEAM_ANGLE: f64 = 0.6131;
     all_fixes();
 
-    let build_crossed_pipes = |r1: f64, r2: f64, dy: f64, split_z: bool| -> Body {
+    let build_crossed_pipes = |r1: f64, r2: f64, dy: f64, split_z: bool, through: bool| -> Body {
         let cyl_z = if split_z {
             let half1 = Curve::Arc {
                 center: [0.0, 0.0, -30.0],
@@ -23683,9 +23683,10 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
             )
             .unwrap()
         };
+        let (x_start, x_len) = if through { (-40.0, 80.0) } else { (0.0, 40.0) };
         let cyl_x = {
             let circle = Curve::Arc {
-                center: [0.0, dy, 0.0],
+                center: [x_start, dy, 0.0],
                 axis: [1.0, 0.0, 0.0],
                 reference: [0.0, 1.0, 0.0],
                 radius: r2,
@@ -23695,7 +23696,7 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
             extrude(
                 &[circle],
                 [1.0, 0.0, 0.0],
-                40.0,
+                x_len,
                 0.0,
                 DraftCorner::default(),
                 true,
@@ -23739,32 +23740,105 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
     ];
 
     for (label, r1, r2, dy, split_z) in cases {
-        let body = build_crossed_pipes(r1, r2, dy, split_z);
-        let (_, edges) = intersection_edges(&body, r1, r2, dy);
-        let (mut k, mut brep) = kernel_copy(&body);
-        let chain: Vec<EdgeId> = edges.iter().map(|&i| brep.edge_list()[i]).collect();
-        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
-        session
-            .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([2.0, 2.0])])
-            .unwrap();
-        for idx in 0..chain.len() {
-            let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
-            let kind = solver.solver_type().unwrap();
-            assert_eq!(
-                kind,
-                FilletSolverType::ConstRadius,
-                "{label}: edge {idx} switched to {kind:?} instead of staying ConstRadius"
-            );
+        for through in [false, true] {
+            let body = build_crossed_pipes(r1, r2, dy, split_z, through);
+            let (_, edges) = intersection_edges(&body, r1, r2, dy);
+            let (mut k, mut brep) = kernel_copy(&body);
+            let chain: Vec<EdgeId> = edges.iter().map(|&i| brep.edge_list()[i]).collect();
+            let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+            session
+                .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([2.0, 2.0])])
+                .unwrap();
+            for idx in 0..chain.len() {
+                let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
+                let kind = solver.solver_type().unwrap();
+                assert_eq!(
+                    kind,
+                    FilletSolverType::ConstRadius,
+                    "{label} (through={through}): edge {idx} switched to {kind:?} instead of staying ConstRadius"
+                );
+            }
         }
     }
 
-    // End-to-end refusal on the primary #31668 case in far-side pick order across large and
-    // small fit-search distances.
-    let body = build_crossed_pipes(19.0, 18.5, 0.5, false);
-    let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
-    let shift = 2.min(edges.len().saturating_sub(1));
-    edges.rotate_left(shift);
+    // Closed-form rolling-ball chamfer volume integral along one touching-pipe teardrop loop
+    // (x >= 0, y = dy - r2 cos(t), z = r2 sin(t)): at normal dihedral angle phi, each setback is
+    // s = d * tan(phi / 2) and the local chamfer cross-section has area 0.5 * s^2 * sin(phi).
+    let expected_touching_tee_chamfer_vol = |r1: f64, r2: f64, dy: f64, d: f64| -> f64 {
+        let n = 4096_u32;
+        let dt = PI / f64::from(n);
+        let mut total = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) * dt;
+            let y = dy - r2 * t.cos();
+            let x = (r1 * r1 - y * y).max(0.0).sqrt();
+            if x < 1e-12 {
+                continue;
+            }
+            let dydt = r2 * t.sin();
+            let dzdt = r2 * t.cos();
+            let dxdt = -(y / x) * dydt;
+            let dsdt = (dxdt * dxdt + dydt * dydt + dzdt * dzdt).sqrt();
+            let cos_phi = ((y / r1) * ((y - dy) / r2)).clamp(-1.0, 1.0);
+            let phi = cos_phi.acos();
+            let s = d * (0.5 * phi).tan();
+            let area = 0.5 * s * s * phi.sin();
+            total += 2.0 * area * dsdt * dt;
+        }
+        total
+    };
+
+    // Since #31422, the one-sided touching pipe tee (3-edge pinch vertex at y = +19) builds a
+    // valid single solid under ConstRadius; verify validity, topology, and volume matching the
+    // closed-form integral across d = 2.0, 0.2, 0.005.
+    let one_sided_base = build_crossed_pipes(19.0, 18.5, 0.5, false, false);
+    let one_sided_base_vol = one_sided_base.volume(1e-7).unwrap();
     for d in [2.0, 0.2, 0.005] {
+        let body = one_sided_base.copy().unwrap();
+        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+        let shift = 2.min(edges.len().saturating_sub(1));
+        edges.rotate_left(shift);
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &[d],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                edge_overflow: EdgeOverflow::RollPast,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "one-sided touching tee d={d} must be valid: {}",
+            chk.text
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.counts().unwrap(), [9, 17, 10]);
+        let added = body.volume(1e-7).unwrap() - one_sided_base_vol;
+        let expected = expected_touching_tee_chamfer_vol(19.0, 18.5, 0.5, d);
+        let rel_err = (added - expected).abs() / expected;
+        assert!(
+            rel_err < 0.01,
+            "one-sided touching tee d={d}: added={added:.6}, expected={expected:.6} (rel_err={rel_err:.4})"
+        );
+    }
+
+    // Full through-crossed touching pipes (the exact #31668 geometry: both +/-X loops meet at
+    // the 4-edge tangency point) still refuse cleanly under ConstRadius across large and small
+    // fit-search distances.
+    let crossed_base = build_crossed_pipes(19.0, 18.5, 0.5, false, true);
+    for d in [2.0, 0.2, 0.005] {
+        let body = crossed_base.copy().unwrap();
+        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+        let shift = 2.min(edges.len().saturating_sub(1));
+        edges.rotate_left(shift);
         let res = blend_ordered(
             &body,
             &order,
@@ -23781,14 +23855,14 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
         );
         assert!(
             res.is_err(),
-            "#31668 touching pipes at d={d} unexpectedly succeeded"
+            "#31668 through-crossed touching pipes at d={d} unexpectedly succeeded"
         );
     }
 
     // Plain pipe tee (cylinders R = 10 along Z and R = 6 along X, axes meeting): its smooth
     // closed intersection loop must keep station-wise equal-setback solving (ConstDist) so that
     // a 1 mm chamfer keeps 1 mm setback on both faces at every station round the loop.
-    let tee = build_crossed_pipes(10.0, 6.0, 0.0, false);
+    let tee = build_crossed_pipes(10.0, 6.0, 0.0, false, false);
     let (tee_order, tee_edges) = intersection_edges(&tee, 10.0, 6.0, 0.0);
     {
         let (mut k, mut brep) = kernel_copy(&tee);
