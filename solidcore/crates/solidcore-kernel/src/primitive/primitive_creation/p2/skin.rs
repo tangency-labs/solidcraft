@@ -19,16 +19,24 @@
 //! profile curves (`p3::skin_sources`), building the same skin.
 //! Closed nonplanar wires are skinned as composite curves. Only the end caps
 //! require planar wires; an interpolated interior wire need not lie in a plane.
+//! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
+//! (between two sections' segments on that line) are deleted before the stitch, which glues the
+//! caps' edges there (`drop_walls_on_a_line`).
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::Curve;
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
-use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO_DEG, EFF_ZERO_SQRT};
+use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::primitive::primitive_creation::p3::skin_sources::{LoopSpans, Segment, SkinTrace};
+use crate::primitive::primitive_creation::p3::skin_sources::{
+    LoopSpans, Segment, SkinSources, SkinTrace,
+};
+use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::SkinEnd;
 use crate::sweep::topology_sweep::access::FaceRef;
 use crate::topology::{BrepId, FaceId};
@@ -490,7 +498,16 @@ fn skin_with_scratch(
 
     // loft the loops on a sequence of faces or a sequence of loft curves
     primitive.create_skin_from_faces_traced(
-        a, brep, &faces, &nurbs, approx_tol, degree, ends, matched, side_faces, trace,
+        a,
+        brep,
+        &faces,
+        &nurbs,
+        approx_tol,
+        degree,
+        ends,
+        matched,
+        side_faces,
+        trace.as_deref_mut(),
     )?;
 
     // A planar loft (all profiles coplanar) has no depth to cap. A nonplanar
@@ -504,7 +521,7 @@ fn skin_with_scratch(
                     let planar = surface.is_planar(k, tol)?;
                     (planar.is_planar, planar.point, planar.normal)
                 }
-                None => (false, crate::math::Vec3::UNDEF, crate::math::Vec3::UNDEF),
+                None => (false, Vec3::UNDEF, Vec3::UNDEF),
             };
         let coplanar_tol = max2(tol, approx_tol);
         for &(face_brep, face) in faces.iter().skip(1) {
@@ -587,7 +604,117 @@ fn skin_with_scratch(
         a.planar_faces((brep, region), &mut end_curves, approx_tol, end_faces)?;
     }
 
+    // Not upstream (tangency-labs/solidcore#3676): a wall between two sections' segments on one
+    // line encloses nothing, so the faces' edges on that line meet without it
+    if cap_ends {
+        drop_walls_on_a_line(a, brep, side_faces, trace)?;
+    }
+
     // stitch all the faces into a solid (not upstream: the walls and caps share their
     // curves, so two edges on one curve keep either without measuring)
     a.stitch_faces_on_shared_curves(brep, approx_tol)
+}
+
+/// The share of the B-rep's tolerance a wall's control net may stand off one line for the wall
+/// to be that line (as a flat wall's net may stand off its plane, `skin_flat_walls`).
+const ON_A_LINE_SHARE: f64 = 0.01;
+
+/// A bound on the rounding of a control point's distance from a line, as computed in
+/// [`net_on_a_line`], relative to the size of the two points it is made from: the division by
+/// the weight (one unit in the last place of each coordinate), the difference of two points
+/// (one more), the unit vector along the line (a length and a division, about three), the cross
+/// product with it (two) and its length (two) stay under ten units in the last place of
+/// `|p| + |first|`; sixteen leaves room. It grows with the distance from the origin, so far out
+/// a wall on a line is no longer proved on it and stays (the skin as before).
+const ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+/// Not upstream (tangency-labs/solidcore#3676): deletes each of a capped skin's walls that lies on
+/// one line, from `side_faces` and the trace too, before the stitch.
+///
+/// Two sections whose segments lie on one line (a loft from a face to a section that shares one
+/// of its edges) are joined there by a wall with no width: on the line its normal is nowhere
+/// defined, so the solid fails its check and every boolean on it. The wall's ends lie on the
+/// line, and so do the edges of the faces it met there (the caps', or a neighbouring wall's
+/// rulings), so without the wall those edges lie on each other, and the stitch glues them,
+/// splitting each edge where another one ends on it. A B-spline with positive weights lies in the
+/// hull of its control net, and the hull lies within `d` of a line when every control point
+/// does, so a net within a hundredth of the tolerance of one line proves the wall within that of
+/// it: thinner than the tolerance, a sliver the stitch's own sliver test misses (its quick check
+/// steps into the wall's UV rectangle). A skin whose walls all lie on lines is left as it was.
+fn drop_walls_on_a_line(
+    a: &mut impl PrimitiveCreationAccess,
+    brep: BrepId,
+    side_faces: &mut Vec<FaceId>,
+    trace: Option<&mut SkinTrace>,
+) -> Result<()> {
+    let share = a.brep(brep)?.tolerance() * ON_A_LINE_SHARE;
+    let d = if share.is_finite() && share > 0.0 {
+        share
+    } else {
+        EFF_ZERO
+    };
+    let mut on_a_line = Vec::new();
+    for &face in side_faces.iter() {
+        if crate::topology::face::p2::surface(a.brep(brep)?, face)?
+            .is_some_and(|s| net_on_a_line(s, d))
+        {
+            on_a_line.push(face);
+        }
+    }
+    if on_a_line.is_empty() || on_a_line.len() == side_faces.len() {
+        return Ok(());
+    }
+    for &face in &on_a_line {
+        a.delete_face_and_free_topology((brep, face))?;
+    }
+    side_faces.retain(|face| !on_a_line.contains(face));
+    if let Some(SkinSources::Traced(walls)) = trace.and_then(|t| t.sources.as_mut()) {
+        walls.retain(|(face, _)| !on_a_line.contains(face));
+    }
+    Ok(())
+}
+
+/// Whether every control point of a B-spline surface with positive weights lies within `d` of the
+/// line through its first point and the point farthest from it (of a net within `d` of one point,
+/// that point), each distance with its rounding ([`ROUNDING`]) added. Any other surface: no.
+fn net_on_a_line(surface: &Surface, d: f64) -> bool {
+    let SurfaceKind::BSpline(spline) = surface.kind() else {
+        return false;
+    };
+    let Ok((_, _, net)) = spline.control_points() else {
+        return false;
+    };
+    let mut points = Vec::new();
+    for p in net {
+        let w = if p.w == NOW { 1.0 } else { p.w };
+        if p.z == NOZ || w.is_nan() || w <= 0.0 {
+            return false;
+        }
+        let point = Vec3::new(p.x / w, p.y / w, p.z / w);
+        if ![point.x, point.y, point.z].iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        points.push(point);
+    }
+    let Some(&first) = points.first() else {
+        return false;
+    };
+    let far = points.iter().copied().fold(first, |far, p| {
+        if (p - first).length() > (far - first).length() {
+            p
+        } else {
+            far
+        }
+    });
+    // (each distance's rounding: a few units in the last place of the coordinates it is made
+    // from, bounded with room to spare by ROUNDING times their size)
+    let slack = |p: Vec3| ROUNDING * (p.length() + first.length());
+    let length = (far - first).length();
+    if length + slack(far) <= d {
+        return true;
+    }
+    let along = (far - first) / length;
+    points
+        .iter()
+        .all(|&p| (p - first).cross(along).length() + slack(p) <= d)
 }
