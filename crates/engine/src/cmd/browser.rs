@@ -3700,6 +3700,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Cancelling while `file.insert_step` waits for SMLib's check returns the import with a
+    /// warning that waiting was stopped and the check is still running, without cancelling a
+    /// check shared with another session.
+    #[test]
+    fn a_step_insert_returns_when_stopped_during_a_held_check() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-stop-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_held.step");
+        // Unique solid name so this test does not reuse a settled entry from another test's cache.
+        let step = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoHeld'");
+        std::fs::write(&path, step).unwrap();
+        let needs_repair = "solid 'BlocoHeld': needs repair before it can be modelled: SMLib's check fails it: ";
+        let stopped_note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        // Another session starts the shared read and does not wait, leaving its check held open.
+        let mut other = Session::default();
+        other.set_answers_import_checks(false);
+        let other_reply = run(&mut other, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let other_id = other_reply["feature"].as_u64().unwrap_or_else(|| panic!("{other_reply}"));
+        let shared_checks = other.model.result(other_id).and_then(|r| r.import_report.as_ref()).expect("shared report").checks.clone();
+        assert!(shared_checks.is_running());
+
+        // Stopping via the session's stop token while waiting on the held check interrupts the
+        // wait and returns the import with the warning, leaving the shared check running.
+        let mut s = Session::default();
+        assert!(s.answers_import_checks());
+        let session_stop = s.stop_token();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            session_stop.stop();
+        });
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        stopper.join().unwrap();
+        let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{r}"));
+        assert!(warnings.iter().any(|w| w.as_str() == Some(stopped_note)), "{r}");
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(needs_repair))), "{r}");
+        let s_checks = s.model.result(id).and_then(|r| r.import_report.as_ref()).expect("session report").checks.clone();
+        assert_eq!(s_checks, shared_checks, "both sessions share one check run");
+        assert!(shared_checks.is_running(), "stopping the wait leaves the shared check running");
+        assert!(!shared_checks.cancelling(), "stopping the wait does not cancel the shared check");
+
+        // Cancelling via `progress::watch` once the import feature has evaluated also interrupts
+        // the wait immediately (`Session::execute` rolls back a progress-cancelled command)
+        // without cancelling the shared check.
+        let mut s_watched = Session::default();
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let watcher = progress.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                let (done, total) = watcher.features();
+                if total > 0 && done == total {
+                    watcher.cancel();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        });
+        let err = solidcraft_doc::progress::watch(progress, || s_watched.execute("file.insert_step", &json!({"path": path.to_string_lossy()})))
+            .unwrap_err();
+        assert!(canceller.join().unwrap(), "the import's evaluation ended before cancel");
+        assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err}");
+        assert!(shared_checks.is_running() && !shared_checks.cancelling());
+
+        // Releasing the hold lets the shared check finish normally with its findings intact.
+        drop(open);
+        assert!(shared_checks.wait().is_some(), "the shared check finishes uncancelled");
+        other.settle_import_checks();
+        s.settle_import_checks();
+        assert!(other.model.result(other_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
+        assert!(s.model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
+        assert!(!s.model.checking_imports());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
         let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")

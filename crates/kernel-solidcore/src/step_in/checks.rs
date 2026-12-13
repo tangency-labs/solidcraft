@@ -489,6 +489,20 @@ pub enum ImportCheckStage {
     Healing,
 }
 
+/// How often [`Shared::wait_until`] wakes to poll its caller's stop condition.
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How a caller's interruptible wait for an import's check ended ([`ImportChecks::wait_until`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportCheckWait {
+    /// The checks ran to the end, finding these issues.
+    Finished(Arc<Vec<ImportIssue>>),
+    /// The check run itself was stopped (Cancel); nothing it found is kept.
+    Cancelled,
+    /// The caller's stop fired while the checks are still running; the run itself was left running.
+    Stopped,
+}
+
 /// How far an import's background checks are, for a window's operations panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImportCheckProgress {
@@ -601,6 +615,22 @@ impl Shared {
                 return s.clone();
             }
             g = self.done.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Wait for the run to settle, polling `stop` every [`WAIT_POLL`] so a caller that cancels
+    /// returns `None` without stopping a run other sessions share.
+    fn wait_until(&self, mut stop: impl FnMut() -> bool) -> Option<Settled> {
+        let mut g = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(s) = g.as_ref() {
+                return Some(s.clone());
+            }
+            if stop() {
+                return None;
+            }
+            let (next, _) = self.done.wait_timeout(g, WAIT_POLL).unwrap_or_else(PoisonError::into_inner);
+            g = next;
         }
     }
 }
@@ -817,6 +847,22 @@ impl ImportChecks {
             }
         }
     }
+
+    /// Wait for the checks to end, polling `stop` (as well as this thread's stop token and watch)
+    /// on a timed wait so a caller that cancels returns [`ImportCheckWait::Stopped`] without
+    /// cancelling a run other sessions share.
+    pub fn wait_until(&self, mut stop: impl FnMut() -> bool) -> ImportCheckWait {
+        match &self.0 {
+            None => ImportCheckWait::Finished(Arc::default()),
+            Some(h) => {
+                match h.0.wait_until(|| stop() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()) {
+                    Some(s) if s.stopped => ImportCheckWait::Cancelled,
+                    Some(s) => ImportCheckWait::Finished(s.issues),
+                    None => ImportCheckWait::Stopped,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -844,5 +890,44 @@ mod tests {
         shared.finish(Settled { issues: Arc::default(), stopped: true, heals: None });
         assert!(!checks.is_running());
         assert_eq!(checks.progress(), None, "an ended run has no progress");
+    }
+
+    /// A caller's stop interrupts `wait_until` without cancelling a shared check run: the run
+    /// keeps going and still finishes with its issues once settled, while a run cancelled itself
+    /// reports `Cancelled`.
+    #[test]
+    fn wait_until_returns_stopped_on_caller_token_without_cancelling_shared_run() {
+        let (checks, end) = ImportChecks::running_for_tests();
+        let peer = checks.clone();
+        // Stopping through the closure returns Stopped while leaving the shared run untouched.
+        assert_eq!(checks.wait_until(|| true), ImportCheckWait::Stopped);
+        assert!(peer.is_running());
+        assert!(!peer.cancelling());
+        // Stopping through the thread's stop token wakes a blocked wait on the timed poll.
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stop_later = stop.clone();
+        let waiter = std::thread::spawn(move || stop.within(|| checks.wait_until(|| false)));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        stop_later.stop();
+        assert_eq!(waiter.join().ok(), Some(ImportCheckWait::Stopped));
+        assert!(peer.is_running());
+        assert!(!peer.cancelling());
+        // The shared run finishes cleanly with its findings intact.
+        let issue = ImportIssue {
+            kind: IssueKind::NeedsRepair,
+            item: None,
+            part: "part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "needs repair".into(),
+        };
+        end(vec![issue.clone()]);
+        assert_eq!(peer.wait_until(|| false), ImportCheckWait::Finished(Arc::new(vec![issue])));
+        // A run that was itself cancelled reports Cancelled.
+        let (cancelled_run, end_cancelled) = ImportChecks::running_for_tests();
+        cancelled_run.cancel();
+        end_cancelled(Vec::new());
+        assert_eq!(cancelled_run.wait_until(|| false), ImportCheckWait::Cancelled);
     }
 }

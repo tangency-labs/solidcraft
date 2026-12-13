@@ -1717,19 +1717,35 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Warning added to a `file.insert_step` reply when the caller's stop interrupted waiting for
+/// SMLib's check of the imported parts while the check itself keeps running.
+const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+
 /// Wait for SMLib's check of the parts the import that answered `out` read, which runs on after
 /// the read (#17697), when `s` answers with it ([`Session::answers_import_checks`]), and add each
 /// part it finds needs repair to the reply's warnings. Without this, such a part came in with only
 /// the reader's notes said: the fault showed first where the design was linked.
+///
+/// The wait polls the caller's stop (the session's stop token, this thread's kernel stop token and
+/// evaluation progress watch): on a stop it returns the import without the check's warnings, with
+/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
 fn add_import_check_warnings(s: &mut Session, out: &mut Value) {
     if !s.answers_import_checks() {
         return;
     }
     let Some(feature) = out["feature"].as_u64() else { return };
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
-    if report.checks.wait().is_none() {
-        return;
+    let stop = s.stop_token();
+    match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+        solidcraft_kernel::ImportCheckWait::Finished(_) => {}
+        // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
+        solidcraft_kernel::ImportCheckWait::Cancelled => return,
+        solidcraft_kernel::ImportCheckWait::Stopped => {
+            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+                warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+            }
+            return;
+        }
     }
     s.settle_import_checks();
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
