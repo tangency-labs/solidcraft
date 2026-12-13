@@ -48,12 +48,3 @@ impl VecExt for Vec3 {
 pub fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
-
-/// A point and two derivatives from the plan evaluator (`solidcore_nurbs::plan`, on the plain
-/// value vector) as the kernel's vectors, field by field.
-#[must_use]
-pub fn from_plain3(
-    (a, b, c): (cad_values::Vec3, cad_values::Vec3, cad_values::Vec3),
-) -> (Vec3, Vec3, Vec3) {
-    (a.into(), b.into(), c.into())
-}

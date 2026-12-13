@@ -1,8 +1,8 @@
 //! Positive-weight support qualification for replacing a planar face by a skin.
 //! Conservative convex-hull bounds; unsupported surfaces remain unqualified.
 
-use crate::eval::plan::EvalSurface;
 use crate::Vec3;
+use solidcore_nurbs::plan::EvalSurface;
 
 /// An oriented plane, with its supplied unit normal.
 #[derive(Clone, Copy)]

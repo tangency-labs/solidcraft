@@ -191,7 +191,7 @@ pub fn triangle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::plan::nurbs_derivs;
+    use solidcore_nurbs::plan::nurbs_derivs;
 
     #[test]
     fn duffy_composition_preserves_rational_surface_and_explicit_pole() {
@@ -221,7 +221,7 @@ mod tests {
                     [r * (1. - t), r * t],
                     |h| *h,
                 )
-                .map(crate::eval::vec::from_plain3)
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap()
                 .0;
                 let actual = nurbs_derivs(
@@ -232,7 +232,7 @@ mod tests {
                     [r, t],
                     |h| *h,
                 )
-                .map(crate::eval::vec::from_plain3)
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap()
                 .0;
                 assert!(actual.distance(source) < 1e-12, "r={r},t={t}");
@@ -297,7 +297,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
-                .map(crate::eval::vec::from_plain3)
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap();
                 let (_, a, b) = nurbs_derivs(
                     original.degree,
@@ -307,7 +307,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
-                .map(crate::eval::vec::from_plain3)
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap();
                 assert!(du.distance(a) < 1e-12 && dv.distance(b) < 1e-12);
             }
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn rechart_nearest_keeps_the_original_plan_projector_and_exact_curved_witness() {
         use super::chart::Source;
-        use crate::eval::plan::{uv, EvalSurface};
+        use solidcore_nurbs::plan::{uv, EvalSurface};
         let tensor = atlas_quarter_cylinder();
         let eval = EvalSurface::nurbs(
             tensor.degree,

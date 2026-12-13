@@ -4,11 +4,11 @@
 use super::Tensor;
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve;
-use crate::eval::plan::uv::{Domain, Starts};
-use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::{Result, SolidError, Vec3};
+use solidcore_nurbs::plan::uv::{Domain, Starts};
+use solidcore_nurbs::plan::{uv, EvalSurface};
 
 const OP: &str = "geom::form_fill::rechart::chart";
 const MAX_POINTS: usize = 1 << 20;
@@ -309,7 +309,7 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
     .into_iter()
     .enumerate()
     .find_map(|(corner, [u, v, su, sv])| {
-        let (_, a, b) = crate::eval::plan::nurbs_derivs(
+        let (_, a, b) = solidcore_nurbs::plan::nurbs_derivs(
             tensor.degree,
             &tensor.knots,
             count,
@@ -317,7 +317,7 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
             [u, v],
             |h| *h,
         )
-        .map(crate::eval::vec::from_plain3)?;
+        .map(crate::geom::vector3d::from_plain3)?;
         let (a, b) = (a.normalized()? * su, b.normalized()? * sv);
         (a.cross(b).len() < det::sin(0.5_f64.to_radians())).then_some(corner)
     }))
@@ -400,7 +400,7 @@ impl Source {
         {
             return None;
         }
-        let (_, du, dv) = crate::eval::plan::nurbs_derivs(
+        let (_, du, dv) = solidcore_nurbs::plan::nurbs_derivs(
             self.tensor.degree,
             &self.tensor.knots,
             self.count,
@@ -408,7 +408,7 @@ impl Source {
             uv,
             |h| *h,
         )
-        .map(crate::eval::vec::from_plain3)?;
+        .map(crate::geom::vector3d::from_plain3)?;
         let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
         let leave = normal.cross(tangent);
         leave.is_finite().then_some([leave, normal])
