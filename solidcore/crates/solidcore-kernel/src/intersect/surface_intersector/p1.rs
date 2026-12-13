@@ -943,7 +943,7 @@ impl<'s> SurfaceIntersector<'s> {
 
         let trace_lines = |surface: &Surface, domain: &Extent2d| match surface.kind() {
             SurfaceKind::BSpline(_) if !from_fillet_intersector => {
-                KnotLines::of(k, surface, domain)
+                KnotLines::of_trace(k, surface, domain)
             }
             _ => Ok(KnotLines::none()),
         };
