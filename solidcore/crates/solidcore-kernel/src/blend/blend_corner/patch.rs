@@ -158,9 +158,7 @@ pub fn foot_on_surface(
         uv = next;
         // a step the domain cut short ends on a side the held step has not been taken from:
         // the next iterate takes it (the cut is no measure of how near the foot is)
-        if next == free
-            && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs())
-        {
+        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
             return Ok(Some(uv));
         }
     }
