@@ -1051,3 +1051,127 @@ fn a_batch_whose_first_reading_fails_stops_copy_work_and_matches_the_window() {
     assert_eq!(untimed(&beside), untimed(&at_once));
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len());
 }
+
+/// An agent's `engine.batch` sent through the control channel, run as `run_control` runs it: at
+/// once on the window thread in a headless app (`apply_off_thread` unset), otherwise with the save
+/// it ends with written on the save worker, as that save sent alone is (#29137). Its reply.
+fn batch_ending_with_a_save(h: &mut Harness, steps: serde_json::Value, off_thread: bool) -> serde_json::Value {
+    h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "param_check": "warn"}));
+    h.app.run_control(&h.ctx, req);
+    if off_thread {
+        // The steps before the save ran here. The save is under way on the worker, and only the
+        // window's tick takes it up and answers the batch.
+        assert_eq!(h.app.saving.as_ref().map(crate::save_job::Saving::command), Some("file.save"), "the save is written on the worker");
+        assert!(reply.try_recv().is_err(), "answered once the save is taken up");
+        crate::save_job::tick(&mut h.app, true);
+    }
+    assert!(h.app.saving.is_none());
+    reply.try_recv().expect("the batch is answered")
+}
+
+/// A batch's reply, status line (text, error) and last echo, and whether the design is unsaved,
+/// with the file it saved to written `<file>`.
+type LeftByBatch = (serde_json::Value, Option<(String, bool)>, Option<String>, bool);
+
+fn left_by_batch(h: &Harness, reply: &serde_json::Value, path: &std::path::Path) -> LeftByBatch {
+    let path = path.to_string_lossy();
+    let named = |text: &str| text.replace(path.as_ref(), "<file>");
+    let reply = serde_json::from_str(&named(&reply.to_string())).unwrap();
+    let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
+    (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
+}
+
+/// The entries of two `.sc` files that differ, apart from the saved model's manifest
+/// (`cache/model.json`), which two saves by the same path already write differently (#28896).
+/// Both files have the same entries.
+fn sc_entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let entries = |path: &std::path::Path| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect::<std::collections::BTreeMap<String, Vec<u8>>>()
+    };
+    let (a, b) = (entries(a), entries(b));
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "the same entries");
+    a.iter().filter(|(name, bytes)| name.as_str() != "cache/model.json" && b.get(*name) != Some(*bytes)).map(|(name, _)| name.clone()).collect()
+}
+
+/// An agent's batch that sets the design's properties and then saves it held the window while
+/// the file was written, 3.5 to 4.7 s on a large assembly: a `file.save` sent alone is written on
+/// the save worker (#29137), but one ending a batch was written on the window thread. The steps
+/// before the save still run here; the save is now written on the worker, and the batch is
+/// answered once it is taken up, with the reply, file, design, history, echo and status line of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_ending_with_a_save_writes_it_on_the_save_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    // The design gets its name and a file; each batch below writes it again to another file.
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    let worker_left = left_by_batch(&h, &worker, &worker_file);
+    assert_eq!(h.app.session.path.as_deref(), worker_file.to_str());
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    // The same batch from the same design, at once on the window thread.
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+    let here_left = left_by_batch(&h, &here, &here_file);
+    assert_eq!(worker["ok"], true, "{worker}");
+    assert_eq!(worker["result"]["completed"], 2, "{worker}");
+    assert_eq!(worker["param_check"], "warn", "{worker}");
+    assert_eq!(worker_left, here_left);
+    assert!(!worker_left.3, "saved");
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
+    assert_eq!(sc_entries_differing(&worker_file, &here_file), Vec::<String>::new());
+}
+
+/// A batch whose save, written on the save worker, fails answers as the batch run at once on the
+/// window thread: failed at the save's step, its design back at the batch's checkpoint, nothing
+/// written, and the same status line and echo.
+#[test]
+fn a_batch_whose_save_fails_on_the_save_worker_rolls_back_as_on_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    let here = batch_ending_with_a_save(&mut h, steps.clone(), false);
+    let here_left = left_by_batch(&h, &here, &bad);
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.status = None;
+    let worker = batch_ending_with_a_save(&mut h, steps, true);
+    assert_eq!(worker["result"]["failed"]["index"], 1, "{worker}");
+    assert_eq!(worker["result"]["rolled_back"], true, "{worker}");
+    assert_eq!(left_by_batch(&h, &worker, &bad), here_left);
+    assert!(here_left.1.as_ref().is_some_and(|(_, error)| *error), "{here_left:?}");
+    assert_eq!(h.app.session.doc.to_json(), doc, "back at the checkpoint, as at once");
+    assert_eq!(h.app.session.undo.len(), history);
+    assert!(!bad.exists());
+}
