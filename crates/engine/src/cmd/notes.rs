@@ -23,18 +23,18 @@ const LIST: TypedContract<NoteListParams> = TypedContract::new();
 const MAX_NOTES: usize = 1000;
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("note.add", "Add Note", crate::checked!("note.add", note_add)).begins_edit()
+    CommandSpec::new("note.add", "Add Note", crate::checked!("note.add", note_add)).no_capture_question().begins_edit()
         .at("SOLID", "INSPECT")
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
         .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
-    CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
+    CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).no_capture_question().begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<NoteId>)
         .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide) → note: id"),
-    CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete))
+    CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete)).no_capture_question()
         .icon("delete")
         .contract(&DELETE)
         .output(output_schema_for::<NoteDeleted>)

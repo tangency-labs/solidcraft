@@ -548,6 +548,12 @@ pub struct CommandSpec {
     /// Reads the evaluated model (the default). A command that reads only the document and the
     /// session's history runs on a model left stale by a live gesture without evaluating it first.
     pub reads_model: bool,
+    /// Whether starting this command while a component move is still pending asks the Capture
+    /// Position question first, as [`CommandSpec::asks_capture`] reads it. Yes for anything that
+    /// changes the design with an undo entry, since it builds on the moved pose; the commands that
+    /// capture, revert or keep moving say no with [`CommandSpec::no_capture_question`], and so do
+    /// the ones that record document state without geometry, such as a section plane or a note.
+    pub capture_question: bool,
     /// Registered but not built yet (see `planned!`): the GitHub issue number that tracks it.
     pub planned: Option<&'static str>,
     /// The command's typed parameter contract, which carries its input schema; `None` until
@@ -579,6 +585,7 @@ impl CommandSpec {
             effect: craft_plugin::Effect::Edit,
             live: None,
             reads_model: true,
+            capture_question: true,
             planned: None,
             contract: None,
             output: None,
@@ -663,6 +670,21 @@ impl CommandSpec {
     }
     pub const fn noundo(mut self) -> Self {
         self.undoable = false;
+        self
+    }
+    /// Whether starting this command asks the Capture Position question first while a component
+    /// move is still pending: it changes the design with an undo entry, and does not say otherwise
+    /// through [`CommandSpec::no_capture_question`]. A command that adds no history entry
+    /// (`noundo`) or that only reads the design (`read_only`) cannot use the moved pose or lose it,
+    /// so it never asks.
+    pub fn asks_capture(&self) -> bool {
+        self.capture_question && self.undoable && self.effect != craft_plugin::Effect::Read
+    }
+    /// Starting this command never asks the Capture Position question, whatever the state of the
+    /// components: it captures, reverts or keeps the pending moves itself, or it records document
+    /// state the moved pose does not touch.
+    pub const fn no_capture_question(mut self) -> Self {
+        self.capture_question = false;
         self
     }
     /// Works with a drawing open or with none.
