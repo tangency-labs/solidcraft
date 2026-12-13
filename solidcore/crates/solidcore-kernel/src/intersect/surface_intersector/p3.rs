@@ -1615,7 +1615,7 @@ impl SurfaceIntersector<'_> {
     /// One Hermite span across the line makes that change over a small, finite distance,
     /// producing a false curvature spike. Each span must use its own side of the line.
     fn crossing_at_smooth_knot(
-        &self,
+        &mut self,
         k: &Kernel,
         prev: &TsectPnt,
         next_uvs: [Point2; 2],
@@ -1624,12 +1624,25 @@ impl SurfaceIntersector<'_> {
             return Ok(None);
         }
         let surfaces = [SrfIndex::First, SrfIndex::Second];
+        for surface in surfaces {
+            if at(&self.trace_knot_lines, surface).is_none() {
+                let lines = KnotLines::for_crossing(
+                    k,
+                    self.surface(surface),
+                    at(&self.uv_domains, surface),
+                )?;
+                *at_mut(&mut self.trace_knot_lines, surface) = Some(lines);
+            }
+        }
         let from = surfaces.map(|s| prev.uv_pos(s));
         let mut first: Option<(f64, TsectPnt, TsectPnt)> = None;
         for surface in surfaces {
             let a = *at(&from, surface);
             let b = *at(&next_uvs, surface);
-            for line in at(&self.trace_knot_lines, surface).crossed_lines(a, b, true) {
+            let Some(lines) = at(&self.trace_knot_lines, surface) else {
+                continue;
+            };
+            for line in lines.crossed_lines(a, b, true) {
                 k.check_cancelled(OP_NEXT)?;
                 if let Some((arriving, departing)) =
                     self.smooth_knot_station(k, prev, next_uvs, surface, line, line.fraction(a, b))?
@@ -1679,8 +1692,10 @@ impl SurfaceIntersector<'_> {
         let mut departing_sides = arriving_sides;
         for s in surfaces {
             let uv = at_mut(&mut uvs, s);
-            let (on, [smooth_u, smooth_v]) =
-                at(&self.trace_knot_lines, s).settle(k, self.surface(s), *uv)?;
+            let Some(lines) = at(&self.trace_knot_lines, s) else {
+                continue;
+            };
+            let (on, [smooth_u, smooth_v]) = lines.settle(k, self.surface(s), *uv)?;
             let (a, b) = (*at(&from, s), *at(&next_uvs, s));
             let sides = |a, b, knot, smooth| {
                 if smooth && a < knot && knot <= b {

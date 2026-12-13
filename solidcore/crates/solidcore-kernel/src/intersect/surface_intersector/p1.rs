@@ -645,7 +645,7 @@ pub struct SurfaceIntersector<'s> {
     /// `m_cpSurface`.
     surfaces: [&'s Surface; 2],
     /// Interior C0 lines of the B-spline patches, in the trace domains.
-    pub(super) trace_knot_lines: [KnotLines; 2],
+    pub(super) trace_knot_lines: [Option<KnotLines>; 2],
     /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
     pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
     /// `m_vUVDomain`: the domain of each surface.
@@ -941,16 +941,10 @@ impl<'s> SurfaceIntersector<'s> {
             }
         };
 
-        let trace_lines = |surface: &Surface, domain: &Extent2d| match surface.kind() {
-            SurfaceKind::BSpline(_) if !from_fillet_intersector => {
-                KnotLines::of_trace(k, surface, domain)
-            }
-            _ => Ok(KnotLines::none()),
-        };
-        let trace_knot_lines = [
-            trace_lines(surface1, &surf1_uv_domain)?,
-            trace_lines(surface2, &surf2_uv_domain)?,
-        ];
+        let trace_knot_lines = [surface1, surface2].map(|surface| {
+            (from_fillet_intersector || !matches!(surface.kind(), SurfaceKind::BSpline(_)))
+                .then(KnotLines::none)
+        });
         Ok(Self {
             surfaces: [surface1, surface2],
             trace_knot_lines,

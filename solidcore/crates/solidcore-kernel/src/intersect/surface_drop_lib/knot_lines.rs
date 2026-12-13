@@ -190,6 +190,14 @@ impl KnotLines {
         Self::of_with_kernel(None, surface, uv_domain)
     }
 
+    pub(crate) fn for_crossing(
+        k: &Kernel,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+    ) -> Result<Self> {
+        Self::of_with_kernel(Some(k), surface, uv_domain)
+    }
+
     fn of_with_kernel(k: Option<&Kernel>, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
             SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
@@ -205,13 +213,12 @@ impl KnotLines {
     ///
     /// # Errors
     ///
-    /// As [`KnotLines::of`], cancellation, and those of making a revolution's base NURB.
+    /// As [`KnotLines::of`], and those of making a revolution's base NURB.
     pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(Some(k), e.base(), uv_domain),
+            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(None, e.base(), uv_domain),
             SurfaceKind::SurfOfRevolution(r) => {
-                let mut lines =
-                    Self::of_net(Some(k), surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                let mut lines = Self::of_net(None, surface.analytic_base_with_nurb(k)?, uv_domain)?;
                 // the sweep circle's arc ends are no lines of the surface: a line there,
                 // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
                 // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
@@ -222,7 +229,7 @@ impl KnotLines {
                 }
                 Ok(lines)
             }
-            _ => Self::of_with_kernel(Some(k), surface, uv_domain),
+            _ => Self::of(surface, uv_domain),
         }
     }
 
@@ -526,7 +533,7 @@ mod tests {
         k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
         let domain = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         assert!(matches!(
-            KnotLines::of_trace(&k, &patch(0.0, true), &domain),
+            KnotLines::for_crossing(&k, &patch(0.0, true), &domain),
             Err(crate::error::SolidError::Cancelled { .. })
         ));
     }
