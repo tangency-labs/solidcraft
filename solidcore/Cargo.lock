@@ -544,6 +544,7 @@ dependencies = [
  "serde_json",
  "solidcore-failure",
  "solidcore-nurbs",
+ "solidcore-par",
  "spade",
  "thiserror",
 ]
@@ -604,6 +605,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-par"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-record"
 version = "0.1.0"
 dependencies = [
@@ -660,6 +665,7 @@ dependencies = [
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",
+ "solidcore-par",
  "solidcore-record",
  "spade",
  "thiserror",
