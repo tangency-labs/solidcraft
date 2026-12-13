@@ -6578,13 +6578,170 @@ fn pattern_markers_of_a_surface_loft_or_a_boundary_surface_mark_each_sheet() {
     }
 }
 
-/// #31010: the issue's other surface features are still refused by a mirror and a pattern, each
-/// saying which feature cannot be copied yet: Split Face and Remove.
+/// The three copies the Remove tests make: a mirror across YZ, a circular pattern of 4 about Z and
+/// a rectangular pattern of 3, 20 apart along y, each of `features`.
+fn three_copies(features: Value) -> [(&'static str, Value); 3] {
+    [
+        ("solid.mirror", json!({"features": features, "plane": "YZ"})),
+        ("solid.pattern.circular", json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4})),
+        ("solid.pattern.rectangular", json!({"features": features, "dir1": [0, 1, 0], "count1": 3, "spacing1": 20})),
+    ]
+}
+
+/// Runs `copy` on `s` and checks that it is accepted with no error or warning and leaves the bodies
+/// named `want`, through undo and redo and in the design reopened.
+fn copy_leaves(s: &mut Session, copy: &str, params: &Value, want: &[&str]) {
+    let before = body_names(s);
+    let r = run(s, copy, params.clone());
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+    assert_eq!(body_names(s), want, "{copy} {params}");
+    run(s, "edit.undo", json!({}));
+    assert_eq!(body_names(s), before, "{copy} {params}: undone");
+    run(s, "edit.redo", json!({}));
+    assert_eq!(body_names(s), want, "{copy} {params}: redone");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(body_names(&reopened), want, "{copy} {params}: reopened");
+}
+
+/// #31010: a mirror or pattern of a Surface Loft or a Boundary Surface and of the Remove that
+/// removed its sheet removes each copy of the sheet again: only `Block` is left, unchanged at
+/// 16000, as before. Before, they failed with "Remove1 cannot be patterned or mirrored yet".
+#[test]
+fn mirror_and_pattern_of_a_sheet_and_its_remove_leave_no_copy() {
+    for boundary in [false, true] {
+        for (copy, params) in three_copies(json!(["F", "Remove1"])) {
+            let mut s = block_and_a_sheet(boundary);
+            run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+            copy_leaves(&mut s, copy, &params, &["Block"]);
+            let (v, closed) = closed_body(&s, "Block");
+            assert!(closed && rel(v, 16000.0) < 1e-9, "{copy} (boundary: {boundary}): Block {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #31010: the same for a solid: a mirror or pattern of a box and of the Remove that removed it
+/// leaves no copy of the box.
+#[test]
+fn mirror_and_pattern_of_a_box_and_its_remove_leave_no_copy() {
+    for (copy, params) in three_copies(json!(["SpareBox", "Remove1"])) {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [24, 10, 0], "body_name": "Spare", "name": "SpareBox"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Spare"], "name": "Remove1"}));
+        copy_leaves(&mut s, copy, &params, &["Block", "Sheet"]);
+        assert!(rel(volume(&mut s), 16000.0) < 1e-9, "{copy}: {}", volume(&mut s));
+    }
+}
+
+/// #31010: a mirror or pattern of a Remove alone has nothing to remove: the body it removed is
+/// gone, and the pattern copies nothing it could remove a copy of. It is accepted and changes
+/// nothing, as the copies of a Combine whose tools are all left out change nothing.
+#[test]
+fn mirror_and_pattern_of_a_remove_alone_change_nothing() {
+    for (copy, params) in three_copies(json!(["Remove1"])) {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+        copy_leaves(&mut s, copy, &params, &["Block"]);
+    }
+}
+
+/// #31010: the copies a Remove's copies leave keep the names they have without the removed body
+/// and its Remove in the pattern, also where the pattern skips a copy: a second sheet `Other`,
+/// made and removed after `Sheet`, takes no name from the copies of `Sheet`.
+#[test]
+fn copies_left_by_a_remove_keep_their_names() {
+    let mut names = Vec::new();
+    for features in [json!(["F"]), json!(["F", "G", "Remove1"])] {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "name": "G", "body_name": "Other"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Other"], "name": "Remove1"}));
+        let params = json!({"features": features, "dir1": [0, 1, 0], "count1": 4, "spacing1": 20, "skip": [2]});
+        let r = run(&mut s, "solid.pattern.rectangular", params.clone());
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{params}: {r}");
+        let want = [[25.0, -5.0, 2.0, 30.0, 5.0, 8.0], [25.0, 35.0, 2.0, 30.0, 45.0, 8.0], [25.0, 55.0, 2.0, 30.0, 65.0, 8.0]];
+        assert!(sheets_match(&sheets(&s), strip(), &want), "{params}: {:?}", sheets(&s));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(body_names(&reopened), body_names(&s), "{params}: reopened");
+        names.push(body_names(&s));
+    }
+    assert_eq!(names[0], names[1]);
+}
+
+/// #31010: a mirror of a sheet's Surface Loft without the Remove that removed the sheet still
+/// makes the sheet's copy, as before.
+#[test]
+fn a_copy_of_a_removed_sheet_without_its_remove_stays() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+    let r = run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": "YZ"}));
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    assert!(sheets_match(&sheets(&s), strip(), &[[-30.0, -5.0, 2.0, -25.0, 5.0, 8.0]]), "{:?}", sheets(&s));
+}
+
+/// #31010: a Remove's copies remove each copy as it is when the Remove comes in the timeline: a
+/// Stitch between them has sewn a strip onto each copy of the sheet first, into this instance's
+/// copy, and the Remove then removes that copy, strip and all. Without the Remove, the mirror
+/// keeps the sewn copy. The Stitch's result, the sheet, is gone when the copies are made: before,
+/// its copy failed with "unknown the body Stitch1 sewed `Sheet` into".
+#[test]
+fn a_remove_after_a_stitch_onto_a_copied_sheet_removes_the_sewn_copy() {
+    for boundary in [false, true] {
+        let mut s = block_and_a_sheet(boundary);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+        let mut kept = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut kept, "solid.mirror", json!({"features": ["F", "Stitch1"], "plane": "YZ"}));
+        assert!(r["error"].is_null() && r["warning"].is_null(), "boundary: {boundary}: {r}");
+        let mirrored = [[-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+        assert!(sheets_match(&sheets(&kept), strip() + 50.0, &mirrored), "boundary: {boundary}: {:?}", sheets(&kept));
+        copy_leaves(&mut s, "solid.mirror", &json!({"features": ["F", "Stitch1", "Remove1"], "plane": "YZ"}), &["Block"]);
+    }
+}
+
+/// #31010: a mirror of the issue's Surface Loft and the Remove of its `Fence` leaves the block
+/// closed at 15820 and no other body.
+#[test]
+fn mirror_of_the_issues_fence_and_its_remove_leaves_the_block_alone() {
+    let mut s = block_with_a_flat_corner();
+    copy_leaves(&mut s, "solid.mirror", &json!({"features": ["SurfaceLoft1", "Remove1"], "plane": "YZ"}), &["Block"]);
+    let (v, closed) = closed_block(&mut s);
+    assert!(closed && rel(v, 15820.0) < 1e-6, "{v} (closed: {closed})");
+}
+
+/// #31010: a Remove has no markers of its own (what it removes is gone); a pattern of a sheet and
+/// its Remove marks the sheet's copies, as the sheet's own pattern does.
+#[test]
+fn pattern_markers_of_a_remove_are_none() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+    let at = |features: Value| {
+        let params = json!({"features": features, "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+        let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+        let mut at: Vec<[i64; 3]> = markers.iter().map(|m| m.positions[0]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).collect();
+        at.sort_unstable();
+        at
+    };
+    assert_eq!(at(json!(["Remove1"])), Vec::<[i64; 3]>::new());
+    assert_eq!(at(json!(["F", "Remove1"])), [[27500, 20000, 5000], [27500, 40000, 5000]]);
+}
+
+/// #31010: the issue's other surface feature is still refused by a mirror and a pattern, saying
+/// which feature cannot be copied yet: Split Face.
 #[test]
 fn mirror_and_pattern_still_refuse_the_other_surface_features() {
     let mut s = block_with_a_flat_corner();
     let features = s.doc.features.len();
-    for name in ["SplitFace1", "Remove1"] {
+    for name in ["SplitFace1"] {
         for (copy, params) in [
             ("solid.mirror", json!({"features": [name], "plane": "YZ"})),
             ("solid.pattern.circular", json!({"features": [name], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
