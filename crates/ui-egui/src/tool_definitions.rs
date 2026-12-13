@@ -1,7 +1,7 @@
 //! Feature-specific field declarations. Draft bindings are disjoint, including across mode changes.
 use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
-use solidcraft_panel_layout::form::Quantity;
+use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
@@ -9,7 +9,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+            Field::options("feature_options", vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
         ],
         Kind::VertexChamfer { distance, distance2, distance3 } => vec![
             Field::expr("distance", "Distance", distance, "").with_quantity(Quantity::Length),
@@ -39,8 +39,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip)];
+        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
+            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
@@ -171,6 +171,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::SaveMesh { .. }
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
+        | Kind::SdfExport(_)
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }

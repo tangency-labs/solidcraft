@@ -4,8 +4,8 @@
 
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_geom::tess::EvaluateMesh as _;
 use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
 use super::run;
 use crate::*;

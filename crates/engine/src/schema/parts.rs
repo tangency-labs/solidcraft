@@ -403,7 +403,3 @@ pub struct ResizedPart {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "parts_tests.rs"]
-mod tests;

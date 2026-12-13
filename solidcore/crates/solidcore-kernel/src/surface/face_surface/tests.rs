@@ -1003,3 +1003,194 @@ fn recognise_revolved_classifies_analytics_and_barrel() {
         "{monotone:?}"
     );
 }
+
+#[test]
+fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_exact() {
+    use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
+
+    let k = k();
+    let expand_knots = |knots: &[f64], mults: &[usize]| -> Vec<f64> {
+        let mut out = Vec::new();
+        for (&knot, &mult) in knots.iter().zip(mults) {
+            out.extend(core::iter::repeat_n(knot, mult));
+        }
+        out
+    };
+    let make_cylinder = |quarters: usize,
+                         origin: [f64; 3],
+                         heights: &[f64],
+                         lin_knots: &[f64],
+                         lin_mults: &[usize],
+                         top_offset: [f64; 3],
+                         u_circ: bool|
+     -> (Record, [[f64; 2]; 2]) {
+        let r = 4.0;
+        let circ_pt = |i: usize, h: f64, off: [f64; 3]| {
+            let angle = i as f64 * FRAC_PI_4;
+            let rad = if i.is_multiple_of(2) { r } else { r * SQRT_2 };
+            let w = if i.is_multiple_of(2) {
+                1.0
+            } else {
+                FRAC_1_SQRT_2
+            };
+            let px = origin[0] + rad * det::cos(angle) + off[0];
+            let py = origin[1] + rad * det::sin(angle) + off[1];
+            let pz = origin[2] + h + off[2];
+            [px * w, py * w, pz * w, w]
+        };
+        let n_circ = 2 * quarters + 1;
+        let circ_mults: Vec<usize> = (0..=quarters)
+            .map(|i| if i == 0 || i == quarters { 3 } else { 2 })
+            .collect();
+        let circ_knots: Vec<f64> = (0..=quarters).map(|i| i as f64).collect();
+        let circ_expanded = expand_knots(&circ_knots, &circ_mults);
+        let lin_expanded = expand_knots(lin_knots, lin_mults);
+        let (u_knots, v_knots, homogeneous) = if u_circ {
+            let rows = (0..n_circ)
+                .map(|i| {
+                    heights
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &h)| {
+                            let off = if j + 1 == heights.len() {
+                                top_offset
+                            } else {
+                                [0.0; 3]
+                            };
+                            circ_pt(i, h, off)
+                        })
+                        .collect()
+                })
+                .collect();
+            (circ_expanded, lin_expanded, rows)
+        } else {
+            let rows = heights
+                .iter()
+                .enumerate()
+                .map(|(j, &h)| {
+                    let off = if j + 1 == heights.len() {
+                        top_offset
+                    } else {
+                        [0.0; 3]
+                    };
+                    (0..n_circ).map(|i| circ_pt(i, h, off)).collect()
+                })
+                .collect();
+            (lin_expanded, circ_expanded, rows)
+        };
+        let domain = [
+            [*u_knots.first().unwrap(), *u_knots.last().unwrap()],
+            [*v_knots.first().unwrap(), *v_knots.last().unwrap()],
+        ];
+        (
+            Record::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            },
+            domain,
+        )
+    };
+
+    for (u_circ, heights, expected_flip) in [
+        (true, &[0.0, 5.0][..], false),
+        (true, &[5.0, 0.0][..], true),
+        (false, &[0.0, 5.0][..], true),
+        (false, &[5.0, 0.0][..], false),
+    ] {
+        let (rec, dom) = make_cylinder(
+            10,
+            [0.0; 3],
+            heights,
+            &[0.0, 1.0],
+            &[2, 2],
+            [0.0; 3],
+            u_circ,
+        );
+        let got = recognise_revolved(&k, &rec, dom).unwrap();
+        assert!(
+            matches!(got, Some((Record::Cylinder { radius, .. }, flip)) if (radius - 4.0).abs() < 1e-6 && flip == expected_flip),
+            "u_circ={u_circ} heights={heights:?}: {got:?}"
+        );
+    }
+
+    // Continuous multi-span extrusion (`k == 1` interior) promotes cleanly.
+    let (cont, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 2.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 1, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &cont, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+
+    // Discontinuous linear knots (`k == 2` interior in degree 1) encode bands and stay NURBS.
+    let (disc, dom) = make_cylinder(
+        10,
+        [0.0; 3],
+        &[0.0, 1.0, 10.0, 11.0],
+        &[0.0, 0.5, 1.0],
+        &[2, 2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(recognise_revolved(&k, &disc, dom).unwrap().is_none());
+
+    // Far from the origin (`|p0| = 1e6`), exact cylinder promotes while a `1e-4` drift rejects.
+    let (far_exact, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [0.0; 3],
+        true,
+    );
+    assert!(matches!(
+        recognise_revolved(&k, &far_exact, dom).unwrap(),
+        Some((Record::Cylinder { radius, .. }, false)) if (radius - 4.0).abs() < 1e-6
+    ));
+    let (far_drifted, dom) = make_cylinder(
+        10,
+        [1.0e6, 0.0, 0.0],
+        &[0.0, 5.0],
+        &[0.0, 1.0],
+        &[2, 2],
+        [1.0e-4, 0.0, 0.0],
+        true,
+    );
+    assert!(recognise_revolved(&k, &far_drifted, dom).unwrap().is_none());
+}
+
+/// A revolution placed far from the world origin keeps its profile's radius when its meridian is
+/// turned into the canonical half-plane (#27204): a line 10 from the axis k = (0.768, -0.576,
+/// 0.28) through C = (1e5, -2e5, 5e4), 12.5 either side of C along it. The frame's origin stays
+/// beside the profile, not at the foot of the world origin on the axis 206 000 mm away (C·k =
+/// 76 800 + 115 200 + 14 000), so the turned line's ends are still 10 from the axis to the
+/// rounding of coordinates near 2.2e5. A guard: it passes on main as well.
+#[test]
+fn a_revolution_far_from_the_origin_keeps_its_radius_in_the_canonical_half_plane() {
+    let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);
+    let k = Vec3::new(0.768, -0.576, 0.28);
+    // square to k: 0.6 · 0.768 - 0.8 · 0.576 = 0
+    let side = Vec3::new(0.6, 0.8, 0.0) * 10.0;
+    let at = |p: Vec3| [p.x, p.y, p.z];
+    let line = Curve::Line {
+        start: at(c - k * 12.5 + side),
+        end: at(c + k * 12.5 + side),
+    };
+    let (origin, axis, turned) = canonical_revolution(c, k, &line).unwrap();
+    let Curve::Line { start, end } = turned else {
+        panic!("a line: {turned:?}");
+    };
+    for p in [start, end] {
+        let d = Vec3::new(p[0], p[1], p[2]) - origin;
+        let radius = (d - axis * d.dot(axis)).length();
+        assert!((radius - 10.0).abs() <= 1e-9, "radius {radius}");
+    }
+}

@@ -369,7 +369,13 @@ fn design_with_sheet_sketches() -> Document {
         d.units = Units::Fixed { unit: "in".into() };
         // Identical sketch ids in different drawings are legal: the namespace
         // is drawing-local, just as the curve/point ids are sketch-local.
-        d.sketches.push(Arc::new(SheetSketch { id: shared_id, owner: Owner::Sheet(d.sheets[0].id), name: format!("Outline {i}"), sketch }));
+        d.sketches.push(Arc::new(SheetSketch {
+            id: shared_id,
+            owner: Owner::Sheet(d.sheets[0].id),
+            name: format!("Outline {i}"),
+            sketch,
+            format: false,
+        }));
         d.validate().unwrap();
     }
     doc

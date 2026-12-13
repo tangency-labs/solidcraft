@@ -37,10 +37,10 @@
 //! **The coefficients' error** (Higham, *Accuracy and Stability of Numerical Algorithms*,
 //! 2nd ed., section 3.1, `gamma_n = n u / (1 - n u)`), carried as one absolute bound per
 //! homogeneous coefficient, as [`crate::query::distance_bound`] carries it:
-//! - the surface's patches: their own error from [`pieces_about`] (the form's, the
+//! - the surface's patches: their own error from [`BezierPatches::piece_about`] (the form's, the
 //!   extraction's and the translation's);
 //! - the rail's spans: the extraction's where it inserts knots (`gamma_(16 r)` of the net's
-//!   largest coefficient, the bound [`pieces_about`] takes for a surface's), and the
+//!   largest coefficient, the bound [`BezierPatches::of`] takes for a surface's), and the
 //!   translation's, `gamma_2 (|x| + |p| w)` per coordinate;
 //! - each restriction: at most two de Casteljau splits each way, each adding
 //!   `gamma_(2 (du + dv) + 4)` of the largest coefficient and its error (the bound
@@ -69,8 +69,13 @@
 //! most [`MAX_SEGMENTS`] pieces in all (past them the span is not proved: an infinite bound).
 //! A piece whose rail middle is itself farther than the tolerance from the surface (by its
 //! projection, which only steers here) is not halved: no correspondence brings it within the
-//! tolerance, and its bound stands. The largest bound over the pieces is returned: the
-//! caller decides (a station there, or a refusal).
+//! tolerance, and its bound stands. Nor is a piece with an end farther than the tolerance from
+//! its rail point (by a point evaluation of each, which also only steers): that end (mostly a
+//! cut's node, placed on the line, so off the rail by the slide) stays an end of one half, and
+//! `D` there is the first or last control point of that half's bound (#25084: on a loft whose surface has knot lines close together along the rail, each
+//! halving crossed them again, and the cuts' new nodes were halved until the pieces ran out).
+//! The largest bound over the pieces is returned: the caller decides (a station there, or a
+//! refusal).
 //!
 //! **Across a closed surface's seam.** Where the surface closes on itself in a direction (its
 //! two boundary curves there within the kernel's zone tolerance, by
@@ -90,6 +95,9 @@
 //! [`meridian_collapse`]'s, at most [`MAX_COLLAPSE_HALVINGS`] deep and
 //! [`MAX_COLLAPSE_PIECES`] in all).
 
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
@@ -99,7 +107,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::distance_bound::{BezierPatches, Piece};
 use crate::surface::surface::Surface;
 
 const OP: &str = "nurbs::certificate";
@@ -399,14 +407,18 @@ struct Segment {
     depth: usize,
 }
 
-/// Per direction (u, then v) the ends of the patches' domain where the surface closes on
-/// itself across them: its two boundary curves in that direction within `zone` by
-/// [`Surface::is_closed`] over that domain (module docs, "Across a closed surface's seam").
-/// `None` for a direction that does not close.
-fn seams(k: &Kernel, surf: &Surface, pieces: &[Piece], zone: f64) -> Result<[Option<[f64; 2]>; 2]> {
+/// Per direction (u, then v) the ends of the patches' domain (`rects`, their rectangles) where
+/// the surface closes on itself across them: its two boundary curves in that direction within
+/// `zone` by [`Surface::is_closed`] over that domain (module docs, "Across a closed surface's
+/// seam"). `None` for a direction that does not close.
+fn seams(
+    k: &Kernel,
+    surf: &Surface,
+    rects: &[[f64; 4]],
+    zone: f64,
+) -> Result<[Option<[f64; 2]>; 2]> {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for piece in pieces {
-        let [u0, u1, v0, v1] = piece.uv;
+    for &[u0, u1, v0, v1] in rects {
         lo = [lo[0].min(u0), lo[1].min(v0)];
         hi = [hi[0].max(u1), hi[1].max(v1)];
     }
@@ -487,10 +499,28 @@ fn across_seam(seg: Segment, seams: &[Option<[f64; 2]>; 2]) -> Option<Vec<Segmen
     None
 }
 
-/// `seg` cut where it crosses a knot line of `pieces` or a knot of `rail_knots`, the cut's
-/// crossing coordinate set to the knot itself (so a cut is not cut again); `None` where it
-/// crosses none.
-fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment>> {
+/// The knot lines of the patches (`rects`, their rectangles): each value once, the u lines,
+/// then the v lines, in order. A line is the end of the patch before it and the start of the
+/// one after it, and of every patch across the other direction: once each, a piece is cut
+/// once where it crosses it, not into points between cuts at the same line.
+fn knot_lines(rects: &[[f64; 4]]) -> [Vec<f64>; 2] {
+    let mut lines = [Vec::new(), Vec::new()];
+    for &[u0, u1, v0, v1] in rects {
+        let [us, vs] = &mut lines;
+        us.extend([u0, u1]);
+        vs.extend([v0, v1]);
+    }
+    for line in &mut lines {
+        line.sort_by(f64::total_cmp);
+        line.dedup();
+    }
+    lines
+}
+
+/// `seg` cut where it crosses a knot line of the patches (`lines`, [`knot_lines`]) or a knot of
+/// `rail_knots`, the cut's crossing coordinate set to the knot itself (so a cut is not cut
+/// again); `None` where it crosses none.
+fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Segment>> {
     // each crossing: its fraction along the segment, and which coordinate is the knot
     let mut cuts: Vec<(f64, usize, f64)> = Vec::new();
     let mut cross = |x0: f64, x1: f64, knot: f64, which: usize| {
@@ -498,14 +528,12 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
             cuts.push(((knot - x0) / (x1 - x0), which, knot));
         }
     };
-    for piece in pieces {
-        let [u0, u1, v0, v1] = piece.uv;
-        for knot in [u0, u1] {
-            cross(seg.uv0.x, seg.uv1.x, knot, 0);
-        }
-        for knot in [v0, v1] {
-            cross(seg.uv0.y, seg.uv1.y, knot, 1);
-        }
+    let [us, vs] = lines;
+    for &knot in us {
+        cross(seg.uv0.x, seg.uv1.x, knot, 0);
+    }
+    for &knot in vs {
+        cross(seg.uv0.y, seg.uv1.y, knot, 1);
     }
     for &knot in rail_knots {
         cross(seg.t0, seg.t1, knot, 2);
@@ -546,22 +574,30 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
     Some(out)
 }
 
-/// The proved bound of the distance between the surface `surf` and the rail `rail_curve`
-/// (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b` (module docs).
+/// The proved bound of the distance between the surface `surf` (its Bézier patches `patches`,
+/// [`BezierPatches::of`], decomposed once by a caller that bounds many spans on it) and the rail
+/// `rail_curve` (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b`
+/// (module docs).
+/// A patch is translated about `p` only when a piece of the correspondence lies in it: a span
+/// meets a few of a surface's patches, and each piece is the same bits as among every patch
+/// translated ([`BezierPatches::pieces_about`] without a box).
 /// The correspondence starts as the line between them (the short way across a closed
 /// surface's seam where they lie on either side of it); a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
 /// surface (by projection, not trusted: the bound holds for any correspondence), at most
-/// [`MAX_HALVINGS`] times (module docs). Returns the largest bound over the pieces.
+/// [`MAX_HALVINGS`] times, unless an end of it or the rail's middle is farther than `tol` from
+/// the other (module docs). Returns the largest bound over the pieces.
 ///
 /// # Errors
 ///
-/// `Unsupported` for a surface or rail whose weights are not proved positive, or a node
+/// `Unsupported` for a rail whose weights are not proved positive, a patch the span's pieces
+/// lie in whose weights are not (a patch the span does not meet is not read), or a node
 /// outside the surface's patches; those of the pieces and evaluations.
 #[allow(clippy::too_many_arguments)]
 pub fn span_bound(
     k: &Kernel,
     surf: &Surface,
+    patches: &BezierPatches,
     rail_curve: &crate::curve::curve::Curve,
     rail: &RailSpans,
     p: Point3,
@@ -569,8 +605,30 @@ pub fn span_bound(
     b: Node,
     tol: f64,
 ) -> Result<f64> {
-    let (pieces, slack) = pieces_about(k, surf, None, p)?;
-    let seams = seams(k, surf, &pieces, k.tolerances.zone_tol_3d)?;
+    let rail_at = |t| rail_curve.evaluate_point(k, t);
+    Ok(bound_reaching(k, surf, patches, &rail_at, rail, p, a, b, tol)?.0)
+}
+
+/// [`span_bound`], and how many of the surface's patches it translated about `p`; `rail_at` the
+/// rail curve's point at a parameter.
+#[allow(clippy::too_many_arguments)]
+fn bound_reaching(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+) -> Result<(f64, usize)> {
+    let rects = patches.rectangles()?;
+    let slack = patches.slack();
+    // the patches translated about `p`, each on the first piece that lies in it
+    let mut reached: BTreeMap<usize, Piece> = BTreeMap::new();
+    let seams = seams(k, surf, &rects, k.tolerances.zone_tol_3d)?;
+    let lines = knot_lines(&rects);
     let bi = Binomials::new();
     let rail_knots = rail.knots();
     let mut worst = 0.0_f64;
@@ -586,26 +644,29 @@ pub fn span_bound(
         // past its most pieces the span is not proved: an infinite bound (the caller adds a
         // station there, or refuses)
         let Some(left) = budget.checked_sub(1) else {
-            return Ok(f64::INFINITY);
+            return Ok((f64::INFINITY, reached.len()));
         };
         budget = left;
         if let Some(parts) = across_seam(seg, &seams) {
             work.extend(parts);
             continue;
         }
-        if let Some(parts) = cut(seg, &pieces, &rail_knots) {
+        if let Some(parts) = cut(seg, &lines, &rail_knots) {
             work.extend(parts);
             continue;
         }
         let uv_mid = Point2::new(0.5 * (seg.uv0.x + seg.uv1.x), 0.5 * (seg.uv0.y + seg.uv1.y));
         let t_mid = 0.5 * (seg.t0 + seg.t1);
-        let piece = pieces
+        let index = rects
             .iter()
-            .find(|q| {
-                let [u0, u1, v0, v1] = q.uv;
+            .position(|&[u0, u1, v0, v1]| {
                 u0 <= uv_mid.x && uv_mid.x <= u1 && v0 <= uv_mid.y && uv_mid.y <= v1
             })
             .ok_or_else(|| failed("a node outside the surface's patches"))?;
+        let piece = match reached.entry(index) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(patches.piece_about(index, p)?),
+        };
         let (range, span) = rail
             .spans
             .iter()
@@ -615,11 +676,25 @@ pub fn span_bound(
             piece, span, *range, rail.err, seg.uv0, seg.uv1, seg.t0, seg.t1, &bi,
         )? + slack;
         if bound > tol && seg.depth < MAX_HALVINGS {
+            // An end farther than the tolerance from its rail point (a cut's node on the line
+            // where the correspondence slides, or any other) stays an end of one half, and `D`
+            // there is the first or last control point of that half's bound: no halving brings
+            // it within the tolerance, so the piece's bound stands (the caller adds a station
+            // there). The distance only steers, as the rail middle's below: an end that does not
+            // evaluate is taken as on the rail, and the piece is halved as before.
+            let off = |uv: Point2, t: f64| match (surf.evaluate_point(k, uv), rail_at(t)) {
+                (Ok(on_surface), Ok(on_rail)) => on_surface.distance(on_rail) > tol,
+                _ => false,
+            };
+            if off(seg.uv0, seg.t0) || off(seg.uv1, seg.t1) {
+                worst = worst.max(bound);
+                continue;
+            }
             // the rail's middle found on the surface: the new node (its line midpoint where the
             // projection fails). Where the rail's middle is itself farther than the tolerance
             // from the surface, no correspondence can bring the piece within it: halving would
             // only spend pieces, so the piece's bound stands (the caller adds a station there).
-            let q = rail_curve.evaluate_point(k, t_mid)?;
+            let q = rail_at(t_mid)?;
             let found = node_on(k, surf, q).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
@@ -645,7 +720,17 @@ pub fn span_bound(
         }
         worst = worst.max(bound);
     }
-    Ok(worst)
+    Ok((worst, reached.len()))
+}
+
+/// The Bézier patches of `surf` that [`span_bound`] takes, decomposed once for every span a
+/// caller bounds on it ([`BezierPatches::of`]).
+///
+/// # Errors
+///
+/// Those of [`BezierPatches::of`].
+pub fn patches_of(k: &Kernel, surf: &Surface) -> Result<BezierPatches> {
+    BezierPatches::of(k, surf)
 }
 
 /// The surface's point nearest `q` that the certificate starts from, and its parameters: a
@@ -2195,5 +2280,215 @@ mod seam_tests {
         for bad in [1.5, -0.5, f64::NAN, f64::INFINITY] {
             assert!(parts(seg((0.25, 0.125), (0.75, bad)), &V_CLOSED).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod halving_tests {
+    #![allow(clippy::unwrap_used)] // test helpers
+    use super::*;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+
+    /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in `spans` even spans along u.
+    fn plane(spans: u32) -> Surface {
+        lifted(spans, spans + 1, 0.0)
+    }
+
+    /// [`plane`] with its control points from column `from` on lifted to `z`: the same patches
+    /// below `u = (from - 1) / spans`, others above it.
+    fn lifted(spans: u32, from: u32, z: f64) -> Surface {
+        let n = f64::from(spans);
+        let mut u = vec![0.0];
+        u.extend((0..=spans).map(|i| f64::from(i) / n));
+        u.push(1.0);
+        let net = (0..=spans)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / n;
+                let z = if i >= from { z } else { 0.0 };
+                vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 10.0, z, NOW)]
+            })
+            .collect();
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// [`plane`] in `spans` even spans along u and `rows` along v.
+    fn grid(spans: u32, rows: u32) -> Surface {
+        let (n, m) = (f64::from(spans), f64::from(rows));
+        let knots = |n: u32| {
+            let mut k = vec![0.0];
+            k.extend((0..=n).map(|i| f64::from(i) / f64::from(n)));
+            k.push(1.0);
+            k
+        };
+        let net = (0..=spans)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / n;
+                (0..=rows)
+                    .map(|j| CPoint::new(x, 10.0 * f64::from(j) / m, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, knots(spans), knots(rows)).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The line y = 5 on the plane, from x = 0 to 100, with x = 50 t + 50 t^2: a rail whose
+    /// parameter runs at a speed of its own, 50 at its start and 150 at its end.
+    fn rail() -> NurbCurve {
+        let pw = [[0.0, 5.0], [25.0, 5.0], [100.0, 5.0]]
+            .iter()
+            .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// The bound of the span between the rail's ends on the plane in `spans` spans.
+    fn bound_on(spans: u32) -> f64 {
+        bound_over(&plane(spans))
+    }
+
+    /// The bound of the span between the rail's ends on `surf`.
+    fn bound_over(surf: &Surface) -> f64 {
+        let k = Kernel::default();
+        let nurb = rail();
+        let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let start = Point3::new(0.0, 5.0, 0.0);
+        let spans = RailSpans::about(&nurb, start).unwrap();
+        let a = Node {
+            t: 0.0,
+            uv: Point2::new(0.0, 0.5),
+        };
+        let b = Node {
+            t: 1.0,
+            uv: Point2::new(1.0, 0.5),
+        };
+        let patches = BezierPatches::of(&k, surf).unwrap();
+        span_bound(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// The bound on `surf` of the rail's span from `t = 0.1` to `0.2`, x from 5.5 to 12, its
+    /// nodes the rail's points there on [`plane`].
+    fn short_span_on(surf: &Surface) -> f64 {
+        short_span_reaching(surf).0
+    }
+
+    /// [`short_span_on`]'s bound by [`bound_reaching`] ([`span_bound`]'s own), with the count of
+    /// patches it translated.
+    fn short_span_reaching(surf: &Surface) -> (f64, usize) {
+        let k = Kernel::default();
+        let nurb = rail();
+        let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let start = Point3::new(5.5, 5.0, 0.0);
+        let spans = RailSpans::about(&nurb, start).unwrap();
+        let a = Node {
+            t: 0.1,
+            uv: Point2::new(0.055, 0.5),
+        };
+        let b = Node {
+            t: 0.2,
+            uv: Point2::new(0.12, 0.5),
+        };
+        let patches = BezierPatches::of(&k, surf).unwrap();
+        let rail_at = |t| rail_curve.evaluate_point(&k, t);
+        bound_reaching(&k, surf, &patches, &rail_at, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// A span's correspondence runs between its nodes, here x from 5.5 to 12 on the plane in 64
+    /// spans of 1.5625: it meets only the patches from x = 4.6875 to 12.5. The bound is made
+    /// from the patches it meets, so it is the same bits on a plane whose patches past x = 48.4
+    /// are lifted 1000 off it (#25084: a railed loft's one wall holds every span's patches,
+    /// and each span's bound took all of them).
+    #[test]
+    fn a_span_is_bounded_by_the_patches_it_meets_alone() {
+        let flat = short_span_on(&plane(64));
+        let far_lifted = short_span_on(&lifted(64, 32, 1000.0));
+        assert!(flat.is_finite(), "not bounded: {flat}");
+        assert_eq!(
+            flat.to_bits(),
+            far_lifted.to_bits(),
+            "{flat} against {far_lifted}"
+        );
+    }
+
+    /// A piece is cut once at each knot line it crosses: from u = 0.055 to 0.12 on the plane in
+    /// 64 spans it crosses the lines at 4/64, 5/64, 6/64 and 7/64, so it is cut into 5 parts
+    /// from its start to its end through those lines, each of some length. A line is the end of
+    /// the patch before it and the start of the one after it (and of every patch across the
+    /// surface's other direction): a part between two cuts at the same line is a point, already
+    /// an end of the parts either side of it, and bounding it again only spends work (#25084: 95%
+    /// of the pieces a railed loft's one wall bounded were such points).
+    #[test]
+    fn a_piece_is_cut_once_at_each_knot_line_it_crosses() {
+        let k = Kernel::default();
+        let patches = BezierPatches::of(&k, &plane(64)).unwrap();
+        let rects = patches.rectangles().unwrap();
+        let seg = Segment {
+            uv0: Point2::new(0.055, 0.5),
+            t0: 0.0,
+            uv1: Point2::new(0.12, 0.5),
+            t1: 1.0,
+            depth: 0,
+        };
+        let parts = cut(seg, &knot_lines(&rects), &[]).unwrap();
+        let ends: Vec<f64> = parts.iter().map(|p| p.uv1.x).collect();
+        assert_eq!(ends, [4.0 / 64.0, 5.0 / 64.0, 6.0 / 64.0, 7.0 / 64.0, 0.12]);
+        assert_eq!(parts.first().unwrap().uv0.x, 0.055);
+        for w in parts.windows(2) {
+            assert_eq!(w[0].uv1.x, w[1].uv0.x, "the parts follow on");
+        }
+    }
+
+    /// The rail from x = 0 to 100 crosses the 255 knot lines of a plane in 256 spans along u, and
+    /// each line is an edge of the 129 patches across v on either side of it: cut once at each
+    /// line, the span is 256 pieces, well inside [`MAX_SEGMENTS`], and bounded. Cut once for every
+    /// patch edge at a line, 2 * 129 times, it was 65 791 parts, points between equal cuts but
+    /// each spending the budget, past [`MAX_SEGMENTS`] and not proved: an infinite bound.
+    #[test]
+    fn a_span_across_many_patch_rows_is_bounded() {
+        let bound = bound_over(&grid(256, 129));
+        assert!(bound.is_finite(), "not bounded: {bound}");
+    }
+
+    /// The same span translates only the patches it meets, the 5 from x = 4.6875 to 12.5 of the
+    /// plane's 64 (#25084: each span of a railed loft's one wall translated every patch of the
+    /// wall about its point).
+    #[test]
+    fn a_span_translates_only_the_patches_it_meets() {
+        let (bound, reached) = short_span_reaching(&plane(64));
+        assert!(bound.is_finite(), "not bounded: {bound}");
+        assert_eq!(reached, 5, "patches translated");
+    }
+
+    /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
+    /// the rail's parameter at its own, so the correspondence slides along the rail by
+    /// `100 tau - (50 tau + 50 tau^2) = 50 tau (1 - tau)`, 12.5 at its middle. The piece is cut
+    /// at each of the plane's 63 knot lines, and each cut's node, on the line and at the rail's
+    /// parameter there, is off the rail by that slide: every piece has an end farther than the
+    /// tolerance from the rail. A piece's bound holds the distance at its ends, so no
+    /// halving brings such a piece within the tolerance: the bound is of the pieces as cut, at
+    /// least the 12.5 of the middle node and finite, not the budget of pieces spent on
+    /// halvings that cannot lower it (#25084: a four-rail loft's skin, its knot lines close
+    /// together along its rails, spent the budget on such spans round after round).
+    #[test]
+    fn a_piece_with_an_end_off_the_rail_is_not_halved() {
+        let bound = bound_on(64);
+        assert!(bound.is_finite(), "the halvings spent the budget");
+        assert!(bound >= 12.5, "below the middle node's distance: {bound}");
+    }
+
+    /// The same span on the plane in one span: no knot line, so every piece's ends are the
+    /// rail's own points (its ends, then each halving's node, the rail's middle projected onto
+    /// the plane, exact here). Each halving quarters the slide, a quadratic in `tau`, so after
+    /// `d` halvings a piece's slide is at most `12.5 / 4^d` and its Bernstein coefficients at
+    /// most twice that: within the tolerance 0.01 from `d = 6`, well inside [`MAX_HALVINGS`].
+    /// The pieces are still halved to the tolerance where their ends lie on the rail.
+    #[test]
+    fn a_piece_with_its_ends_on_the_rail_is_halved_within_the_tolerance() {
+        let bound = bound_on(1);
+        assert!(bound <= 0.01, "not halved within the tolerance: {bound}");
     }
 }

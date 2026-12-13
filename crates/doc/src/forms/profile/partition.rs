@@ -48,13 +48,13 @@ pub(super) fn display_mesh(
         return Err(invalid("Surface display lost its canonical native edge order"));
     }
     let native_curves = kernel::edge_geometry(&native, &(0..native.edge_count()).collect::<Vec<_>>())?;
-    let native_owners = native
-        .record()
-        .edges
-        .iter()
+    let topology = native.topology();
+    let native_owners = (0..topology.edge_count())
         .map(|edge| {
-            edge.uses
-                .iter()
+            topology
+                .edge_uses(edge)
+                .into_iter()
+                .flatten()
                 .map(|use_| roots.get(use_.face as usize).copied().ok_or_else(|| invalid("Surface display edge lost its cell owner")))
                 .collect::<Result<BTreeSet<_>>>()
         })
@@ -113,10 +113,10 @@ pub(super) fn display_mesh(
         if *reverse {
             curve.reverse();
         }
-        let record = native.record().edges.get(*id).ok_or_else(|| invalid("missing native guide interval"))?;
-        let face = record.uses.first().ok_or_else(|| invalid("missing native guide face"))?.face;
+        let interval = native.edge_exact(*id).ok_or_else(|| invalid("missing native guide interval"))?.interval;
+        let face = native.topology().edge_uses(*id).and_then(|mut uses| uses.next()).ok_or_else(|| invalid("missing native guide face"))?.face;
         let native_edge = u32::try_from(*id).map_err(|_| invalid("native guide index overflow"))?;
-        let [a_parameter, b_parameter] = if *reverse { [record.interval[1], record.interval[0]] } else { record.interval };
+        let [a_parameter, b_parameter] = if *reverse { [interval[1], interval[0]] } else { interval };
         routes.push(super::super::NativeGuide {
             edge: [a, b],
             pieces: vec![kernel::DisplayGuide {

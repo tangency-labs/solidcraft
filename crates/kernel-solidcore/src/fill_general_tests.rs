@@ -3,10 +3,12 @@
 //! against the analytic surface the loop was cut from, or against a quadrature of the fitted
 //! surface itself, never against the mesher alone.
 
+use cad_geom::det::DetMath;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::brep::{self as b};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
 use super::{PATCH_ANGLE_TOL_DEG, PatchReport, PatchSpec, face_tolerance, patch_edges_report};
 use crate::body::Body;
@@ -16,7 +18,7 @@ use crate::{BoolOp, boolean, box_solid, copy_faces, cylinder, extrude, measure, 
 /// A body's faces as surfaces over their parameter boxes, with the (u, v) polygon of each face's
 /// loops (its exact pcurves, sampled).
 struct Faces {
-    faces: Vec<(SurfaceEval, [[f64; 2]; 2], Vec<Vec<[f64; 2]>>)>,
+    faces: Vec<(ExactSurface, [[f64; 2]; 2], Vec<Vec<[f64; 2]>>)>,
 }
 
 impl Faces {
@@ -46,7 +48,7 @@ impl Faces {
                         b::Loop::Vertex { .. } => None,
                     })
                     .collect();
-                (SurfaceEval::new(f.parameters()).unwrap(), f.domain, polys)
+                (ExactSurface::new(f.parameters()).unwrap(), f.domain, polys)
             })
             .collect();
         Faces { faces }
@@ -111,7 +113,7 @@ fn rim_points(body: &Body, per: usize) -> Vec<Vec3> {
     let r = body.record();
     let mut out = Vec::new();
     for e in r.edges.iter().filter(|e| e.uses.len() == 1) {
-        let c = CurveEval::new(e.parameters()).unwrap();
+        let c = ExactCurve::read(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         for k in 0..per {
             out.push(c.point(t0 + (t1 - t0) * (k as f64 + 0.5) / per as f64).unwrap());
@@ -140,7 +142,7 @@ fn along_the_loop(fill: &Body, normal: &dyn Fn(Vec3) -> Vec3, curvature: &dyn Fn
         gap = gap.max(q.dist(*p));
         let n = patch_normal(k, uv);
         let want = normal(*p) * sign;
-        angle = angle.max(n.dot(want).clamp(-1.0, 1.0).acos().to_degrees());
+        angle = angle.max(n.dot(want).clamp(-1.0, 1.0).det_acos().to_degrees());
         // Across the loop: the tangent-plane direction square to the rim.
         let next = pts.get(i + 1).or(pts.get(i.wrapping_sub(1))).copied().unwrap();
         let t = (next - *p).normalized().unwrap();
@@ -245,7 +247,7 @@ fn free_edge_points(body: &Body) -> Vec<Vec3> {
         .edges
         .iter()
         .filter(|e| e.uses.len() == 1)
-        .map(|e| CurveEval::new(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
+        .map(|e| ExactCurve::read(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
         .collect::<Vec<_>>();
     // In a fixed order.
     points.sort_by(|a, b| (a.z, a.y, a.x).partial_cmp(&(b.z, b.y, b.x)).unwrap());
@@ -382,23 +384,23 @@ fn per_edge_continuity_and_hostile_specs() {
 fn seam_jumps(open: &Body, fill: &Body) -> Vec<[f64; 4]> {
     use solidcraft_geom::linkage::surface_jet;
     let (ro, rf) = (open.record(), fill.record());
-    let normal = |s: &SurfaceEval, uv: [f64; 2]| {
+    let normal = |s: &ExactSurface, uv: [f64; 2]| {
         let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
         su.cross(sv).normalized().unwrap()
     };
     let mut out = Vec::new();
     for e in &rf.edges {
-        let curve = CurveEval::new(e.parameters()).unwrap();
+        let curve = ExactCurve::read(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
-        let on_fill = SurfaceEval::new(rf.faces[e.uses[0].face as usize].parameters()).unwrap();
+        let on_fill = ExactSurface::new(rf.faces[e.uses[0].face as usize].parameters()).unwrap();
         // The face of `open` whose own free edge this is.
         let mid = curve.point(0.5 * (t0 + t1)).unwrap();
         let near = |x: &b::Edge| {
-            let c = CurveEval::new(x.parameters()).unwrap();
+            let c = ExactCurve::read(x.parameters()).unwrap();
             (0..=32).map(|k| c.point(x.interval[0] + (x.interval[1] - x.interval[0]) * k as f64 / 32.0).unwrap().dist(mid)).fold(f64::MAX, f64::min)
         };
         let beside = ro.edges.iter().filter(|x| x.uses.len() == 1).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap();
-        let on_open = SurfaceEval::new(ro.faces[beside.uses[0].face as usize].parameters()).unwrap();
+        let on_open = ExactSurface::new(ro.faces[beside.uses[0].face as usize].parameters()).unwrap();
         let mut worst = [0.0f64; 4];
         for i in 0..=20 {
             let (p, d) = curve.derivs(t0 + (t1 - t0) * (0.3 + 0.4 * i as f64 / 20.0)).unwrap();
@@ -406,8 +408,11 @@ fn seam_jumps(open: &Body, fill: &Body) -> Vec<[f64; 4]> {
             let na = normal(&on_fill, ua);
             let nb = normal(&on_open, ub) * normal(&on_open, ub).dot(na).signum();
             let w = na.cross(d.normalized().unwrap()).normalized().unwrap();
-            let (ja, jb) = (surface_jet(&on_fill, ua, na, w, 4).unwrap(), surface_jet(&on_open, ub, nb, w, 4).unwrap());
-            worst[0] = worst[0].max(na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees());
+            let (ja, jb) = (
+                surface_jet(&crate::record_geometry::SurfaceRef(&on_fill), ua, na, w, 4).unwrap(),
+                surface_jet(&crate::record_geometry::SurfaceRef(&on_open), ub, nb, w, 4).unwrap(),
+            );
+            worst[0] = worst[0].max(na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees());
             for k in 2..=4 {
                 worst[k - 1] = worst[k - 1].max((ja.form(k, [0.0, 1.0]).unwrap() - jb.form(k, [0.0, 1.0]).unwrap()).abs());
             }
@@ -498,4 +503,94 @@ fn a_corner_of_three_rounds_patched_g3_holds_the_curvature_change_a_g2_patch_doe
     let top = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(10.0, 5.0, 10.0), Vec3::new(5.0, 10.0, 10.0), Vec3::new(0.0, 5.0, 10.0)];
     let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     assert!(patch_edges_report(&b, &top, &spec(Continuity::G3)).is_err());
+}
+
+/// The height jets the fill's linkage reads ([`solidcraft_geom::linkage::surface_jet`]), on the
+/// kernel's surface evaluator.
+mod linkage {
+    use cad_geom::det::DetMath;
+    use solidcore_ops::eval_surface::ExactSurface;
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::{Frame, Surface};
+    use solidcraft_geom::linkage::surface_jet;
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::form;
+
+    fn frame() -> Frame {
+        Frame { origin: [1.0, -2.0, 0.5], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
+    }
+
+    /// A sphere of radius `r` as a height over its tangent plane along the outward normal:
+    /// `H(x) = √(r² − |x|²) − r`, so `H₂(a) = −|a|²/r`, `H₃ = 0`, `H₄(a) = −3|a|⁴/r³`.
+    #[test]
+    fn a_sphere_is_a_height_whose_forms_are_its_radius_s() {
+        let r = 7.0;
+        let s = ExactSurface::new(&Surface::Sphere { frame: frame(), radius: r }).unwrap();
+        for uv in [[0.3, 0.2], [2.0, -0.9], [4.5, 1.1]] {
+            let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
+            let n = su.cross(sv).normalized().unwrap();
+            let w = (su + sv * 0.5).normalized().unwrap();
+            let jet = surface_jet(&crate::record_geometry::SurfaceRef(&s), uv, n, w, 4).unwrap();
+            for (a, len2) in [([1.0, 0.0], 1.0), ([0.0, 1.0], 1.0), ([1.0, 1.0], 2.0), ([0.6, -0.8], 1.0)] {
+                assert!((jet.form(2, a).unwrap() + len2 / r).abs() < 1e-12, "H2 at {uv:?} along {a:?}");
+                assert!(jet.form(3, a).unwrap().abs() < 1e-11, "H3 at {uv:?} along {a:?}");
+                assert!((jet.form(4, a).unwrap() + 3.0 * len2 * len2 / r.det_powi(3)).abs() < 1e-11, "H4 at {uv:?} along {a:?}");
+            }
+        }
+    }
+
+    /// A cylinder bends across its axis only: the height depends on the component round it, as the
+    /// circle's `√(r² − x²) − r` does; along its axis it is straight.
+    #[test]
+    fn a_cylinder_bends_round_its_axis_and_not_along_it() {
+        let r = 4.0;
+        let s = ExactSurface::new(&Surface::Cylinder { frame: frame(), radius: r }).unwrap();
+        let uv = [0.7, 3.0];
+        let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
+        let n = su.cross(sv).normalized().unwrap();
+        // w along the axis: t = n × w runs round the cylinder.
+        let jet = surface_jet(&crate::record_geometry::SurfaceRef(&s), uv, n, sv.normalized().unwrap(), 4).unwrap();
+        let around = [1.0, 0.0];
+        assert!((jet.form(2, around).unwrap().abs() - 1.0 / r).abs() < 1e-12);
+        assert!((jet.form(4, around).unwrap().abs() - 3.0 / r.det_powi(3)).abs() < 1e-11);
+        for m in 2..=4 {
+            assert!(jet.form(m, [0.0, 1.0]).unwrap().abs() < 1e-12, "straight along the axis: H{m}");
+        }
+    }
+
+    /// The same cylinder on its NURBS form (rational quadratic arcs, as SMLib holds it) has the same
+    /// jet: the height is the surface's, whatever its parameterisation.
+    #[test]
+    fn a_cylinder_and_its_nurbs_form_have_one_jet() {
+        let label = Surface::Cylinder { frame: frame(), radius: 4.0 };
+        let (form, _) = form::surface(&label, [[0.0, 2.0], [-1.0, 5.0]]).unwrap();
+        let (a, b) = (ExactSurface::new(&label).unwrap(), ExactSurface::new(&form).unwrap());
+        let p = a.point([0.9, 2.0]).unwrap();
+        let uv = b.project(p, None, 1e-9).unwrap();
+        let (_, su, sv) = a.derivs(0.9, 2.0).unwrap();
+        let n = su.cross(sv).normalized().unwrap();
+        let w = (su.normalized().unwrap() * 0.6 + sv * 0.8).normalized().unwrap();
+        let (ja, jb) = (
+            surface_jet(&crate::record_geometry::SurfaceRef(&a), [0.9, 2.0], n, w, 4).unwrap(),
+            surface_jet(&crate::record_geometry::SurfaceRef(&b), uv, n, w, 4).unwrap(),
+        );
+        for m in 2..=4 {
+            for x in [[1.0, 0.0], [0.0, 1.0], [0.3, 0.7]] {
+                let (fa, fb) = (ja.form(m, x).unwrap(), jb.form(m, x).unwrap());
+                assert!((fa - fb).abs() < 1e-9 * fa.abs().max(1.0), "H{m}({x:?}): {fa} vs {fb}");
+            }
+        }
+    }
+
+    /// Orders past the linkage's and points without a tangent plane give no jet.
+    #[test]
+    fn hostile_orders_and_degenerate_points_are_refused() {
+        let s = ExactSurface::new(&Surface::Sphere { frame: frame(), radius: 2.0 }).unwrap();
+        let (n, w) = (Vec3::Z, Vec3::X);
+        assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [0.0, 0.0], Vec3::X, Vec3::Y, 5).is_none());
+        assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [0.0, 0.0], Vec3::X, Vec3::Y, 1).is_none());
+        // At the pole the latitude's parameterisation has no tangent plane.
+        assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [0.0, std::f64::consts::FRAC_PI_2], n, w, 2).is_none());
+        assert!(surface_jet(&crate::record_geometry::SurfaceRef(&s), [f64::NAN, 0.0], n, w, 2).is_none());
+    }
 }

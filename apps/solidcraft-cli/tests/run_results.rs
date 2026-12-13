@@ -357,7 +357,7 @@ fn cli_loads_both_design_encodings_by_contents() {
 /// dropped on open/resave, in either encoding: it opens with a warning, and saving keeps it.
 #[test]
 fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
     for version in [33, doc::format::FORMAT] {
@@ -369,7 +369,7 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
         {
             let source = dir.0.join(format!("experimental-{version}.{extension}"));
             std::fs::write(&source, &bytes).unwrap();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             // It opens, and the reply says what it is.
             let reply = session.execute("doc.open", &json!({"path": source})).unwrap();
             let notice = reply["newer_file"]["notice"].as_str().unwrap().to_string();
@@ -404,10 +404,10 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
 /// the rest builds, the reply names it, and the saved file still holds it, under the file's number.
 #[test]
 fn the_cli_opens_a_newer_design_and_saving_keeps_what_it_cant_read() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: Value = serde_json::from_slice(&io::write_design(&session.doc).unwrap()).unwrap();
     let newer = doc::format::format_string(doc::format::FORMAT + 1);

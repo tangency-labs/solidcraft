@@ -3,6 +3,7 @@
 //! (distance from the centre equals the radius) is a double root there, so it converged to only
 //! sqrt(residual) of tangent and lost a row of rank when the start already was tangent.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -12,7 +13,7 @@ use crate::*;
 /// Circumcentre of three points.
 fn circumcentre(a: Vec2, t: Vec2, b: Vec2) -> Vec2 {
     let d = 2.0 * (a.x * (t.y - b.y) + t.x * (b.y - a.y) + b.x * (a.y - t.y));
-    let (a2, t2, b2) = (a.len().powi(2), t.len().powi(2), b.len().powi(2));
+    let (a2, t2, b2) = (a.len().det_powi(2), t.len().det_powi(2), b.len().det_powi(2));
     Vec2::new((a2 * (t.y - b.y) + t2 * (b.y - a.y) + b2 * (a.y - t.y)) / d, (a2 * (b.x - t.x) + t2 * (a.x - b.x) + b2 * (t.x - a.x)) / d)
 }
 

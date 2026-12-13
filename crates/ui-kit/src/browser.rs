@@ -498,6 +498,7 @@ pub struct Browser<'s> {
     accept: Option<Accept<'s>>,
     header: Option<Header<'s>>,
     keyboard: bool,
+    enter_opens: bool,
     shrink: bool,
     scroll: bool,
     active: bool,
@@ -515,6 +516,7 @@ impl<'s> Browser<'s> {
             accept: None,
             header: None,
             keyboard: false,
+            enter_opens: true,
             shrink: true,
             scroll: true,
             active: true,
@@ -566,6 +568,14 @@ impl<'s> Browser<'s> {
         self
     }
 
+    /// Whether Enter opens the cursor row while the panel has the keyboard (the default). Off,
+    /// Enter is left to the window, for a form open beside the panel to take as its OK; the arrows
+    /// and F2 work as before.
+    pub fn enter_opens(mut self, on: bool) -> Self {
+        self.enter_opens = on;
+        self
+    }
+
     /// The rows' area hugs its rows (the default), or fills the height it is given.
     pub fn shrink(mut self, on: bool) -> Self {
         self.shrink = on;
@@ -576,7 +586,7 @@ impl<'s> Browser<'s> {
     /// id, stable from frame to frame: a host showing two presentations in one scope gives each its
     /// own (`ui.push_id`).
     pub fn show(self, ui: &mut egui::Ui, rows: impl FnOnce(&mut Rows<'_>)) -> Output {
-        let Browser { state, style, scope, presentation, accept, header, keyboard, shrink, scroll, active, per_row } = self;
+        let Browser { state, style, scope, presentation, accept, header, keyboard, enter_opens, shrink, scroll, active, per_row } = self;
         let source = Source { scope, presentation };
         if !active {
             return inactive(ui, state, source);
@@ -605,7 +615,7 @@ impl<'s> Browser<'s> {
         if !state.order.is_empty() {
             state.previous = std::mem::take(&mut state.order);
         }
-        let mut events = if keyboard { keys(ui, state) } else { Vec::new() };
+        let mut events = if keyboard { keys(ui, state, enter_opens) } else { Vec::new() };
         if per_row {
             state.held = std::mem::take(&mut events);
         }
@@ -635,6 +645,15 @@ impl<'s> Browser<'s> {
                 done: Done::default(),
             };
             rows(&mut list);
+            // Rows dragged near the top or bottom edge of the rows' scroll area scroll them, so they
+            // can be dropped where they were out of view (#30727).
+            if scroll
+                && egui::DragAndDrop::has_payload_of_type::<Dragged>(list.ui.ctx())
+                && let Some(p) = list.ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
+                && crate::in_held_drag_reach(list.ui, p)
+            {
+                crate::held_drag_scroll(list.ui, p, true);
+            }
             list.done
         };
         let (done, panel, content_height) = if scroll {
@@ -672,15 +691,20 @@ impl<'s> Browser<'s> {
             });
             egui::DragAndDrop::set_payload(ui.ctx(), Dragged { source, class, ids, data });
         }
+        if keyboard {
+            state.keys = done.keys;
+            // A search draws only its matches and the rows above them: the keys move over those.
+            // Taken before the update below, the set is the one this frame was drawn with.
+            if searching && let Some(shown) = &state.shown {
+                state.keys.retain(|row| shown.contains(&row.id));
+            }
+        }
         if searching {
             let shown = search_shown(&done.matches);
             if state.shown.as_ref() != Some(&shown) {
                 state.shown = Some(shown);
                 ui.ctx().request_repaint();
             }
-        }
-        if keyboard {
-            state.keys = done.keys;
         }
         if done.clicked_row {
             state.focused = true;
@@ -1182,8 +1206,9 @@ fn first_child_row(rows: &[KeyRow], id: NodeId) -> Option<NodeId> {
     rows.get(at + 1..)?.iter().take_while(|r| r.depth > depth).find(|r| matches!(r.select, Selectable::Yes(_))).map(|r| r.id)
 }
 
-/// The arrow keys, Enter and F2 while the panel has the keyboard, over the last frame's rows.
-fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
+/// The arrow keys, Enter (when `enter_opens`) and F2 while the panel has the keyboard, over the
+/// last frame's rows.
+fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<Event> {
     let mut out = Vec::new();
     // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
     // button, not Open on the row the panel last had (#26051).
@@ -1245,7 +1270,8 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
         }
         let to = if left && row.fold != Some(true) {
             parent_row(&state.keys, row.id)
-        } else if right && row.fold == Some(true) {
+        } else if right && !left && row.fold == Some(true) {
+            // Not with Left in the same frame: that closes the row, hiding its items.
             first_child_row(&state.keys, row.id)
         } else {
             None
@@ -1256,7 +1282,9 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
             state.scroll_to = Some(id);
             out.push(Event::Select { id, how: How::Only });
         }
-        if take(ui, Key::Enter) {
+        // Enter and F2 in the same frame act on the row just moved to.
+        let row = to.and_then(|id| state.keys.iter().find(|r| r.id == id).cloned()).unwrap_or(row);
+        if enter_opens && take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
         }
         if take(ui, Key::F2) {

@@ -9,6 +9,7 @@
 //! A closed periodic curve (unclamped knots, as `curve_fit::closed_cv_curve` makes) is refused
 //! for now: the kernel's knot routines take clamped knots. A curve's joints, where its knots make
 //! it at most continuous ([`joints`]), are read from its knots as they are, clamped or not.
+//! Loose Bézier pieces are sorted into the chains that run on smoothly ([`bezier_chains`], the kernel's).
 
 use solidcore::error::nurbs::NurbsFailure;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
@@ -450,6 +451,17 @@ pub(crate) fn record_of(nurb: &NurbCurve) -> Result<Curve> {
     };
     check_curve(&curve, &mut Budget::input()).map_err(|_| Error::Argument)?;
     Ok(curve)
+}
+
+/// Bézier `pieces` (each its control points, in a plane) sorted into the chains that run on
+/// smoothly, each its pieces in order with whether it runs backwards (the kernel's
+/// [`solidcore::nurbs::bezier_chain::chains`]: ends within `tol`, tangents within about a
+/// microradian, never round a corner). The chains of loose pieces that one curve was cut into are
+/// what [`joints`] and [`remove_knot`] then make one curve with as few control points as its
+/// smoothness allows.
+#[must_use]
+pub fn bezier_chains(pieces: &[Vec<[f64; 2]>], tol: f64) -> Vec<Vec<(usize, bool)>> {
+    solidcore::nurbs::bezier_chain::chains(pieces, tol)
 }
 
 /// Whether `t` lies strictly inside the domain of the (valid) spline `curve`.

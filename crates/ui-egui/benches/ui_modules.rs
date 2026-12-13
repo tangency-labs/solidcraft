@@ -173,7 +173,16 @@ fn run() -> Result<(), String> {
             println!("{name:<18} {median:>10.2} {p90:>10.2} {min:>10.2}");
         }
     }
-    let commit = env!("SOLIDCRAFT_COMMIT").trim_end_matches('+');
+    // The checkout's commit, asked now: the crate no longer stamps it at build time.
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let commit = commit.as_str();
     let report = json!({
         "git_commit": (commit != "unknown").then_some(commit), "row_count": row_count, "fixture_seconds": fixture_time.as_secs_f64(),
         "warmup_frames": WARMUP, "sample_frames": SAMPLES, "scenarios": results,

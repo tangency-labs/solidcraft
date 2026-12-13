@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CLOSE_CONTRACT)
         .output(output_schema_for::<DocumentCloseResult>)
-        .params("document_id?: optional guard naming the expected active design's id (from document.list or document.revision) → closed_document_id, document_id, documents; closes the active clean design tab without discarding unsaved changes, switching to a neighbour tab or a fresh blank design if it was the last tab. Refuses unsaved changes, active file operations or prompts, or a mismatched document_id"),
+        .params("document_id?: optional guard naming the expected active design's id (from document.list or document.revision); then_activate?: optional id of another open design to activate after closing → closed_document_id, document_id, active_document_id, documents; closes the clean design tab without discarding unsaved changes, returning to then_activate or the most recently active tab (falling back to a neighbour, or a fresh blank design if it was the last tab). Refuses unsaved changes, active file operations or prompts, a mismatched document_id, or an invalid then_activate"),
 ];
 
 /// `p` as the contract type `P`; no parameters at all (`null`) is the empty object.
@@ -98,15 +98,32 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, "the active document changed; nothing was closed"));
     }
+    if request.then_activate.is_some() {
+        return Err(bad(cmd, "no open design has that then_activate document_id (document.list names the open designs)"));
+    }
     if s.is_dirty() {
-        return Err(bad(cmd, "the design has unsaved changes; save it before document.close"));
+        let msg = if s.read_only {
+            "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close"
+        } else {
+            "the design has unsaved changes; save it before document.close"
+        };
+        return Err(bad(cmd, msg));
     }
     if s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() {
         return Err(bad(cmd, "no open design to close"));
     }
     let closed_document_id = s.document_id.clone();
     s.replace_design(Session::default());
-    reply(cmd, DocumentCloseResult { closed_document_id, document_id: s.document_id.clone(), documents: 1, param_warnings: Vec::new() })
+    reply(
+        cmd,
+        DocumentCloseResult {
+            closed_document_id,
+            document_id: s.document_id.clone(),
+            active_document_id: s.document_id.clone(),
+            documents: 1,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -177,6 +194,7 @@ mod tests {
             json!({"document_id": "no-such-design"}),
             json!({"document_id": "x".repeat(4096)}),
             json!({"document_id": 7}),
+            json!({"then_activate": "no-such-design"}),
             json!({"force": true}),
             json!([]),
         ] {
@@ -187,9 +205,26 @@ mod tests {
         let reply = s.execute("document.close", &json!({"document_id": id})).unwrap();
         assert_eq!(reply["closed_document_id"], json!(id), "{reply}");
         assert_ne!(reply["document_id"], json!(id), "{reply}");
+        assert_eq!(reply["active_document_id"], reply["document_id"], "{reply}");
         assert_eq!(reply["documents"], json!(1), "{reply}");
         assert!(s.doc.features.is_empty());
         let schema = output_schema_for::<DocumentCloseResult>();
         assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    }
+
+    /// A clean read-only design closes normally; one with deliberate edits refuses and points to
+    /// `file.save_as` since `file.save` is refused on read-only designs (#30071).
+    #[test]
+    fn close_handles_clean_and_edited_read_only_designs() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.read_only = true;
+        let id = s.document_id.clone();
+        let err = s.execute("document.close", &json!({"document_id": id})).unwrap_err();
+        assert!(err.to_string().contains("file.save_as"), "{err}");
+
+        s.mark_saved();
+        let reply = s.execute("document.close", &json!({"document_id": id})).unwrap();
+        assert_eq!(reply["closed_document_id"], json!(id), "{reply}");
     }
 }

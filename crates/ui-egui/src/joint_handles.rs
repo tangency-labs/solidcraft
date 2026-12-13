@@ -1,5 +1,6 @@
 //! Explicit assembly Move: only the selected part's allowed joint axes are shown. Distances
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use std::{
@@ -375,7 +376,7 @@ fn arc(proj: &Proj, a: &joints::MotionAxis, radius: f64, start: f64, sweep: f64)
     (0..=72)
         .filter_map(|i| {
             let th = (start + f64::from(i) * sweep / 72.0).to_radians();
-            proj.to_screen(a.origin + (u * th.cos() + v * th.sin()) * radius)
+            proj.to_screen(a.origin + (u * th.det_cos() + v * th.det_sin()) * radius)
         })
         .collect()
 }
@@ -492,7 +493,7 @@ fn polar(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<(f64, f64)> {
     if q.len() < mm_per_px(proj, a.origin)? * 6.0 {
         return None;
     }
-    Some((q.dot(v).atan2(q.dot(u)), q.len()))
+    Some((q.dot(v).det_atan2(q.dot(u)), q.len()))
 }
 
 /// Starts a drag when `p` is on a handle: keeps the joint's value, where the part stands and
@@ -662,7 +663,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 let delta = mat_mul(&now, &inv);
                 let (u, v) = basis(d.axis.axis).unwrap_or((Vec3::X, Vec3::Y));
                 let turn = solidcraft_engine::doc::apply_vector(&delta, u);
-                d.actual += turn.dot(v).atan2(turn.dot(u));
+                d.actual += turn.dot(v).det_atan2(turn.dot(u));
             }
         } else {
             d.actual = (apply_point(&now, Vec3::ZERO) - apply_point(&d.world, Vec3::ZERO)).dot(d.axis.axis);
@@ -825,6 +826,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
 mod tests {
     use super::*;
     use crate::{scenario::Harness, test_support::play};
+    use cad_geom::det::DetMath;
 
     fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
         let mut h = Harness::new();
@@ -863,7 +865,7 @@ mod tests {
     }
     fn angle_point(h: &Harness, axis: &joints::MotionAxis, rad: f64, deg: f64) -> Pos2 {
         let (u, v) = basis(axis.axis).unwrap();
-        projection(h).to_screen(axis.origin + (u * deg.to_radians().cos() + v * deg.to_radians().sin()) * rad).unwrap()
+        projection(h).to_screen(axis.origin + (u * deg.to_radians().det_cos() + v * deg.to_radians().det_sin()) * rad).unwrap()
     }
     fn drag_data(h: &Harness) -> &Drag {
         h.app.viewport.joint_handles.as_ref().unwrap().drag.as_ref().unwrap()
@@ -893,7 +895,7 @@ mod tests {
         let (mut h, _) = assembly("revolute", Vec3::Z, false);
         assert!(!visible(&h.app));
         assert!(
-            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine::command_specs())
+            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine_app::command_specs())
                 .unwrap()
                 .0
                 .iter()
@@ -1377,11 +1379,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let (base_file, arm_file, hinge_file) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
         for (file, size, body) in [(&base_file, [40, 20, 5], "Base"), (&arm_file, [30, 4, 4], "Arm")] {
-            let mut part = solidcraft_engine::Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "body_name": body})).unwrap();
             part.execute("file.save", &json!({"path": file})).unwrap();
         }
-        let mut design = solidcraft_engine::Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": base_file})).unwrap();
         design.execute("component.insert_design", &json!({"path": arm_file, "translate": [0, 8, 5]})).unwrap();
         let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});

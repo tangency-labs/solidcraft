@@ -1,0 +1,20 @@
+//! The router's cap check after a split ([`has_cap_at`]), as `solidcraft_kernel::splitface`: the
+//! rest of the module is solidcore's adapter's, re-exported under the path it always had. The
+//! check runs on the kernel [`crate::which`] names for queries; solidcore's stays the one
+//! implementation, and the stub build keeps its stand-in (`stub::body::splitface`).
+
+pub use solidcraft_kernel_solidcore::splitface::*;
+
+use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::record::Plane;
+
+use crate::{Body, Which, which};
+
+/// Whether `body` has a planar face square to `plane`'s normal at `height` along it (a prism's
+/// cap there), by the body's own tolerance never over a quarter of `span`.
+#[must_use]
+pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
+    match which(OpKind::Query) {
+        Which::Solidcore => solidcraft_kernel_solidcore::splitface::has_cap_at(body, plane, height, span),
+    }
+}
