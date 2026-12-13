@@ -1515,7 +1515,7 @@ fn build_to(
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if !origin.other_design {
-        scratch.doc_mut().configs.clone_joint_columns(&joint_map)?;
+        scratch.doc_mut().clone_joint_configs(&joint_map)?;
     }
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {

@@ -1,6 +1,6 @@
 //! Configuration graph remapping for independent component copies.
 use super::{Column, ConfigTable};
-use crate::{DocError, Result};
+use crate::{DocError, Document, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
@@ -128,18 +128,45 @@ impl ConfigTable {
     }
 }
 
+impl Document {
+    /// Give each copied joint a suppression column that drives it in every row as the rows drive the
+    /// joint it was copied from (`joints` maps old joint ids to the copies'): the cell of the last
+    /// column, in table order, that sets the original, whether its own or a folder column holding it,
+    /// as activation applies them. The copies get their ids only once the assembly is copied, so this
+    /// comes after [`ConfigTable::clone_targets`].
+    pub fn clone_joint_configs(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
+        let folders: BTreeMap<u64, BTreeSet<u64>> = self
+            .configs
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                Column::SuppressFolder(id) => Some((*id, self.timeline_group_contents(*id).1.into_iter().collect())),
+                _ => None,
+            })
+            .collect();
+        self.configs.clone_joint_columns(joints, &folders)
+    }
+}
+
 impl ConfigTable {
-    /// Append a joint suppression column for each copied joint, with the cells of the column of the
-    /// joint it was copied from (`joints` maps old joint ids to the copies'). The copies get their ids
-    /// only once the assembly is copied, so these columns come after [`ConfigTable::clone_targets`].
-    pub fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
+    fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>, folders: &BTreeMap<u64, BTreeSet<u64>>) -> Result<()> {
         if self.rows.iter().any(|row| row.cells.len() != self.columns.len()) {
             return Err(DocError::Invalid("cannot clone an incomplete configuration table".into()));
         }
         let mut next = self.clone();
-        for (index, column) in self.columns.iter().enumerate() {
-            let Column::SuppressJoint(id) = column else { continue };
-            let Some(&copy) = joints.get(id) else { continue };
+        for (&original, &copy) in joints {
+            let drivers: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| match column {
+                    Column::SuppressJoint(id) => *id == original,
+                    Column::SuppressFolder(id) => folders.get(id).is_some_and(|held| held.contains(&original)),
+                    _ => false,
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let Some(&last) = drivers.last() else { continue };
             let mapped = Column::SuppressJoint(copy);
             if next.columns.contains(&mapped) {
                 continue;
@@ -149,7 +176,7 @@ impl ConfigTable {
             }
             next.columns.push(mapped);
             for (source, destination) in self.rows.iter().zip(&mut next.rows) {
-                let value = source.cells.get(index).cloned().unwrap_or_default();
+                let value = source.cells.get(last).cloned().unwrap_or_default();
                 std::sync::Arc::make_mut(destination).cells.push(value);
             }
         }
