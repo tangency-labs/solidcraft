@@ -1826,6 +1826,15 @@ impl Body {
         self.record.arc().clone()
     }
 
+    /// [`Body::shared_record`], under the name every build has: a build with no record of its
+    /// own (the stub kernel's) refuses here.
+    ///
+    /// # Errors
+    /// None in this build.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<Brep>> {
+        Ok(self.shared_record())
+    }
+
     /// Whether `other` has the same content: the same topology and the same geometry, item for
     /// item in canonical order, whatever its colour, paint or history. [`Body::same_shape`] is
     /// the quick yes; otherwise the two records are compared (read, and counted, for a body

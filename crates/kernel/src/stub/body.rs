@@ -384,6 +384,14 @@ impl Body {
         refused("the body's record")
     }
 
+    /// The body's record, shared with a query that outlives the body handle.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_shared_record(&self) -> Result<std::sync::Arc<solidcraft_kernel_api::record::brep::Brep>> {
+        refused("the body's record")
+    }
+
     /// Whether solidcore's operation `what` can run on this body: never, in the stub build.
     ///
     /// # Errors
