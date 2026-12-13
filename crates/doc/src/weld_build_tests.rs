@@ -1136,9 +1136,13 @@ fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
 #[test]
 fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let plate = block([360.0, 500.0, 0.0], [460.0, 580.0, 10.0]);
-    let tube = solidcraft_kernel::boolean(&block([380.0, 520.0, 10.0], [440.0, 560.0, 90.0]), &block([385.0, 525.0, 9.0], [435.0, 555.0, 91.0]), BoolOp::Cut)
-        .unwrap()
-        .unwrap();
+    let tube = solidcraft_kernel::boolean(
+        &block([380.0, 520.0, 10.0], [440.0, 560.0, 90.0]),
+        &block([385.0, 525.0, 9.0], [435.0, 555.0, 91.0]),
+        BoolOp::Cut,
+    )
+    .unwrap()
+    .unwrap();
     // the outside foot edge on the side at y = 520, x = 440, y = 560 or x = 380
     let foot_at = |on: fn([f64; 3]) -> f64, at: f64| {
         tube.edge_faces_and_points()
