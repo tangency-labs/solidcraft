@@ -3082,6 +3082,10 @@ fn apply_feature_body_renames(
         .iter()
         .map(|(old, _)| {
             let from = at.map_or(0, |at| {
+                // Up to its conversion, the name is the mesh's, which keeps it (#31973).
+                if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
+                    return at;
+                }
                 s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
             });
             (old.as_str(), from)
@@ -3184,6 +3188,15 @@ fn apply_feature_body_renames(
                     f.body_names = new_names;
                 }
             }
+        }
+        // A solid named after its mesh follows the mesh's new name (#31973).
+        if let FeatureKind::MeshConvert { body, .. } = &f.kind
+            && let Some(target) = renames.get(&body.0)
+            && first_ref.get(body.0.as_str()).is_none_or(|from| *from <= i)
+            && let Some(stored) = f.body_names.first_mut()
+            && *stored == body.0
+        {
+            stored.clone_from(target);
         }
         if first_ref.values().all(|from| *from <= i) {
             remap_feature_bodies(f, cmd, renames, has_chain)?;
