@@ -902,6 +902,11 @@ pub struct FeatureInfo {
     /// The fields `timeline.edit`'s `set` changes, with their values now.
     #[schemars(schema_with = "definition_schema")]
     pub definition: Value,
+    /// For a hole placed by length expressions (`at`) or at one sketch point: where they place it
+    /// now, as the hole is drilled from it, in the frame of `definition.position`, which keeps
+    /// the point the hole was given when it was made. Left out for any other feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_now: Option<[f64; 3]>,
     /// Fields left out of `definition` for their size, with what each holds.
     pub omitted: Vec<OmittedField>,
     /// The named inputs `parameters.change` can also set.

@@ -253,6 +253,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values), \
+         position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
@@ -1926,6 +1927,9 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    // A hole that follows parameters or a sketch point is drilled where they put it now; its
+    // stored `position` is the point it was made at.
+    let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -1934,6 +1938,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        position_now,
         omitted,
         inputs,
         error: r.and_then(|r| r.error.clone()),

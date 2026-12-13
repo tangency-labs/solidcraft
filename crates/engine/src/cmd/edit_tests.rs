@@ -3698,6 +3698,43 @@ fn a_hole_position_edited_with_an_expression_follows_it() {
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
 }
 
+/// A hole placed by a parameter is drilled where the parameter puts it now, but its stored
+/// `position` keeps the point it was made at, so `timeline.inspect` showed only that point and a
+/// reader of it was off by the parameter's change. The reply also gives `position_now`; the same
+/// for a Single hole at a sketch point that has moved. A hole at its given point has none.
+#[test]
+fn inspecting_a_hole_placed_by_a_parameter_gives_where_it_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Y", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": ["30", "Y", "10"], "diameter": "6 mm", "depth": "5 mm", "name": "H"}));
+    run(&mut s, "parameters.change", json!({"name": "Y", "expression": "10 mm"}));
+    let id = s.doc.find_feature("H").unwrap().id;
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert_eq!(inspected["position_now"], json!([30.0, 10.0, 10.0]), "where Y = 10 mm puts the hole: {inspected}");
+    assert_eq!(inspected["definition"]["position"], json!([30.0, 40.0, 10.0]), "`position` keeps the point it was made at: {inspected}");
+    assert_eq!(inspected["definition"]["at"][1], "Y", "{inspected}");
+
+    // A Single hole at a sketch point follows the point.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [70, 20], "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["c"], "single": true, "diameter": 4, "depth": 3, "name": "One"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Spot"}));
+    run(&mut s, "sketch.move_point", json!({"point": "c", "to": [80, 45]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "One"}));
+    assert_eq!(inspected["position_now"], json!([80.0, 45.0, 10.0]), "where the sketch point is now: {inspected}");
+
+    // A hole at its given point, and any other feature, have no `position_now`.
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 4, "depth": 3, "name": "Plain"}));
+    for feature in ["Plain", "Spot"] {
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": feature}));
+        assert!(inspected.get("position_now").is_none(), "{feature}: {inspected}");
+    }
+}
+
 /// #11258: a feature name belongs to the component that holds it. Two components may hold
 /// features with the same name, and a name already taken inside the same component is still
 /// refused.
