@@ -1460,6 +1460,10 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// refused; a mesh body has no chain.
 pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
     let (chain, picked) = picked_chain(body, picks)?;
+    if chain.len() <= picked {
+        // Nothing beyond the picks: no edge to look along, and no form of the body asked for.
+        return Ok(Vec::new());
+    }
     let most = usize::try_from(solidcore_ops::EDGE_POINTS_MAX).unwrap_or(1);
     let per_edge = if per_edge == 0 { 1 } else { per_edge.min(most) };
     let Some(form) = body.ops_body() else {
