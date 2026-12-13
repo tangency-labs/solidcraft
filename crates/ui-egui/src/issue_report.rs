@@ -3684,6 +3684,9 @@ mod tests {
             with.files.iter().filter(|f| f.kind == "kernel_case").map(|f| (f.name.as_str(), f.content_type.as_str())).collect();
         assert_eq!(files, [(case.entry_name().as_str(), "application/json"), (case.bodies_name().as_str(), "application/gzip")]);
         assert!(with.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
+        // Ticked, the case goes to reproduce this report only: neither kept for the test set nor
+        // published as a CC0 test case (the reporter chooses those on the report's page).
+        assert_eq!(with.ticket["consent"]["agreements"], json!({"retain": false, "public_test_case": false}), "{}", with.ticket);
         assert_eq!(with.ticket["repro"]["failing"]["kernel_case"]["name"], case.name.as_str());
         assert!(with.ticket["repro"]["failing"]["code"].is_object(), "{}", with.ticket);
 
