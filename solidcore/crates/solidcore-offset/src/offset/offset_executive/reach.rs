@@ -1296,9 +1296,14 @@ fn curve_pieces(
         // Extraction carries points between spans, through at most 1 + ... + (p - 1)
         // insertion levels (the same chain as in implicit::off_surface_bound).
         // Two de Casteljau trims add at most 2p levels. Each convex blend takes
-        // gamma_8. The fused translation and the intermediate scale add two roundings.
+        // gamma_8. The fused translation, intermediate scale and bound itself add
+        // four roundings. Allow one subnormal step per rounding for underflow.
         let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
-        round_up(certified::gamma(8 * levels + 2) * size)
+        let count = 8 * levels + 4;
+        #[allow(clippy::cast_precision_loss)] // bounded by the checked spline degree
+        let underflow = count as f64 * f64::from_bits(1);
+        let error = certified::gamma(count) * size + underflow;
+        Ivl::outward_ulp(error, error).hi
     } else {
         #[allow(clippy::cast_precision_loss)] // a degree
         let extraction = (degree + 2) as f64 * certified::gamma(4) * size;
