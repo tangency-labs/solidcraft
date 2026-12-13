@@ -1147,6 +1147,74 @@ fn a_crossing_is_new_between_triangles_that_each_crossed_another() {
     assert_eq!(passes(&points, &to, &without, 0.5).unwrap(), 1.0);
 }
 
+/// A box floating 2 mm above a plate 2 mm thick, 1 mm high and under the image, and a hollow as high
+/// in a plate 6 mm thick, 2 mm under its top. A relief that stops short of the part is made. One that
+/// ends inside it is refused, and one that ends past it as well, with the 2 mm that fit: it would
+/// leave the box inside the relief, or the hollow outside the plate. Beside the image, the part is in
+/// no one's way.
+#[test]
+fn a_relief_does_not_go_over_a_part_apart_from_it() {
+    let both = |plate: f64, low: f64, hollow: bool| {
+        let base = as_mesh(&box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, plate)).unwrap());
+        let part = as_mesh(&box_solid(v(9.0, 9.0, low), v(11.0, 11.0, low + 1.0)).unwrap());
+        let (mut points, mut triangles) = (base.triangle_mesh().unwrap().0.to_vec(), base.triangle_mesh().unwrap().1.to_vec());
+        let (more, theirs) = part.triangle_mesh().unwrap();
+        let first = points.len() as u32;
+        points.extend_from_slice(more);
+        triangles.extend(theirs.iter().map(|t| t.map(|i| i + first)).map(|[a, b, c]| if hollow { [a, c, b] } else { [a, b, c] }));
+        solidcraft_kernel::mesh_body(&points, &triangles).unwrap()
+    };
+    for (body, top, engrave) in [(both(2.0, 4.0, false), 2.0, false), (both(6.0, 3.0, true), 6.0, true)] {
+        for mapping in [Mapping::Wrap, Mapping::Project] {
+            let at = |x: f64, height: f64| {
+                let r = Relief { anchor: v(x, 10.0, top), facing: Some(v(0.0, 0.0, 1.0)), width: 12.0, height, mapping, engrave, ..top_relief() };
+                relief(&body, &flat(10, 10, 1.0), &r)
+            };
+            assert!(at(10.0, 1.9).unwrap().moved > 0);
+            for height in [2.5, 4.0, 5.0] {
+                let Err(ReliefError::Crosses { max_height, .. }) = at(10.0, height) else { panic!("{height} mm, engraved {engrave}") };
+                assert!((max_height - 2.0).abs() <= height / 1000.0 + 0.5e-3, "{height}: {max_height}");
+            }
+            assert!(at(22.0, 5.0).unwrap().moved > 0);
+        }
+    }
+}
+
+/// A mesh body with shading of its own (here leaning out from the plate's middle, changing evenly
+/// over its top) keeps it where the relief moves nothing: all of it under a black image, and under a
+/// white one on every triangle with no raised corner, also those cut from the plate's two large ones.
+/// The raised ones face as they lie. A body without any has none after.
+#[test]
+fn a_mesh_body_keeps_its_shading_beside_the_relief() {
+    let plain = as_mesh(&box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 2.0)).unwrap());
+    let (points, triangles) = plain.triangle_mesh().unwrap();
+    let face = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).normalized().unwrap();
+    let corners = |p: &[Vec3], t: &[u32; 3]| t.map(|i| p[i as usize]);
+    let lean = |p: Vec3| (v(p.x - 20.0, p.y - 20.0, 0.0) * 0.001 + v(0.0, 0.0, 1.0)).normalized().unwrap();
+    let on_top = |t: &[Vec3; 3]| t.iter().all(|p| p.z == 2.0);
+    let normals: Vec<[Vec3; 3]> =
+        triangles.iter().map(|t| corners(points, t)).map(|t| if on_top(&t) { t.map(lean) } else { [face(&t); 3] }).collect();
+    let body = solidcraft_kernel::mesh_body_with_normals(points, triangles, &normals).unwrap();
+    let r = Relief { anchor: v(20.0, 20.0, 2.0), width: 6.0, ..top_relief() };
+    let black = as_body(&relief(&body, &flat(10, 10, 0.0), &r).unwrap()).unwrap();
+    assert_eq!(black.triangle_corner_normals().unwrap(), body.triangle_corner_normals().unwrap());
+    let made = as_body(&relief(&body, &flat(10, 10, 1.0), &r).unwrap()).unwrap();
+    let ((p, t), shading) = (made.triangle_mesh().unwrap(), made.triangle_corner_normals().unwrap());
+    let (mut kept, mut raised) = (0, 0);
+    for (t, n) in t.iter().map(|t| corners(p, t)).zip(shading) {
+        let top = on_top(&t);
+        kept += usize::from(top);
+        raised += usize::from(!top && face(&t).z > 0.0);
+        for (p, n) in t.iter().zip(n) {
+            // Mixed between corners that lean 0.028 at most, a normal is off by that cubed at most.
+            let want = if top { lean(*p) } else { face(&t) };
+            assert!(len3(*n - want) < 3e-5, "{n:?}, not {want:?} at {p:?}");
+        }
+    }
+    assert!(kept > 50 && raised > 50, "{kept} kept, {raised} raised");
+    assert!(as_body(&relief(&plain, &flat(10, 10, 1.0), &r).unwrap()).unwrap().triangle_corner_normals().unwrap().is_empty());
+}
+
 /// White tiles all over a side of a mesh box raise it however little: 0.01 mm, less than a twentieth
 /// of the resolution, where the box has no point inside the side to raise. Black ones raise nothing.
 #[test]

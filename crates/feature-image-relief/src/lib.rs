@@ -36,6 +36,7 @@ use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
 use cad_geom::relief::fold::{self, Way};
 use cad_geom::relief::image_map::DrawnLine;
+use cad_geom::relief::shading::{self, Shaded};
 use cad_geom::relief::{align, image_map, patch, thin};
 use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
@@ -155,6 +156,9 @@ pub struct Relief {
 pub struct ReliefMesh {
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
+    /// The shading normals at each triangle's corners, where the mesh body had its own; empty
+    /// otherwise, as on a solid.
+    pub normals: Vec<[Vec3; 3]>,
     /// How many points moved off the face, those taken out after among them.
     pub moved: usize,
 }
@@ -204,6 +208,8 @@ pub struct Laid {
     bodys_triangles: usize,
     /// The one direction every point moves along, when the surface faces it all over.
     along: Option<Vec3>,
+    /// A mesh body's own triangles and their corners' shading normals, when it has any.
+    shaded: Option<(Vec<[u32; 3]>, Vec<[Vec3; 3]>)>,
 }
 
 /// What lies at a point the image may move.
@@ -348,7 +354,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         }
     }
     let part = tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
-    Ok(Laid { positions, triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None })
+    Ok(Laid { positions, triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None, shaded: None })
 }
 
 /// How far a tip moves at most, in heights of the relief ([`fold::tip_direction`]): a needle's would
@@ -367,7 +373,7 @@ pub fn raise(laid: &Laid, r: &Relief) -> Result<ReliefMesh, ReliefError> {
 /// the points its shape does not need taken out ([`thin::thin`]) or not.
 pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Result<ReliefMesh, ReliefError> {
     check(r)?;
-    let Laid { positions: from, triangles: laid_triangles, part, under, bodys_own, bodys_triangles, along } = laid;
+    let Laid { positions: from, triangles: laid_triangles, part, under, bodys_own, bodys_triangles, along, shaded } = laid;
     let sign = if r.engrave { -1.0 } else { 1.0 };
     let mut positions = from.clone();
     let mut moved = 0usize;
@@ -428,10 +434,14 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     if fits < 1.0 {
         return Err(ReliefError::Crosses { max_height: r.height * fits, base: r.base * fits });
     }
+    let normals = match shaded {
+        Some((triangles_own, normals)) => shading::carried(Shaded { triangles: triangles_own, normals }, from, &positions, &triangles),
+        None => Vec::new(),
+    };
     if thin {
         (positions, triangles) = thin::used(&positions, &triangles);
     }
-    Ok(ReliefMesh { positions, triangles, moved })
+    Ok(ReliefMesh { positions, triangles, normals, moved })
 }
 
 /// Refuses `count` triangles when the result `r` asks may not have as many besides `own`, the mesh
@@ -457,7 +467,9 @@ const CLEARANCE: f64 = 1e-3;
 /// that pass through each other before the move (a poor scan, or a body of shells pushed into each
 /// other) are not the relief's doing: a crossing between the same two triangles counts for nothing,
 /// nor does any between the same two shells, which are in each other wherever the relief puts them.
-/// Every other one counts, also where both triangles crossed some other one before.
+/// Every other one counts, also where both triangles crossed some other one before. A shell with no
+/// point that moves, which the move goes all the way over, counts as crossed from there on: clear at
+/// the end, it would be left inside the relief (or a hollow of the body outside it).
 ///
 /// # Errors
 /// When the watch over this thread's work asks it to stop.
@@ -481,13 +493,14 @@ fn passes(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], resolution: f64) -
         let farther = |a: Vec3, b: Vec3| UnitVec3::new(b - a).map_or(Vec3::ZERO, |way| Vec3::from(way) * clearance);
         from.iter().zip(to).map(|(a, b)| *a + (*b - *a) * share + farther(*a, *b)).collect()
     };
+    let shells = fold::shells(from.len(), triangles);
+    let apart = fold::shells_apart(from, &shells, &moved, &still);
     at.positions = moved_by(1.0);
-    if !at.crosses(&rest, tol) {
+    if !at.crosses(&rest, tol) && !fold::goes_over(from, &at.positions, &moved, apart.iter().map(|(_, p)| *p)) {
         return Ok(1.0);
     }
     go_on()?;
     // What crosses before the move: pairs of triangles, and pairs of shells.
-    let shells = fold::shells(from.len(), triangles);
     let shell = |of: &[[u32; 3]], i: u32| of.get(i as usize).and_then(|t| shells.get(t[0] as usize)).copied();
     let before = RefCell::new((HashSet::new(), HashSet::new()));
     at.positions = from.to_vec();
@@ -501,11 +514,13 @@ fn passes(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], resolution: f64) -
         true
     });
     let (pairs, between) = before.into_inner();
+    let within_before = |s: usize| between.iter().any(|(_, b)| *b == Some(s));
+    let apart: Vec<Vec3> = apart.into_iter().filter(|(s, _)| !within_before(*s)).map(|(_, p)| p).collect();
     let mut crosses = |share: f64| -> Result<bool, ReliefError> {
         go_on()?;
         at.positions = moved_by(share);
         let known = |_: Vec3, i: u32, j: u32| pairs.contains(&(i, j)) || between.contains(&(shell(&moved, i), shell(&still, j)));
-        Ok(at.crosses_except(&rest, tol, known))
+        Ok(at.crosses_except(&rest, tol, known) || fold::goes_over(from, &at.positions, &moved, apart.iter().copied()))
     };
     if !crosses(1.0)? {
         return Ok(1.0);
@@ -627,13 +642,14 @@ fn over_face(body: &Body, face: usize, middle: Vec3, line: &PlaceLine) -> Result
     Ok(places.min_by(|a, b| a.dist(line.near).total_cmp(&b.dist(line.near))).unwrap_or(middle))
 }
 
-/// A relief as a mesh body (coincident points merged, a closed mesh wound outward).
+/// A relief as a mesh body (coincident points merged, a closed mesh wound outward), with the shading
+/// it has.
 ///
 /// # Errors
 /// [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
 pub fn as_body(made: &ReliefMesh) -> Result<Body, ReliefError> {
-    let ReliefMesh { positions, triangles, .. } = made;
-    solidcraft_kernel::mesh_body(positions, triangles).map_err(|e| ReliefError::Kernel(e.to_string()))
+    let ReliefMesh { positions, triangles, normals, .. } = made;
+    solidcraft_kernel::mesh_body_with_normals(positions, triangles, normals).map_err(|e| ReliefError::Kernel(e.to_string()))
 }
 
 #[cfg(test)]

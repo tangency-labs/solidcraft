@@ -55,8 +55,11 @@ impl Tones {
         if self.black == self.white {
             read = Cow::Owned(read.map_values(|values, w, h| cut(values, w, h, self.black as f32, tiled)));
         } else if self.black != 0.0 || self.white != 1.0 {
-            let (black, span) = (self.black as f32, (self.white - self.black) as f32);
-            read = Cow::Owned(read.map_values(|values, _, _| values.iter().map(|v| (v - black) / span).collect()));
+            // Cut off at black and white before it is rounded: two levels that are one as an `f32`
+            // are still two.
+            let (black, span) = (self.black, self.white - self.black);
+            let spread = |v: &f32| ((f64::from(*v) - black) / span).clamp(0.0, 1.0) as f32;
+            read = Cow::Owned(read.map_values(|values, _, _| values.iter().map(spread).collect()));
         }
         read
     }
@@ -194,6 +197,9 @@ mod tests {
         };
         let close = |got: Vec<f64>, want: &[f64]| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{got:?}, not {want:?}");
         close(read(0.2, 0.7, &[0.0, 0.2, 0.45, 0.7, 1.0]), &[0.0, 0.0, 0.5, 1.0, 1.0]);
+        // Black and white so near that no `f32` lies between: above both is white.
+        close(read(0.0, 1e-50, &[0.0, 0.5, 1.0]), &[0.0, 1.0, 1.0]);
+        close(read(0.5, 0.5 + 1e-12, &[0.4, 0.5, 0.6]), &[0.0, 0.0, 1.0]);
         close(read(0.5, 0.5, &[0.0, 0.0, 1.0, 1.0]), &[0.0, 0.0, 1.0, 1.0]);
         close(read(0.5, 0.5, &[0.05, 0.25, 0.45, 0.65, 0.85]), &[0.0, 0.0, 0.25, 1.0, 1.0]);
     }

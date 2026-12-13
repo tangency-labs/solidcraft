@@ -3,13 +3,15 @@
 //! this module does the geometry: where a point of a face lies in the image ([`image_map`]), the
 //! patch of a mesh body the image lies on ([`patch`]), the triangle sides a border asks for
 //! ([`border`]), whether a raised mesh folds ([`fold`]), its sides turned along its walls
-//! ([`align`]) and the points its shape does not need taken out ([`thin`]).
+//! ([`align`]), the points its shape does not need taken out ([`thin`]) and the shading a mesh body
+//! keeps ([`shading`]).
 
 pub mod align;
 pub mod border;
 pub mod fold;
 pub mod image_map;
 pub mod patch;
+pub mod shading;
 pub mod thin;
 
 /// A triangle's corners in each of its three turns: `(a, b, c)`, `(b, c, a)`, `(c, a, b)`. Its

@@ -2079,6 +2079,42 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
     assert!(p.iter().all(|p| p.x.clamp(-1e-9, 24.0 + 1e-9) == p.x && p.y.clamp(-1e-9, 24.0 + 1e-9) == p.y));
 }
 
+/// A centre picked on a mesh body where a solid's face lies too is the mesh body's: no face name is
+/// kept for it, so the relief stands as it did once that solid is deleted.
+#[test]
+fn an_image_relief_on_a_mesh_body_takes_no_face_of_a_solid_there() {
+    let mut s = imported_box();
+    let other = run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 0, 20], "body_name": "Solid"}));
+    let params = json!({"face": [5, 10, 30], "path": grey_png(10, 10, 255), "body": "Mesh", "width": 6, "resolution": 0.5});
+    let id = run(&mut s, "mesh.image_relief", params)["feature"].as_u64().unwrap();
+    assert!(s.doc.feature(id).unwrap().face_names.iter().all(String::is_empty), "{:?}", s.doc.feature(id).unwrap().face_names);
+    let raised = mesh_volume(&s, "Mesh");
+    run(&mut s, "timeline.delete", json!({"feature": other["feature"]}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    assert_eq!(mesh_volume(&s, "Mesh"), raised);
+}
+
+/// `hide_body` hides the source of a relief made again (`timeline.redefine`) as it does a new one's,
+/// and not when the edit is refused; one undo takes back both. Without it the body stays as it was.
+#[test]
+fn an_image_relief_made_again_hides_its_body_when_asked() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let params = |width: f64, hide: bool| json!({"face": [10, 10, 10], "width": width, "resolution": 0.5, "hide_body": hide});
+    let mut first = params(5.0, false);
+    first["path"] = json!(grey_png(10, 10, 255));
+    let id = run(&mut s, "mesh.image_relief", first)["feature"].as_u64().unwrap();
+    let hidden = |s: &Session| s.visibility.hidden_bodies.iter().any(|b| b == "Block");
+    let again = |params: Value| json!({"feature": id, "command": "mesh.image_relief", "params": params});
+    run(&mut s, "timeline.redefine", again(params(6.0, false)));
+    assert!(!hidden(&s));
+    assert!(s.execute("timeline.redefine", &again(params(-1.0, true))).is_err() && !hidden(&s));
+    run(&mut s, "timeline.redefine", again(params(7.0, true)));
+    assert!(hidden(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!hidden(&s));
+}
+
 /// A 10 mm block whose top carries a needle: the facet A B M, with M 0.0003 µm off the middle
 /// of the 10 mm side A-B. Flat with the top, the needle joined the facet A M X1, which shares only
 /// half of A-B, and the face's outline ran A to B and back B to M along one line (#18259). Level,

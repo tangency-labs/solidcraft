@@ -3,8 +3,11 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > y)`: a NaN must take the refusing branch
 
+use std::collections::{BTreeMap, HashSet};
+
 use crate::det;
 use crate::vec_geom::Vec3Geom as _;
+use crate::vector::solid_angle_terms;
 use cad_values::Vec3;
 
 /// Whether the triangle `[a, b, c]` faces along `n`: its normal (by its winding) leans toward it.
@@ -211,6 +214,96 @@ pub fn shells(points: usize, triangles: &[[u32; 3]]) -> Vec<usize> {
     of
 }
 
+/// The outermost points along each axis of every shell of `still` (by its number in `shells`,
+/// [`shells`]'s) that no triangle of `moved` is on, each with its shell: at most six of one shell,
+/// and not all on one plane unless the shell is.
+#[must_use]
+pub fn shells_apart(
+    points: &[Vec3],
+    shells: &[usize],
+    moved: &[[u32; 3]],
+    still: &[[u32; 3]],
+) -> Vec<(usize, Vec3)> {
+    let shell = |i: u32| shells.get(i as usize).copied();
+    let moving: HashSet<usize> = moved.iter().filter_map(|t| shell(t[0])).collect();
+    let mut ends: BTreeMap<usize, [Vec3; 6]> = BTreeMap::new();
+    for i in still.iter().flatten() {
+        let (Some(s), Some(p)) = (shell(*i), points.get(*i as usize)) else {
+            continue;
+        };
+        if moving.contains(&s) {
+            continue;
+        }
+        let e = ends.entry(s).or_insert([*p; 6]);
+        let along: [fn(Vec3) -> f64; 3] = [|p| p.x, |p| p.y, |p| p.z];
+        for ([low, high], at) in e.as_chunks_mut::<2>().0.iter_mut().zip(along) {
+            if at(*p) < at(*low) {
+                *low = *p;
+            }
+            if at(*p) > at(*high) {
+                *high = *p;
+            }
+        }
+    }
+    let mut apart: Vec<(usize, Vec3)> = Vec::new();
+    for (s, e) in ends {
+        for p in e {
+            if !apart.contains(&(s, p)) {
+                apart.push((s, p));
+            }
+        }
+    }
+    apart
+}
+
+/// Whether the surface `triangles`, its points moving from `from` to `to` with those on its rim
+/// staying, goes over one of `at`: the point is then between where the surface was and where it
+/// is. One the surface only touches is not.
+#[must_use]
+pub fn goes_over(
+    from: &[Vec3],
+    to: &[Vec3],
+    triangles: &[[u32; 3]],
+    at: impl IntoIterator<Item = Vec3>,
+) -> bool {
+    let mut at = at.into_iter().peekable();
+    if at.peek().is_none() {
+        return false;
+    }
+    let pairs: Vec<[[Vec3; 3]; 2]> = triangles
+        .iter()
+        .filter_map(|t| Some([corners(from, *t)?, corners(to, *t)?]))
+        .collect();
+    let (low, high) = pairs.iter().flatten().flatten().fold(
+        (
+            Vec3::new(1.0, 1.0, 1.0) * f64::INFINITY,
+            Vec3::new(1.0, 1.0, 1.0) * f64::NEG_INFINITY,
+        ),
+        |(low, high), p| (low.min(*p), high.max(*p)),
+    );
+    at.filter(|p| p.min(high).max(low) == *p).any(|p| {
+        // The surface where it is and, turned round, where it was close on each other at the rim:
+        // seen from between them they fill the whole sphere (4 π), from elsewhere nothing, and
+        // from a point on one of them half.
+        let seen: f64 = pairs
+            .iter()
+            .map(|[was, is]| solid_angle(p, *is) - solid_angle(p, *was))
+            .sum();
+        seen.abs() > 3.0 * std::f64::consts::PI
+    })
+}
+
+/// How much of the sphere round `p` the triangle covers (of 4 π), its sign by the side seen; 0 in
+/// its plane.
+fn solid_angle(p: Vec3, corners: [Vec3; 3]) -> f64 {
+    let (over, under) = solid_angle_terms(corners.map(|q| (q - p).into()));
+    if over == 0.0 {
+        0.0
+    } else {
+        2.0 * det::atan2(over, under)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +348,48 @@ mod tests {
         let of = shells(9, &[[4, 5, 6], [0, 1, 2], [2, 3, 8]]);
         assert!([1, 2, 3, 8].iter().all(|&i| of[i] == of[0]), "{of:?}");
         assert!(of[4] == of[5] && of[5] == of[6] && of[4] != of[0] && of[7] != of[0]);
+    }
+
+    /// A square raised 3 in its middle, its rim staying, goes over a point 1 above the middle and over
+    /// none 4 above it, 1 below it or on it, nor over one beside the pyramid it makes. Of two
+    /// shells, only the one nothing moves on is apart, with its outermost points.
+    #[test]
+    fn a_surface_goes_over_what_is_between() {
+        let mut from = vec![
+            v(-5.0, -5.0, 0.0),
+            v(5.0, -5.0, 0.0),
+            v(5.0, 5.0, 0.0),
+            v(-5.0, 5.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        ];
+        let square = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
+        let mut to = from.clone();
+        to[4].z = 3.0;
+        let over = |p: Vec3| goes_over(&from, &to, &square, [p]);
+        assert!(over(v(0.1, 0.2, 1.0)) && over(v(-1.0, 1.5, 0.5)));
+        for p in [
+            v(0.1, 0.2, 4.0),
+            v(0.1, 0.2, -1.0),
+            v(1.0, 2.0, 0.0),
+            v(4.0, 0.0, 2.0),
+            v(9.0, 0.0, 1.0),
+        ] {
+            assert!(!over(p), "{p:?}");
+        }
+        assert!(!goes_over(&from, &to, &square, []));
+        from.extend([
+            v(0.0, 0.0, 1.0),
+            v(1.0, 0.0, 1.0),
+            v(0.0, 1.0, 2.0),
+            v(0.1, 0.1, 1.1),
+        ]);
+        let shells = shells(9, &[square.as_slice(), &[[5, 6, 7], [5, 7, 8]]].concat());
+        let apart = shells_apart(&from, &shells, &square, &[[5, 6, 7], [5, 7, 8]]);
+        assert!(apart.iter().all(|(s, _)| *s == shells[5]), "{apart:?}");
+        assert_eq!(
+            apart.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+            [from[5], from[6], from[7]]
+        );
     }
 
     /// A cone's tip moves along its axis, farther than a unit by as much as its sides lean.

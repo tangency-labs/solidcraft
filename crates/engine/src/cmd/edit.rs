@@ -4878,12 +4878,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // of also building a temporary copy that is thrown away (the round built twice per edit).
     let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
     trial.construct_only = blend;
+    let hidden_before = trial.visibility.hidden_bodies.clone();
     let r = {
         // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
         // the complete definition, or captures a face directly in the authoring frame.
         let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
+    // The bodies the constructor hides (`hide_body`), hidden here once the edit stands.
+    let hides: Vec<String> = trial.visibility.hidden_bodies.iter().filter(|b| !hidden_before.contains(*b)).cloned().collect();
     trial.construct_only = false;
     trial.pattern_edit = None;
     let r = r?;
@@ -5314,6 +5317,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.model.keep(kept);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if !hides.is_empty() {
+        s.visibility.hidden_bodies.extend(hides);
+        s.refresh_display();
     }
     // A feature behind the history marker is not built, so the edit changes nothing in the model
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its

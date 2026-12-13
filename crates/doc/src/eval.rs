@@ -33818,7 +33818,8 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
 /// own coordinates there, where a part inserted twice has a face at the same point in each.
 /// A feature that names the body whose faces it picks ([`FeatureKind::face_body`]) names each
 /// point on that body first: another body with a face a hair from the pick (#16871) would
-/// otherwise take the name, and evaluation would move the pick onto that body's face.
+/// otherwise take the name, and evaluation would move the pick onto that body's face. Where that
+/// body is a mesh, its points have no names.
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
@@ -33890,6 +33891,11 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
     if !matches!(kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) {
         let named =
             kind.face_body().map(|n| ModelState { bodies: st.bodies.iter().filter(|b| b.name == n).cloned().collect(), ..ModelState::default() });
+        // A mesh body has no named faces: a point picked on it has no name, and never that of a
+        // solid that happens to lie there too.
+        if named.as_ref().and_then(|one| one.bodies.first()).is_some_and(|b| b.body.is_mesh()) {
+            return Ok(vec![String::new(); pts.len()]);
+        }
         let on_named: Vec<String> = match &named {
             Some(one) if !one.bodies.is_empty() => crate::naming::face_names_at(one, &pts),
             _ => vec![String::new(); pts.len()],

@@ -64,6 +64,12 @@ impl Body {
         unanswered("triangle_mesh", None)
     }
 
+    /// A mesh body's shading normals: `None`, as the stub holds no mesh body of its own.
+    #[must_use]
+    pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
+        unanswered("triangle_corner_normals", None)
+    }
+
     /// The body meshed to `spec` with its faces joined: refused.
     ///
     /// # Errors
@@ -78,5 +84,13 @@ impl Body {
 /// # Errors
 /// Always: this build has no kernel.
 pub fn mesh_body(_positions: &[Vec3], _triangles: &[[u32; 3]]) -> Result<Body> {
+    Err(KernelError::Failed(format!("mesh body: {NO_KERNEL}")))
+}
+
+/// A mesh as a body with shading normals of its own: refused.
+///
+/// # Errors
+/// Always: this build has no kernel.
+pub fn mesh_body_with_normals(_positions: &[Vec3], _triangles: &[[u32; 3]], _normals: &[[Vec3; 3]]) -> Result<Body> {
     Err(KernelError::Failed(format!("mesh body: {NO_KERNEL}")))
 }
