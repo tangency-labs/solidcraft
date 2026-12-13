@@ -4061,7 +4061,7 @@ fn extend_dialog_keeps_two_faces_at_each_other() {
     assert_eq!(sent["params"]["up_to"], "each_other", "{sent}");
     assert!(sent["params"].get("distance").is_none(), "{sent}");
     // Distance shows its field and drops the stored mutual limit from the feature.
-    choose_in(&mut h, "Extent Type", "Distance");
+    choose_in(&mut h, "Extent Type", "ui.distance");
     assert!(!extend_each_other(&h) && !extend_values(&h).1);
     assert!(h.widget("Distance").is_some(), "Distance shows its field");
     let (_, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
@@ -4086,7 +4086,7 @@ fn extend_dialog_takes_a_law_extension_up_to_a_face() {
     open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
     choose_in(&mut h, "Type", "ui.extend_law");
     type_extend(&mut h, "10 mm", "30 deg");
-    choose_in(&mut h, "Extent Type", "To Object");
+    choose_in(&mut h, "Extent Type", "ui.to_object");
     let pick = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(32.5, 5.0, 2.0)).expect("the box's bottom face");
     {
         let d = h.app.dialog.as_mut().unwrap();
@@ -4245,7 +4245,7 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
     // The edge at x = 20 up to the box's face at x = 30.
     open(&mut h, Vec3::new(20.0, 5.0, 0.0));
     assert!(!to_object(&h), "a new Extend starts with Distance");
-    choose(&mut h, "To Object");
+    choose(&mut h, "ui.to_object");
     assert!(to_object(&h));
     let face = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(30.0, 5.0, 0.0)).expect("the box's face");
     assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "To Object needs a pick");
@@ -4278,10 +4278,10 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
         }
     }
     assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_ok(), "the kept target stands in for the pick");
-    choose(&mut h, "Distance");
-    choose(&mut h, "To Object");
+    choose(&mut h, "ui.distance");
+    choose(&mut h, "ui.to_object");
     assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "Distance dropped the kept target");
-    choose(&mut h, "Distance");
+    choose(&mut h, "ui.distance");
     {
         let d = h.app.dialog.as_mut().unwrap();
         assert!(d.inputs.iter().all(|i| i.label != "To Object"), "Distance takes the To Object input away");
@@ -4297,7 +4297,7 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
 
     // The edge at x = 5 up to the YZ plane (x = 0).
     open(&mut h, Vec3::new(5.0, 5.0, 0.0));
-    choose(&mut h, "To Object");
+    choose(&mut h, "ui.to_object");
     {
         let d = h.app.dialog.as_mut().unwrap();
         let active = d.active;
@@ -4314,7 +4314,7 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
     h.app.run("edit.undo", json!({})).unwrap();
     h.frames(4);
     open(&mut h, Vec3::new(24.0, 5.0, 0.0));
-    choose(&mut h, "To Object");
+    choose(&mut h, "ui.to_object");
     {
         let d = h.app.dialog.as_mut().unwrap();
         let active = d.active;

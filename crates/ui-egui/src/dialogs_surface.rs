@@ -454,7 +454,7 @@ const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
 /// How far Extend goes: a distance, up to a picked plane, face or body, or two faces' end edges
 /// at each other.
-const EXTENTS: [&str; 3] = ["Distance", "To Object", "ui.extend_each_other"];
+const EXTENTS: [&str; 3] = ["ui.distance", "ui.to_object", "ui.extend_each_other"];
 
 /// Whether Extend's kept `up_to` (in the window's `extra`) is a plane, face or body the window
 /// couldn't pick, which To Object keeps: not a null (one already dropped), nor `bounds`, which
