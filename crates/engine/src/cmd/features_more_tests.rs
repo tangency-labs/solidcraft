@@ -2909,6 +2909,45 @@ fn a_coil_keeps_how_it_was_sized() {
     assert!(sizing_of(&mut s, json!({"diameter": 20, "revolutions": 4, "pitch": 7, "section_size": 2})).is_none());
 }
 
+/// A bare height means the design's units as it was typed (#31021 review): it is kept with that
+/// unit written in, so an edit's field — which reads a bare number as millimetres — sends it back
+/// unchanged instead of re-deriving the turns from a height ten times too small in a cm design.
+#[test]
+fn a_bare_coil_height_keeps_the_design_unit_it_was_typed_in() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "cm"}));
+    run(&mut s, "solid.coil", json!({"diameter": 2, "height": "3", "pitch": "0.5", "section_size": "0.2", "body_name": "Coil"}));
+    let id = s.doc.features.last().unwrap().id;
+    let sizing = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(sizing.as_ref().and_then(|c| c.size_by.as_deref()), Some("height_pitch"));
+    assert_eq!(sizing.as_ref().and_then(|c| c.height.as_ref()).map(ToString::to_string).as_deref(), Some("3 cm"));
+    // The turns the height and pitch derive keep those units, not a millimetre reading's.
+    let turns = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { turns, .. } => turns.to_string(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(turns, "(3 cm) / (0.5 cm)");
+}
+
+/// A Coil's sizing record keeps the height as typed (#31021); renaming the parameter it reads
+/// renames it there too, as it does in the coil's own inputs.
+#[test]
+fn renaming_a_coil_sizing_heights_parameter_follows() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "30 mm"}));
+    run(&mut s, "solid.coil", json!({"diameter": 20, "height": "H", "pitch": 5, "section_size": 2, "body_name": "Coil"}));
+    run(&mut s, "parameters.rename", json!({"name": "H", "new_name": "Reach"}));
+    let id = s.doc.features.last().unwrap().id;
+    let sizing = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(sizing.as_ref().and_then(|c| c.height.as_ref()).map(ToString::to_string).as_deref(), Some("Reach"));
+}
+
 /// Square to the wire, a triangle section reaches its height (side × √3/2) across the diameter,
 /// so its centre runs round a circle that much narrower (inside) or wider (outside), and the
 /// pitch angle there sets how far its ends reach along the axis: the coil still spans `height`

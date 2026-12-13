@@ -5418,3 +5418,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
 }
+
+/// A Coil's sizing record (#31021) says how the dialog sized it. An edit that changes the input
+/// the record re-derives — turns under height and pitch, pitch under height and revolutions —
+/// leaves it stale: the next dialog edit would discard it and derive again from the historical
+/// height, so the record goes. An edit of the other given input keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    // Height and pitch sized it: changing turns through the timeline clears the record…
+    let mut s = Session::default();
+    let id = coil(&mut s, json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}));
+    assert_eq!(sizing_of(&s, id).and_then(|c| c.size_by).as_deref(), Some("height_pitch"));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"turns": 8}}));
+    assert!(sizing_of(&s, id).is_none());
+    // …while pitch is the other given input: editing it keeps the record.
+    let mut s = Session::default();
+    let id = coil(&mut s, json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pitch": 6}}));
+    assert_eq!(sizing_of(&s, id).and_then(|c| c.size_by).as_deref(), Some("height_pitch"));
+    // Height and revolutions sized it: pitch is what it re-derives and clears the record; turns
+    // is given and keeps it.
+    let mut s = Session::default();
+    let id = coil(&mut s, json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pitch": 6}}));
+    assert!(sizing_of(&s, id).is_none());
+    let mut s = Session::default();
+    let id = coil(&mut s, json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"turns": 8}}));
+    assert_eq!(sizing_of(&s, id).and_then(|c| c.size_by).as_deref(), Some("height_revolutions"));
+}
