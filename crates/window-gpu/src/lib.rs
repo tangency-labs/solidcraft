@@ -152,4 +152,15 @@ mod tests {
             assert_eq!(viewport_present_mode(true, configured, &[PresentMode::Fifo]), configured);
         }
     }
+
+    #[test]
+    fn a_minimized_or_zero_sized_window_does_not_present() {
+        use crate::painter::window_can_present;
+        assert!(window_can_present(1280, 720, Some(false)));
+        assert!(window_can_present(1280, 720, None), "platforms without minimized state keep presenting when sized");
+        assert!(!window_can_present(0, 0, Some(true)));
+        assert!(!window_can_present(0, 720, Some(false)));
+        assert!(!window_can_present(1280, 0, None));
+        assert!(!window_can_present(1280, 720, Some(true)), "minimized window must skip present even if size is stale");
+    }
 }

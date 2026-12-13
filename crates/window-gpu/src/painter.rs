@@ -470,11 +470,14 @@ impl Painter {
 
         let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
+        let extent = window.inner_size();
+        let can_present = window_can_present(extent.width, extent.height, window.is_minimized());
 
         // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
         // below set `needs_recreate`. Recreate the surface now, before re-borrowing
         // `self.render_state` / `self.surfaces` for the rest of the paint.
-        if self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate)
+        if can_present
+            && self.surfaces.get(&viewport_id).is_some_and(|s| s.needs_recreate)
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
@@ -491,11 +494,15 @@ impl Painter {
         }
 
         let mut render_queue_guard = RendererQueueGuard { queue: &render_state.queue, commands_submitted: false };
-        // a minimized native window may retain a clamped 1x1 surface.
-        if let Some(effect) = &compositor {
-            let extent = window.inner_size();
-            if extent.width == 0 || extent.height == 0 {
+        // A minimized or zero-sized native window may retain a non-zero surface, and on Windows
+        // OpenGL (Intel Broadwell `ig8icd64.dll`), blitting to a minimized window's default
+        // framebuffer faults inside the driver (#20556). Skip acquiring and presenting whenever
+        // the window has no drawable extent; offscreen screenshot captures still run below.
+        if !can_present {
+            if let Some(effect) = &compositor {
                 effect.suspend();
+            }
+            if !capture {
                 return vsync_sec;
             }
         }
@@ -504,53 +511,57 @@ impl Painter {
             return vsync_sec;
         };
 
-        if surface_state.needs_reconfigure || surface_state.config_failed {
-            let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
-            surface_state.needs_reconfigure = false;
-            if !frame_allowed {
-                return vsync_sec;
-            }
-        }
-
-        let output_frame = {
-            // This is what vsync-waiting happens on my Mac.
-            let start = web_time::Instant::now();
-            let output_frame = surface_state.surface.get_current_texture();
-            vsync_sec += start.elapsed().as_secs_f32();
-            output_frame
-        };
-
-        // `None` when there is no frame to present to. A capture is rendered to its own
-        // texture and copied back to the cpu, so it is served even then — that is how a hidden
-        // window, which the compositor gives no surface texture, is screenshotted at all.
-        let output_frame = match output_frame {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
-                Some(frame)
-            }
-            other => {
-                match (*self.config.on_surface_status)(&other) {
-                    SurfaceErrorAction::Reconfigure => {
-                        Self::configure_surface(surface_state, render_state, &self.config.surface);
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::RecreateSurface => {
-                        // Because of ownership, I could not find an easy way to do a full recovery here,
-                        // as that would involve dropping the old surface and creating a new one.
-                        // For now, we defer the recreation to the beginning of the next frame (which
-                        // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
-                        // to untangle the ownership of `RenderState`.
-                        surface_state.needs_recreate = true;
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::SkipFrame => {}
-                }
-                if !capture {
+        let output_frame = if can_present {
+            if surface_state.needs_reconfigure || surface_state.config_failed {
+                let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
+                surface_state.needs_reconfigure = false;
+                if !frame_allowed {
                     return vsync_sec;
                 }
-                None
             }
+
+            let output_frame = {
+                // This is what vsync-waiting happens on my Mac.
+                let start = web_time::Instant::now();
+                let output_frame = surface_state.surface.get_current_texture();
+                vsync_sec += start.elapsed().as_secs_f32();
+                output_frame
+            };
+
+            // `None` when there is no frame to present to. A capture is rendered to its own
+            // texture and copied back to the cpu, so it is served even then — that is how a hidden
+            // window, which the compositor gives no surface texture, is screenshotted at all.
+            match output_frame {
+                wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    surface_state.needs_reconfigure = true;
+                    Some(frame)
+                }
+                other => {
+                    match (*self.config.on_surface_status)(&other) {
+                        SurfaceErrorAction::Reconfigure => {
+                            Self::configure_surface(surface_state, render_state, &self.config.surface);
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::RecreateSurface => {
+                            // Because of ownership, I could not find an easy way to do a full recovery here,
+                            // as that would involve dropping the old surface and creating a new one.
+                            // For now, we defer the recreation to the beginning of the next frame (which
+                            // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
+                            // to untangle the ownership of `RenderState`.
+                            surface_state.needs_recreate = true;
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::SkipFrame => {}
+                    }
+                    if !capture {
+                        return vsync_sec;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
         };
         // acquire the drawable before preparing callbacks. Preparation can
         // cache GPU resources whose initialization is recorded into `encoder` (such as
@@ -847,6 +858,14 @@ pub(crate) fn survive_lost_release(release: impl FnOnce()) -> bool {
         log::warn!("graphics: releasing the lost device's surfaces failed; releasing the rest anyway");
     }
     released
+}
+
+/// Whether a window has a drawable client area to acquire a swapchain frame and present to.
+/// A minimized or zero-sized window has no visible target on screen; presenting to it on Windows
+/// OpenGL (Intel Broadwell `ig8icd64.dll`) calls `glBlitFramebuffer` onto a null default
+/// framebuffer backing allocation and faults in the driver (#20556).
+pub(crate) fn window_can_present(width: u32, height: u32, minimized: Option<bool>) -> bool {
+    width > 0 && height > 0 && minimized != Some(true)
 }
 
 /// Records the outcome of a configure in the surface's `config_failed` flag: a refused one
