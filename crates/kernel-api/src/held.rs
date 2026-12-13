@@ -524,6 +524,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The unit normal of face `face` (its [`HeldTopology`] id) at `point`, a point of that face,
+    /// pointing out of the material (for a face of a sheet, to the side its surface faces), on the
+    /// exact face; `Ok(None)` for a point off the face. `Err(Invalid)` where the face has no normal
+    /// there (a pole, an apex) or no side that faces out. What a hole's direction from the face it
+    /// starts on asks. `None`: the router reads the record's.
+    fn face_normal_at(&self, _face: u64, _point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
