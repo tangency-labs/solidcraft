@@ -51,7 +51,7 @@ pub fn newell_plane(ring: &[Vec3]) -> Option<(Vec3, Vec3)> {
         );
     }
     let len = (nrm.x * nrm.x + nrm.y * nrm.y + nrm.z * nrm.z).sqrt();
-    if !(len > 1e-9) {
+    if len.is_nan() || len <= 1e-9 {
         return None;
     }
     Some((c, Vec3::new(nrm.x / len, nrm.y / len, nrm.z / len)))
@@ -130,7 +130,7 @@ fn settle(loops: &[Flat], start: &HashMap<Key, Vec3>) -> HashMap<Key, Vec3> {
 /// kept lies on its plane to 1e-6 mm. The settled corner is written to every polyline that has
 /// it, flattened or not, so shared corners stay joined.
 pub fn flatten_closed_loops(polys: &mut [&mut Vec<Vec3>], tol: f64) -> (usize, usize) {
-    if !(tol > 0.0) {
+    if tol.is_nan() || tol <= 0.0 {
         return (0, 0);
     }
     let mut start: HashMap<Key, Vec3> = HashMap::new();
@@ -164,7 +164,7 @@ pub fn flatten_closed_loops(polys: &mut [&mut Vec<Vec3>], tol: f64) -> (usize, u
             .iter()
             .enumerate()
             .map(|(i, l)| (i, residual(l, &pos)))
-            .filter(|(_, r)| !(*r <= PLANAR_RESIDUAL))
+            .filter(|(_, r)| r.is_nan() || *r > PLANAR_RESIDUAL)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
         let Some(worst) = worst else { break pos };
