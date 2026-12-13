@@ -4933,4 +4933,48 @@ mod tests {
         );
         assert!(app.agent_chat.items.is_empty(), "no remaining queued message should have been sent");
     }
+
+    #[test]
+    fn sending_one_queued_message_while_stopped_keeps_remaining_messages_held_after_turn_ends() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.stopped = true;
+        for text in ["First", "Second", "Third"] {
+            app.agent_chat.pending.push(super::Pending {
+                text: text.into(),
+                image: false,
+                context: super::Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+        }
+        // Editing another row must survive sending row 1 (with its index shifted down).
+        app.agent_chat.pending_edit = Some((2, "Edited third".into()));
+
+        super::send_pending_now(&mut app, &ctx, 1);
+        assert_eq!(app.agent_chat.pending_edit, Some((1, "Edited third".into())));
+
+        // Turn for "Second" finishes normally: "First" and "Third" must stay held (stopped = true).
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.ended = None;
+        super::after_turn(&mut app, &ctx, false);
+
+        assert_eq!(
+            app.agent_chat.pending.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            vec!["First", "Third"],
+            "remaining queued rows must stay held after a single-row send from a stopped queue"
+        );
+        assert!(app.agent_chat.is_stopped(), "queue must remain stopped after the single-row turn ends");
+        let sent_texts: Vec<&str> = app
+            .agent_chat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                super::Item::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_texts, vec!["Second"], "only the chosen queued message should have been sent");
+    }
 }
