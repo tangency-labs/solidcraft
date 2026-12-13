@@ -1153,9 +1153,10 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 }
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+/// to another line (`relation_3d`) for Parallel and Perpendicular, and holds a 3D point on one
+/// (`coincident_3d`) for Coincident (#30208).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
 }
 
 /// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire

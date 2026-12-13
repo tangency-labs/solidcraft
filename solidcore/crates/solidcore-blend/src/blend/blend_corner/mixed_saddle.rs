@@ -16,20 +16,24 @@
 //!    or the exact rational biquadratic [`crate::blend::blend_corner::tight_corner`] patch when
 //!    `R < r` (across acute, right, and obtuse wedge angles alike). Equal-radius triples
 //!    (`R == r`) stay on the single-pass `Ball` sphere, and triples of three distinct radii
-//!    stay on `Setback`.
+//!    stay on `Setback`. With `R > r`, `odd` need not be square to `A` (the upright edge
+//!    between two drafted walls of a pocket, tangency-labs/solidcraft#30937): its cylinder
+//!    meets `A` in an arc of an ellipse tangent to both edges of the pair, and pass 2 rolls
+//!    `r` round that foot, the round a ball of `r` makes on `A` and on `odd`'s round, in
+//!    place of the torus. A leaning `odd` with `R < r` stays on `Setback`.
 //!
 //! Upstream: none. No recursion: the arc walk is an explicit breadth-first search bounded
 //! by the body's edge count.
 
 use crate::blend::blend_corner::mixed::leaving;
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::curve::curve::CurveKind;
 use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -52,7 +56,8 @@ struct SaddleCorner {
     odd_pick: usize,
     pair_picks: [usize; 2],
     pair_radius: f64,
-    setback_odd: f64,
+    /// How far `odd`'s round reaches along each edge of `pair_picks` from the vertex.
+    setback_odd: [f64; 2],
     shared_face: FaceId,
 }
 
@@ -107,12 +112,13 @@ fn is_plane(b: &Brep, face: FaceId) -> Result<bool> {
     ))
 }
 
+/// Whether `e` is manifold and straight: a line, or a B-spline within the body's tolerance of
+/// its chord (the edges between the flat walls of a tapered sweep are such splines).
 fn is_straight_manifold(b: &Brep, e: EdgeId) -> Result<bool> {
-    Ok(edge::is_manifold(b, e)?
-        && matches!(
-            edge::curve(b, e)?.map(crate::curve::curve::Curve::kind),
-            Some(CurveKind::Line(_))
-        ))
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    Ok(edge::is_manifold(b, e)? && is_straight(curve, b.tolerance())?)
 }
 
 fn edge_length(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
@@ -313,9 +319,15 @@ pub fn mixed_saddle_plan(
         let dir_odd = leaving(k, b, odd_edge, v, OP)?;
         let dir_a = leaving(k, b, pa_edge, v, OP)?;
         let dir_b = leaving(k, b, pb_edge, v, OP)?;
-        // `odd` must stand square to `shared_face` so pass 1's cylinder meets `shared_face`
-        // in an exact circular arc perpendicular to `odd`.
-        if dir_odd.dot(dir_a).abs() > 1e-6 || dir_odd.dot(dir_b).abs() > 1e-6 {
+        // `odd` square to `shared_face`: pass 1's cylinder meets `shared_face` in an exact
+        // circular arc perpendicular to `odd`, which the exact torus, saddle and TightCorner
+        // of pass 2 are built on. A same-convexity `odd` of the larger radius may lean (the
+        // upright edge between two drafted walls): its cylinder meets `shared_face` in an arc
+        // of an ellipse, still tangent to both edges of the pair, and pass 2 rolls `r` round
+        // that foot as along any other edge.
+        let (lean_a, lean_b) = (dir_odd.dot(dir_a), dir_odd.dot(dir_b));
+        let square = lean_a.abs() <= 1e-6 && lean_b.abs() <= 1e-6;
+        if !square && (is_mixed || r_odd <= r_a) {
             continue;
         }
 
@@ -335,7 +347,30 @@ pub fn mixed_saddle_plan(
                 continue;
             }
         }
-        let setback_odd = r_odd * (cos_theta / sin_theta);
+        // Where `odd`'s round leaves each edge of the pair, measured from the vertex: its
+        // rail on a wall runs along `odd`, `r_odd cot(alpha / 2)` from it (`alpha` the angle
+        // between the walls, measured square to `odd`), and crosses the pair's edge on that
+        // wall, which stands at the sine of its angle with `odd` to it. Square to `odd` that
+        // is `r_odd cot(theta)` on both.
+        let setback_odd = if square {
+            [r_odd * (cos_theta / sin_theta); 2]
+        } else {
+            let (sin_a, sin_b) = (
+                det::sqrt(1.0 - lean_a * lean_a),
+                det::sqrt(1.0 - lean_b * lean_b),
+            );
+            if sin_a <= 1e-4 || sin_b <= 1e-4 {
+                continue;
+            }
+            let half_alpha =
+                0.5 * det::acos(clamp_unit((cos_2theta - lean_a * lean_b) / (sin_a * sin_b)));
+            let (sin_half, cos_half) = (det::sin(half_alpha), det::cos(half_alpha));
+            if sin_half <= 1e-4 || cos_half <= 1e-4 {
+                continue;
+            }
+            let rail = r_odd * (cos_half / sin_half);
+            [rail / sin_a, rail / sin_b]
+        };
         let (Some(len_a), Some(len_b)) = (edge_length(b, pa_edge)?, edge_length(b, pb_edge)?)
         else {
             continue;
@@ -343,7 +378,8 @@ pub fn mixed_saddle_plan(
         // Require both pair edges to retain positive length past `odd`'s setback so pass 1
         // leaves remnants joining the new arc edge on `shared_face`.
         let tol = b.tolerance().max(1e-7);
-        if setback_odd + 10.0 * tol >= len_a || setback_odd + 10.0 * tol >= len_b {
+        let [setback_a, setback_b] = setback_odd;
+        if setback_a + 10.0 * tol >= len_a || setback_b + 10.0 * tol >= len_b {
             continue;
         }
 
@@ -426,9 +462,9 @@ pub fn mixed_saddle_plan(
     let mut used_setback = vec![0.0_f64; picked.len()];
     let mut used_odd_reach = vec![0.0_f64; picked.len()];
     for c in &corners {
-        for p in c.pair_picks {
+        for (p, setback) in c.pair_picks.into_iter().zip(c.setback_odd) {
             if let Some(sum) = used_setback.get_mut(p) {
-                *sum += c.setback_odd;
+                *sum += setback;
             }
         }
         if let Some(sum) = used_odd_reach.get_mut(c.odd_pick) {
