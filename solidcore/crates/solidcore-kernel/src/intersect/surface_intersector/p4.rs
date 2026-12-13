@@ -1331,7 +1331,13 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 let p = v.intersector().point(mid)?.curve_parameter;
                 start < p && p < end
             };
-            if ok && st.found_good_point && !st.clipped && before {
+            // A knot station shortens the step but remains inside the trace domains.
+            let at_knot = v
+                .intersector()
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == mid);
+            if ok && st.found_good_point && (!st.clipped || at_knot) && before {
                 break;
             }
             step_size /= 1.5;
@@ -1339,7 +1345,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         v.intersector().check_in_domains(mid, uv_tol)?;
         v.intersector_mut().point_mut(mid)?.deviation = st.deviation;
         v.intersector_mut().add_point_to_curve(mid)?;
-        from = mid;
+        from = v.intersector_mut().append_knot_departure(mid)?.unwrap_or(mid);
     }
     if certified(v, from)? {
         return Ok(());
@@ -1775,7 +1781,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
-            if !done && v.intersector_mut().append_knot_departure(next)? {
+            if !done && v.intersector_mut().append_knot_departure(next)?.is_some() {
                 step_size = 0.0;
                 after_corner = true;
             }

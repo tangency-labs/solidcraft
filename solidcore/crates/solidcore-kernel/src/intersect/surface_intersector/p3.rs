@@ -1766,9 +1766,9 @@ impl SurfaceIntersector<'_> {
     }
 
     /// Keep the departing side only when the arriving station survived endpoint snapping.
-    pub(super) fn append_knot_departure(&mut self, arrival: TsectId) -> Result<bool> {
+    pub(super) fn append_knot_departure(&mut self, arrival: TsectId) -> Result<Option<TsectId>> {
         let Some((id, mut departure)) = self.knot_departure.take() else {
-            return Ok(false);
+            return Ok(None);
         };
         let p = self.point(arrival)?;
         if id != arrival
@@ -1778,12 +1778,12 @@ impl SurfaceIntersector<'_> {
                 .into_iter()
                 .any(|s| p.uv_pos(s) != departure.uv_pos(s))
         {
-            return Ok(false);
+            return Ok(None);
         }
         departure.deviation = p.deviation;
         let next = self.alloc_point(departure);
         self.add_point_to_curve(next)?;
-        Ok(true)
+        Ok(Some(next))
     }
 
     fn check_next_span(
