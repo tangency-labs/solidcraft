@@ -13608,3 +13608,31 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         failures.join("\n")
     );
 }
+
+/// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
+/// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
+/// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
+#[test]
+fn a_loft_cut_to_a_nearly_centred_tangent_tip_keeps_the_pole() {
+    all_fixes();
+    let block = make_box([4.0, 0.0, 0.0], [6.0, 4.0, 6.0]).unwrap();
+    let loft = solidcore_ops::sweep::loft_to_point_tangent(
+        &[Curve::Arc {
+            center: [7.0, 0.0, 3.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.0,
+            start: 0.0,
+            end: TAU,
+        }],
+        [7.0 - 1e-10, 1.0, 3.0 - 2e-10],
+    )
+    .unwrap();
+    assert!(loft.check(CheckLevel::All).unwrap().is_valid());
+    let cut = boolean(block, loft, BooleanOp::Subtract).unwrap().unwrap();
+
+    // The box keeps its six faces, twelve edges and eight vertices. The pocket adds
+    // one wall, a rim and a seam, and two vertices (the seam's ends on rim and tip).
+    one_valid_solid_of_volume(&cut, [7, 14, 10], 144.0 - 2.0 * PI / 3.0, 1e-9);
+    assert_eq!(cut.to_record().unwrap().0.shells.len(), 1);
+}
