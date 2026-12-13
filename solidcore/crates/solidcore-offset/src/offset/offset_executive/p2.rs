@@ -615,12 +615,16 @@ fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId
         if open.contains(&face) {
             continue;
         }
-        let Some(SurfaceKind::BSpline(surface)) =
-            source.face(face)?.surface.as_ref().map(Surface::kind)
-        else {
+        let Some(surface) = source.face(face)?.surface.as_ref() else {
             continue;
         };
-        let Some(net) = surface.gw_nurb() else {
+        if surface.net_is_fitted() || surface.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::BSpline(spline) = surface.kind() else {
+            continue;
+        };
+        let Some(net) = spline.gw_nurb() else {
             continue;
         };
         if net.degrees() != (1, 1) || net.n() != 1 || net.m() != 1 || net.is_rational() {
