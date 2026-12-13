@@ -136,11 +136,25 @@ pub struct GnDefs<'a> {
 /// order its feet's series hold in s).
 #[must_use]
 pub fn definition_enclosable(surface: &Surface) -> bool {
+    enclosable_of_order(surface, |order| order == 1)
+}
+
+/// [`definition_enclosable`], or a chamfer's: the chord between the two rails (order 0, #2486)
+/// between NURBS faces, which [`gn_chord_or_arc_face_of`] encloses. Only the gap check of an
+/// offset's loops takes it (#20432); the certificate, the section and the queries keep
+/// [`definition_enclosable`].
+#[must_use]
+pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
+    enclosable_of_order(surface, |order| order <= 1)
+}
+
+/// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
+fn enclosable_of_order(surface: &Surface, takes: impl Fn(u32) -> bool) -> bool {
     let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
         return false;
     };
     // (the leader and the seeds are always there)
-    if d.order() != 1 || d.law().is_some() {
+    if !takes(d.order()) || d.law().is_some() {
         return false;
     }
     for i in 0..2 {
@@ -173,6 +187,30 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
             ))
         }
     };
+    gn_def_face_with(k, def)
+}
+
+/// [`gn_def_face_of`], also for a chamfer's chord ([`definition_enclosable_chord_or_arc`]): the
+/// gap check of an offset's loops (#20432).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a definition that is neither; those of [`gn_def_face_of`].
+pub fn gn_chord_or_arc_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
+    let def = match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable_chord_or_arc(surface) => d.as_ref(),
+        _ => {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a blend by its definition that is not enclosed (only the ball's circle or the chord between its rails, of one radius between NURBS faces, is)",
+            ))
+        }
+    };
+    gn_def_face_with(k, def)
+}
+
+/// The face of the enclosable definition `def` (its order checked by the caller).
+fn gn_def_face_with<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
     let (Some(s0), Some(s1)) = (def.support(0), def.support(1)) else {
         return Err(SolidError::blend(
             OP,
@@ -662,6 +700,21 @@ fn partials_on(
             }
         }
     }
+    if d.def.order() == 0 {
+        // the chord (#2486): (1 - t) rho_1 + t rho_2, as `EvaluateDefinition` makes it, the linear
+        // Bernstein basis about every t of the box (#20432)
+        let lj = if lk < 1 { lk } else { 1 };
+        let basis = [[1.0, 0.0], [0.0, 1.0]].map(|u| {
+            let mut bb = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+            for (j, &x) in bern_taylor_over(&u, t, lj).iter().enumerate() {
+                bb.set(0, j, x);
+            }
+            bb
+        });
+        let [bs0, bs1] = &basis;
+        let sum = rho1.times(bs0).add(&rho2.times(bs1));
+        return Ok((to_uv(d, &sum, lk), crossed, held));
+    }
     let b1 = rho1.sub(&m);
     let b2 = rho2.sub(&m);
     let i1 = t2_pow(&tv_dot(&b1, &b1), -0.5)?;
@@ -694,8 +747,12 @@ fn partials_on(
         .add(&p1.times(&wb1))
         .add(&rho2.times(bs2))
         .times(&inv_den);
+    Ok((to_uv(d, &sum, lk), crossed, held))
+}
 
-    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
+/// The series `sum` in the definition's `(s, t)`, to total order `lk`, as partials in the
+/// surface's `(u, v)`: `d/du = b_s d/ds` (`b_t d/dt` when swapped), `d/dv` the other.
+fn to_uv(d: &GnDefFace<'_>, sum: &Tv, lk: usize) -> Partials<Ivl> {
     let mut out = Partials::default();
     let mut fa = 1.0_f64;
     for a in 0..=lk {
@@ -727,7 +784,7 @@ fn partials_on(
             );
         }
     }
-    Ok((out, crossed, held))
+    out
 }
 
 /// The net's piece (by its knot span along s) that holds the part `s` of the definition:

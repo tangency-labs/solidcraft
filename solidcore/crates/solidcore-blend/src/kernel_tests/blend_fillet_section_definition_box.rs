@@ -456,6 +456,100 @@ fn check_feet_models_on_a_definition() {
     );
 }
 
+/// tangency-labs/solidcraft#20432: a chamfer's definition is the chord between its two rails
+/// (order 0). `wr698`'s pipe root chamfered 2 (a linear section) gives one, on the pipe and the
+/// plate. The ball's-arc constructor still refuses it, so the certificate and the queries keep
+/// their results; the chord-or-arc constructor encloses it: over a box about a point of the face,
+/// its position and first partials hold the definition's own (`evaluate_definition`, at the
+/// box's corners and middle, mapped to the face's `(u, v)`). Before, no constructor took an order
+/// 0 definition, so the offset's gap check had no enclosure of a chamfer at all.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    let (mut k, mut b) = wr698_body();
+    let root = wr698_root_edge(&k, &b);
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 0, 1, 1.0).unwrap();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| d.order() == 0 && (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the chamfer, a chord on the pipe and the plate")
+        .clone();
+    assert!(
+        !definition_enclosable(&def),
+        "the arc's check takes only the arc"
+    );
+    assert!(
+        gn_def_face_of(&k, &def).is_err(),
+        "the arc's constructor refuses the chord"
+    );
+    assert!(definition_enclosable_chord_or_arc(&def));
+    let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = def.kind() else {
+        panic!("the chamfer is a procedural blend");
+    };
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let mut held = 0;
+    for (fu, fv) in [(0.37, 0.41), (0.62, 0.15), (0.5, 0.9)] {
+        let (um, vm) = (u0 + fu * (u1 - u0), v0 + fv * (v1 - v0));
+        let (hu, hv) = (1.0e-3 * (u1 - u0), 1.0e-3 * (v1 - v0));
+        let ku = span(&net.u, net.p, net.nu, um);
+        let kv = span(&net.v, net.q, net.nv, vm);
+        let mut d = gn_chord_or_arc_face_of(&k, &def).unwrap();
+        let over = definition_partials_naive(
+            &k,
+            &mut d,
+            &net,
+            ku,
+            kv,
+            um - hu,
+            um + hu,
+            vm - hv,
+            vm + hv,
+            1,
+        )
+        .unwrap();
+        for (pu, pv) in [
+            (um - hu, vm - hv),
+            (um + hu, vm + hv),
+            (um, vm),
+            (um - hu, vm + hv),
+        ] {
+            // the definition's (s, t) of the face's (u, v), and its partials there
+            let (x, y) = if d.swapped { (pv, pu) } else { (pu, pv) };
+            let (st_s, st_t) = (d.a[0] + d.b[0] * x, d.a[1] + d.b[1] * y);
+            let e = pb.evaluate_definition(&k, st_s, st_t, 1, 1).unwrap();
+            let point = e[0][0];
+            let (ds, dt) = (e[1][0] * d.b[0], e[0][1] * d.b[1]);
+            let (su, sv) = if d.swapped { (dt, ds) } else { (ds, dt) };
+            for (name, got, want) in [
+                ("S", over.at(0, 0), point),
+                ("S_u", over.at(1, 0), su),
+                ("S_v", over.at(0, 1), sv),
+            ] {
+                for (c, (g, w)) in [(got.x, want.x), (got.y, want.y), (got.z, want.z)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let slack = 1.0e-9 * (1.0 + w.abs());
+                    assert!(
+                        g.lo - slack <= w && w <= g.hi + slack,
+                        "{name} comp {c} at ({pu}, {pv}): the definition's {w} is outside the box's {g:?}"
+                    );
+                }
+            }
+            held += 1;
+        }
+    }
+    assert_eq!(held, 12);
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -481,11 +575,19 @@ fn is_wr698_round(s: &Surface) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_rounded() -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
+    let (mut k, mut b) = wr698_body();
+    let root = wr698_root_edge(&k, &b);
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
+    (k, b)
+}
+
+/// `wr698`'s body before its root is blended: the pipe on the plate.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_body() -> (Kernel, crate::Brep) {
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
-    use crate::query::api_queries::{edge_closest_point, get_edges};
     let mut k = Kernel::default();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
     let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
@@ -496,20 +598,26 @@ fn wr698_rounded() -> (Kernel, crate::Brep) {
         Vec3::new(0.0, 1.0, 0.0),
     );
     crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
-    let mut b = boolean_union(&mut k, plate, pipe).unwrap();
+    let b = boolean_union(&mut k, plate, pipe).unwrap();
+    (k, b)
+}
+
+/// `wr698`'s root edge, where the pipe meets the plate.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_root_edge(k: &Kernel, b: &crate::Brep) -> crate::topology::EdgeId {
+    use crate::math::Point3;
+    use crate::query::api_queries::{edge_closest_point, get_edges};
     let q = Point3::new(30.0, 29.2, 10.0);
-    let root = get_edges(&b)
+    get_edges(b)
         .unwrap()
         .into_iter()
         .filter_map(|e| {
-            edge_closest_point(&k, &b, e, q)
+            edge_closest_point(k, b, e, q)
                 .ok()
                 .map(|c| (e, c.closest.distance))
         })
         .filter(|&(_, d)| d <= 1.0)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("the root edge")
-        .0;
-    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-    (k, b)
+        .0
 }
