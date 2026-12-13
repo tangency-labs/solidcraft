@@ -264,6 +264,26 @@ bound and adds the motion's rounding where the round now lies (six operations pe
 coordinate, on its coordinates there). Where plain
 intervals over-estimate, the remedy is a tighter enclosure [3, 4, 31], never a sampled check.
 
+The net holds each inner station's knot three times. Its rails and their uv curves, the edges stored
+on the body, hold it twice where they take one s-derivative either side of the station to their
+rounding (the points either side and the station's lie on one line in the ratio of the spans, within
+16 u of the sum of their sizes, `blend::fillet_section::form::c1_at`): there the station's point is
+the one a third knot would insert, and they leave it out. The feet follow the leader's position, which
+is C1, so a station keeps three only where a foot crosses a support's knot line, at the leader's
+corners, or where the two sides differ by more than that rounding (2 of 235 inner stations on the rim
+of a cap on two lofted fit-point splines, rounded with radius 2: 709 control points on each rail, 476
+now). A rail is then the net's boundary row to rounding, not bit for bit, and its gap is the net's
+bound plus its proved distance from that row (`ProceduralBlend::rail_distance`), so what it leaves out
+is measured, not assumed. The net, its certificate and the seeds the definition starts its solves from
+keep every station's row, so the definition's points do not move. A net holding the knots twice left a
+corner of three rounds on a cone and a swept handle with a body that fails the pointer check
+(`symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end`); the rails alone do not.
+
+![A rail's control points A, the station's and B on one line, in the ratio of the spans h1 and h2: the station's knot is held twice and its point left out, put back by inserting the knot.](generic-blend/held-station.svg)
+
+*Figure 4. A station held twice: the station's point (the open point) lies on the line from A to B
+in the ratio h1 : h2, so the rail is C1 there and the point is left out.*
+
 **Certified again.** A round rebuilt from its record proves its net within ε anew
 (`blend::fillet_section::recertify`), as the Ball's sphere patch is checked to lie on its sphere.
 The stations are the seeds' knots. On each span between two stations the stations are solved again
@@ -556,7 +576,7 @@ c sᵏ with k = n + 1. The end curve therefore follows **a ∝ s^(k/2)**:
 
 ![Plan view of the tangent end: the rail, the seam and the three end laws from P.](generic-blend/tangent-end.svg)
 
-*Figure 4. The end curve leaves P with a ∝ s^(1/2), s, s^(3/2) for the chamfer, the round and the
+*Figure 5. The end curve leaves P with a ∝ s^(1/2), s, s^(3/2) for the chamfer, the round and the
 curvature round. Each is built from P outward, never marched into P.*
 
 No regular parametrization has unbounded curvature, so the order-2 end is held in t = √s: the end
@@ -611,7 +631,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
-*Figure 5. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
+*Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
 bisector. Swept: the section revolved about the side edge. Ball: one rational patch on the corner
 ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
 
@@ -885,7 +905,7 @@ certified. This replaces building a blend and subtracting the overflow afterward
 
 ![Cross-section of a round whose rail would land past a narrow top face, trimmed where it meets the cliff wall.](generic-blend/overflow-crease.svg)
 
-*Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
+*Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
@@ -949,13 +969,22 @@ crease. The crease and the crossed rim edges bound the extension of the wall. A 
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.
-Other concave hanging-cliff overflows remain refused. Convex overflow still moves the sharp edge.
+A concave chamfer at least as wide as the face it runs along (the floor) leaves that face
+everywhere. When every other edge of the floor is a rim (not concave) to one wall, each wall,
+curved or flat, is continued to trim the chamfer; the floor itself is consumed. At an end
+corner where the far rail runs over such a rim, the end is built as a corner of mixed convexity.
+Where a continued curved end face cuts the strip into more than two pieces, the one piece
+holding the end's section is kept. A chamfer a hair narrower than the floor, leaving a sliver
+of floor narrower than the tolerance, is built the same way: the sliver is consumed and the
+chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
+`a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
+Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
 ### 3.5 Refusals name the size that fits
 
 ![Left: offsets of a concave face collapse at its curvature radius. Right: a ball in a slot fits up to half the width.](generic-blend/refusal-size.svg)
 
-*Figure 7. Two refusal causes. Fold: the offset collapses at the face's curvature radius. Room: the
+*Figure 8. Two refusal causes. Fold: the offset collapses at the face's curvature radius. Room: the
 ball must fit between the faces.*
 
 Every refusal (no room, fold, too large, overflow that cannot be trimmed, a setback that does not fit)
@@ -1047,8 +1076,8 @@ given.
 - **Mitre creases are graded G0.**
 - **Ball corners are one rational patch on the sphere**, box corners included.
 - **Overflow keeps the blend and moves the sharp edge**, matching the constant-radius overflow mode
-  common CAD practice offers. A concave chamfer running past a tangent rim keeps the cliff edge
-  and ends flush with its continued wall (§3.4).
+  common CAD practice offers. A concave chamfer running past a tangent rim, or past the whole
+  width of its floor, keeps the cliff edge and ends flush with its continued wall (§3.4).
 - **A convex and a concave round meeting with the other edges sharp are designed to roll over,
   convex first** (§3.2; the Roll-over build provides it, and until it lands the corner is refused with
   `CornerUnsupported`, `session/trim_at_creases.rs`).
