@@ -2142,7 +2142,8 @@ fn largest(pieces: &[Region2], tol: f64) -> usize {
 /// row can't carry the choice away from them.
 fn pick_largest(areas: &[f64], corners: &[Vec2], tol: f64) -> usize {
     let top = areas.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0);
-    let mut left: Vec<(usize, Vec2)> = areas.iter().zip(corners).enumerate().filter(|(_, (a, _))| top - **a <= 1e-9 * top).map(|(i, (_, c))| (i, *c)).collect();
+    let mut left: Vec<(usize, Vec2)> =
+        areas.iter().zip(corners).enumerate().filter(|(_, (a, _))| top - **a <= 1e-9 * top).map(|(i, (_, c))| (i, *c)).collect();
     for axis in [|c: Vec2| c.x, |c: Vec2| c.y] {
         let low = left.iter().map(|(_, c)| axis(*c)).min_by(f64::total_cmp).unwrap_or(0.0);
         left.retain(|(_, c)| axis(*c) - low <= tol);
