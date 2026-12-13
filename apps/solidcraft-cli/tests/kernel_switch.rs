@@ -66,6 +66,12 @@ fn a_design_rebuilds_on_the_kernel_switched_to_and_back_on_solidcore() {
     assert_eq!(declined("elsewhere"), before, "back on solidcore, no kernel is asked");
     assert_eq!(faces(&s), Some(6));
     assert!(held_kernel::switch(Some("missing")).is_err(), "a kernel the program was not offered is refused");
+
+    // An empty preference: the kernel the program started with (solidcore alone here), again.
+    held_kernel::switch(Some("elsewhere")).unwrap();
+    assert!(held_kernel::switch_to_start(), "switched back");
+    assert_eq!(held_kernel::first(), None);
+    assert!(!held_kernel::switch_to_start(), "already there");
 }
 
 /// With the loopback in the build, a design switched to it is built of bodies the loopback holds,

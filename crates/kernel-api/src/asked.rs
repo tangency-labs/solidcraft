@@ -26,6 +26,11 @@ static FALLBACKS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// solidcore.
 static OFFERED: RwLock<Vec<Arc<dyn HeldKernel>>> = RwLock::new(Vec::new());
 
+/// The kernels and route the program started with, kept by the first [`switch`] so
+/// [`switch_to_start`] can go back to them.
+#[allow(clippy::type_complexity)]
+static START: RwLock<Option<(Vec<Arc<dyn HeldKernel>>, Route)>> = RwLock::new(None);
+
 thread_local! {
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
@@ -68,6 +73,12 @@ pub fn offered() -> Vec<&'static str> {
 /// already made stay whose they are: a design is built again to move to the new kernel. An
 /// error names a kernel the program was not offered, and changes nothing.
 pub fn switch(name: Option<&str>) -> Result<(), String> {
+    {
+        let mut start = START.write().unwrap_or_else(PoisonError::into_inner);
+        if start.is_none() {
+            *start = Some((REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone(), route()));
+        }
+    }
     let Some(name) = name.map(str::trim).filter(|n| !n.is_empty() && *n != crate::route::SOLIDCORE) else {
         install(Vec::new(), Route::default());
         return Ok(());
@@ -80,6 +91,20 @@ pub fn switch(name: Option<&str>) -> Result<(), String> {
         }
         None => Err(format!("no kernel {name} to switch to (this program has {:?} besides solidcore)", offered())),
     }
+}
+
+/// Switches the program back to the kernels and route it started with (the composition root's
+/// [`install`] or [`register`]: a `--kernel` or `--kernel-route` choice), as they were before
+/// the first [`switch`]. `false`, changing nothing, when no switch was made or the program runs
+/// them already; `true` when it switched, and a design is built again to move back.
+pub fn switch_to_start() -> bool {
+    let Some((kernels, start)) = START.read().unwrap_or_else(PoisonError::into_inner).clone() else { return false };
+    let names = |ks: &[Arc<dyn HeldKernel>]| ks.iter().map(|k| k.backend().0).collect::<Vec<_>>();
+    let same = route() == start && names(&REGISTERED.read().unwrap_or_else(PoisonError::into_inner)) == names(&kernels);
+    if !same {
+        install(kernels, start);
+    }
+    !same
 }
 
 /// The kernel the program asks first for every operation it has no route of its own for, by
@@ -369,6 +394,27 @@ mod tests {
         assert_eq!((first(), asked()), (None, None));
         assert!(route().is_all_solidcore());
         offer(Vec::new());
+    }
+
+    /// An empty Kernel preference goes back to the kernel the program started with: the first
+    /// switch keeps the start-up kernels and route, and switching back to them says it did once.
+    #[test]
+    fn the_program_switches_back_to_the_kernel_it_started_with() {
+        let _routing = routing();
+        *START.write().unwrap() = None;
+        assert!(!switch_to_start(), "no switch made: nothing to go back to");
+        install(vec![Arc::new(Named("start"))], Route::first(Some("start")));
+        offer(vec![Arc::new(Named("alt"))]);
+        let asked = || active_for("fillet").map(|k| k.backend().0);
+        switch(Some("alt")).unwrap();
+        switch(Some("solidcore")).unwrap();
+        assert_eq!(asked(), None);
+        assert!(switch_to_start());
+        assert_eq!((first().as_deref(), asked()), (Some("start"), Some("start")));
+        assert!(!switch_to_start(), "already there");
+        offer(Vec::new());
+        install(Vec::new(), Route::default());
+        *START.write().unwrap() = None;
     }
 
     /// A failure solidcore refuses too takes its fallback back and is counted as that.

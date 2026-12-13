@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{
-    Counts, Fallback, bypassed, counts, fallback, fallbacks, first, offered, register, route, switch, with, with_fallback,
+    Counts, Fallback, bypassed, counts, fallback, fallbacks, first, offered, register, route, switch, switch_to_start, with, with_fallback,
 };
 use solidcraft_kernel_api::route::Route;
 

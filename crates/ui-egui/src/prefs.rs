@@ -2602,7 +2602,15 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
     }
     app.prefs_window.applied_kernel = Some(pref.clone());
     let offered = solidcraft_engine::kernel::held_kernel::offered();
-    if pref.is_empty() || offered.is_empty() {
+    if offered.is_empty() {
+        return;
+    }
+    // Empty: the kernel the program started with (`--kernel`), back again after a switch.
+    if pref.is_empty() {
+        if solidcraft_engine::kernel::held_kernel::switch_to_start() {
+            log::info!("the designs are built on the kernel the program started with again");
+            rebuild_open_designs(app);
+        }
         return;
     }
     let name = kernel_named(&pref, &offered);
@@ -2618,6 +2626,11 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
         return;
     }
     log::info!("the designs are built on {} now", name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE));
+    rebuild_open_designs(app);
+}
+
+/// Every open design built again on the kernel the program switched to.
+fn rebuild_open_designs(app: &mut SolveApp) {
     app.session.rebuild_on_kernel();
     for slot in app.docs.background_mut() {
         slot.session.rebuild_on_kernel();
