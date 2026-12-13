@@ -19,7 +19,8 @@
 //!   test runs is the one the window would start (the user's choice in Preferences, or the
 //!   default); only the software renderer replaces it. One step is added for Automatic on
 //!   Windows: when Direct3D 12 offers only WARP (no GPU), OpenGL's GPU is tested next, and a
-//!   pass there starts the window on OpenGL ([`opengl_after_d3d12`], [`window_api`]).
+//!   pass there starts the window on OpenGL ([`opengl_after_d3d12`], [`window_api`]). WARP chosen
+//!   by name in Preferences › Graphics is kept: no OpenGL step.
 //! - A crash or a failure is kept; a test that runs out of time ([`TIMEOUT`]) is kept only when it
 //!   does so twice in a row, since a busy machine can be slow.
 //! - A test that can't run at all (no program to start) is not a failure: the app starts as
@@ -246,8 +247,19 @@ fn automatic(backend: Option<&str>) -> bool {
 /// 6 (Intel Haswell and Broadwell, such as the HD Graphics 5500, #25570), so only WARP, the
 /// software one, is left there. Only then, and only for Automatic on Windows, is OpenGL tried;
 /// any GPU on Direct3D 12 is kept as it is, and WARP stays when OpenGL has no GPU either.
-pub fn opengl_after_d3d12(windows: bool, backend: Option<&str>, d3d12: eframe::wgpu::DeviceType) -> bool {
-    windows && automatic(backend) && d3d12 == eframe::wgpu::DeviceType::Cpu
+/// `named`: the Direct3D 12 adapter is the graphics card chosen in Preferences ([`is_named`]).
+/// WARP chosen there is kept too: OpenGL has no such card and would take the GPU instead.
+pub fn opengl_after_d3d12(windows: bool, backend: Option<&str>, d3d12: eframe::wgpu::DeviceType, named: bool) -> bool {
+    windows && automatic(backend) && d3d12 == eframe::wgpu::DeviceType::Cpu && !named
+}
+
+/// Whether the test's adapter (`summary`, as [`adapter_summary`] writes it) is the graphics card
+/// named in Preferences › Graphics (`adapter`), matched as start-up matches it
+/// (`prefs::same_graphics_card`).
+pub fn is_named(summary: &str, adapter: Option<&str>) -> bool {
+    let Some(adapter) = adapter.map(str::trim).filter(|a| !a.is_empty()) else { return false };
+    let name = summary.split_once(' ').map_or("", |(_, rest)| rest.split_once(" [").map_or(rest, |(name, _)| name));
+    solidcraft_ui_egui::prefs::same_graphics_card(adapter, name)
 }
 
 /// The API the window starts in place of `backend`: OpenGL when Automatic on Windows passed the
@@ -560,9 +572,9 @@ pub fn apply_gl_auto_finish(config: &mut eframe::egui_wgpu::WgpuConfiguration) {
     }
 }
 
-/// The child: `args` follow [`ARG`] (the API choice, maybe empty). Prints one [`ANSWER`] line and
-/// ends the process; never returns.
-pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration) -> ! {
+/// The child: `args` follow [`ARG`] (the API choice, maybe empty); `adapter` is the graphics card
+/// named in Preferences › Graphics. Prints one [`ANSWER`] line and ends the process; never returns.
+pub fn child(args: &[String], adapter: Option<&str>, options: impl Fn(Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration) -> ! {
     #[cfg(target_os = "windows")]
     crate::native_crash::quiet_child();
     let say = |line: String| {
@@ -601,8 +613,9 @@ pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgp
     let backend = args.first().map(String::as_str).filter(|b| !b.trim().is_empty());
     let tested = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_or_auto_finish(|| options(backend)))) {
         // Automatic on Windows found no GPU on Direct3D 12, only WARP: OpenGL's GPU, if it draws,
-        // else WARP as before. A panic in this try is not the test's failure.
-        Ok(Ok((warp, device, _))) if opengl_after_d3d12(cfg!(target_os = "windows"), backend, device) => {
+        // else WARP as before. A panic in this try is not the test's failure. WARP chosen in
+        // Preferences is kept.
+        Ok(Ok((warp, device, _))) if opengl_after_d3d12(cfg!(target_os = "windows"), backend, device, is_named(&warp, adapter)) => {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
             let opengl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_or_auto_finish(|| options(Some(OPENGL)))));
@@ -919,13 +932,15 @@ mod tests {
     }
 
     /// The window's adapter and API for Automatic on Windows, as the test and `main` decide them:
-    /// Direct3D 12's pick, then OpenGL's only when that is software. Returns the adapters tried in
-    /// order and the API the window starts (`None`: as chosen, Direct3D 12 alone).
-    fn launch(backend: Option<&str>, d3d12: &[Fake], opengl: &[Fake]) -> (Vec<String>, Option<&'static str>) {
-        let first = pick(d3d12).expect("WARP is always there");
+    /// Direct3D 12's pick (the card named in Preferences, `adapter`, when Direct3D 12 offers it),
+    /// then OpenGL's only when that is software and not the named card. Returns the adapters
+    /// tried in order and the API the window starts (`None`: as chosen, Direct3D 12 alone).
+    fn launch_named(backend: Option<&str>, adapter: Option<&str>, d3d12: &[Fake], opengl: &[Fake]) -> (Vec<String>, Option<&'static str>) {
+        let named = d3d12.iter().find(|a| a.offered() && adapter.is_some_and(|n| solidcraft_ui_egui::prefs::same_graphics_card(n, a.name)));
+        let first = named.or_else(|| pick(d3d12)).expect("WARP is always there");
         let mut tried = vec![first.summary()];
         let mut passed = first.summary();
-        if opengl_after_d3d12(true, backend, first.device) {
+        if opengl_after_d3d12(true, backend, first.device, is_named(&first.summary(), adapter)) {
             match pick(opengl) {
                 Some(gpu) if gpu.device != eframe::wgpu::DeviceType::Cpu => {
                     tried.push(gpu.summary());
@@ -935,6 +950,10 @@ mod tests {
             }
         }
         (tried, window_api(true, backend, Some(&passed)))
+    }
+
+    fn launch(backend: Option<&str>, d3d12: &[Fake], opengl: &[Fake]) -> (Vec<String>, Option<&'static str>) {
+        launch_named(backend, None, d3d12, opengl)
     }
 
     fn warp() -> Fake {
@@ -975,6 +994,47 @@ mod tests {
         }
     }
 
+    /// WARP chosen in Preferences › Graphics with the API on Automatic, on a machine whose GPU
+    /// Direct3D 12 offers: the window starts on WARP under Direct3D 12, as chosen, not on OpenGL's
+    /// GPU (which has no WARP, so the list then called the choice unavailable). A GPU named under
+    /// OpenGL that Direct3D 12 does not offer (#25570's HD Graphics 5500) still takes the OpenGL
+    /// step, and so does an empty name or one of another card.
+    #[test]
+    fn warp_chosen_in_preferences_stays_on_direct3d_12() {
+        use eframe::wgpu::{Backend, DeviceType};
+        let rtx = |backend, name| Fake { backend, name, device: DeviceType::DiscreteGpu, binding_tier: 3, shader_model: (6, 7) };
+        let d3d12 = [rtx(Backend::Dx12, "NVIDIA GeForce RTX 3080"), warp()];
+        let opengl = [rtx(Backend::Gl, "NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        for chosen in ["Microsoft Basic Render Driver", "microsoft basic render driver", " Microsoft Basic Render Driver "] {
+            let (tried, api) = launch_named(None, Some(chosen), &d3d12, &opengl);
+            assert_eq!(tried, [warp().summary()], "{chosen}");
+            assert_eq!(api, None, "{chosen}");
+        }
+        // Nothing named, or the GPU named: Direct3D 12's GPU, as before.
+        for chosen in [None, Some(""), Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")] {
+            let (tried, api) = launch_named(None, chosen, &d3d12, &opengl);
+            assert_eq!(tried, [d3d12[0].summary()], "{chosen:?}");
+            assert_eq!(api, None, "{chosen:?}");
+        }
+        // #25570: the HD 5500 named (under OpenGL) is not offered by Direct3D 12, whose pick is
+        // WARP, not the named card: OpenGL's GPU, as before.
+        let hd5500 =
+            |backend| Fake { backend, name: "Intel(R) HD Graphics 5500", device: DeviceType::IntegratedGpu, binding_tier: 1, shader_model: (5, 1) };
+        let (tried, api) = launch_named(None, Some("Intel(R) HD Graphics 5500"), &[hd5500(Backend::Dx12), warp()], &[hd5500(Backend::Gl)]);
+        assert_eq!(tried, [warp().summary(), hd5500(Backend::Gl).summary()]);
+        assert_eq!(api, Some("gl"));
+
+        // The name is read from the test's adapter line as start-up compares names.
+        let line = "Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x y";
+        assert!(is_named(line, Some("Microsoft Basic Render Driver")));
+        assert!(is_named(line, Some("MICROSOFT BASIC RENDER DRIVER")));
+        assert!(!is_named(line, Some("Microsoft Basic")));
+        assert!(!is_named(line, Some("NVIDIA GeForce RTX 3080")));
+        assert!(!is_named(line, Some("  ")));
+        assert!(!is_named(line, None));
+        assert!(!is_named("", Some("Microsoft Basic Render Driver")));
+    }
+
     /// A chosen API (or the software renderer), and macOS and Linux, never take the OpenGL step:
     /// the window starts what was chosen, whatever the test passed on.
     #[test]
@@ -983,12 +1043,12 @@ mod tests {
         let gl = "Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x";
         let on_gl = Some(gl);
         for chosen in ["dx12", "vulkan", "gl", "cpu", "DX12"] {
-            assert!(!opengl_after_d3d12(true, Some(chosen), DeviceType::Cpu), "{chosen}");
+            assert!(!opengl_after_d3d12(true, Some(chosen), DeviceType::Cpu, false), "{chosen}");
             assert_eq!(window_api(true, Some(chosen), on_gl), None, "{chosen}");
         }
-        assert!(!opengl_after_d3d12(false, None, DeviceType::Cpu));
+        assert!(!opengl_after_d3d12(false, None, DeviceType::Cpu, false));
         assert_eq!(window_api(false, None, on_gl), None);
-        assert!(opengl_after_d3d12(true, None, DeviceType::Cpu));
+        assert!(opengl_after_d3d12(true, None, DeviceType::Cpu, false));
         assert_eq!(window_api(true, None, Some("Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x")), None);
         assert_eq!(window_api(true, None, None), None);
         // A kept pass on OpenGL is used without testing again; its adapter reaches `main`.
