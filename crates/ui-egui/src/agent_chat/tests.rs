@@ -13304,7 +13304,7 @@ fn dedicated_assistant_and_main_run_parallel_off_thread_across_master_and_linked
     app.preferences.ai_permissions = agents::Mode::All;
     app.preferences.agent_shared_session = true;
     app.preferences.agent_off_thread = true;
-    app.preferences.update_changed_links = false;
+    app.preferences.update_changed_links = true;
     app.apply_off_thread = Some(std::time::Duration::from_secs(5));
     let (main_tx, main_rx) = channel();
     app.agent_chat.tools_rx = Some(main_rx);
@@ -13382,19 +13382,47 @@ fn dedicated_assistant_and_main_run_parallel_off_thread_across_master_and_linked
     assert!(blocked_by_sketch["error"].as_str().unwrap_or_default().contains("active sketch"), "{blocked_by_sketch}");
     app.run("sketch.finish", json!({})).unwrap();
 
+    // A Dedicated background edit admitted BEFORE a sketch opens on MasterAsm must still be
+    // refused when its worker finishes and tries to apply while the sketch is active (#4851549751).
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate_rx)));
+    let sub_features_before_race = app.docs.slot(1).unwrap().session.doc.features.len();
+    let racing_reply = ask(&ded_tx, "engine.execute", boxed(180.0));
+    frame(&mut app);
+    assert!(app.docs.slot(1).unwrap().jobs.chat_jobs.job.is_some(), "child job should be admitted on worker");
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let _ = gate_tx.send(());
+    app.apply_gate = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let race_res = loop {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if let Ok(reply) = racing_reply.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "racing background job did not reply");
+        std::thread::yield_now();
+    };
+    assert_eq!(race_res["ok"], false, "worker result must not apply after parent opens a sketch: {race_res}");
+    assert!(race_res["error"].as_str().unwrap_or_default().contains("active sketch"), "{race_res}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), sub_features_before_race);
+    app.run("sketch.finish", json!({})).unwrap();
+
     ended(&main_script, "");
     ended(&ded_script, "");
     poll(&mut app, &ctx);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// In per-tab mode (`agent_shared_session == false`), independent per-tab assistants on linked
-/// tabs run concurrently without false `linked_hierarchy_reserved` turn refusals, while interactive
-/// sketches still protect the hierarchy.
+/// In per-tab mode (`agent_shared_session == false`), per-tab assistants have no #26674 subtree
+/// write lock, so the linked-hierarchy reservation stays enforced across linked tabs (including
+/// with `update_changed_links` enabled).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn per_tab_assistants_run_parallel_off_thread_across_linked_assembly_tabs() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-parallel-pertab-linked-{}", std::process::id()));
+fn per_tab_assistants_keep_linked_hierarchy_reservation() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pertab-linked-reserved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let part_path = dir.join("child_part.solidcraft");
@@ -13409,14 +13437,13 @@ fn per_tab_assistants_run_parallel_off_thread_across_linked_assembly_tabs() {
     app.preferences.ai_permissions = agents::Mode::All;
     app.preferences.agent_shared_session = false;
     app.preferences.agent_off_thread = true;
-    app.preferences.update_changed_links = false;
+    app.preferences.update_changed_links = true;
     app.apply_off_thread = Some(std::time::Duration::ZERO);
     let (tx_a, rx_a) = channel();
     app.agent_chat.tools_rx = Some(rx_a);
 
     app.run("component.insert_design", json!({"path": part_path})).unwrap();
     app.session.doc_mut().name = "ParentAssy".into();
-    let initial_parent_features = app.session.doc.features.len();
     send(&mut app, &ctx, "edit parent".into());
 
     crate::documents::open_tab(&mut app, part).unwrap();
@@ -13427,39 +13454,56 @@ fn per_tab_assistants_run_parallel_off_thread_across_linked_assembly_tabs() {
     app.agent_chat.tools_rx = Some(rx_b);
     send(&mut app, &ctx, "edit child".into());
 
-    let parent_reply = ask(&tx_a, "engine.execute", boxed(50.0));
-    let child_reply = ask(&tx_b, "engine.execute", boxed(90.0));
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let (mut got_parent, mut got_child) = (None, None);
-    while got_parent.is_none() || got_child.is_none() {
-        poll(&mut app, &ctx);
-        app.drain_control(&ctx);
-        app.poll_control_jobs(&ctx);
-        if got_parent.is_none() {
-            got_parent = parent_reply.try_recv().ok();
-        }
-        if got_child.is_none() {
-            got_child = child_reply.try_recv().ok();
-        }
-        assert!(std::time::Instant::now() < deadline, "per-tab linked assistants did not finish");
-        std::thread::yield_now();
-    }
-    assert_eq!(got_parent.unwrap()["ok"], true);
-    assert_eq!(got_child.unwrap()["ok"], true);
-    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_parent_features + 1);
-    assert_eq!(app.session.doc.features.len(), 2);
-
-    // Interactive sketch on active ChildPart still blocks ParentAssy edits.
-    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-    let blocked = pump_and_drain_reply(&mut app, &ctx, &ask(&tx_a, "engine.execute", boxed(110.0)));
-    assert_eq!(blocked["ok"], false, "{blocked}");
-    assert!(blocked["error"].as_str().unwrap_or_default().contains("active sketch"), "{blocked}");
-    app.run("sketch.finish", json!({})).unwrap();
+    // With both linked tabs running per-tab turns, mutating ParentAssy is refused while ChildPart's
+    // assistant turn is active.
+    let blocked = pump_and_drain_reply(&mut app, &ctx, &ask(&tx_a, "engine.execute", boxed(50.0)));
+    assert_eq!(blocked["ok"], false, "per-tab mode must keep linked-hierarchy reservation: {blocked}");
+    assert!(blocked["error"].as_str().unwrap_or_default().contains("Assistant turn"), "{blocked}");
 
     ended(&script_a, "");
     ended(&script_b, "");
     poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two open assemblies A and B that both link one open part P stay in the same linked reach for
+/// interactive and external reservations: an active sketch in B blocks an external modeling request
+/// on A (#4851549756).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_part_sibling_assemblies_keep_interactive_reservation() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sibling-shared-part-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("shared_part.solidcraft");
+
+    let mut part = solidcraft_engine::Session::default();
+    part.doc_mut().name = "SharedPart".into();
+    part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.update_changed_links = true;
+    app.session.doc_mut().name = "AsmA".into();
+    app.run("component.insert_design", json!({"path": part_path})).unwrap();
+    let tab_a = app.docs.current_tab();
+
+    crate::documents::open_tab(&mut app, part).unwrap();
+
+    let mut asm_b = solidcraft_engine::Session::default();
+    asm_b.doc_mut().name = "AsmB".into();
+    asm_b.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm_b).unwrap();
+
+    // Open an active sketch in AsmB; an external request (`req_turn == None`) targeting AsmA must
+    // still be reserved through SharedPart.
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let reason = crate::documents::linked_hierarchy_reserved(&app, tab_a, None);
+    assert!(
+        reason.as_deref().is_some_and(|r| r.contains("AsmB") && r.contains("active sketch")),
+        "expected AsmB sketch to reserve AsmA via SharedPart, got {reason:?}"
+    );
+    app.run("sketch.finish", json!({})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
