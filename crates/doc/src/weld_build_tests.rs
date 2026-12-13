@@ -335,10 +335,22 @@ fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
     };
     assert!(!build_weld(&fillet(good.to_vec()), &parts).unwrap().notices.contains(&WeldNotice::PenetrationNotDrawn));
     assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
-    // pg2-1 #6: a penetration across the gap is not drawn, and the user is told so
+    // pg2-1 #6: a penetration across the gap is drawn as the fused zone past the corner of the
+    // tab's side and the plate's top (legs 2.5, throat 1.77, s 4: 2.23 past the corner along the
+    // throat), into the tab and across the 0.3 opening
+    // (Test change: it was not drawn, with a notice)
     let mut deep = fillet(good.to_vec());
     deep.size.insert("s".into(), 4.0);
-    assert!(build_weld(&deep, &parts).unwrap().notices.contains(&WeldNotice::PenetrationNotDrawn));
+    let got = build_weld(&deep, &parts).unwrap();
+    assert!(!got.notices.contains(&WeldNotice::PenetrationNotDrawn), "{:?}", got.notices);
+    assert_eq!(got.bodies.len(), 2);
+    use solidcraft_kernel::PointClass;
+    for (p, what) in [([9.5, 0.0, -0.5], "in the tab"), ([10.15, 0.0, -0.5], "across the opening")] {
+        let fused = got.bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
+        assert!(fused, "nothing fused {what} at {p:?}");
+    }
+    let past = got.bodies.iter().any(|b| b.classify_point([8.0, 0.0, -2.0].into()).unwrap() == PointClass::Inside);
+    assert!(!past, "fused deeper than s");
 }
 
 #[test]

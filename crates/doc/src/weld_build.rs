@@ -1663,9 +1663,18 @@ fn fillet_side(
                 return Err(e.into());
             };
             let mut built = fillet_apart(s, parts, &order, joint, legs, level, row.as_ref(), start, second)?;
-            // pg2-1 #6: a penetration on a fillet across a gap was dropped without a word
-            if s.size.contains_key("s") {
-                built.0.notices.push(WeldNotice::PenetrationNotDrawn);
+            // pg2-1 #6: a penetration on a fillet across a gap, fused past the corner of the two
+            // faces' planes as the direct build draws it, across the root opening as well
+            if let Some(&deep) = s.size.get("s") {
+                let roots = if other_side {
+                    Err(WeldNotice::PenetrationNotDrawn)
+                } else {
+                    fused_roots(&picks, parts, &built.0.bodies, FilletSize::Legs([legs; 2]), deep, ends != [End::Square; 2])
+                };
+                match roots {
+                    Ok(roots) => built.0.bodies.extend(roots),
+                    Err(notice) => built.0.notices.push(notice),
+                }
             }
             Ok(built)
         }
