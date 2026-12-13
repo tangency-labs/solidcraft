@@ -4525,3 +4525,277 @@ fn s2c_review_regressions_near_parallel_tilted_and_midpoint() {
     );
     let _ = eu1::edge(&cyl, eu_a).unwrap();
 }
+
+#[test]
+fn s3_box_shell_closed_and_open_top_arrangement_and_windings() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Closed box shell (40 x 30 x 20, t = -2): 3 cells -> (0,0), (1,0), (1,1).
+    let mut b_closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_closed.refresh_cached_topology();
+    let raw_closed = build_raw_offset_surface(
+        &k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_closed = build_arrangement(
+        &mut k,
+        Some(&b_closed),
+        &raw_closed,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_closed = arr_closed.verify_winding_consistency().unwrap();
+    w_closed.sort_unstable();
+    assert_eq!(w_closed, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 2. Open-top box shell (z = 20 open, t = -2): opening piece has (mult_b = +-1, mult_sigma = mult_b),
+    //    rim pieces have mult_sigma = 0.
+    let mut b_open = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_open.refresh_cached_topology();
+    let top_faces: BTreeSet<FaceId> = planar_faces_at(&k, &b_open, 2, 20.0).into_iter().collect();
+    assert_eq!(top_faces.len(), 1);
+    let raw_open = build_raw_offset_surface(
+        &k,
+        &mut b_open,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: top_faces,
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_open = build_arrangement(
+        &mut k,
+        Some(&b_open),
+        &raw_open,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_open = arr_open.verify_winding_consistency().unwrap();
+    w_open.sort_unstable();
+    assert_eq!(w_open, vec![(0, 0), (1, 0), (1, 1)]);
+
+    let opening_pieces: Vec<_> = arr_open
+        .pieces
+        .iter()
+        .filter(|p| p.mult_b.abs() == 1 && p.mult_sigma == p.mult_b)
+        .collect();
+    assert_eq!(
+        opening_pieces.len(),
+        1,
+        "open-top shell must have 1 opening piece where B and Sigma coincide"
+    );
+    let rim_pieces: Vec<_> = arr_open
+        .pieces
+        .iter()
+        .filter(|p| p.mult_b.abs() == 1 && p.mult_sigma == 0)
+        .collect();
+    assert_eq!(
+        rim_pieces.len(),
+        6,
+        "5 unmoved box walls + 1 outer z=20 rim piece must have mult_b=+-1, mult_sigma=0"
+    );
+}
+
+#[test]
+fn s3_thin_floor_coincident_planes_cancel_multiplicity() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+    let mut block = boolean_difference(&mut k, base, pocket).unwrap();
+    block.refresh_cached_topology();
+
+    // At thickness = -2 on a 4 mm floor (z=0 and z=4), both floor offsets land at z = 2
+    // with opposite outward orientations, so their overlapping patch cancels to mult_sigma = 0.
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut block,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr =
+        build_arrangement(&mut k, Some(&block), &raw, &ArrangementOptions::default()).unwrap();
+    let windings = arr.verify_winding_consistency().unwrap();
+
+    assert!(
+        arr.pieces
+            .iter()
+            .any(|p| p.sources_sigma.len() == 2 && p.mult_sigma == 0),
+        "coincident opposite floor offsets at z=2 must cancel to mult_sigma == 0"
+    );
+    assert!(windings.contains(&(1, 0)), "solid walls must have (1, 0)");
+    assert!(
+        windings.contains(&(1, 1)),
+        "thick-wall cavity ring must have (1, 1)"
+    );
+}
+
+#[test]
+fn s3_plate_with_hole_and_crossing_offsets_no_skip_list() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+    let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+    let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+    plate.refresh_cached_topology();
+
+    // Outer x=0 face moves to x=4 while hole (radius 4 at x=10) expands to radius 8 (x=2),
+    // forcing non-adjacent offset sheets to intersect globally with no skip list.
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut plate,
+        &OffsetSpec::Shell {
+            thickness: -4.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr =
+        build_arrangement(&mut k, Some(&plate), &raw, &ArrangementOptions::default()).unwrap();
+    let windings = arr.verify_winding_consistency().unwrap();
+
+    assert!(windings.contains(&(0, 0)), "windings={windings:?}");
+    assert!(windings.contains(&(1, 0)), "windings={windings:?}");
+    assert!(windings.contains(&(1, 1)), "windings={windings:?}");
+    assert!(
+        windings.contains(&(1, -1)),
+        "crossed crescent where expanded hole exceeds outer x=4 wall must yield (1, -1), got {windings:?}"
+    );
+    assert!(
+        arr.pieces
+            .iter()
+            .any(|p| p.sources_sigma.len() >= 2 && p.mult_sigma == 0),
+        "non-crossing hole interior of decomposed planar sheet must cancel (+1) + (-1) to mult_sigma == 0"
+    );
+}
+
+#[test]
+fn s3_thicken_parabolic_sheet_and_analytic_solids_arrangement() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_sphere, create_torus};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Parabolic sheet thicken (-1, 1): source_brep = None -> cells (0,0) and (0,1).
+    let mut sheet = parabola_sheet(&mut k, false);
+    let raw_thicken = build_raw_offset_surface(
+        &k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_thicken =
+        build_arrangement(&mut k, None, &raw_thicken, &ArrangementOptions::default()).unwrap();
+    let mut w_thicken = arr_thicken.verify_winding_consistency().unwrap();
+    w_thicken.sort_unstable();
+    assert_eq!(w_thicken, vec![(0, 0), (0, 1)]);
+
+    // 2. Closed sphere (R = 10, t = -2) -> (0,0), (1,0), (1,1).
+    let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+    sph.refresh_cached_topology();
+    let raw_sph = build_raw_offset_surface(
+        &k,
+        &mut sph,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_sph =
+        build_arrangement(&mut k, Some(&sph), &raw_sph, &ArrangementOptions::default()).unwrap();
+    let mut w_sph = arr_sph.verify_winding_consistency().unwrap();
+    w_sph.sort_unstable();
+    assert_eq!(w_sph, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 3. Regular torus (R = 20, r = 5, t = -1) -> (0,0), (1,0), (1,1).
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    tor.refresh_cached_topology();
+    let raw_tor_reg = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -1.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_tor_reg = build_arrangement(
+        &mut k,
+        Some(&tor),
+        &raw_tor_reg,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_tor_reg = arr_tor_reg.verify_winding_consistency().unwrap();
+    w_tor_reg.sort_unstable();
+    assert_eq!(w_tor_reg, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 4. Inverted swallowtail torus (R = 20, r = 5, t = -7) -> inverted sheet gives w_Sigma = -1,
+    //    so no cavity cell (1, >= 1) exists.
+    let raw_tor_inv = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -7.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_tor_inv = build_arrangement(
+        &mut k,
+        Some(&tor),
+        &raw_tor_inv,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_tor_inv = arr_tor_inv.verify_winding_consistency().unwrap();
+    w_tor_inv.sort_unstable();
+    assert_eq!(w_tor_inv, vec![(0, 0), (1, -1), (1, 0)]);
+}

@@ -43,19 +43,23 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR};
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
-use solidcore_kernel::geom::vector3d::Point3;
+use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
+use solidcore_kernel::geom::vector2d::Point2;
+use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{EFF_ZERO_SQRT, PI};
+use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
+use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::{
     edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
 };
 
 use self::edges::{
     build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
-    is_lamina_edge, offset_edge_curve, orient_trimmed_curve, select_curve_for_endpoints,
-    sharp_mitre_curves, trim_curve_between_points,
+    expected_edge_point, is_lamina_edge, offset_edge_curve, orient_trimmed_curve,
+    select_curve_for_endpoints, sharp_mitre_curves, trim_curve_between_points,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
 use self::vertices::solve_vertex_mitre;
@@ -454,6 +458,7 @@ struct PendingSharedEdge {
     v_start_key: CornerKey,
     v_end_key: CornerKey,
     expected_mid: Point3,
+    expected_quarter: Point3,
     edge_tol: f64,
     candidates: Vec<(Curve, Extent1d)>,
 }
@@ -653,6 +658,57 @@ fn find_unique_splice_path(
             why: "missing vertex-graph splice path in offset sheet loop",
         })
     })
+}
+
+fn step_wall_outward_reversed(
+    k: &Kernel,
+    wall_surf: &Surface,
+    wall_dom: &Extent2d,
+    ra_c: &Curve,
+    ra_ivl: Extent1d,
+    rb_c: &Curve,
+    rb_ivl: Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    let ra_lo = ra_c.evaluate_point(k, ra_ivl.evaluate(0.45))?;
+    let ra_hi = ra_c.evaluate_point(k, ra_ivl.evaluate(0.55))?;
+    let ra_mid = ra_c.evaluate_point(k, ra_ivl.evaluate(0.5))?;
+    let rb_mid = rb_c.evaluate_point(k, rb_ivl.evaluate(0.5))?;
+    // The step wall's loop traverses `rail_a(Reversed)` then `r_start` toward `rail_b`,
+    // so `e_along x e_into` gives the loop's coherent outward normal.
+    let e_along = ra_lo - ra_hi;
+    let e_into = rb_mid - ra_mid;
+    let loop_outward_n = e_along.cross(e_into);
+    let wall_mid = Point3::new(
+        0.5 * (ra_mid.x + rb_mid.x),
+        0.5 * (ra_mid.y + rb_mid.y),
+        0.5 * (ra_mid.z + rb_mid.z),
+    );
+    let surf_nat_n: Vec3 = if let SurfaceKind::Plane(plane) = wall_surf.kind() {
+        let (_, n, _) = plane.is_planar();
+        n.unitize()?
+    } else {
+        let sols = wall_surf.global_point_solve::<NoObject>(
+            k,
+            None,
+            wall_dom,
+            SolverOperation::Minimize,
+            wall_mid,
+            tol.max(1e-6),
+            None,
+            SolutionRequested::Single,
+        )?;
+        let sol = sols.as_slice().first().ok_or_else(|| {
+            failed(OffsetFailure::Defect {
+                why: "step-wall midpoint did not solve onto step-wall surface",
+            })
+        })?;
+        let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
+        wall_surf
+            .evaluate_normal(k, uv, Side::Right, Side::Right)?
+            .unitize()?
+    };
+    Ok(surf_nat_n.dot(loop_outward_n) < 0.0)
 }
 
 /// Builds the closed, oriented Stage S2 raw offset surface `Σ` for `brep` under `spec`, and
@@ -1050,6 +1106,21 @@ pub fn build_raw_offset_surface(
                 eu_b,
                 sheet_b.displacement,
             )?;
+            let prefer_a_only =
+                sheet_a.class == SheetClass::Inverted && sheet_b.class != SheetClass::Inverted;
+            let prefer_b_only =
+                sheet_b.class == SheetClass::Inverted && sheet_a.class != SheetClass::Inverted;
+            let expected_quarter = expected_edge_point(
+                k,
+                brep,
+                eu_a,
+                sheet_a.displacement,
+                eu_b,
+                sheet_b.displacement,
+                0.25,
+                prefer_a_only,
+                prefer_b_only,
+            )?;
             let (candidates, edge_tol) = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
                     let p0 = brep.vertex(vs)?.point;
@@ -1155,6 +1226,7 @@ pub fn build_raw_offset_surface(
                 v_start_key: ks,
                 v_end_key: ke,
                 expected_mid,
+                expected_quarter,
                 edge_tol,
                 candidates,
             });
@@ -1326,6 +1398,17 @@ pub fn build_raw_offset_surface(
             Some(se.expected_mid),
             sel_tol,
         )?;
+        let (trimmed_curve, trimmed_ivl) = if v_start == v_end {
+            let q_fwd = trimmed_curve.evaluate_point(k, trimmed_ivl.evaluate(0.25))?;
+            let q_rev = trimmed_curve.evaluate_point(k, trimmed_ivl.evaluate(0.75))?;
+            if q_rev.distance(se.expected_quarter) < q_fwd.distance(se.expected_quarter) {
+                orient_trimmed_curve(k, trimmed_curve, trimmed_ivl, true)?
+            } else {
+                (trimmed_curve, trimmed_ivl)
+            }
+        } else {
+            (trimmed_curve, trimmed_ivl)
+        };
 
         final_edges.insert(
             se.mitre_id,
@@ -1491,6 +1574,9 @@ pub fn build_raw_offset_surface(
 
         let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
+        let outward_reversed = step_wall_outward_reversed(
+            k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
+        )?;
         let wall_tol = if matches!(
             wall_surf.kind(),
             SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
@@ -1511,7 +1597,7 @@ pub fn build_raw_offset_surface(
             surface: wall_surf,
             uv_domain: wall_dom,
             tolerance: wall_tol,
-            outward_reversed: false,
+            outward_reversed,
             loops: vec![MitreLoop {
                 edges: vec![
                     OrientedEdge {
