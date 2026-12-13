@@ -4597,7 +4597,7 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
 
 /// A cone r 25 to 10 over 50 with a notch r 1.2 in its top rim, its axis 10 from the cone's, at
 /// `at`. The top plane cuts both in circles, which part where 25 - 0.3 z = 10 - 1.2, at z = 54: the
-/// top rises by less than 4, and a move past that is refused naming the 4 (solidcraft#29693).
+/// top rises by less than 4, and a move of 4 or more is refused naming the 4 (solidcraft#29693).
 /// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
 /// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
 #[test]
@@ -4613,7 +4613,7 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
                 .unwrap();
             let o = order(&b);
             let face = through(&b, &o, [x, y, z + 50.0]);
-            for d in [4.001, 8.0] {
+            for d in [4.0, 4.001, 8.0] {
                 match offset_faces(&b, &o, &[face], way * d) {
                     Err(Error::OffsetRefused {
                         face: named,

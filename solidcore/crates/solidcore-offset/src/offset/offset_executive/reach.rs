@@ -4224,7 +4224,7 @@ fn corner_refusal(
 /// Neither radius reaches zero before it, as circles one of which is a point do not cross.
 /// `None` for other surfaces, a plane that turns, an axis tilted by more than what moves a
 /// point by `tolerance` over the sizes in play, circles that do not cross in `old`, or a
-/// plane that stops short of where they part.
+/// plane that stops short of where they part by more than `tolerance`.
 fn sections_part(
     old: Tangent,
     new: Tangent,
@@ -4274,7 +4274,8 @@ fn sections_part(
     .filter(|s| s.is_finite() && s * moved > 0.0)
     .map(f64::abs)
     .min_by(f64::total_cmp)?;
-    (moved.abs() >= largest).then_some(largest)
+    // within the tolerance of where they part they touch: no corner to resolve there either
+    (moved.abs() >= largest - tolerance).then_some(largest)
 }
 
 /// (not in the fork, solidcraft#29693) The reason a corner of a plane and two quadrics, the

@@ -36,11 +36,11 @@ fn a_cone_top_rises_while_its_rim_notch_reaches_it() {
 }
 
 /// The notch ends where the cone's side has drawn in to its far wall, 25 - 0.3 z = 10 - 1.2, at
-/// z = 54. A top raised past that has no rim left in the notch, which the local move does not
+/// z = 54. A top raised that far or past it has no rim left in the notch, which the local move does not
 /// make, and the refusal says how far it can go: 4 mm.
 #[test]
 fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
-    for d in [4.001, 8.0] {
+    for d in [4.0, 4.001, 8.0] {
         let e = offset_faces(&notched_cone(), &[Vec3::new(0.0, 0.0, 50.0)], d).unwrap_err().to_string();
         assert!(e.ends_with("the face would move past the curved face beside it; keep the distance below 4 mm in magnitude"), "{d}: {e}");
     }
