@@ -8662,7 +8662,7 @@ mod ribbon_label_tests {
                 ("sketch.create", vec!["新規", "スケッチ"]),
                 ("config.table", vec!["構成", "テーブル"]),
                 ("construct.plane.offset", vec!["オフセット", "平面"]),
-                ("surface.loft", vec!["サーフェス", "ロフト"]),
+                ("surface.loft", vec!["ロフト"]),
                 ("mesh.convert", vec!["メッシュを", "変換"]),
                 ("component.create", vec!["新規", "コンポ"]),
                 ("joint.origin", vec!["ジョイント", "原点"]),
