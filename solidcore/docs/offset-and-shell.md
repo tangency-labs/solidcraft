@@ -441,6 +441,14 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
+edges, two opposite arcs on the corner's cylinder and on the bottom, two ends on the strips
+beside it. Its section is the band's, so it closes at the strips' distance; `rails` decides it on
+the meridian lines (`closed_section`) and it is mated and its ends squeezed out as a strip's are
+(`a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity`). From a wall of
+the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
+sides meet in a sharp corner and the bottom's arc is squeezed into it.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
