@@ -322,9 +322,10 @@ impl PickMode {
     }
 }
 
-/// Something selected in the model.
+/// Something selected in the model. It reads through [`Sel`]'s own `Deserialize`, which takes a
+/// sketch point's `sketch` (`remote = "Self"` keeps the derived reading and writing for it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum Sel {
     /// An exact placement, including its containing occurrence placements.
     Occurrence {
@@ -361,6 +362,8 @@ pub enum Sel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sketch: Option<u64>,
     },
+    /// A sketch point by id: of the active sketch, or of the sketch `<sketch id>:<point id>`
+    /// names. An item read with a `sketch` has it written into its id that way.
     SketchPoint {
         id: String,
     },
@@ -455,6 +458,54 @@ impl Sel {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body),
             _ => None,
         }
+    }
+
+    /// The sketch and the point's own id a sketch point id `<sketch id>:<point id>` names.
+    pub fn point_sketch(id: &str) -> Option<(u64, &str)> {
+        id.split_once(':').and_then(|(sketch, point)| Some((sketch.parse::<u64>().ok()?, point)))
+    }
+
+    /// A sketch point named as one of the sketch being edited (`<sketch id>:<point id>`) as the
+    /// commands that edit that sketch name it: by the point's own id.
+    pub(crate) fn in_edited_sketch(self, s: &Session) -> Sel {
+        let edited = s.active_sketch.or_else(|| s.active_sheet_sketch.as_ref().map(|entry| entry.sketch));
+        match self {
+            Sel::SketchPoint { id } => {
+                let own = Sel::point_sketch(&id).filter(|(sketch, _)| Some(*sketch) == edited).map(|(_, point)| point.to_string());
+                Sel::SketchPoint { id: own.unwrap_or(id) }
+            }
+            other => other,
+        }
+    }
+}
+
+/// A sketch point read with the sketch it is in (`{"type": "sketch_point", "sketch": 62, "id":
+/// "corner1"}`) is that sketch's point: `sketch` goes into its id as `<sketch id>:<point id>`,
+/// which every reader of a sketch point takes as a point of that sketch, so a point of the same
+/// id in another sketch is never taken for it. Without `sketch` (or with `null`) an item reads as
+/// it always did.
+impl<'de> Deserialize<'de> for Sel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut v = Value::deserialize(d)?;
+        if v.get("type").and_then(Value::as_str) == Some("sketch_point") {
+            let sketch = match v.get("sketch") {
+                None | Some(Value::Null) => None,
+                Some(k) => Some(k.as_u64().ok_or_else(|| D::Error::custom("`sketch` must be a sketch id"))?),
+            };
+            if let (Some(sketch), Some(Value::String(id))) = (sketch, v.get_mut("id"))
+                && Sel::point_sketch(id).map(|(k, _)| k) != Some(sketch)
+            {
+                *id = format!("{sketch}:{id}");
+            }
+        }
+        Sel::deserialize(v).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for Sel {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Sel::serialize(self, s)
     }
 }
 

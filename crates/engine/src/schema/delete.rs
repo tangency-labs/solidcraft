@@ -130,7 +130,7 @@ impl JsonSchema for SelectionItems {
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
-                item("sketch_point", &[("id", &text)], &[]),
+                item("sketch_point", &[("id", &text)], &[("sketch", &count)]),
                 item("sketch_midpoint", &[("id", &text)], &[]),
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
