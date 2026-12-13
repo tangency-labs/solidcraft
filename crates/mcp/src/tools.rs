@@ -692,7 +692,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "What the app is running",
             "What the app is running or has queued right now, for every client: each request's connection and id, method, \
              command id (a batch's step count), seconds since it arrived (running_s) and whether it still waits its turn \
-             (queued); `self` marks a request sent on the connection that asks. Answers at once, even while the app is busy, \
+             (queued); `self` marks a request sent on the connection that asks. Headless: this client's own requests, \
+             each with its id, method (and tool for a tools/call). Answers at once, even while the app is busy, \
              and never shows parameters. Ask it when a call timed out or the app seems slow, before sending a change again.",
             object(json!({}), &[]),
             Effect::ReadOnly,
@@ -952,7 +953,7 @@ const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\
 
 /// A tool result: content blocks plus the error flag. JSON is pretty-printed, or compact with
 /// compact output.
-fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
+pub(crate) fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
     let text = match v {
         Value::String(s) => s.clone(),
         v => opts.json_text(v),
