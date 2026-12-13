@@ -9,6 +9,9 @@ const CLAIM_HOURS = 72;
 const PR_IDLE_DAYS = 14;
 const HOUR = 3600 * 1000;
 const BOT = 'github-actions[bot]';
+// A maintainer adds this label to hold a claim for good (an area owner, say): the bot never
+// frees it, never hands it to someone else's /claim or PR, and the sweep skips it.
+const PINNED = 'claim:pinned';
 
 function parseCommand(body) {
   const text = String(body || '').trimStart();
@@ -150,8 +153,12 @@ async function reply(github, context, body) {
   });
 }
 
-function hasLabel(issue) {
-  return (issue.labels || []).some((l) => (typeof l === 'string' ? l : l.name) === LABEL);
+function hasLabel(issue, name = LABEL) {
+  return (issue.labels || []).some((l) => (typeof l === 'string' ? l : l.name) === name);
+}
+
+function isPinned(issue) {
+  return hasLabel(issue, PINNED);
 }
 
 async function release(github, context, issue, assignees) {
@@ -185,11 +192,13 @@ async function claim(github, context, now) {
     return;
   }
 
-  // Someone else is assigned: theirs unless the claim has lapsed (never for a maintainer).
-  let held = assignees.length > 0 || hasLabel(issue);
+  // Someone else is assigned: theirs unless the claim has lapsed (never for a maintainer or a
+  // pinned claim).
+  const pinned = isPinned(issue);
+  let held = assignees.length > 0 || hasLabel(issue) || pinned;
   let status = null;
   if (held) {
-    let maintained = false;
+    let maintained = pinned;
     for (const a of assignees) maintained = maintained || (await isMaintainer(github, context, a, cache));
     if (!maintained) {
       status = await claimStatus(github, context, issue, now);
@@ -205,7 +214,8 @@ async function claim(github, context, now) {
       await react(github, context, 'eyes');
       const who = assignees.length ? assignees.map((a) => '@' + a).join(', ') + ' has' : 'Someone has';
       const when = maintained || !status ? '' : ` The claim lapses on ${fmt(status.expires)} unless there's progress.`;
-      await reply(github, context, `${who} claimed this already.${when}`);
+      const why = pinned ? ' (pinned by a maintainer)' : '';
+      await reply(github, context, `${who} claimed this already${why}.${when}`);
       return;
     }
   } else {
@@ -317,7 +327,7 @@ async function handlePull({ github, context }) {
       }
       continue;
     }
-    if (assignees.length || hasLabel(issue)) {
+    if (assignees.length || hasLabel(issue) || isPinned(issue)) {
       // The author may hold the issue without being assigned (see recordedClaimant): their own PR.
       if (!assignees.length && recordedClaimant(await getTimeline(github, context, n)) === author) continue;
       const who = assignees.length ? assignees.map((a) => '@' + a).join(', ') : 'someone else';
@@ -367,7 +377,7 @@ async function sweep({ github, context, now = Date.now() }) {
   const cache = new Map();
   const released = [];
   for (const issue of issues) {
-    if (issue.pull_request || issue.locked) continue;
+    if (issue.pull_request || issue.locked || isPinned(issue)) continue;
     const assignees = (issue.assignees || []).map((a) => a.login);
     let skip = false;
     for (const a of assignees) skip = skip || (await isMaintainer(github, context, a, cache));
@@ -390,6 +400,7 @@ async function sweep({ github, context, now = Date.now() }) {
 
 module.exports = {
   LABEL,
+  PINNED,
   parseCommand,
   referencedIssues,
   isMaintainer,
