@@ -4,7 +4,6 @@
 //! edit, so each is one undo step.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
-    paper_words,
     doc::{
         drawing::{
             Sheet,
@@ -16,6 +15,7 @@ use solidcraft_engine::{
         Aabb2,
         table::{BALLOONED, Heading, Table},
     },
+    paper_words,
 };
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::points::point_distance;
