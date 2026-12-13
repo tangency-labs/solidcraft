@@ -750,7 +750,7 @@ pub(crate) fn text_geometry_styled_in(
 ) -> Result<Vec<LinkGeom>> {
     check_text(text, at, height, angle, style)?;
     let (data, slant) = font_data_styled(font, style.bold, style.italic)?;
-    let (geom, _) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    let (geom, _, _) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
     Ok(geom)
 }
 
@@ -766,13 +766,33 @@ pub fn saved_text_geometry(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
+    saved_text_geometry_in(&font_dirs(), font, text, at, height, angle, style, path)
+}
+
+pub(crate) fn saved_text_geometry_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
     check_text(text, at, height, angle, style)?;
     let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
-    let (geom, unresolved_complex) = lay_text_in(&font_dirs(), &data, slant, text, at, height, angle, style, path)?;
-    if note.is_none() && unresolved_complex {
-        note = Some(SavedFontNote {
-            reason: "the font lacks glyphs for this script and no fallback font is installed here".into(),
-            substitution: "the text keeps its saved outlines until a matching font is installed".into(),
+    let (geom, unresolved_complex, used_fallback) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    if note.is_none() && (unresolved_complex || used_fallback) {
+        note = Some(if unresolved_complex {
+            SavedFontNote {
+                reason: "the font lacks glyphs for this script and no fallback font is installed here".into(),
+                substitution: "the text keeps its saved outlines until a matching font is installed".into(),
+            }
+        } else {
+            SavedFontNote {
+                reason: "the font lacks glyphs for this script and used a system fallback font".into(),
+                substitution: "the text keeps its saved outlines so another computer does not reshape it with a different fallback font".into(),
+            }
         });
     }
     Ok((geom, note))
@@ -891,7 +911,7 @@ pub(crate) fn lay_text_in(
     angle: f64,
     style: &TextStyle,
     path: Option<&[Vec2]>,
-) -> Result<(Vec<LinkGeom>, bool)> {
+) -> Result<(Vec<LinkGeom>, bool, bool)> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
     let lean = SLANT_DEG.to_radians().det_tan();
@@ -925,6 +945,7 @@ pub(crate) fn lay_text_in(
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
     let mut out = Vec::new();
+    let mut used_fallback = false;
     for (row, line) in text.split('\n').enumerate() {
         let base_y = lift - (row as f64) * pitch;
         let laid = if found.is_empty() {
@@ -934,6 +955,9 @@ pub(crate) fn lay_text_in(
         };
         let start = style.align.start(laid.width);
         for run in &laid.runs {
+            if run.face != 0 {
+                used_fallback = true;
+            }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
             let Some(glyphs) = laid.glyphs.get(run.glyphs.clone()) else { continue };
             for &Glyph { id: gid, x, advance, rise, .. } in glyphs {
@@ -968,7 +992,7 @@ pub(crate) fn lay_text_in(
     if out.iter().any(|g| !geom_finite(g)) {
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
-    Ok((out, unresolved_complex))
+    Ok((out, unresolved_complex, used_fallback))
 }
 
 fn geom_finite(g: &LinkGeom) -> bool {

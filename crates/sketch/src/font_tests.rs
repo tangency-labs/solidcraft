@@ -14,13 +14,13 @@ use crate::*;
 
 /// One glyph of the test font: its character, advance width and contours (font units, y up; an outer
 /// contour runs clockwise, a counter counter-clockwise, as in TrueType).
-struct Glyph {
-    ch: char,
-    advance: u16,
-    contours: Vec<Vec<(i16, i16)>>,
+pub(crate) struct Glyph {
+    pub(crate) ch: char,
+    pub(crate) advance: u16,
+    pub(crate) contours: Vec<Vec<(i16, i16)>>,
 }
 
-fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
+pub(crate) fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
     vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
 }
 
@@ -30,7 +30,7 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
-fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
+pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
     build_font_with(family, glyphs, [800, -200, 0], &[])
 }
 
@@ -721,7 +721,7 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
     let seq_dir = Folder::new("indic-seq-fallback");
     std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
     let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
-    let (seq_geom, unresolved) = crate::text::lay_text_in(
+    let (seq_geom, unresolved, used_fallback) = crate::text::lay_text_in(
         std::slice::from_ref(&seq_dir.0),
         &base_data,
         false,
@@ -734,7 +734,14 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
     )
     .unwrap();
     assert!(!unresolved, "combining sequence moved to fallback that covers both base and mark");
+    assert!(used_fallback, "combining sequence used the fallback face");
     assert_eq!(seq_geom.len(), 8, "both base and mark outlined from fallback");
+
+    // A saved text whose run uses a system fallback face reports a SavedFontNote so static text
+    // keeps its saved outlines when reopened on another machine with a different fallback font.
+    let (_saved_geom, saved_note) =
+        crate::text::saved_text_geometry_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert!(saved_note.is_some(), "fallback run must return a SavedFontNote so saved outlines stay pinned");
 }
 
 #[test]
