@@ -278,6 +278,9 @@ pub struct WeldPanelState {
     /// How an edge weld's cap turns its path's corners, by its place in
     /// [`solidcraft_engine::doc::weld::CORNERS`]: mitred (the default), rounded, wrapped.
     pub corners: usize,
+    /// How a fillet's beads meet round an outside corner of its path: wrapped (0, the default)
+    /// or mitred (1). Rounded is wrapped on a fillet, whose root runs on the corner.
+    pub fillet_corners: usize,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -378,6 +381,7 @@ impl Default for WeldPanelState {
             last_end: 0,
             sharp_mitre: false,
             corners: 0,
+            fillet_corners: 0,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,

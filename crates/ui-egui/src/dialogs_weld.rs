@@ -564,8 +564,13 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // staggered: a fillet's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
-        // the choice shows for edge welds only: no other weld takes it from a hidden panel
-        "corners":solidcraft_engine::doc::weld::CORNERS.get(p.corners).filter(|_| p.weld_type == crate::weld_panel::WeldType::Edge),
+        // the choice of the weld type shown (an edge weld's, a fillet's): no other weld takes it
+        // from a hidden panel; a fillet wrapped as it is by default
+        "corners":match p.weld_type {
+            crate::weld_panel::WeldType::Edge => solidcraft_engine::doc::weld::CORNERS.get(p.corners).copied(),
+            crate::weld_panel::WeldType::Fillet if p.fillet_corners == 1 => Some("mitred"),
+            _ => None,
+        },
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
         "field_weld":p.field_weld,
@@ -846,6 +851,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // corners as saved; older designs by their wrap box (wrapped, else mitred)
     let corners = solidcraft_engine::doc::weld::CORNERS;
     p.corners = corners.iter().position(|c| *c == s.corners).unwrap_or(if s.wrap_corners { 2 } else { 0 });
+    p.fillet_corners = usize::from(s.corners == "mitred");
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();

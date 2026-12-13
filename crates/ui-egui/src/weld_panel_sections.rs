@@ -326,6 +326,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             if let Some(hint) = hint {
                 render(sink, [Field::hint("all_around_hint", hint)]);
             }
+            // how two beads meet round an outside corner of the path (English for now, as the
+            // edge weld's choice below)
+            render(sink, [Field::choice("fillet_corners", "Corners", &mut state.fillet_corners, &["Wrapped", "Mitred"])]);
         }
         // (main's both-sides toggle is the side choice above here)
         if state.weld_type == WeldType::Edge {

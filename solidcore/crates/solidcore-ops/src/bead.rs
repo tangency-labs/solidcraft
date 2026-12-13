@@ -262,7 +262,16 @@ pub fn weld_body(
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
-    weld_body_within(body, order, runs, sagitta, spans, &[], ends)
+    weld_body_within(
+        body,
+        order,
+        runs,
+        sagitta,
+        spans,
+        &[],
+        ends,
+        OutsideCorner::default(),
+    )
 }
 
 /// [`weld_body`] with each run's bead only within stretches of its edge (#24180 W20: a fillet
@@ -270,7 +279,8 @@ pub fn weld_body(
 /// [`run_stretches`]): `within` is one per run, or empty; each the run's stretches,
 /// fractions of its edge's length as `spans` are (`None`: the whole edge). The weld's spans are
 /// cut to them, a span cut ending in `ends` as any span's end does; a run whose stretches hold
-/// none of the weld builds nothing.
+/// none of the weld builds nothing. Two beads round an outside corner meet as `corner` asks
+/// ([`beads_with`]).
 ///
 /// # Errors
 /// Those of [`weld_body`]; [`Error::Argument`] for `within` neither empty nor one per run, or a
@@ -284,6 +294,7 @@ pub fn weld_body_within(
     spans: &[[f64; 2]],
     within: &[Option<Vec<[f64; 2]>>],
     ends: [End; 2],
+    corner: OutsideCorner,
 ) -> Result<Body> {
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |r: &Run| match r.size {
@@ -344,7 +355,7 @@ pub fn weld_body_within(
             &along,
             within,
             ends.map(bead_end),
-            OutsideCorner::default(),
+            corner,
         ) {
             Ok((bead, _)) => bead,
             Err(e) => return refused(k, b, e).map(Err),
@@ -420,7 +431,16 @@ pub fn weld_among(
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
-    Ok(weld_among_within(parts, joints, sagitta, spans, ends, &[])?.0)
+    Ok(weld_among_within(
+        parts,
+        joints,
+        sagitta,
+        spans,
+        ends,
+        &[],
+        OutsideCorner::default(),
+    )?
+    .0)
 }
 
 /// Where a bead of [`weld_among_within`] stops short on one of its joints (#24180 W20).
@@ -446,7 +466,8 @@ pub struct PlacedStop {
 /// (a throat's as [`weld_among`] reads it) lie on their faces, as [`run_stretches`] says for one
 /// part (the kernel's `joint_stretches`), with the stops, in the joints' order. A joint past the
 /// angle all along is left out; one whose toes are off all along is built whole, so refused as
-/// the build refuses a leg past its face, with the size that fits.
+/// the build refuses a leg past its face, with the size that fits. Two beads round an outside
+/// corner meet as `corner` asks ([`beads_with`]).
 ///
 /// # Errors
 /// Those of [`weld_among`]; [`Error::Argument`] for `stops` neither empty nor one per placed
@@ -459,6 +480,7 @@ pub fn weld_among_within(
     spans: &[[f64; 2]],
     ends: [End; 2],
     stops: &[Option<f64>],
+    corner: OutsideCorner,
 ) -> Result<(Body, Vec<PlacedStop>)> {
     if !(stops.is_empty() || stops.len() == joints.len())
         || !stops.iter().flatten().all(|a| a.is_finite())
@@ -577,7 +599,7 @@ pub fn weld_among_within(
             &along,
             &within,
             ends.map(bead_end),
-            OutsideCorner::default(),
+            corner,
         ) {
             Ok((bead, _)) => bead,
             Err(e) => return first_refused(k, &refs, e),

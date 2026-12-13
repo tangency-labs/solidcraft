@@ -37,8 +37,8 @@
 //!   ([`plate`]).
 
 use solidcraft_kernel::api::Vec3;
-pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, BeadStop, JointRead, Meet, Placed, Run, Size, StopCause};
+pub use solidcraft_kernel::bead::{End, OutsideCorner};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
@@ -184,6 +184,8 @@ pub struct FilletWeld<'a> {
     pub start: Option<(&'a Body, usize)>,
     /// The ends of each span: at its start and at its end.
     pub ends: [End; 2],
+    /// How two beads meet round an outside corner of the path: wrapped round it or mitred.
+    pub corner: OutsideCorner,
     /// The document's standard family and the weld's quality level, for the notices.
     pub family: Family,
     pub level: Level,
@@ -488,7 +490,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
     hole_notices(&[weld.part], &placed, &joints, sagitta, &spans, &mut notices)?;
     let length = runs.iter().map(|run| edge_length(weld.part, run.edge).ok()).sum();
-    let mut bodies = groups.iter().map(|(shapes, spans)| bead::weld(weld.part, &runs, sagitta, spans, &within, *shapes));
+    let mut bodies = groups.iter().map(|(shapes, spans)| bead::weld(weld.part, &runs, sagitta, spans, &within, *shapes, weld.corner));
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
     let more = bodies.collect::<std::result::Result<Vec<Body>, KernelError>>()?;
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections })
@@ -1286,7 +1288,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let mut bodies = Vec::with_capacity(groups.len());
     let mut stopped = Vec::new();
     for (shapes, group) in &groups {
-        let (body, at) = bead::weld_among(&parts, &joints, sagitta, group, *shapes, &stops)?;
+        let (body, at) = bead::weld_among(&parts, &joints, sagitta, group, *shapes, &stops, weld.corner)?;
         bodies.push(body);
         for s in at {
             if !stopped.contains(&s) {
@@ -1387,6 +1389,7 @@ mod tests {
             row: None,
             start: None,
             ends: [End::Square; 2],
+            corner: OutsideCorner::Wrap,
             family: Family::Iso,
             level: Level::C,
         }

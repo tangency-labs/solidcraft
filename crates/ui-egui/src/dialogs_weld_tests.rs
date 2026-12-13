@@ -584,6 +584,13 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(params(&dialog).unwrap()["corners"], "rounded");
     dialog.panel.pick_type(WeldType::Butt);
     assert!(params(&dialog).unwrap()["corners"].is_null());
+    // a fillet's own choice (pg2): wrapped by default, sent as nothing; mitred when chosen
+    dialog.panel.pick_type(WeldType::Fillet);
+    assert!(params(&dialog).unwrap()["corners"].is_null());
+    dialog.panel.fillet_corners = 1;
+    assert_eq!(params(&dialog).unwrap()["corners"], "mitred");
+    dialog.panel.fillet_corners = 0;
+    dialog.panel.pick_type(WeldType::Butt);
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;

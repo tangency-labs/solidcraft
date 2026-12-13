@@ -1144,18 +1144,23 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
         .iter()
         .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 10.0).abs() < 1e-9 && (q.y - 520.0).abs() < 1e-9))
         .unwrap();
-    let line = vec![edge_pick("Box section on plate: tube 60x40x5", foot, [410.0, 520.0, 10.0])];
-    let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
-        (s.face, s.ends, s.all_around) = ("standard".into(), "square".into(), true);
-    });
     let parts = [("Box section on plate: plate", &plate), ("Box section on plate: tube 60x40x5", &tube)];
-    let bodies = built(&s, &[parts[1], parts[0]]);
-    let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
     // legs 3·√2: a triangle of area 9 along the foot's 200 mm outline, and each corner that
-    // triangle turned a quarter turn about the corner edge (Pappus)
+    // triangle turned a quarter turn about the corner edge (Pappus); mitred (pg2, asked in the
+    // panel), each bead run on past the corner and cut on the bisector: ∫₀ᶻ u(z − u) du = z³/6
+    // a bead, z³/3 a corner
     let z = 3.0 * std::f64::consts::SQRT_2;
-    let (open, wrapped) = (9.0 * 200.0, 9.0 * 200.0 + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2);
-    assert!(bodies.len() == 1 && (v - wrapped).abs() < 2e-3 * wrapped, "{} bodies, {v} against wrapped {wrapped} (open corners {open})", bodies.len());
+    let open = 9.0 * 200.0;
+    let (wrapped, mitred) = (open + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2, open + 4.0 * z.powi(3) / 3.0);
+    for (corners, want) in [("", wrapped), ("mitred", mitred)] {
+        let line = vec![edge_pick("Box section on plate: tube 60x40x5", foot, [410.0, 520.0, 10.0])];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
+            (s.face, s.ends, s.all_around, s.corners) = ("standard".into(), "square".into(), true, corners.into());
+        });
+        let bodies = built(&s, &[parts[1], parts[0]]);
+        let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!(bodies.len() == 1 && (v - want).abs() < 2e-3 * want, "{corners:?}: {} bodies, {v} against {want} (open corners {open})", bodies.len());
+    }
 }
 
 #[test]
