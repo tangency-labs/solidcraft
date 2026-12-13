@@ -1,0 +1,1 @@
+blend: a fillet or chamfer deletes the faces it replaces in one batch, which can change the last bit of the body's area and volume with the same faces, edges and mesh (#6478)

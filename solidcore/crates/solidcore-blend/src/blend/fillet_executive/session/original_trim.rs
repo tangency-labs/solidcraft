@@ -840,7 +840,9 @@ mod tests {
                 assert_eq!(p1::edges(session.target(), None)?.len(), 15);
                 assert_eq!(p1::faces(session.target(), None)?.len(), 6);
                 assert_eq!(k.context.current_mark(MarkType::Mark) - outer_epoch, 2);
-                assert_eq!(k.context.current_mark(MarkType::Mark2) - nested_epoch, 28);
+                // The four faces go in one batch (#6478): 4 nested marks, where deleting them
+                // one by one took 28; the scope is still released (below).
+                assert_eq!(k.context.current_mark(MarkType::Mark2) - nested_epoch, 4);
                 assert!(!session.executive.intersector.topology_deleted);
                 assert_eq!(
                     p1::faces(session.intermediate_brep().unwrap(), None)?.len(),
