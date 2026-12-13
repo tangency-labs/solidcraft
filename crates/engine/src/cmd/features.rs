@@ -5260,7 +5260,12 @@ pub(super) fn normalize_pattern_exclusions(
             Some(Some(choice)) => kept_members.push(choice.member.clone()),
             Some(None) => return Err(bad(command, "`skip_members` matches several nested copies; use the saved placement steps to select one")),
             None if old_members.contains(&selection) => kept_members.push(selection),
-            None => return Err(bad(command, "`skip_members` names a placement, source or member that is not a current copy of this pattern. A source whose sketch profile is a region split by other sketch lines has no single members to skip; draw the splitting lines as construction lines, make the region one closed outline, or skip the whole copy with `skip`")),
+            None => {
+                return Err(bad(
+                    command,
+                    "`skip_members` names a placement, source or member that is not a current copy of this pattern. A source whose sketch profile is a region split by other sketch lines has no single members to skip; draw the splitting lines as construction lines, make the region one closed outline, or skip the whole copy with `skip`",
+                ));
+            }
         }
     }
     // Keep group exclusions separate from individual identities.
