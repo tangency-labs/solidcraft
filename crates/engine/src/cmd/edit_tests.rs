@@ -5588,3 +5588,42 @@ fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
     reopened.refresh();
     assert!((volume(&reopened, "B") - before).abs() < 1e-6);
 }
+
+/// `timeline.compute_all` evaluated ahead on a copy ([`Session::ahead`]) keeps what it builds
+/// from nothing: the run that follows here takes it and builds nothing again, and answers as a
+/// rebuild started here does. The copy still builds every feature, taking none of what a command
+/// before it in the batch kept.
+#[test]
+fn compute_all_evaluated_ahead_is_not_built_again_by_the_run_that_follows() {
+    let design = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "len", "expression": "60 mm"}));
+        run(&mut s, "solid.box", json!({"length": "len", "width": 20, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [5, 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut"}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let change = ("parameters.change".to_string(), json!({"name": "len", "expression": "70 mm"}));
+    let compute_all = ("timeline.compute_all".to_string(), json!({}));
+    for batch in [vec![compute_all.clone()], vec![change, compute_all]] {
+        // The same batch run here alone, with nothing computed ahead.
+        let mut direct = design();
+        let want: Vec<Value> = batch.iter().map(|(id, p)| run(&mut direct, id, p.clone())).collect();
+        assert!(direct.model.recomputed >= direct.doc.features.len(), "a rebuild here builds every feature");
+
+        let mut s = design();
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let evaluated = ahead.evaluate(&batch).unwrap();
+        assert!(evaluated.0.recomputed >= s.doc.features.len(), "{batch:?}: the copy builds every feature from nothing");
+        s.model.keep(Some(kept));
+        let got: Vec<Value> = batch.iter().map(|(id, p)| run(&mut s, id, p.clone())).collect();
+        s.model.keep(None);
+        assert_eq!(s.model.recomputed, 0, "{batch:?}: the rebuild ahead is taken, nothing is built again");
+        assert_eq!(got.last(), want.last(), "{batch:?}: the same answer");
+        assert_eq!(s.model.results.len(), direct.model.results.len());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((volume(&mut s) - volume(&mut direct)).abs() < 1e-6, "{batch:?}: the same design");
+    }
+}
