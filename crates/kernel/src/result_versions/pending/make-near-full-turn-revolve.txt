@@ -1,1 +1,0 @@
-make: keep near-full partial revolutions (359.995..359.9999 deg) open instead of snapping sweep circles closed to 360 deg (#30054)

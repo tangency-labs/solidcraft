@@ -1,1 +1,0 @@
-boolean: a shallow projected emboss on a cylinder keeps a wide profile's straight ends (solidcore#3431)
