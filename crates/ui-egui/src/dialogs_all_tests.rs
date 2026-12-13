@@ -305,6 +305,32 @@ fn point_at_edge_and_plane_accepts_preselected_axes() {
     }
 }
 
+/// The origin picked in Axis Through Two Points is the origin (#31991). It went as a vertex at
+/// (0, 0, 0), which reads as the nearest body corner: on a 60 mm cube centred on the origin, one
+/// of its eight corners, so an axis to the corner (-30, 30, 30) was refused ("the two points
+/// coincide") or ran from another corner.
+#[test]
+fn axis_through_two_points_takes_the_picked_origin_as_the_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 60, "center": [0, 0, 0]})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    let corner = Vec3::new(-30.0, 30.0, 30.0);
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    assert_eq!(construct_ref(&h.app, &origin).unwrap(), json!({"type": "origin"}));
+    h.app.session.selection = vec![origin, Sel::Vertex { body, point: corner }];
+    let d = Dialog::for_command(&h.app, "construct.axis.two_points").unwrap();
+    for (command, mut params) in apply_commands(&h.app, &d).unwrap() {
+        params["name"] = json!("Diagonal");
+        h.app.run(&command, params).unwrap();
+    }
+    let (_, _, at, dir) = solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.1 == "Diagonal").expect("Diagonal");
+    // Through the origin and the corner: the corner lies on the line, and so does the origin.
+    for p in [Vec3::ZERO, corner] {
+        let off = (p - at) - dir * (p - at).dot(dir);
+        assert!(off.len() < 1e-9, "{p:?} is {} mm off the axis ({at:?}, {dir:?})", off.len());
+    }
+}
+
 #[test]
 fn point_at_edge_and_plane_picks_a_construction_axis() {
     for browser in [true, false] {
