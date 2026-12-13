@@ -417,6 +417,7 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
+pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;

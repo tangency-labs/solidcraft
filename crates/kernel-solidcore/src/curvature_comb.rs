@@ -238,3 +238,92 @@ pub fn iso_comb(body: &Body, face: usize, line: &IsoLine, density: usize) -> Res
         Ok(out)
     })
 }
+
+/// Rows across a face, and stations along each, of the first look for its smallest radius.
+const RADIUS_GRID: usize = 32;
+/// Most steps of the search that closes in on the sharpest point found by the first look.
+const RADIUS_STEPS: usize = 400;
+/// Curvatures this small (1/mm) are a face with no bend: no radius.
+const FLAT: f64 = 1e-6;
+
+/// The smallest radius of curvature of face `face` of `body` and where it is: the largest
+/// principal curvature (either sign) of the face's exact surface, from its own partial
+/// derivatives (never from the display mesh). A first look samples a grid of points inside the
+/// face's trims ([`RADIUS_GRID`] rows each way); a compass search then closes in on the
+/// sharpest of them, staying inside the face, until its step is a billionth of the face's
+/// parameter extent. `None` for a face that does not bend (a plane, or every curvature under
+/// [`FLAT`]) or whose surface has no point inside its trims to sample.
+///
+/// # Errors
+/// A face the body does not have, a mesh body, or a surface the kernel cannot read.
+pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> {
+    use solidcore_ops::eval_surface::principal_curvatures;
+    body.require_brep("a minimum radius")?;
+    crate::guard("minimum radius", || {
+        let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
+        if matches!(f.parameters(), solidcore_record::brep::Surface::Plane { .. } | solidcore_record::brep::Surface::PlaneThrough { .. }) {
+            return Ok(None);
+        }
+        let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?;
+        let trims = crate::iso::FaceTrims::new(body, face)?;
+        let [[u0, u1], [v0, v1]] = trims.extent();
+        if !(u1 > u0 && v1 > v0 && (u1 - u0).is_finite() && (v1 - v0).is_finite()) {
+            return Ok(None);
+        }
+        // The largest principal curvature at (u, v), as a magnitude, and the point there.
+        let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
+            let d = surface.partials(u, v)?;
+            let [k1, k2] = principal_curvatures(&d)?;
+            let k = k1.abs().max(k2.abs());
+            (k.is_finite() && d[0][0].is_finite()).then_some((k, d[0][0]))
+        };
+        let (du, dv) = ((u1 - u0) / RADIUS_GRID as f64, (v1 - v0) / RADIUS_GRID as f64);
+        let mut best: Option<(f64, [f64; 2], Vec3)> = None;
+        let keep = |k: f64, uv: [f64; 2], at: Vec3, best: &mut Option<(f64, [f64; 2], Vec3)>| {
+            if best.is_none_or(|b| k > b.0) {
+                *best = Some((k, uv, at));
+            }
+        };
+        for row in 0..RADIUS_GRID {
+            let v = v0 + dv * (row as f64 + 0.5);
+            for (a, b) in trims.ranges(true, v)? {
+                // Each stretch of the row inside the face, its ends included.
+                let steps = (((b - a) / du).ceil() as usize).clamp(1, RADIUS_GRID);
+                for k in 0..=steps {
+                    let u = a + (b - a) * k as f64 / steps as f64;
+                    if let Some((c, at)) = sharpness(u, v) {
+                        keep(c, [u, v], at, &mut best);
+                    }
+                }
+            }
+        }
+        let Some((mut k, mut uv, mut at)) = best else { return Ok(None) };
+        // Close in: try a step each way in u and v, take the sharpest that stays in the face,
+        // halve the step when none is sharper.
+        let (mut su, mut sv) = (du, dv);
+        let stop = 1e-9;
+        for _ in 0..RADIUS_STEPS {
+            if su < (u1 - u0) * stop && sv < (v1 - v0) * stop {
+                break;
+            }
+            let mut moved = false;
+            for [mu, mv] in [[su, 0.0], [-su, 0.0], [0.0, sv], [0.0, -sv]] {
+                let q = [uv[0] + mu, uv[1] + mv];
+                if !trims.contains(q, [0.0, 0.0]) {
+                    continue;
+                }
+                if let Some((c, p)) = sharpness(q[0], q[1])
+                    && c > k
+                {
+                    (k, uv, at) = (c, q, p);
+                    moved = true;
+                }
+            }
+            if !moved {
+                su *= 0.5;
+                sv *= 0.5;
+            }
+        }
+        Ok((k > FLAT).then(|| (1.0 / k, at)))
+    })
+}

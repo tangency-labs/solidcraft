@@ -90,6 +90,35 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
     jet.values().iter().all(|x| x.is_finite()).then_some(jet)
 }
 
+/// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d` (`d[i][j]` the
+/// derivative `i` times in u and `j` times in v): the eigenvalues of the shape operator, from the
+/// first fundamental form `(E, F, G)` and the second `(L, M, N)` along the natural normal
+/// `r_u × r_v`, signed positive where the surface bends towards that normal. They are
+/// the eigenvalues of `I⁻¹ II`, `H ± √(((s₁₁ − s₂₂)/2)² + s₁₂ s₂₁)` with `H` the mean curvature,
+/// half its trace. `None` where the normal is zero (a pole, a degenerate
+/// point) or a value is not finite.
+pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
+    let (ru, rv) = (d[1][0], d[0][1]);
+    let normal = ru.cross(rv);
+    // |r_u × r_v|² = EG − F²: the first form's determinant.
+    let area = normal.dot(normal);
+    if !(area > 0.0 && area.is_finite()) {
+        return None;
+    }
+    let n = normal * (1.0 / det::sqrt(area));
+    let (e, f, g) = (ru.dot(ru), ru.dot(rv), rv.dot(rv));
+    let (l, m, nn) = (d[2][0].dot(n), d[1][1].dot(n), d[0][2].dot(n));
+    // The shape operator I⁻¹ II, its eigenvalues from its trace and the difference of its
+    // diagonal: no cancellation where the two curvatures are equal (an umbilic, a sphere).
+    let (s11, s12) = ((g * l - f * m) / area, (g * m - f * nn) / area);
+    let (s21, s22) = ((e * m - f * l) / area, (e * nn - f * m) / area);
+    let mean = 0.5 * (s11 + s22);
+    let half = 0.5 * (s11 - s22);
+    let spread = det::sqrt((half * half + s12 * s21).max(0.0));
+    let k = [mean + spread, mean - spread];
+    k.iter().all(|x| x.is_finite()).then_some(k)
+}
+
 /// `Σ_{2 ≤ i+j ≤ 4} d[i][j] du^i dv^j / (i! j!)`, as a series in `x`.
 fn nonlinear(d: &Partials, du: &Series<f64>, dv: &Series<f64>) -> Option<Series<Vec3>> {
     let pu = powers(du);
@@ -198,6 +227,43 @@ mod tests {
         );
         let along = jet(&s, [1.1, 2.0], |_, v| v);
         assert!(along.values().iter().all(|x| x.abs() < 1e-12), "{along:?}");
+    }
+
+    /// Principal curvatures against closed forms: a sphere of radius 4 bends 1/4 every way (away
+    /// from its outward natural normal, so -1/4 twice), a cylinder of radius 5 bends 1/5 across
+    /// its axis and not at all along it, and a plane not at all.
+    #[test]
+    fn principal_curvatures_match_the_closed_forms() {
+        let at = |s: Surface, uv: [f64; 2]| {
+            let d = SurfaceEval::new(&s)
+                .unwrap()
+                .partials(uv[0], uv[1])
+                .unwrap();
+            principal_curvatures(&d).unwrap()
+        };
+        let [k1, k2] = at(
+            Surface::Sphere {
+                frame: frame(),
+                radius: 4.0,
+            },
+            [0.7, 0.3],
+        );
+        assert!(near(k1, -0.25) && near(k2, -0.25), "sphere {k1} {k2}");
+        let [k1, k2] = at(
+            Surface::Cylinder {
+                frame: frame(),
+                radius: 5.0,
+            },
+            [1.1, 2.0],
+        );
+        assert!(near(k1, 0.0) && near(k2, -0.2), "cylinder {k1} {k2}");
+        let plane = Surface::Plane {
+            origin: [1., 2., 3.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let [k1, k2] = at(plane, [3.0, -2.0]);
+        assert!(k1.abs() < 1e-12 && k2.abs() < 1e-12, "plane {k1} {k2}");
     }
 
     /// The graph `z = x³/6 + x⁴/12`, an exact quartic Bézier in x and straight in y, has h″ = 0,

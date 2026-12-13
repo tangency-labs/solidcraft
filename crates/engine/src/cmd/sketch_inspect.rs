@@ -382,17 +382,30 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no face there"))?;
+        let item = format!("face@{},{},{}", at.x, at.y, at.z);
+        // A B-rep face's from its exact surface (#32050); a mesh body has only its mesh.
+        if let Some((body, f)) = iso_face_at(s, &world, *at).filter(|(b, _)| !b.body.is_mesh()) {
+            items.push((item, crate::kernel::face_min_radius(&body.body, f)?));
+            continue;
+        }
+        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
+        items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body, each body's faces in one pass over its mesh.
+        // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
+        // in one pass over its mesh.
         for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
-            let m = b.mesh();
-            let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
-                items.push((format!("{}:face{f}", b.name), found));
+            if b.body.is_mesh() {
+                let m = b.mesh();
+                let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
+                for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                    items.push((format!("{}:face{f}", b.name), found));
+                }
+            } else {
+                for f in 0..b.body.record().faces.len().min(100_000) {
+                    items.push((format!("{}:face{f}", b.name), crate::kernel::face_min_radius(&b.body, f)?));
+                }
             }
         }
     }
