@@ -3141,7 +3141,7 @@
   "help.sketch.constraint.collinear": "Legt zwei Linien auf eine gemeinsame Gerade. Damit richten Sie unterbrochene Kanten aus, etwa die beiden Seiten einer Kerbe.",
   "help.sketch.constraint.concentric": "Gibt zwei Kreisen oder Bögen denselben Mittelpunkt oder zentriert einen Kreis oder Bogen auf einem Skizzenpunkt, auch dem Ursprung. Die Auswahlreihenfolge ist beliebig.",
   "help.sketch.constraint.curvature": "Erzeugt einen krümmungsstetigen Übergang (G2) zwischen zwei Kurven, die sich an einem gemeinsamen Endpunkt treffen. Verwenden Sie diese Abhängigkeit, wenn ein tangentenstetiger Übergang nicht ausreicht, beispielsweise bei Sichtflächen.",
-  "help.sketch.constraint.equal": "Macht Linien gleich lang, Kreise und Bögen gleich groß im Radius oder Ellipsen gleich groß. So steuert ein Maß mehrere gleiche Elemente.",
+  "help.sketch.constraint.equal": "Legt für Linien dieselbe Länge, für Kreise und Bögen denselben Radius oder für Ellipsen dieselbe Größe fest. Dadurch können mehrere gleichartige Elemente über eine einzige Bemaßung gesteuert werden.",
   "help.sketch.constraint.fix": "Fixiert Punkte oder Kurven an ihrer Stelle oder löst sie wieder. Für Geometrie, die sich beim Ziehen oder Lösen der Skizze nicht bewegen darf.",
   "help.sketch.constraint.horizontal": "Macht eine Linie oder die Verbindung zweier Punkte horizontal.",
   "help.sketch.constraint.horizontal_vertical": "Macht eine Linie oder die Verbindung zweier Punkte horizontal oder vertikal, je nachdem, was näher liegt. Damit richten Sie eine Kontur an den Skizzenachsen aus.",
