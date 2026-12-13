@@ -12,7 +12,8 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 fn folder(case: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-relink-{case}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // The real path: macOS's temporary folder is a link, and the app names files by their real path.
+    dir.canonicalize().unwrap_or(dir)
 }
 
 fn part(path: &Path, height: u32) {

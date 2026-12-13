@@ -101,6 +101,7 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -1768,6 +1769,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
         id
     };
@@ -2522,6 +2524,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             label: None,
             rotation: 0.0,
             breaks: None,
+            name: String::new(),
         })]);
     }
     d.validate().unwrap();
@@ -2648,6 +2651,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         label: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -3992,6 +3996,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+                reach: [None, None],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,
@@ -9271,6 +9276,7 @@ fn an_uncut_section_view_draws_no_picture() {
         centre_marks: None,
         rotation: 0.0,
         breaks: None,
+        name: String::new(),
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
