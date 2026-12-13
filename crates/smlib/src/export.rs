@@ -769,6 +769,8 @@ fn mapped(
         carried_along_edge: &dyn Fn(&b::Curve2) -> bool,
         build: &dyn Fn(&[f64], &[T]) -> b::Curve2,
     ) -> Res<(Vec<f64>, Vec<T>)> {
+        // the largest knot before the remap, for its rounding below
+        let unmapped = k.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
         let mut k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
         let n = points.len();
         let degree = k.len().checked_sub(n + 1).ok_or_else(|| invalid("UV trim knots"))?;
@@ -777,7 +779,15 @@ fn mapped(
         // the tens of thousands is wider than a short edge's whole interval, and snapped both
         // ends of its trim onto its start (a top face drafted down to 0.00002 wide on a block
         // 60000 long).
-        let rounding = (1e-9 * t0.abs().max(t1.abs())).min(0.25 * (t1 - t0).abs());
+        let wide = 1e-9 * t0.abs().max(t1.abs());
+        let rounding = wide.min(0.25 * (t1 - t0).abs());
+        // Where that cap is what bounds it, the edge is short for its parameter, and a knot inside
+        // its interval a quarter of it from an end is a span of the trim, not a rounding: there a
+        // knot is an end only within the remap's own rounding (`scale * t + offset` in floating
+        // point, and its comparison with the end: a few units of rounding of their magnitudes),
+        // or between the end and the trim's end knot.
+        let capped = rounding < wide;
+        let remapped = 8.0 * f64::EPSILON * (unmapped * scale.abs() + offset.abs() + t0.abs().max(t1.abs()));
         // Each end's slack: the rounding, or the gap where it is one point of the edge (less
         // than a quarter of the interval, so the two ends' slacks never meet).
         let end = |x: f64, t: f64| {
@@ -828,7 +838,13 @@ fn mapped(
         // A knot within the rounding of an end is that end, and so is one past the end on the
         // side the trim runs over it, up to the trim's end; a knot inside the edge's interval
         // farther than the rounding stays (moving it would change the curve).
-        let snaps = |x: f64, t: f64, end: f64, slack: f64| (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack);
+        let snaps = |x: f64, t: f64, end: f64, slack: f64| {
+            if capped {
+                (x - t).abs() <= remapped || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= (end - t).abs() + remapped)
+            } else {
+                (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack)
+            }
+        };
         for x in &mut k {
             if snaps(*x, t0, a, s0) {
                 *x = t0;

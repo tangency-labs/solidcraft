@@ -607,6 +607,25 @@ mod mapped_tests {
         }
     }
 
+    /// The same short edge with a trim of two spans, its interior knot a fifth of the interval from
+    /// its start: that knot is a span of the trim, not a rounding of the end, so it stays, and the
+    /// trim maps onto the edge unchanged ([0, 0], [0, 1], [1, 0] at its start, knot and end).
+    /// Snapped onto the start, the first span and its control point went, and the trim began at
+    /// [0, 1].
+    #[test]
+    fn a_short_edges_interior_knot_at_a_large_parameter_keeps_its_span() {
+        let (t0, t1) = (30000.0, 30000.00002);
+        let m = t0 + 0.2 * (t1 - t0);
+        let trim = b::Curve2::Spline { knots: vec![t0, t0, m, t1, t1], points: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [t0, t1], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([t0, t1]));
+        for (s, want) in [(t0, [0.0, 0.0]), (m, [0.0, 1.0]), (t1, [1.0, 0.0])] {
+            let got = eval(&out, s).unwrap();
+            assert!((got[0] - want[0]).abs() <= 1e-9 && (got[1] - want[1]).abs() <= 1e-9, "{out:?} at {s}: {got:?}");
+        }
+    }
+
     /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
     /// SMLib's check takes its trim's end knots for one ("Bad Knot Count") and its mass properties
     /// find a trim of fewer than two knots. Such a trim is refused, its interval named, even when
