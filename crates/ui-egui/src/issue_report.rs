@@ -3650,6 +3650,39 @@ mod tests {
 
     /// #17926: a report of a refused fillet made from its dialog offers the failing operation as
     /// a kernel case, its box unticked; without that box ticked nothing of it is sent, and ticked,
+    /// A kernel case being built stops when its box is unticked, and a report about no failed
+    /// operation offers no box (and builds nothing).
+    #[test]
+    fn a_kernel_case_build_stops_when_unticked_and_is_offered_only_for_a_failed_operation() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm"})),
+        ] {
+            s.execute(c, &p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let e = s.execute("solid.fillet", &params).unwrap_err();
+        let mut app = SolveApp::new(s, Default::default());
+        let plain = draft_for(&app, None, None);
+        assert!(matches!(ticket::new_ticket(&mut app, &plain, None).kernel_case, ticket::KernelCaseBuild::NotOffered));
+
+        let mut draft = draft_for(&app, None, Some(&e.to_string()));
+        draft.failed_command = Some(("solid.fillet".into(), params));
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        let ctx = egui::Context::default();
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, &ctx);
+        let ticket::KernelCaseBuild::Building { stop, .. } = &t.kernel_case else { panic!("ticking starts the build") };
+        let stop = stop.clone();
+        t.ticks.kernel_case = false;
+        t.drive_kernel_case(&app.session, &ctx);
+        assert!(stop.is_stopped() || matches!(t.kernel_case, ticket::KernelCaseBuild::Built), "unticked, the build is stopped");
+        assert!(!matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }));
+    }
+
     /// its entry and records go as two private `kernel_case` files, consented to, named in the
     /// repro; an agent's ask never ticks it.
     #[test]
@@ -3668,10 +3701,25 @@ mod tests {
         let mut app = SolveApp::new(s, Default::default());
         let mut draft = draft_for(&app, None, Some(&e.to_string()));
         draft.failed_command = Some(("solid.fillet".into(), params));
-        let t = ticket::new_ticket(&mut app, &draft, None);
-        let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
         assert!(!t.ticks.kernel_case, "off until the person ticks it");
+        // Drafting builds nothing: the case is built only once its box is ticked.
+        let ctx = egui::Context::default();
+        t.drive_kernel_case(&app.session, &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Idle) && t.evidence.kernel_case.is_none(), "nothing built without the tick");
+        // Ticked, it is built on its own thread; the window only polls it.
+        t.ticks.kernel_case = true;
+        t.drive_kernel_case(&app.session, &ctx);
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }), "built off the window thread");
+        let start = std::time::Instant::now();
+        while matches!(t.kernel_case, ticket::KernelCaseBuild::Building { .. }) && start.elapsed() < std::time::Duration::from_secs(120) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t.drive_kernel_case(&app.session, &ctx);
+        }
+        assert!(matches!(t.kernel_case, ticket::KernelCaseBuild::Built));
+        let case = t.evidence.kernel_case.clone().expect("the failed fillet rebuilds as a kernel case");
         assert_eq!(case.code.as_ref(), e.error_code());
+        t.ticks.kernel_case = false;
 
         let without = payload::build(&t.form, t.ticks, &t.evidence, "solidcraft test");
         assert!(without.files.iter().all(|f| f.kind != "kernel_case"), "no case without consent");

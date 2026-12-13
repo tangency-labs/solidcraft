@@ -41,6 +41,93 @@ pub struct TicketDraft {
     pub images: Vec<(String, Vec<u8>)>,
     /// Why the last picture chosen was not attached.
     pub image_refused: Option<String>,
+    /// The failed operation's kernel case: built only once its box is ticked, on its own thread.
+    pub kernel_case: KernelCaseBuild,
+}
+
+/// The kernel case of the failed operation a report is about ([`solidcraft_engine::kernel_case`]).
+/// Nothing is built until the person ticks its box: then it is built on its own thread, so a slow
+/// failing operation never holds the window, and it is stopped when the box is unticked or the
+/// report closes (dropping it stops its kernel work).
+pub enum KernelCaseBuild {
+    /// The report is not about a failed operation with its command and parameters: no box.
+    NotOffered,
+    /// The box is offered; nothing is built.
+    Idle,
+    /// Being built on its own thread, under `stop`.
+    #[cfg(not(target_arch = "wasm32"))]
+    Building { worker: crate::starting::Worker<Result<solidcraft_engine::kernel_case::KernelCase, String>>, stop: solidcraft_kernel::Stop },
+    /// Built: the case is in the evidence.
+    Built,
+    /// No case: the operation builds now, or its failure is no kernel call's.
+    Unavailable,
+}
+
+impl Drop for KernelCaseBuild {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let KernelCaseBuild::Building { stop, .. } = self {
+            stop.stop();
+        }
+    }
+}
+
+impl TicketDraft {
+    /// Brings the kernel case in step with its box: a ticked box starts building it (once), an
+    /// unticked one stops a build, and a finished build is taken into the evidence. A case that
+    /// cannot be built unticks the box. Never waits.
+    pub fn drive_kernel_case(&mut self, session: &solidcraft_engine::Session, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::starting::Poll;
+            if let KernelCaseBuild::Building { worker, .. } = &self.kernel_case {
+                let done = match worker.poll() {
+                    Poll::Running => None,
+                    Poll::Done(made) => Some(made),
+                    Poll::Failed => Some(Err("the kernel case's build ended without a result".into())),
+                };
+                match done {
+                    Some(Ok(case)) => {
+                        self.evidence.kernel_case = Some(case);
+                        self.kernel_case = KernelCaseBuild::Built;
+                    }
+                    Some(Err(why)) => {
+                        log::info!(target: "report", "no kernel case: {why}");
+                        self.ticks.kernel_case = false;
+                        self.kernel_case = KernelCaseBuild::Unavailable;
+                    }
+                    None if !self.ticks.kernel_case => self.kernel_case = KernelCaseBuild::Idle,
+                    None => {}
+                }
+            }
+            if self.ticks.kernel_case && matches!(self.kernel_case, KernelCaseBuild::Idle) {
+                self.kernel_case = start_kernel_case(session, self.evidence.failing.as_ref(), ctx);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (session, ctx);
+    }
+}
+
+/// The kernel case of `failing` built on its own thread from a copy of `session`, under a stop of
+/// its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_kernel_case(session: &solidcraft_engine::Session, failing: Option<&payload::Failing>, ctx: &egui::Context) -> KernelCaseBuild {
+    let Some(payload::Failing { command: Some(command), params: Some(params), .. }) = failing else {
+        return KernelCaseBuild::NotOffered;
+    };
+    let (command, params) = (command.clone(), params.clone());
+    let stop = solidcraft_kernel::Stop::new();
+    let scratch = session.scratch_until(stop.clone());
+    let within = stop.clone();
+    let work = move || within.within(|| solidcraft_engine::kernel_case::rebuild(&scratch, &command, &params, crate::help::commit()));
+    match crate::starting::Worker::spawn("report-kernel-case", ctx.clone(), work) {
+        Ok(worker) => KernelCaseBuild::Building { worker, stop },
+        Err(e) => {
+            log::warn!(target: "report", "no thread to build the kernel case on: {e}");
+            KernelCaseBuild::Unavailable
+        }
+    }
 }
 
 /// Whether this build can file reports on the ticket server (the GitHub draft otherwise).
@@ -445,16 +532,6 @@ pub fn evidence(
         Some(r) if r.get("run").is_some() => crashed_log_lines(r).unwrap_or_default(),
         _ => log_lines(app),
     };
-    // The failed operation rebuilt with the kernel's calls traced, as a rig case: only what the
-    // failing operation took. Made here, sent only when its box is ticked.
-    let kernel_case = match (&report, &failing) {
-        (None, Some(payload::Failing { command: Some(command), params: Some(params), .. })) => {
-            solidcraft_engine::kernel_case::rebuild(&app.session, command, params, crate::help::commit())
-                .inspect_err(|why| log::info!(target: "report", "no kernel case for {command}: {why}"))
-                .ok()
-        }
-        _ => None,
-    };
     payload::Evidence {
         system: system_text,
         system_fields,
@@ -469,7 +546,8 @@ pub fn evidence(
         design_from,
         crash,
         images: Vec::new(),
-        kernel_case,
+        // Built only once its box is ticked ([`TicketDraft::drive_kernel_case`]).
+        kernel_case: None,
     }
 }
 
@@ -623,7 +701,15 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         id,
         images: Vec::new(),
         image_refused: None,
+        kernel_case: if offers_kernel_case(draft, failing.as_ref()) { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
     }
+}
+
+/// Whether a report offers its failed operation's kernel case: one about an operation that failed
+/// in this run (not a crash), with the command and parameters to run it again. Not in the browser
+/// build, which has no thread to build it on.
+fn offers_kernel_case(draft: &Draft, failing: Option<&payload::Failing>) -> bool {
+    cfg!(not(target_arch = "wasm32")) && draft.crash.is_none() && matches!(failing, Some(payload::Failing { command: Some(_), params: Some(_), .. }))
 }
 
 fn heading(ui: &mut Ui, id: &str) {
@@ -672,15 +758,28 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
     }
 }
 
-/// The kernel case's box, under the model's, for a failed operation that rebuilds as one: what it
-/// holds (the geometry the failing operation took, not the design) and who sees it. Off until
-/// ticked.
-fn kernel_case_box(ticket: &mut TicketDraft, ui: &mut Ui) {
-    let Some(case) = &ticket.evidence.kernel_case else { return };
-    let (name, size) = (case.name.clone(), payload::size_text(case.entry.len() + case.bodies.len()));
+/// The kernel case's box, under the model's, for a failed operation that can be run again: what
+/// it holds (the geometry the failing operation took, not the design) and who sees it. Off until
+/// ticked; ticking it starts the build ([`TicketDraft::drive_kernel_case`]).
+fn kernel_case_box(app: &SolveApp, ticket: &mut TicketDraft, ui: &mut Ui) {
+    ticket.drive_kernel_case(&app.session, ui.ctx());
+    if matches!(ticket.kernel_case, KernelCaseBuild::NotOffered) {
+        return;
+    }
+    if matches!(ticket.kernel_case, KernelCaseBuild::Unavailable) {
+        note(ui, "report.kernel_case_none", tr!("report.kernel_case_none"));
+        return;
+    }
     check(ui, "report.kernel_case", &mut ticket.ticks.kernel_case);
     note(ui, "report.kernel_case_note", tr!("report.kernel_case_note"));
-    note(ui, "report.kernel_case_file", &tr!("report.design_file", name = &name, size = &size));
+    if let Some(case) = &ticket.evidence.kernel_case {
+        let (name, size) = (case.name.clone(), payload::size_text(case.entry.len() + case.bodies.len()));
+        note(ui, "report.kernel_case_file", &tr!("report.design_file", name = &name, size = &size));
+    } else if ticket.ticks.kernel_case {
+        ui.add(egui::Spinner::new());
+    }
+    // what a click changed starts or stops the build this frame
+    ticket.drive_kernel_case(&app.session, ui.ctx());
 }
 
 /// The other attachment boxes, each with what it holds. Returns whether to retake the screenshot
@@ -910,7 +1009,9 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
 /// stays.
 pub(super) fn refresh_evidence(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) {
     let Some(mut ticket) = draft.ticket.take() else { return };
+    let case = ticket.evidence.kernel_case.take();
     ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
+    ticket.evidence.kernel_case = case;
     draft.ticket = Some(ticket);
 }
 
@@ -991,7 +1092,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                         }
                         ui_kit::divider(ui, "report-model");
                         model_box(&mut ticket, ui);
-                        kernel_case_box(&mut ticket, ui);
+                        kernel_case_box(app, &mut ticket, ui);
                         ui_kit::divider(ui, "report-attach");
                         (retake, attach) = attachments(app, draft, &mut ticket, ui);
                         ui_kit::divider(ui, "report-other");
