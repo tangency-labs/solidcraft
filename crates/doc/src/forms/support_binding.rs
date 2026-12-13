@@ -69,8 +69,8 @@ impl IntrinsicCurve {
         let source = body.body.edge_exact(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
         let value = serde_json::to_value(source.parameters()).map_err(|e| invalid(e.to_string()))?;
         let kind = value.get("kind").and_then(serde_json::Value::as_str).ok_or_else(|| invalid("missing intrinsic source curve kind"))?.to_owned();
-        let (points, weights) = crate::kernel::form_curves::rational_controls_in_frame(controls, &inverse)
-            .ok_or_else(|| invalid("invalid intrinsic rational control"))?;
+        let (points, weights) =
+            crate::kernel::form_maths::rational_controls_in_frame(controls, &inverse).ok_or_else(|| invalid("invalid intrinsic rational control"))?;
         let out = Self {
             kind,
             degree: curve.curve.degree,
@@ -92,7 +92,7 @@ impl IntrinsicCurve {
         {
             return false;
         }
-        crate::kernel::form_curves::controls_follow(&self.points, &current.points)
+        crate::kernel::form_maths::controls_follow(&self.points, &current.points)
     }
 }
 /// Knot normalization subtracts and divides native size-dependent parameters.

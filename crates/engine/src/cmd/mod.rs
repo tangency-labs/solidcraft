@@ -61,6 +61,7 @@ mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
+mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
@@ -88,6 +89,7 @@ mod envelopes;
 mod export_stamp;
 mod extrude_component;
 mod face;
+mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -305,6 +307,8 @@ mod notes;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -985,11 +989,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
+    v.extend(drawing_centre_circle::COMMANDS.iter());
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
