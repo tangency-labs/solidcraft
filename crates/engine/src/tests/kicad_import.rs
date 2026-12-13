@@ -43,6 +43,10 @@ fn a_board_opens_as_a_solid_substrate() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The test board's copper: a 9 mm × 0.3 mm track 0.035 mm thick, with a half circle of its width
+/// at each end (#26652).
+const TRACK: f64 = (9.0 * 0.3 + std::f64::consts::PI * 0.15 * 0.15) * 0.035;
+
 #[test]
 fn the_options_choose_the_parts_and_override_the_thickness() {
     let path = board_file("options", 2.0);
@@ -52,9 +56,9 @@ fn the_options_choose_the_parts_and_override_the_thickness() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().any(|name| name == "Copper F.Cu"), "{names:?}");
     // The solid substrate is 200 mm³ with the overriding 1 mm thickness, plus the 9 mm × 0.3 mm
-    // × 0.035 mm copper track.
+    // × 0.035 mm copper track and its round ends, a 0.3 mm circle between them (#26652).
     let got = volume(&mut s);
-    assert!((got - (200.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (200.0 + TRACK)).abs() < 1e-3, "{got}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -266,7 +270,7 @@ fn an_opened_board_stays_linked_and_update_links_reads_it_again_with_its_options
     assert_eq!(done["updated"].as_array().map(Vec::len), Some(1), "{done}");
     // The same options: the overriding 1 mm thickness and the modelled copper, not the file's 2 mm.
     let got = volume(&mut s);
-    assert!((got - (30.5 * 10.0 * 1.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (30.5 * 10.0 * 1.0 + TRACK)).abs() < 1e-3, "{got}");
     assert_eq!(s.doc.links.keys().copied().collect::<Vec<_>>(), [component], "the component keeps its link");
     assert_eq!(s.doc.features.iter().filter(|f| f.component == component).count(), 2, "one board feature and its solid, not two of each");
     let listed = run(&mut s, "component.links", json!({}));

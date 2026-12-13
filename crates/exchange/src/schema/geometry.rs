@@ -1,6 +1,7 @@
 //! Quantities and geometry with their units in their types. Lengths are millimetres, angles
 //! radians. In JSON a quantity is its number, a point or direction its `[x, y, z]`.
 
+use cad_geom::det::DetMath;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
@@ -122,7 +123,7 @@ impl Point {
     pub fn distance(self, o: Point) -> Mm {
         let [a, b, c] = self.0;
         let [x, y, z] = o.0;
-        Mm(((a - x).powi(2) + (b - y).powi(2) + (c - z).powi(2)).sqrt())
+        Mm(((a - x).det_powi(2) + (b - y).det_powi(2) + (c - z).det_powi(2)).sqrt())
     }
 }
 

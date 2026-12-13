@@ -1114,6 +1114,7 @@
   "color.linear": "A mostrar valores de cor no espaço linear 0-1",
   "color.saturation_value": "Saturação e valor",
   "color.selected": "Cor selecionada",
+  "config.update": "Atualizar",
   "contact.components_count": "{count} componentes",
   "contact.enabled_label": "ativado",
   "coupling.gear_1": "Engrenagem 1",

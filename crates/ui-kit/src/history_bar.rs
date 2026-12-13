@@ -276,6 +276,14 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     if let Some(active) = &drag {
         ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grabbing });
     }
+    // A drag held near an end of the strip scrolls it that way, faster the nearer the end
+    // (#28536).
+    if drag.is_some()
+        && let Some(pp) = pointer
+        && rect.y_range().contains(pp.y)
+    {
+        crate::held_drag_scroll(ui, pp, false);
+    }
     // At the marker's slot, which side of the marker the pointer is on: before it, a dropped
     // step stays in the model; after it, the step is rolled back.
     let before_marker = |slot: usize, x: f32| slot < marker || (slot == marker && marker_rect.is_none_or(|mr| x < mr.center().x));

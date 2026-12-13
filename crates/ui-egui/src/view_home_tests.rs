@@ -1,7 +1,7 @@
 // Home and Fit frame what is shown now, and a middle-button double-click goes Home.
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::StandardView;
@@ -86,6 +86,12 @@ fn middle_double_click_goes_home_in_every_preset() {
 #[test]
 fn middle_drags_and_single_clicks_do_not_go_home() {
     for preset in crate::prefs::NAV_PRESETS.iter().map(|p| p.id) {
+        // A preset whose middle click centres the view (CATIA, #14589) moves the camera on a single
+        // middle click on purpose; navigation.rs's tests and the catia_navigation_bindings
+        // scenario cover it.
+        if crate::prefs::nav_preset(preset).middle_click_centres {
+            continue;
+        }
         let mut h = Harness::new();
         h.call("ui.prefs", json!({"nav": preset}));
         moved_block(&mut h);

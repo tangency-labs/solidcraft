@@ -1,9 +1,9 @@
 //! Derived exact logical routes, independent of display samples and triangle IDs.
 use super::*;
 use crate::kernel;
-use solidcraft_geom::brep::eval::CurveEval;
-use solidcraft_geom::subdivision::fitting::{EdgeChart, PatchChart};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_feature_forms::fitting::{EdgeChart, PatchChart};
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -21,9 +21,11 @@ pub struct NativeGuides {
     pub edges: Vec<NativeGuide>,
 }
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Native holds a whole body; the guides are built once per edit
 pub enum SelectionGuides {
     Subdivision(Vec<EdgeCurve>),
-    Native(NativeGuides),
+    /// Boxed: a body and its routes are much larger than the other guides.
+    Native(Box<NativeGuides>),
     /// An ordinary display fallback is permitted; an exact query must refuse it.
     Unmapped(String),
 }
@@ -66,14 +68,14 @@ impl SelectionGuides {
             Self::Native(native) => {
                 let inverse = crate::mat_inverse(&old.matrix()).ok_or_else(|| DocError::Invalid("invalid native guide placement".into()))?;
                 let matrix = crate::mat_mul(&new.matrix(), &inverse);
-                if solidcraft_kernel::services::Rigid::of_matrix(&matrix).is_none() {
+                if !solidcraft_kernel::form_maths::is_rigid_placement(&matrix) {
                     return Err(DocError::Invalid("exact native guide placement requires the topology-preserving rigid path".into()));
                 }
                 let body = kernel::transform_matrix(&native.body, matrix)?;
                 if body.face_count() != native.body.face_count() || body.edge_count() != native.body.edge_count() {
                     return Err(DocError::Invalid("rigid native guide placement lost topology identities".into()));
                 }
-                Self::Native(NativeGuides { body, edges: native.edges.clone() })
+                Self::Native(Box::new(NativeGuides { body, edges: native.edges.clone() }))
             }
             Self::Unmapped(reason) => Self::Unmapped(reason.clone()),
         })
@@ -82,27 +84,26 @@ impl SelectionGuides {
 fn station(body: &kernel::Body, piece: &kernel::DisplayGuide, first: bool) -> Result<Vec3> {
     let point = if first { piece.points.first() } else { piece.points.last() }.ok_or_else(|| DocError::Invalid("empty native guide piece".into()))?;
     match *point {
-        kernel::DisplayGuidePoint::Surface(uv) => {
-            Ok(solidcraft_geom::tess::from_kernel(kernel::face_geometry(body, piece.face as usize)?.surface.eval(uv[0], uv[1]).0))
-        }
+        kernel::DisplayGuidePoint::Surface(uv) => Ok(kernel::face_geometry(body, piece.face as usize)?.surface.eval(uv[0], uv[1]).0),
         kernel::DisplayGuidePoint::Edge { edge, parameter } => {
-            let edge = body.record().edges.get(edge as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide edge".into()))?;
+            let ends = body.topology().edge_vertices(edge as usize);
+            let edge = body.edge_exact(edge as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide edge".into()))?;
+            let ends = ends.ok_or_else(|| DocError::Invalid("missing intrinsic native guide edge".into()))?;
             if !parameter.is_finite() || parameter < edge.interval[0] || parameter > edge.interval[1] {
                 return Err(DocError::Invalid("native guide parameter escaped its edge interval".into()));
             }
             let vertex = if parameter == edge.interval[0] {
-                Some(edge.vertices[0])
+                Some(ends[0])
             } else if parameter == edge.interval[1] {
-                Some(edge.vertices[1])
+                Some(ends[1])
             } else {
                 None
             };
             if let Some(vertex) = vertex {
-                let vertex =
-                    body.record().vertices.get(vertex as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide vertex".into()))?;
-                return Ok(Vec3::new(vertex.point[0], vertex.point[1], vertex.point[2]));
+                return body.vertex_point(vertex as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide vertex".into()));
             }
-            CurveEval::new(edge.parameters())
+            solidcraft_kernel::record_eval()
+                .curve(edge.parameters())
                 .map_err(|error| DocError::Invalid(error.to_string()))?
                 .point(parameter)
                 .ok_or_else(|| DocError::Invalid("intrinsic native guide station does not evaluate".into()))

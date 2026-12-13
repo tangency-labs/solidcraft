@@ -214,7 +214,3 @@ pub struct SweepPair {
     /// How many positions could not be measured for this pair.
     pub unchecked_steps: usize,
 }
-
-#[cfg(test)]
-#[path = "sweep_clearance_tests.rs"]
-mod tests;

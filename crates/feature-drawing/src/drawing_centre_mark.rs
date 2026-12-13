@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 
+use cad_geom::circle_points::radial_through;
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -53,6 +54,35 @@ pub fn centre_line(a: Vec2, b: Vec2, overshoot_mm: f64) -> Result<Seg2, Invalid>
     Ok(Seg2::Line { a: start, b: end })
 }
 
+/// A pitch circle through hole centres, on paper: two half circles of `radius_mm` about
+/// `centre_mm`, split a quarter turn either side of the first hole, so a dash centred on each half
+/// sits on the first hole and opposite it. Also a radial centre line through each hole, running
+/// `overshoot_mm` past its rim. `holes` are each hole's projected centre and radius, in paper mm.
+pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], overshoot_mm: f64) -> Result<([Seg2; 2], Vec<Seg2>), Invalid> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if !centre_mm.is_finite() {
+        return Err(Invalid("the centre must be finite"));
+    }
+    if !radius_mm.is_finite() || radius_mm <= 0.0 || [centre_mm.x, centre_mm.y].iter().any(|v| v.abs() + radius_mm > MAX_COORDINATE_MM) {
+        return Err(Invalid("the paper radius must be above zero and the circle within the paper scene's coordinate limit"));
+    }
+    // Each hole's diameter along the radius through it, and the first hole's angle about the centre.
+    let radial = |&(at, hole_mm): &(Vec2, f64)| {
+        if !hole_mm.is_finite() || hole_mm <= 0.0 {
+            return Err(Invalid("a hole's paper radius must be finite and above zero"));
+        }
+        radial_through(centre_mm, at, hole_mm).ok_or(Invalid("a hole must be finite and away from the circle's centre"))
+    };
+    let (_, at_first) = radial(holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?)?;
+    let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
+    let mut lines = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let ([a, b], _) = radial(hole)?;
+        lines.push(centre_line(a, b, overshoot_mm)?);
+    }
+    Ok((halves, lines))
+}
+
 #[cfg(test)]
 #[path = "drawing_centre_mark_tests.rs"]
 mod tests;
@@ -100,11 +130,32 @@ impl<'a> GapCutter<'a> {
     /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
     /// obstacle tested at a leaf against the sheet's budget.
     pub fn cut(&mut self, a: Vec2, b: Vec2) -> Result<Vec<(Seg2, f64)>, Invalid> {
+        let near = self.nearby(paper_bounds([a, b]))?;
+        gaps(a, b, near.as_ref().unwrap_or(self.obstacles), self.margin)
+    }
+
+    /// Cut one arc (`sweep` radians from `start` on the circle of `radius` about `centre`) as
+    /// [`Self::cut`] cuts a straight stroke, returning arc pieces and their distances along it.
+    pub fn cut_arc(&mut self, centre: Vec2, radius: f64, start: f64, sweep: f64) -> Result<Vec<(Seg2, f64)>, Invalid> {
+        if !centre.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Err(INVALID_GAP);
+        }
+        let reach = Vec2::new(radius, radius);
+        let near = self.nearby(paper_bounds([centre - reach, centre + reach]))?;
+        let near = near.as_ref().unwrap_or(self.obstacles);
+        let lines = near.lines.iter().map(|(p, q)| ([p.x, p.y], [q.x, q.y])).collect::<Vec<_>>();
+        let boxes = near.boxes.iter().map(|c| c.map(|p| [p.x, p.y])).collect::<Vec<_>>();
+        crate::ops::paper_gaps::cut_arc([centre.x, centre.y], radius, start, sweep, &lines, &boxes, self.margin)
+            .map(|pieces| pieces.into_iter().map(|p| (Seg2::Arc { center: centre, radius, start: p.start, sweep: p.sweep }, p.distance)).collect())
+            .map_err(|_| INVALID_GAP)
+    }
+
+    /// The obstacles whose bounds meet `stroke`, or `None` when the sheet has none to index.
+    fn nearby(&mut self, stroke: Aabb3) -> Result<Option<GapObstacles>, Invalid> {
         let (tree, bounds) = self.index.as_ref().map_err(Clone::clone)?;
         if bounds.is_empty() {
-            return gaps(a, b, self.obstacles, self.margin);
+            return Ok(None);
         }
-        let stroke = paper_bounds([a, b]);
         let remaining = Cell::new(Some(self.remaining));
         let spend = || {
             let left = remaining.get().and_then(|left| left.checked_sub(1));
@@ -134,7 +185,7 @@ impl<'a> GapCutter<'a> {
                 obstacles.boxes.push(corners);
             }
         }
-        gaps(a, b, &obstacles, self.margin)
+        Ok(Some(obstacles))
     }
 }
 
