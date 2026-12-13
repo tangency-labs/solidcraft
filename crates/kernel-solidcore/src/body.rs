@@ -1441,6 +1441,23 @@ impl Body {
         self.held_item_answer("face area", face, crate::topology::Numbering::face_id, |b, id| b.face_area(id, accuracy)).unwrap_or(Some(None))
     }
 
+    /// [`Body::held_face_answer`] for a query whose kernel's refusal is the answer (a face with no
+    /// normal at a point): `Some(Err(_))` for the kernel's error or a panic, not the record's
+    /// answer. `None` when no other kernel holds the body or its kernel gives no topology or no
+    /// answer; `Some(Ok(past))` for a face past the body's faces.
+    fn held_face_result<T>(
+        &self,
+        what: &str,
+        face: usize,
+        past: T,
+        ask: impl FnOnce(&dyn solidcraft_kernel_api::HeldBody, u64) -> Option<std::result::Result<T, solidcraft_kernel_api::BackendError>>,
+    ) -> Option<Result<T>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
+        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -4456,6 +4473,11 @@ impl Body {
     /// [`KernelError::Invalid`] where the face has no normal (a pole, an apex) or no side that
     /// faces out (material on both sides); [`KernelError::Failed`] for the kernel's failure.
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
+        // A body another kernel holds: its kernel's normal, its refusal where the face has none.
+        let at = [point.x, point.y, point.z];
+        if let Some(given) = self.held_face_result("face normal", face_index, None, |b, id| b.face_normal_at(id, at)) {
+            return given.map(|n| n.map(Vec3::from));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {
