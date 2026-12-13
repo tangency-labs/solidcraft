@@ -89,7 +89,7 @@ pub(crate) fn paint(app: &crate::SolveApp, painter: &egui::Painter, proj: &Proj)
                 painter.extend(crate::ui_kit::dashed_line(&line, clip, inner, 2.0, 5.0));
             }
             if !is_hole && r.len() <= TAPED_CORNERS {
-                taped_corners(painter, &pts, tape);
+                taped_corners(painter, &pts, clip, tape);
             }
         }
         if k == 0 {
@@ -131,12 +131,13 @@ fn screen(proj: &Proj, r: &[[f64; 2]], at: &dyn Fn(f64, f64) -> Vec3) -> Option<
 }
 
 /// A short striped mark along both edges at each corner of a closed ring on screen.
-fn taped_corners(painter: &egui::Painter, pts: &[Pos2], tape: Stroke) {
+fn taped_corners(painter: &egui::Painter, pts: &[Pos2], clip: egui::Rect, tape: Stroke) {
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         // A strip of tape along each side from each corner, 12% of the side long.
         for (from, to) in [(a, a.lerp(b, 0.12)), (b, b.lerp(a, 0.12))] {
-            painter.extend(Shape::dashed_line(&[from, to], tape, 4.0, 4.0));
+            // Cut to the view: zoomed far in, a strip can run far off screen.
+            painter.extend(crate::ui_kit::dashed_line(&[from, to], clip, tape, 4.0, 4.0));
         }
     }
 }
