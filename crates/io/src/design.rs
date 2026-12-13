@@ -4906,6 +4906,135 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A 10 x 20 x 5 box and `sketches` sketches of a `2 * teeth`-sided comb outline that no
+    /// feature uses: a design whose document is large beside the model it keeps.
+    fn sketched_box(sketches: usize, teeth: usize) -> Document {
+        let mut doc = Document::new("Sketched box");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: solidcraft_doc::point_expr(cad_values::Vec3::ZERO),
+                length: "10".into(),
+                width: "20".into(),
+                height: "5".into(),
+                operation: solidcraft_doc::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        for _ in 0..sketches {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            let bottom = (0..teeth).map(|i| Vec2::new(i as f64, 0.0));
+            let top = (0..teeth).map(|i| Vec2::new((teeth - 1 - i) as f64, if i % 2 == 0 { 10.0 } else { 11.0 }));
+            let points: Vec<usize> = bottom.chain(top).map(|p| sketch.add_point(p, None).unwrap()).collect();
+            for (i, &p) in points.iter().enumerate() {
+                sketch.add_line_pts(p, points[(i + 1) % points.len()], None).unwrap();
+            }
+            doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        }
+        doc
+    }
+
+    /// `doc` evaluated, its model kept in `cache` as an open keeps it ([`ImportCache::design_key`]),
+    /// and the key and file of the entry.
+    fn keep_design(cache: &ImportCache, dir: &std::path::Path, doc: &Document) -> (String, std::path::PathBuf) {
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(doc);
+        let saved = model.saved(doc).unwrap();
+        let key = ImportCache::design_key(&doc.to_json(), "/designs/sketched-box.sc");
+        cache.write(&key, doc, &saved, &json!({})).unwrap();
+        let path = dir.join(format!("{key}.sc"));
+        (key, path)
+    }
+
+    /// The model an open kept for a design is read back with its document validated once, where
+    /// the document is read: reading the model first parsed and validated it a second time. It is
+    /// the model the entry holds, and an entry whose document is broken is still a miss.
+    #[test]
+    fn a_kept_design_model_validates_its_document_once() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(2, 8);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let entry = std::fs::read(&path).unwrap();
+        let before = validated();
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert_eq!(validated(), before, "read_document validates the document; the model leaves it to it");
+        assert!(current);
+        let (alone, standing) = DesignContainerReader::new(Cursor::new(&entry)).unwrap().geometry_any_build().unwrap();
+        assert_eq!(standing, CacheStanding::Current);
+        assert_eq!(model.records, alone.records);
+        assert_eq!(model.bodies.len(), alone.bodies.len());
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+
+        // A broken document whose cache is signed for it: a miss, as when the model checked it.
+        let mut entries = parts(&entry);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["features"] = json!(5);
+        let broken = serde_json::to_vec(&metadata).unwrap();
+        manifest["document"] = json!(digest(&broken));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("document.json".into(), broken);
+        std::fs::write(&path, package(&entries)).unwrap();
+        assert!(cache.read_design(&key).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The model kept for a design whose document is past 16 MiB (what a standalone preview reads
+    /// of a document) is read back: its entry is written under the design file limit, and refusing
+    /// it on every read had each open rebuild the design and write its model again.
+    #[test]
+    fn a_kept_design_model_reads_back_with_a_document_past_16_mib() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let mut doc = sketched_box(0, 0);
+        // The names of deleted features are kept as they are: they make the document large
+        // without a model to match.
+        for _ in 0..18 {
+            let id = doc.allocate_id().unwrap();
+            doc.deleted_feature_names.insert(id, "x".repeat(1 << 20));
+        }
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        assert!(document > 16 << 20, "{document} bytes is not past 16 MiB");
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert!(current);
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What reading back the model kept for a sketched design costs: how often a read validates
+    /// its document, and the fastest read.
+    /// `cargo test -p solidcraft-io --lib -- design::tests::kept_design_read_cost --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn kept_design_read_cost() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let root = std::env::var_os("CARGO_TARGET_DIR").map_or_else(std::env::temp_dir, |d| std::path::PathBuf::from(d).join("perf-tmp"));
+        let dir = root.join(format!("solidcraft-kept-design-cost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(100, 250);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        let reads = 5;
+        let before = validated();
+        let mut best = f64::MAX;
+        for _ in 0..reads {
+            let start = std::time::Instant::now();
+            assert!(cache.read_design(&key).is_some(), "the kept model reads back");
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let per_read = (validated() - before) / reads;
+        println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn native_cache_mismatch_is_only_a_cache_miss() {
         let doc = document();
