@@ -11865,6 +11865,8 @@ impl Model {
             }
         }
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices follow it
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -11963,6 +11965,8 @@ impl Model {
             r.state = state;
         }
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices follow it
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true

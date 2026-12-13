@@ -131,7 +131,8 @@ pub struct Told {
 
 impl WeldNotice {
     /// This notice as the user is told it, for the notices the weld panel words (#24180 W19);
-    /// `None` for the others, which `weld.status` gives in the builder's words only.
+    /// `None` for the others, which `weld.status` leaves out of its notes (they stay in the
+    /// weld's build result, in the builder's words).
     pub fn told(&self) -> Option<Told> {
         match self {
             WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => {

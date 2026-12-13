@@ -138,17 +138,23 @@ pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize,
 
 /// Where to look into the gap between a run of curves ending at `ends` and one starting again at
 /// `past`: the middle of the gap between their nearest ends (each axis apart at most), a quarter
-/// of the gap's length off it against `normal`. A wall's side over a notch is read there: its
-/// face stops at the joint line in the gap where the joint runs on past the notch. `None` where
-/// either run has no end.
-pub fn gap_probe(ends: &[[f64; 3]], past: &[[f64; 3]], normal: [f64; 3]) -> Option<[f64; 3]> {
+/// of the gap's length off it against `normal`, and no more than `most`. A wall's side over a
+/// notch is read there: its face stops at the joint line in the gap where the joint runs on past
+/// the notch. `most` keeps the probe near the line, where a face that runs on across it is still
+/// met however narrow it is. `None` where either run has no end.
+pub fn gap_probe(
+    ends: &[[f64; 3]],
+    past: &[[f64; 3]],
+    normal: [f64; 3],
+    most: f64,
+) -> Option<[f64; 3]> {
     let apart = |a: [f64; 3], b: [f64; 3]| max_dimension(sub(a, b));
     let (a, b) = ends
         .iter()
         .flat_map(|&a| past.iter().map(move |&b| (a, b)))
         .min_by(|x, y| apart(x.0, x.1).total_cmp(&apart(y.0, y.1)))?;
     let middle = scaled(add(a, b), 0.5);
-    Some(sub(middle, scaled(normal, apart(a, b) / 4.0)))
+    Some(sub(middle, scaled(normal, (apart(a, b) / 4.0).min(most))))
 }
 
 #[cfg(test)]
@@ -163,10 +169,15 @@ mod tests {
         let ends = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
         let past = [[18.0, 0.0, 0.0], [40.0, 0.0, 0.0]];
         assert_eq!(
-            gap_probe(&ends, &past, [0.0, 0.0, 1.0]),
+            gap_probe(&ends, &past, [0.0, 0.0, 1.0], 5.0),
             Some([14.0, 0.0, -2.0])
         );
-        assert_eq!(gap_probe(&[], &past, [0.0, 0.0, 1.0]), None);
+        // no more than `most` off the line
+        assert_eq!(
+            gap_probe(&ends, &past, [0.0, 0.0, 1.0], 0.5),
+            Some([14.0, 0.0, -0.5])
+        );
+        assert_eq!(gap_probe(&[], &past, [0.0, 0.0, 1.0], 5.0), None);
     }
 
     #[test]

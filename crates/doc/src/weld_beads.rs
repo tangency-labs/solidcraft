@@ -88,7 +88,15 @@ impl Beads {
         let mut built = BTreeMap::new();
         for record in &doc.welds {
             let read = parts_read(record, base);
-            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read));
+            // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
+            // while that part keeps its name (CodeRabbit on #29090)
+            let named = |b: &Built| {
+                b.notices.iter().flat_map(|n| n.iter()).all(|n| match n {
+                    WeldNotice::FitUp { part, .. } => base.bodies.iter().any(|x| &x.name == part),
+                    _ => true,
+                })
+            };
+            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read) && named(b));
             let (beads, notices) = match kept {
                 Some(b) => (b.beads, b.notices),
                 None => build(record, &parts),

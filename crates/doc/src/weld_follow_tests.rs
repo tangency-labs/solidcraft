@@ -832,3 +832,32 @@ fn a_weld_s_notices_are_those_of_the_beads_laid_on_the_model_s_state() {
     assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state), "no beads on it");
     assert_eq!(model.weld_notices(7), None, "beads laid on a state gone");
 }
+
+#[test]
+fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
+    // CodeRabbit on #29090: renaming a construction plane replaces the states that label it
+    // (`Model::rename_feature`); the slotted tee's gap notice is still told after it, its beads
+    // laid again on the renamed state, as after a body rename
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let datum = json!({"id": 4, "name": "Datum", "type": "construction_plane",
+        "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0]), datum];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let gap_told = |model: &Model| {
+        model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
+    };
+    assert!(gap_told(&model));
+    let before = model.state_without_beads();
+    let mut renamed = doc.clone();
+    renamed.feature_mut(4).unwrap().name = "Datum A".into();
+    assert!(model.rename_feature(&renamed, 4), "followed without evaluating");
+    assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
+    assert!(gap_told(&model), "after the rename");
+}
