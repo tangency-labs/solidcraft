@@ -7398,6 +7398,110 @@ mod strip_step {
         );
     }
 
+    /// The geometry of each solver of own1u's chain past its event at radius 1, built by the
+    /// executive's stage in one session and solver by solver through
+    /// `FilletSession::calc_solver_geometry` in another: the same pieces. The solver whose
+    /// end is planned has its piece on the slanted plane either way (the End's two rail-end
+    /// vertices are made before both entries and placed by the pieces).
+    #[test]
+    fn a_planned_end_s_pieces_are_built_by_the_single_solver_entry_as_by_the_executive() {
+        use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
+        use solidcore::blend::fillet_geom::p1::FilletSurfaceStorage;
+        use solidcore::query::api_queries::edge_closest_point;
+        fixes();
+        // per solver: the middle point of each of its geometries' surfaces
+        let pieces = |single: bool| -> Vec<Vec<solidcore::Vec3>> {
+            let (mut k, mut target) = common::kernel_copy(&body(&OWN1U, Side::Convex));
+            // the stages below leave out the executive's reach of the trace to the rails,
+            // which a session does not offer apart: its flag is off
+            k.fixes.fillet_trace_reaches_rails = false;
+            let picks = OWN1U.picks();
+            let edges: Vec<_> = [picks[0], picks[1]]
+                .iter()
+                .map(|p| {
+                    let p = solidcore::Vec3::new(p[0], p[1], p[2]);
+                    let found: Vec<_> = target
+                        .edge_list()
+                        .iter()
+                        .copied()
+                        .filter(|&e| {
+                            edge_closest_point(&k, &target, e, p)
+                                .is_ok_and(|near| near.closest.distance < 1e-6)
+                        })
+                        .collect();
+                    assert_eq!(found.len(), 1, "{p:?}");
+                    found[0]
+                })
+                .collect();
+            let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &edges, 1.0, 1, 1, 1.0)
+                .unwrap();
+            session.create_corners(&k, None).unwrap();
+            let ids: Vec<_> = session
+                .executive()
+                .solvers
+                .iter()
+                .map(|object| match object {
+                    FilletObject::Solver(id) => *id,
+                    other => panic!("not a solver: {other:?}"),
+                })
+                .collect();
+            session
+                .with_filleting_context(&mut k, |session, k| {
+                    session.process_smooth_edge_sequences(k)?;
+                    session.create_corner_vertices(k)?;
+                    session.adjust_corner_topology(k)?;
+                    if single {
+                        for &id in &ids {
+                            session.calc_solver_geometry(k, id)?;
+                        }
+                        Ok(())
+                    } else {
+                        session.calculate_solver_geometry(k)
+                    }
+                })
+                .unwrap();
+            ids.iter()
+                .map(|&id| {
+                    session
+                        .solver(id)
+                        .unwrap()
+                        .base()
+                        .fillet_geoms()
+                        .iter()
+                        .map(|&g| {
+                            let geometry = session.pseudo_brep().geom(g).unwrap();
+                            let Some(FilletSurfaceStorage::Owned(surface)) =
+                                &geometry.fillet_surface
+                            else {
+                                panic!("a geometry without its surface");
+                            };
+                            let uv = surface.natural_uv_domain_with_nurb(&k).unwrap().mid();
+                            surface.evaluate_point(&k, uv).unwrap()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (by_executive, one_by_one) = (pieces(false), pieces(true));
+        // the wall's piece; the strip's face and the slanted plane past its smooth edge
+        let counts: Vec<usize> = by_executive.iter().map(Vec::len).collect();
+        assert_eq!(counts, [1, 2]);
+        assert_eq!(
+            one_by_one.iter().map(Vec::len).collect::<Vec<_>>(),
+            counts,
+            "the single-solver entry"
+        );
+        for (a, b) in by_executive
+            .iter()
+            .flatten()
+            .zip(one_by_one.iter().flatten())
+        {
+            assert!(a.distance(*b) <= 1e-12, "{a:?} against {b:?}");
+        }
+    }
+
     /// A chain past its event and an ordinary round far from it in one call are the two rounds
     /// made apart: the volume is the two volumes less the part's, whichever is picked first.
     /// (The end past the smooth edge is cut by the merge of the whole call's sheet with the

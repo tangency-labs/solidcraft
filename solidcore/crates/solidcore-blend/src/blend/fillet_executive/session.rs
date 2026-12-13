@@ -783,10 +783,13 @@ impl SessionObjects<'_> {
         Ok(contact.overlapping)
     }
     /// `pFilletSolver->CalcFilletGeom()`; the solver's `RecordFilletError` notes are
-    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`).
+    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`). Not upstream:
+    /// the pieces of the solver's planned end are then made from the traced geometry
+    /// (`planned_end`), here, so that every entry that builds a solver's geometry (the
+    /// executive's stage, the single-solver stage and the surfacing loop) builds the same.
     fn calc_solver_geometry(
         &mut self,
-        k: &Kernel,
+        k: &mut Kernel,
         id: FilletSolverId,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
@@ -794,7 +797,7 @@ impl SessionObjects<'_> {
         let result = self.calc_solver_geometry_noting(k, id, executive, &mut note);
         replay_solver_error(&mut executive.error, &note);
         let Err(error) = result else {
-            return result;
+            return self.apply_end_plans(k, id, executive);
         };
         // not upstream (#18506): a round whose trace found no point, refused where its ball
         // runs off a face it rolls on
@@ -3346,11 +3349,13 @@ impl<'target> FilletSession<'target> {
     ///
     /// Call after the executive's complete corner-vertex and adjustment stages.
     /// Constant-radius operations use the same owned solver, endpoint corners and
-    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit.
+    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit. A solver
+    /// with a planned end gets its pieces here as in the executive's stage
+    /// ([`Self::calculate_solver_geometry`]), which is why the kernel is taken mutably.
     ///
     /// # Errors
     /// Actual solver/corner resolution, native geometry failures or missing callees.
-    pub fn calc_solver_geometry(&mut self, k: &Kernel, id: FilletSolverId) -> Result<()> {
+    pub fn calc_solver_geometry(&mut self, k: &mut Kernel, id: FilletSolverId) -> Result<()> {
         self.objects
             .calc_solver_geometry(k, id, &mut self.executive)
     }
@@ -7361,8 +7366,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
-        self.calc_solver_geometry(k, id, executive)?;
-        self.apply_end_plans(k, id, executive)
+        self.calc_solver_geometry(k, id, executive)
     }
     fn geometry_edge(&self, solver: FilletObject) -> Result<FilletObject> {
         let FilletObject::Solver(id) = solver else {
