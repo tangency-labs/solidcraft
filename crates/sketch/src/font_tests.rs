@@ -646,3 +646,71 @@ fn hindi_and_indic_conjuncts_shape_with_harfrust() {
         "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
     );
 }
+
+#[test]
+fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
+    let dev_font = build_font(
+        "Fallback Devanagari",
+        &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }],
+    );
+    let folder = Folder::new("indic-fallback");
+    std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+
+    let a_only = text_geometry("A", Vec2::ZERO, 10.0, 0.0).unwrap();
+    let mixed = crate::text::text_geometry_styled_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(&mixed[..a_only.len()], a_only.as_slice(), "Latin prefix keeps built-in Liberation Sans outlines");
+    let question = text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert_ne!(mixed, question, "Indic character must use fallback font instead of '?'");
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "A\u{0915}B".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &mixed).unwrap();
+    assert!(find_profiles(&sk).len() >= 3, "Latin and Indic outlines must close into extrudable profiles");
+
+    assert_eq!(crate::text::sketch_text_font_note_in(dirs, None, "AB", false, false), None);
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(dirs, None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: vec!["Fallback Devanagari".into()], missing_scripts: Vec::new() })
+    );
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(&[], None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: Vec::new(), missing_scripts: vec!["Devanagari"] })
+    );
+}
+
+#[test]
+fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    if !families.iter().any(|name| font_data(Some(name)).is_ok()) {
+        return;
+    }
+    let note = sketch_text_font_note(None, "Part नमस्ते", false, false).expect("built-in font lacks Devanagari");
+    assert!(!note.fallback_families.is_empty(), "{note:?}");
+    assert!(note.missing_scripts.is_empty(), "{note:?}");
+
+    let geom = text_geometry("Part नमस्ते", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert!(!geom.is_empty());
+    assert_ne!(geom, text_geometry("Part ??????", Vec2::ZERO, 10.0, 0.0).unwrap());
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "Part नमस्ते".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &geom).unwrap();
+    assert!(!find_profiles(&sk).is_empty(), "mixed Latin + Hindi text must produce closed profiles");
+}

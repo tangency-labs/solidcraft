@@ -281,6 +281,214 @@ pub const LAO: Candidates = &[
     ("Phetsarath OT", &["/usr/share/fonts/truetype/phetsarath/Phetsarath_OT.ttf", "/usr/share/fonts/opentype/phetsarath/Phetsarath_OT.otf"]),
 ];
 
+/// Devanagari: Noto Sans Devanagari when installed, then system Devanagari faces (Nirmala UI on
+/// Windows, Kohinoor Devanagari / Devanagari Sangam MN on macOS). The interface uses a candidate
+/// only if it draws Devanagari.
+pub const DEVANAGARI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Mangal", &["C:\\Windows\\Fonts\\mangal.ttf"]),
+    (
+        "Noto Sans Devanagari",
+        &[
+            "C:\\Windows\\Fonts\\NotoSansDevanagari-Regular.ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wdth,wght].ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wght].ttf",
+        ],
+    ),
+    // macOS
+    ("Kohinoor Devanagari", &["/System/Library/Fonts/Kohinoor.ttc"]),
+    (
+        "Devanagari Sangam MN",
+        &["/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", "/System/Library/Fonts/Devanagari Sangam MN.ttc"],
+    ),
+    ("Devanagari MT", &["/System/Library/Fonts/Supplemental/DevanagariMT.ttc"]),
+    ("Noto Sans Devanagari", &["/Library/Fonts/NotoSansDevanagari-Regular.ttf"]),
+    // Linux
+    (
+        "Noto Sans Devanagari",
+        &[
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wdth,wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+        ],
+    ),
+    (
+        "Lohit Devanagari",
+        &["/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf", "/usr/share/fonts/lohit-devanagari/Lohit-Devanagari.ttf"],
+    ),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf"]),
+];
+
+/// Bengali and Assamese.
+pub const BENGALI: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Vrinda", &["C:\\Windows\\Fonts\\vrinda.ttf"]),
+    ("Kohinoor Bangla", &["/System/Library/Fonts/KohinoorBangla.ttc"]),
+    ("Bangla Sangam MN", &["/System/Library/Fonts/Supplemental/Bangla Sangam MN.ttc"]),
+    (
+        "Noto Sans Bengali",
+        &[
+            "/usr/share/fonts/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansBengali[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansBengali-Regular.ttf",
+        ],
+    ),
+    ("Lohit Bengali", &["/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf", "/usr/share/fonts/lohit-bengali/Lohit-Bengali.ttf"]),
+];
+
+/// Gurmukhi (Punjabi).
+pub const GURMUKHI: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Raavi", &["C:\\Windows\\Fonts\\raavi.ttf"]),
+    ("Gurmukhi MN", &["/System/Library/Fonts/Supplemental/Gurmukhi MN.ttc"]),
+    ("Gurmukhi Sangam MN", &["/System/Library/Fonts/Supplemental/Gurmukhi Sangam MN.ttc"]),
+    (
+        "Noto Sans Gurmukhi",
+        &[
+            "/usr/share/fonts/noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGurmukhi-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGurmukhi[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGurmukhi-Regular.ttf",
+        ],
+    ),
+    ("Lohit Gurmukhi", &["/usr/share/fonts/truetype/lohit-gurmukhi/Lohit-Gurmukhi.ttf", "/usr/share/fonts/lohit-gurmukhi/Lohit-Gurmukhi.ttf"]),
+];
+
+/// Gujarati.
+pub const GUJARATI: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Shruti", &["C:\\Windows\\Fonts\\shruti.ttf"]),
+    ("Kohinoor Gujarati", &["/System/Library/Fonts/KohinoorGujarati.ttc"]),
+    ("Gujarati Sangam MN", &["/System/Library/Fonts/Supplemental/Gujarati Sangam MN.ttc"]),
+    (
+        "Noto Sans Gujarati",
+        &[
+            "/usr/share/fonts/noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansGujarati-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansGujarati[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansGujarati-Regular.ttf",
+        ],
+    ),
+    ("Lohit Gujarati", &["/usr/share/fonts/truetype/lohit-gujarati/Lohit-Gujarati.ttf", "/usr/share/fonts/lohit-gujarati/Lohit-Gujarati.ttf"]),
+];
+
+/// Oriya (Odia).
+pub const ORIYA: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Kalinga", &["C:\\Windows\\Fonts\\kalinga.ttf"]),
+    ("Oriya Sangam MN", &["/System/Library/Fonts/Supplemental/Oriya Sangam MN.ttc"]),
+    (
+        "Noto Sans Oriya",
+        &[
+            "/usr/share/fonts/noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansOriya-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansOriya[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansOriya-Regular.ttf",
+        ],
+    ),
+    ("Lohit Oriya", &["/usr/share/fonts/truetype/lohit-oriya/Lohit-Oriya.ttf", "/usr/share/fonts/lohit-oriya/Lohit-Oriya.ttf"]),
+];
+
+/// Tamil.
+pub const TAMIL: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Latha", &["C:\\Windows\\Fonts\\latha.ttf"]),
+    ("Tamil Sangam MN", &["/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc"]),
+    ("Tamil MN", &["/System/Library/Fonts/Supplemental/Tamil MN.ttc"]),
+    (
+        "Noto Sans Tamil",
+        &[
+            "/usr/share/fonts/noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansTamil-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTamil[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTamil-Regular.ttf",
+        ],
+    ),
+    ("Lohit Tamil", &["/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf", "/usr/share/fonts/lohit-tamil/Lohit-Tamil.ttf"]),
+];
+
+/// Telugu.
+pub const TELUGU: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Gautami", &["C:\\Windows\\Fonts\\gautami.ttf"]),
+    ("Kohinoor Telugu", &["/System/Library/Fonts/KohinoorTelugu.ttc"]),
+    ("Telugu Sangam MN", &["/System/Library/Fonts/Supplemental/Telugu Sangam MN.ttc"]),
+    (
+        "Noto Sans Telugu",
+        &[
+            "/usr/share/fonts/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansTelugu[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTelugu-Regular.ttf",
+        ],
+    ),
+    ("Lohit Telugu", &["/usr/share/fonts/truetype/lohit-telugu/Lohit-Telugu.ttf", "/usr/share/fonts/lohit-telugu/Lohit-Telugu.ttf"]),
+];
+
+/// Kannada.
+pub const KANNADA: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Tunga", &["C:\\Windows\\Fonts\\tunga.ttf"]),
+    ("Kannada Sangam MN", &["/System/Library/Fonts/Supplemental/Kannada Sangam MN.ttc"]),
+    (
+        "Noto Sans Kannada",
+        &[
+            "/usr/share/fonts/noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansKannada-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansKannada[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansKannada-Regular.ttf",
+        ],
+    ),
+    ("Lohit Kannada", &["/usr/share/fonts/truetype/lohit-kannada/Lohit-Kannada.ttf", "/usr/share/fonts/lohit-kannada/Lohit-Kannada.ttf"]),
+];
+
+/// Malayalam.
+pub const MALAYALAM: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Kartika", &["C:\\Windows\\Fonts\\kartika.ttf"]),
+    ("Malayalam Sangam MN", &["/System/Library/Fonts/Supplemental/Malayalam Sangam MN.ttc"]),
+    (
+        "Noto Sans Malayalam",
+        &[
+            "/usr/share/fonts/noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansMalayalam-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansMalayalam[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansMalayalam-Regular.ttf",
+        ],
+    ),
+    ("Lohit Malayalam", &["/usr/share/fonts/truetype/lohit-malayalam/Lohit-Malayalam.ttf", "/usr/share/fonts/lohit-malayalam/Lohit-Malayalam.ttf"]),
+];
+
+/// Sinhala.
+pub const SINHALA: Candidates = &[
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf", "C:\\Windows\\Fonts\\NirmalaUI.ttf"]),
+    ("Iskoola Pota", &["C:\\Windows\\Fonts\\iskpota.ttf"]),
+    ("Sinhala Sangam MN", &["/System/Library/Fonts/Supplemental/Sinhala Sangam MN.ttc"]),
+    (
+        "Noto Sans Sinhala",
+        &[
+            "/usr/share/fonts/noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansSinhala-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansSinhala[wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansSinhala-Regular.ttf",
+        ],
+    ),
+];
+
 /// Largest character map read: a full CJK font's is about a megabyte.
 const MAX_CMAP: u32 = 8 << 20;
 /// Answers kept; past it the table starts again.
@@ -335,6 +543,16 @@ impl Han {
 enum Script {
     Arabic,
     Hebrew,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
     Thai,
     Hangul,
     Kana,
@@ -346,6 +564,16 @@ fn script(c: char) -> Option<Script> {
     Some(match u32::from(c) {
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => Script::Hebrew,
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => Script::Arabic,
+        0x0900..=0x097F | 0x1CD0..=0x1CFF | 0xA8E0..=0xA8FF | 0x11B00..=0x11B5F => Script::Devanagari,
+        0x0980..=0x09FF => Script::Bengali,
+        0x0A00..=0x0A7F => Script::Gurmukhi,
+        0x0A80..=0x0AFF => Script::Gujarati,
+        0x0B00..=0x0B7F => Script::Oriya,
+        0x0B80..=0x0BFF | 0x11FC0..=0x11FFF => Script::Tamil,
+        0x0C00..=0x0C7F => Script::Telugu,
+        0x0C80..=0x0CFF => Script::Kannada,
+        0x0D00..=0x0D7F => Script::Malayalam,
+        0x0D80..=0x0DFF | 0x111E0..=0x111FF => Script::Sinhala,
         0x0E00..=0x0E7F => Script::Thai,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => Script::Hangul,
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Kana,
@@ -359,6 +587,16 @@ pub(crate) fn script_name(c: char, han: Han) -> (&'static str, Option<&'static s
     match script(c) {
         Some(Script::Arabic) => ("Arabic", None),
         Some(Script::Hebrew) => ("Hebrew", None),
+        Some(Script::Devanagari) => ("Devanagari", None),
+        Some(Script::Bengali) => ("Bengali", None),
+        Some(Script::Gurmukhi) => ("Gurmukhi", None),
+        Some(Script::Gujarati) => ("Gujarati", None),
+        Some(Script::Oriya) => ("Oriya", None),
+        Some(Script::Tamil) => ("Tamil", None),
+        Some(Script::Telugu) => ("Telugu", None),
+        Some(Script::Kannada) => ("Kannada", None),
+        Some(Script::Malayalam) => ("Malayalam", None),
+        Some(Script::Sinhala) => ("Sinhala", None),
         Some(Script::Thai) => ("Thai", None),
         Some(Script::Hangul) => ("Hangul", None),
         Some(Script::Kana) => ("Kana", None),
@@ -453,7 +691,18 @@ impl WebFont {
                 Han::TraditionalChinese => WebFont::TraditionalChinese,
                 Han::Korean => WebFont::Korean,
             },
-            Script::Hebrew | Script::Thai => return None,
+            Script::Hebrew
+            | Script::Devanagari
+            | Script::Bengali
+            | Script::Gurmukhi
+            | Script::Gujarati
+            | Script::Oriya
+            | Script::Tamil
+            | Script::Telugu
+            | Script::Kannada
+            | Script::Malayalam
+            | Script::Sinhala
+            | Script::Thai => return None,
         })
     }
 
@@ -669,6 +918,16 @@ fn candidates(ch: char, han: Han) -> Candidates {
     match script(ch) {
         Some(Script::Arabic) => ARABIC,
         Some(Script::Hebrew) => HEBREW,
+        Some(Script::Devanagari) => DEVANAGARI,
+        Some(Script::Bengali) => BENGALI,
+        Some(Script::Gurmukhi) => GURMUKHI,
+        Some(Script::Gujarati) => GUJARATI,
+        Some(Script::Oriya) => ORIYA,
+        Some(Script::Tamil) => TAMIL,
+        Some(Script::Telugu) => TELUGU,
+        Some(Script::Kannada) => KANNADA,
+        Some(Script::Malayalam) => MALAYALAM,
+        Some(Script::Sinhala) => SINHALA,
         Some(Script::Thai) => THAI,
         Some(Script::Hangul) => HANGUL,
         Some(Script::Kana) => JAPANESE,

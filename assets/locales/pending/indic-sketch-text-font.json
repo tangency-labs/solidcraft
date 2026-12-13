@@ -1,0 +1,6 @@
+{
+  "en": {
+    "sketch_text.fallback_font": "Missing glyphs use {families}",
+    "sketch_text.missing_script_font": "This font lacks {scripts} glyphs and no fallback font was found; choose a font file"
+  }
+}
