@@ -268,15 +268,18 @@ mod tests {
     }
 
     /// The points of a face's surface nearest given points, on a body a kernel outside the tree
-    /// holds, are that kernel's: each face's answers are those of a face of solidcore's box of
-    /// the same corners, and the probe is never asked for a record.
+    /// holds, are that kernel's: each face's answers, for points whose feet lie on the faces, are
+    /// those of a face of solidcore's box of the same corners, and the probe is never asked for a
+    /// record.
     #[test]
     fn face_surface_points_of_a_probe_box_are_its_kernels() {
         use solidcraft_kernel_probe::ProbeBox;
         let (lo, hi) = ([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]);
         let held = crate::Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
         let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
-        let points = [[5.0, 10.0, 15.0], [-4.0, 25.0, 40.0], [3.0, 7.0, 31.0], [11.0, -1.0, 2.0]];
+        // Within the box on every axis, so each point's foot on a face's plane lies on the face: how far
+        // a plane's parameter box reaches past its face is each kernel's own.
+        let points = [[5.0, 10.0, 15.0], [2.0, 3.0, 4.0], [9.0, 19.0, 29.0], [1.0, 18.0, 0.5]];
         let per_face = |b: &crate::Body| {
             let mut all: Vec<Vec<[i64; 3]>> = (0..6)
                 .map(|f| face_surface_points(b, f, &points).unwrap().into_iter().map(|p| p.unwrap().map(|x| (x * 1e6).round() as i64)).collect())
