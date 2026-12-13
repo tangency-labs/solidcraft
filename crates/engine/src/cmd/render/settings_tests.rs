@@ -1,4 +1,6 @@
 use super::*;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_doc::render_settings::RenderJob;
 use solidcraft_geom::prelude::*;
 
@@ -56,7 +58,7 @@ fn complete_shot_patch_accepts_all_known_fields_and_refuses_unknowns_without_mut
         assert_eq!(history, (s.revision, s.undo.len(), s.redo.len(), s.evaluations));
         assert_eq!(s.camera, camera);
     }
-    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc);
+    assert_eq!(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap(), *s.doc);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc, before);
     s.execute("edit.redo", &json!({})).unwrap();
@@ -240,7 +242,7 @@ fn light_fixture(s: &mut Session, method: &str) {
 #[test]
 fn render_lights_small_area_pose_and_resize_preserve_aspect_and_emitting_side() {
     use crate::schema::render_lights::Geometry;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = Session::default();
     save(
         &mut s,
@@ -299,7 +301,7 @@ fn render_lights_edit_commands_publish_one_undo_and_preserve_other_settings() {
     assert_eq!(list["lights"].as_array().unwrap().len(), 1);
     assert_eq!(list["lights"][0]["kind"], "spot");
     assert_eq!(list["lights"][0]["intensity"], 4.0);
-    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc);
+    assert_eq!(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap(), *s.doc);
 }
 
 #[test]
@@ -653,7 +655,6 @@ fn embedded_hdr_capture_is_offline_atomic_deduplicated_and_undoable_after_source
         s.doc.render.resources.required(&id).unwrap().bytes().as_ptr()
     ));
     assert!(!s.doc.to_json().contains(path.to_str().unwrap()));
-    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc);
     let container = solidcraft_io::write_design_container(&s.doc).unwrap();
     assert_eq!(solidcraft_io::read_design(&container).unwrap(), *s.doc);
     assert!(Arc::ptr_eq(&model, &s.model.state()));
@@ -752,7 +753,7 @@ fn portable_job_save_is_host_independent_atomic_and_undoable_without_geometry_ch
     assert!(Arc::ptr_eq(&saved, &s.doc));
     assert_eq!(s.revision, revision);
     assert_eq!(s.execute("render.settings.get", &json!({"name":"Studio"})).unwrap()["setup"], json!(setup));
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(*s.doc, reopened);
     save(&mut s, json!({"width":800}));
     assert_eq!(s.doc.render.setups["Studio"].job, setup.job);
@@ -822,7 +823,7 @@ fn settings_history_preserves_geometry_cache_and_dirty_state() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(s.revision, revision);
     assert_eq!(s.undo.len(), undo + 1);
-    let restored = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let restored = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(restored.render, s.doc.render);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!s.is_dirty());
@@ -925,6 +926,42 @@ fn settings_history_and_checkpoint_preserve_a_stale_live_drag() {
     assert!(s.evaluations > 0);
 }
 
+/// An area light given a position and an aim point in one edit faces the aim point from that
+/// position, whatever the setup's camera target, as a spot light does (#30318).
+#[test]
+fn render_lights_area_given_position_and_aim_in_one_edit_faces_the_aim() {
+    use crate::schema::render_lights::Geometry;
+    use solidcraft_kernel::api::record::Vec3;
+    let facing = |s: &Session, i: usize| {
+        let lights = crate::render_lights::inspect(&s.doc.render.setups["Studio"]).unwrap();
+        let Geometry::Area { position_mm: [px, py, pz], edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz] } = lights[i].geometry else {
+            panic!("area")
+        };
+        let normal = solidcraft_viewport::surface::unit_direction(Vec3::new(ux, uy, uz).cross(Vec3::new(vx, vy, vz))).unwrap();
+        let to_aim = solidcraft_viewport::surface::unit_direction(Vec3::new(-px, -py, -pz)).unwrap();
+        (normal.dot(to_aim), [px, py, pz], (ux.det_hypot(uy).det_hypot(uz), vx.det_hypot(vy).det_hypot(vz)))
+    };
+    for method in ["cpu_raytrace", "gpu_path"] {
+        for target in [[0.0, 0.0, 20.0], [300.0, 0.0, 20.0]] {
+            let mut s = Session::default();
+            light_fixture(&mut s, method);
+            save(&mut s, json!({"camera":{"target":target,"yaw":0.5,"pitch":0.4,"distance":400,"fov":0.5}}));
+            let light = json!({"kind":"area","position_mm":[-1000,-1000,1000],"aim_at":[0,0,0],"width_mm":600,"height_mm":400});
+            s.execute("render.lights.add", &json!({"name":"Studio","set":light})).unwrap();
+            let (dot, at, (w, h)) = facing(&s, 0);
+            assert!(dot > 1.0 - 1e-9, "{method}, target {target:?}: added light faces {dot} of its aim");
+            assert_eq!(at, [-1000.0, -1000.0, 1000.0], "{method}");
+            assert!((w - 600.0).abs() < 1e-9 && (h - 400.0).abs() < 1e-9, "{method}: {w} x {h}");
+            // Moved and aimed again in one `render.lights.set`, it faces the new aim from its new place.
+            let set = json!({"position_mm":[500,-800,600],"aim_at":[0,0,0]});
+            s.execute("render.lights.set", &json!({"name":"Studio","id":"area:0","set":set})).unwrap();
+            let (dot, at, _) = facing(&s, 0);
+            assert!(dot > 1.0 - 1e-9, "{method}, target {target:?}: moved light faces {dot} of its aim");
+            assert_eq!(at, [500.0, -800.0, 600.0], "{method}");
+        }
+    }
+}
+
 #[test]
 fn render_lights_shape_falloff_and_world_vectors_lower_to_existing_fields_with_undo() {
     use crate::schema::render_lights::Geometry;
@@ -944,8 +981,8 @@ fn render_lights_shape_falloff_and_world_vectors_lower_to_existing_fields_with_u
         assert_eq!(lights[0].colour.map(|c| c * lights[0].intensity), [8.0, 4.0, 2.0]);
         let Geometry::Area { position_mm, edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz] } = lights[0].geometry else { panic!("area") };
         assert_eq!(position_mm, [2.0, 3.0, 40.0]);
-        assert!((ux.hypot(uy).hypot(uz) - 60.0).abs() < 1e-9);
-        assert!((vx.hypot(vy).hypot(vz) - 40.0).abs() < 1e-9);
+        assert!((ux.det_hypot(uy).det_hypot(uz) - 60.0).abs() < 1e-9);
+        assert!((vx.det_hypot(vy).det_hypot(vz) - 40.0).abs() < 1e-9);
         let changed = s.doc.clone();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc, before);
@@ -953,7 +990,7 @@ fn render_lights_shape_falloff_and_world_vectors_lower_to_existing_fields_with_u
         assert_eq!(s.doc, changed);
         // GPU stores half-edges, CPU full sides. Both inspect as the same full vectors.
         s.execute("render.lights.set", &json!({"name":"Studio","id":"area:0","set":{"edge_u_mm":[0,60,0],"edge_v_mm":[40,0,0]}})).unwrap();
-        let roundtrip = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let roundtrip = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
         assert_eq!(roundtrip, *s.doc);
         s.execute("render.lights.add", &json!({"name":"Studio","set":{"kind":"directional"}})).unwrap();
         s.execute("render.lights.set", &json!({"name":"Studio","id":"directional:0","set":{"direction":[-0.4,-0.6,0.7]}})).unwrap();
@@ -1097,7 +1134,7 @@ fn gpu_hard_directional_commands_materialize_defaults_and_keep_sun_distinct() {
     assert_eq!(s.doc, before, "one Undo restores the complete original8-directional setup");
     s.execute("render.lights.remove", &json!({"name":"Studio","id":"directional:7"})).unwrap();
     assert_eq!(crate::render_lights::inspect(&s.doc.render.setups["Studio"]).unwrap().len(), 7);
-    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc);
+    assert_eq!(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap(), *s.doc);
 }
 
 #[test]
@@ -1216,7 +1253,7 @@ fn gpu_point_spot_commands_keep_cones_ranges_undo_visibility_identity_and_portab
         assert!(Arc::ptr_eq(&before, &s.doc));
         assert_eq!(s.undo.len(), undo);
     }
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened, *s.doc);
     assert_eq!(
         crate::render_lights::inspect(&reopened.render.setups["Studio"]).unwrap(),

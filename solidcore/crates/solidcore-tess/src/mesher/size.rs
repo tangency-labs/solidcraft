@@ -10,9 +10,13 @@
 
 use solidcore::Vec3;
 use crate::vec::VecExt as _;
+use solidcore::eval::CurveEval;
 use solidcore::eval::plan::EvalSurface;
+use solidcore_convert as kernel;
+use solidcore_record::brep;
 
 use super::uv::Domain;
+use solidcore::math::det;
 
 /// Longest side, as a fraction of the body's extent.
 const MAX_LEN_FRACTION: f64 = 1.0 / 5.0;
@@ -83,7 +87,7 @@ impl Rules {
         let r = 1.0 / k;
         let mut across = (8.0 * r * self.tol).sqrt();
         if let Some(t) = self.turn
-            && r * (1.0 - (0.5 * t.angle).cos()) > t.floor
+            && r * (1.0 - det::cos(0.5 * t.angle)) > t.floor
         {
             across = across.min(r * t.angle);
         }
@@ -104,11 +108,22 @@ pub(crate) fn local(h: f64, at: Option<SizeAt<'_>>, p: Vec3) -> f64 {
     }
 }
 
-/// The body's extent: twice the largest distance of a vertex from the vertices' centroid. Unlike
+/// The body's extent: twice the largest distance of a point from the points' centroid, over its
+/// vertices and each edge's points at a quarter, a half and three quarters of its interval. Unlike
 /// a bounding box diagonal it does not change when the body is turned, so a placed copy meshes
-/// like the original.
-pub(crate) fn extent(points: impl Iterator<Item = Vec3>) -> f64 {
-    let points: Vec<Vec3> = points.filter(|p| p.is_finite()).collect();
+/// like the original. The edges count: a sphere or a torus is closed along seams, so its vertices
+/// alone can be two poles or two points a tube apart (a half torus 1000 mm across with a 1 mm
+/// tube came out 1 mm across, and its 3142 mm edges were split to a fifth of a millimetre, near
+/// [`super::edges::MAX_EDGE_NODES`]). An edge whose curve does not evaluate adds its vertices only.
+pub(crate) fn extent(b: &brep::Brep) -> f64 {
+    let mut points: Vec<Vec3> = b.vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    for e in &b.edges {
+        let Ok(value) = kernel::curve(e.parameters()) else { continue };
+        let Ok(curve) = CurveEval::new(&value) else { continue };
+        let [t0, t1] = e.interval;
+        points.extend((1..4).filter_map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 4.0)));
+    }
+    points.retain(|p| p.is_finite());
     if points.is_empty() {
         return 0.0;
     }
@@ -128,7 +143,7 @@ pub(crate) fn face_size(s: &EvalSurface, dom: &Domain, rules: &Rules) -> (f64, [
     // A flat spline (sheet-metal walls, chamfers): no curvature to look for, only the speeds.
     let samples = if flat { 3 } else { SAMPLES };
     let normal = |u: f64, v: f64| -> Option<(Vec3, Vec3, [f64; 2])> {
-        let (p, su, sv) = s.derivs(u, v)?;
+        let (p, su, sv) = s.derivs(u, v).map(crate::vec::k3)?;
         Some((p, su.cross(sv).normalized()?, [su.len(), sv.len()]))
     };
     let step = [(ru.1 - ru.0) * 1e-3, (rv.1 - rv.0) * 1e-3];
@@ -190,8 +205,8 @@ mod tests {
     fn a_cylinder_is_sized_by_its_radius() {
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 40.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };
@@ -238,8 +253,8 @@ mod tests {
     fn a_tiny_radius_does_not_shrink_the_side_below_the_floor() {
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[0.05, 0.0, 0.0, 1.0], [0.05, 0.0, 80.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };
@@ -250,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_plane_has_no_size_cap() {
-        let s = EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y };
+        let s = EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() };
         let rules = Rules::new(0.01, 100.0, THIRTY);
         assert_eq!(face_size(&s, &super::super::uv::domain(&s), &rules).0, f64::INFINITY);
     }

@@ -1,0 +1,59 @@
+{
+ "area": "booleans",
+ "case": "24194-hull-intersect-weld",
+ "sources": [
+  "tangency-labs/solidcraft#24194"
+ ],
+ "what": "The hull of tangency-labs/solidcraft#24194 (a prism 5146 x 1970 x 280 mm: x 0..5100 at its top z 1593, its front face tilted back 46.2046 in 280, y -985..985, z 1313..1593) and its weld (a cylinder of radius 7 and length 307.0977, its axis 3 mm behind the front face's edge with the side face y = 985 and 2 mm inside that side face, its top cap's centre at z 1593, its axis slope 50/303 against the face's 46.2046/280: 7.114e-8 rad off parallel), both read back from the issue's STEP files. The front face meets the weld in a section a hair off two lines; upstream built it as an ellipse of half axes 9.84e7 and 7 whose ends were read 1e-2 mm along it, and every boolean of the pair failed. hull ∩ weld = I.",
+ "bodies": {
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "records": "24194-hull-intersect-weld.bodies.json.gz",
+ "calls": [
+  {
+   "op": "boolean_tagged",
+   "inputs": [
+    "b2",
+    "b5"
+   ],
+   "params": {
+    "op": "intersect"
+   },
+   "outputs": [
+    "b100"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "body": "Result",
+   "made": "b100"
+  }
+ ],
+ "expected": {
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24194"
+  ],
+  "body_count": 1,
+  "faces": 7,
+  "edges": 15,
+  "vertices": 10,
+  "volume_mm3": 22192.653072897283,
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "method": "The weld inside the hull, in closed form: in the weld's frame (u across the axis in the xz plane, w along y, t along the axis) the hull's faces near the weld are half-spaces linear in u and t (top, bottom, front) and in w (the side), so V = int W(u) L(u) du, W the disc's chord cut by the side plane and L the t interval, piecewise linear in u; each piece integrates with the antiderivatives of sqrt(R^2 - u^2) and u sqrt(R^2 - u^2), evaluated at 50 digits from the STEP files' numbers. I = 22192.653072897284; the hull is 1970 (5100 x 280 + 46.2046 x 280 / 2) = 2825903228.68; the weld pi 49 x 307.0977043222564 = 47274.018699821469. Cross-checked by a midpoint rule over 16M rows of u with the half-spaces tested in world coordinates (22192.6530741, converging). Tolerance: the volume is measured to 1e-9 relative; the issue's geometry rebuilt by extrusion has its edges within 1.3e-9 of the exact surfaces (measured with this fix), which over about 1e4 mm^2 of the weld's wall is 1.3e-5 mm^3, 6e-10 of the weld inside the hull. Counts, from the construction: in the weld's frame (t along its axis from the top cap, u across it toward the front face, w along y toward the side face y = 985) the hull's front plane is u = 3 cos 9.37 deg = 2.96 and its side plane w = 2, so the weld's section inside the hull is the disc u^2 + w^2 <= 49 cut by both: one arc and two chords, which meet inside the disc at the hull's front-side corner edge, so that edge lies inside the weld over the hull's whole height. The top cap's plane crosses the top face's along u = 0 through the cap's centre: for u < 0 the cap bounds the weld below the top face, for u > 0 the top face does. The bottom face cuts the whole section (the weld runs 23 mm past it). The weld record's seam generator is at u = -7, w = 0, on the arc inside the hull, its vertex on the top cap's circle; the result keeps that edge. Faces 7: the wall inside the hull (a disc, split into 2 faces by the seam), the cap's piece (u < 0) and the pieces of the top (u > 0), bottom, front and side faces. Edges 15: the seam; the cap circle's arc, split at the seam vertex (2); the wall with the top (1), the bottom (2, split at the seam), the front (1) and the side (1); the front with the side (the corner edge, 1); the side with the cap and with the top (2); the front with the top (1); the cap with the top (1); the side and the front with the bottom (2). Vertices 10: on top the seam vertex, the wall's ends on the top (u = 0 and at the front), the cap line's end on the side, the wall's end on the side and the corner; at the bottom the seam's end, the wall's ends on the front and the side, and the corner. V - E + F = 2."
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "why_not": [],
+ "ungraded": []
+}

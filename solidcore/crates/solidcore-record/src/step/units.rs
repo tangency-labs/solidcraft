@@ -131,7 +131,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
 /// plane angle factor sets that unit; a later one wins. Each `UNCERTAINTY_MEASURE_WITH_UNIT` that
 /// `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT` lists sets the uncertainty to its value times the factor
 /// of its unit (the context's length unit when that cannot be read), or clears it when the
-/// product is not finite and positive; the last one wins.
+/// product is not finite and positive. Resolved non-length units are skipped; the last applicable uncertainty wins.
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
     let Some(e) = ex.get(id) else { return c };
@@ -157,14 +157,18 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = m
+                let f = match m
                     .params()
                     .get(1)
                     .and_then(Param::as_ref_id)
                     .and_then(|x| unit_factor(ex, x))
-                    .map(|x| x.1);
-                c.uncertainty =
-                    Some(v * f.unwrap_or(c.units.len)).filter(|t| t.is_finite() && *t > 0.0);
+                {
+                    Some((UnitKind::Length, factor)) => factor,
+                    // Other dimensions cannot describe a distance tolerance.
+                    Some(_) => continue,
+                    None => c.units.len,
+                };
+                c.uncertainty = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
             }
         }
     }
@@ -426,6 +430,21 @@ mod tests {
             "#20,#21",
         );
         assert_eq!(c.uncertainty, Some(2e-4 * (1e-3 * 1000.0)));
+    }
+
+    #[test]
+    fn uncertainty_of_another_dimension_does_not_set_distance_tolerance() {
+        let data = format!(
+            "{MM}#20=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#1,'distance','');\
+             #21=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'angle','');\
+             #22=UNCERTAINTY_MEASURE_WITH_UNIT(SOLID_ANGLE_MEASURE(0.2),#3,'solid angle','');"
+        );
+        assert_eq!(
+            ctx(&data, "#1,#2,#3", "#20,#21,#22").uncertainty,
+            Some(1e-4)
+        );
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#22").uncertainty, None);
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#20").uncertainty, Some(1e-4));
     }
 
     #[test]

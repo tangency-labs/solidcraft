@@ -1,0 +1,16 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-cam"
+description = "SolidCraft lift cams: multi-stage radial cam kinematics and the roller-follower profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,185 @@
+[
+  {
+    "call": {
+      "command": "solid.rib",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "$V",
+        "direction": "normal",
+        "flip": true,
+        "sketch": "Front",
+        "thickness": "2 mm"
+      }
+    },
+    "field": ".depth",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -16.35,
+        "text": -16.35,
+        "unit": -16.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              5
+            ],
+            [
+              18,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.rib",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "direction": "normal",
+        "flip": true,
+        "sketch": "Front",
+        "thickness": "$V"
+      }
+    },
+    "field": ".thickness",
+    "note": "reads z min = -thickness/2 (the wall is centered on the curve at z = 0, across the curve with direction normal)",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -3.175,
+        "text": -3.175,
+        "unit": -3.175
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              0
+            ],
+            [
+              18,
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

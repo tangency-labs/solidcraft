@@ -17,6 +17,7 @@ use solidcore::error::primitive::PrimitiveFailure;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Vec3;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
 use solidcore::primitive::primitive_creation::{model::PrimitiveModel, p1::PrimitiveCreation};
@@ -114,7 +115,7 @@ fn turn(k: &mut Kernel, a_deg: f64, centre_y: f64) -> solidcore::Result<solidcor
     );
     let a = a_deg.to_radians();
     let corner = Vec3::new(10., 0., 0.);
-    let end = Vec3::new(10. - 10. * a.cos(), 10. * a.sin(), 0.);
+    let end = Vec3::new(10. - 10. * det::cos(a), 10. * det::sin(a), 0.);
     let path = |p, q| Curve::from(BSplineCurve::create_line_segment(3, p, q).unwrap());
     let paths = [path(Vec3::ZERO, corner), path(corner, end)];
     PrimitiveModel::build_new(k, |_, model| {
@@ -141,9 +142,7 @@ fn a_corner_too_sharp_for_its_mitre_is_refused() {
         let e = turn(&mut Kernel::default(), a, 0.).err();
         assert_eq!(
             e.as_ref().and_then(SolidError::primitive_failure),
-            Some(&PrimitiveFailure::Failed(
-                "the path turns back on itself at a corner"
-            )),
+            Some(&PrimitiveFailure::PathTurnsBack),
             "a {a}: {e:?}"
         );
     }
@@ -154,7 +153,7 @@ fn a_corner_too_sharp_for_its_mitre_is_refused() {
         let e = turn(&mut Kernel::default(), a, 0.).err();
         assert_eq!(
             e.as_ref().and_then(SolidError::primitive_failure),
-            Some(&PrimitiveFailure::Failed("the sweep does not close")),
+            Some(&PrimitiveFailure::SweepDoesNotClose),
             "a {a}: {e:?}"
         );
     }
@@ -237,9 +236,7 @@ fn a_closed_path_turning_back_where_it_closes_is_refused() {
     let e = ring(0.1).err();
     assert_eq!(
         e.as_ref().and_then(SolidError::primitive_failure),
-        Some(&PrimitiveFailure::Failed(
-            "the path turns back on itself at a corner"
-        )),
+        Some(&PrimitiveFailure::PathTurnsBack),
         "{e:?}"
     );
     let mut b = ring(10.).unwrap();

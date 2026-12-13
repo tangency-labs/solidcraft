@@ -1,5 +1,7 @@
 //! Compiles SolidCraft's look into tables: the icon masters, colour roles, accents and aliases
-//! (`icons/design`) and the built-in theme files (`themes`). Every path is inside this crate.
+//! (`icons/design`) and the built-in theme files (`themes`). The colour crate owns the shared palette.
+// A build script reports to cargo on stderr; nothing else reads it (see print_stderr in Cargo.toml).
+#![allow(clippy::print_stderr)]
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -13,8 +15,8 @@ fn main() {
     }
 }
 
-/// `icons/design`: the SVG masters, `palette.toml` (every colour role in light and dark,
-/// and the accents) and `aliases.toml`, compiled into `$OUT_DIR/icon_data.rs` for `icons.rs`.
+/// The SVG masters and aliases in `icons/design`, plus the colour crate's palette,
+/// compiled into `$OUT_DIR/icon_data.rs` for `icons.rs`.
 /// A missing hex, a role an accent does not know or an alias to a missing master fails the build.
 fn icon_data() -> Result<(), String> {
     use std::fmt::Write as _;
@@ -28,7 +30,8 @@ fn icon_data() -> Result<(), String> {
         if ok { Ok(s.to_ascii_lowercase()) } else { Err(format!("{what}: `{s}` is not #rrggbb")) }
     };
     let rgb = |h: &str| format!("[0x{}, 0x{}, 0x{}]", &h[1..3], &h[3..5], &h[5..7]);
-    let palette = table("palette.toml")?;
+    println!("cargo:rerun-if-changed={}", solidcraft_color::ICON_PALETTE_PATH);
+    let palette = solidcraft_color::ICON_PALETTE.parse::<toml::Table>().map_err(|e| e.to_string())?;
     let roles = palette.get("roles").and_then(toml::Value::as_table).ok_or("palette.toml: no [roles]")?;
     let names: Vec<&String> = roles.keys().collect();
     let mut out = String::new();

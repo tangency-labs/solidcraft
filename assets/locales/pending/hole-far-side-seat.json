@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.hole_far_cb_depth": "Far counterbore depth",
+    "ui.hole_far_cb_diameter": "Far counterbore Ø",
+    "ui.hole_far_cs_angle": "Far countersink angle",
+    "ui.hole_far_cs_diameter": "Far countersink Ø",
+    "ui.hole_far_side": "Far Side"
+  },
+  "ar": {
+    "ui.hole_far_cb_depth": "عمق التوسيع الأسطواني في الجانب البعيد",
+    "ui.hole_far_cb_diameter": "قطر التوسيع الأسطواني في الجانب البعيد Ø",
+    "ui.hole_far_cs_angle": "زاوية التوسيع المخروطي في الجانب البعيد",
+    "ui.hole_far_cs_diameter": "قطر التوسيع المخروطي في الجانب البعيد Ø",
+    "ui.hole_far_side": "الجانب البعيد"
+  },
+  "de": {
+    "ui.hole_far_cb_depth": "Tiefe der Senkung, Austrittsseite",
+    "ui.hole_far_cb_diameter": "Zylindersenkung Ø, Austrittsseite",
+    "ui.hole_far_cs_angle": "Winkel der Kegelsenkung, Austrittsseite",
+    "ui.hole_far_cs_diameter": "Senkung Ø, Austrittsseite",
+    "ui.hole_far_side": "Austrittsseite"
+  },
+  "he": {
+    "ui.hole_far_cb_depth": "עומק שקע גלילי בצד הרחוק",
+    "ui.hole_far_cb_diameter": "Ø שקע גלילי בצד הרחוק",
+    "ui.hole_far_cs_angle": "זווית שקע קוני בצד הרחוק",
+    "ui.hole_far_cs_diameter": "Ø שקע קוני בצד הרחוק",
+    "ui.hole_far_side": "הצד הרחוק"
+  },
+  "ja": {
+    "ui.hole_far_cb_depth": "裏側の座ぐり深さ",
+    "ui.hole_far_cb_diameter": "裏側の座ぐり Ø",
+    "ui.hole_far_cs_angle": "裏側の皿穴角度",
+    "ui.hole_far_cs_diameter": "裏側の皿穴 Ø",
+    "ui.hole_far_side": "裏側"
+  },
+  "ko": {
+    "ui.hole_far_cb_depth": "반대쪽 카운터보어 깊이",
+    "ui.hole_far_cb_diameter": "반대쪽 카운터보어 Ø",
+    "ui.hole_far_cs_angle": "반대쪽 카운터싱크 각도",
+    "ui.hole_far_cs_diameter": "반대쪽 카운터싱크 Ø",
+    "ui.hole_far_side": "반대쪽"
+  },
+  "vi": {
+    "ui.hole_far_cb_depth": "Độ sâu lỗ khoét bậc phía xa",
+    "ui.hole_far_cb_diameter": "Lỗ khoét bậc phía xa Ø",
+    "ui.hole_far_cs_angle": "Góc lỗ khoét côn phía xa",
+    "ui.hole_far_cs_diameter": "Lỗ khoét côn phía xa Ø",
+    "ui.hole_far_side": "Phía xa"
+  },
+  "zh": {
+    "ui.hole_far_cb_depth": "远端沉孔深度",
+    "ui.hole_far_cb_diameter": "远端柱形沉孔 Ø",
+    "ui.hole_far_cs_angle": "远端沉头角度",
+    "ui.hole_far_cs_diameter": "远端锥形沉孔 Ø",
+    "ui.hole_far_side": "远端"
+  }
+}

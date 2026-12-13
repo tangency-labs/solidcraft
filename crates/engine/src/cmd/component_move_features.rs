@@ -72,10 +72,54 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
             f.kind.transform_geometry(&delta);
+        }
+        if let Some(m) = f.profile_frame
+            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
+            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+        {
+            let sketch_moved = moving.contains(&sketch_id);
+            let new_o = if sketch_moved { dest } else { old_o };
+            let old_lca = s.doc.common_ancestor(old.component, old_o);
+            let new_lca = s.doc.common_ancestor(dest, new_o);
+            let old_owner_in_lca = s.doc.component_transform_in(old_o, old_lca);
+            let new_owner_in_lca = s.doc.component_transform_in(new_o, new_lca);
+            let sketch_delta = if sketch_moved { mat_mul(&to_dest, &s.doc.component_transform(old_o)) } else { solidcraft_doc::IDENTITY };
+            let updated = mat_inverse(&old_owner_in_lca)
+                .and_then(|inv_old_o| {
+                    mat_inverse(&delta).map(|inv_d| mat_mul(&mat_mul(&new_owner_in_lca, &sketch_delta), &mat_mul(&inv_old_o, &mat_mul(&m, &inv_d))))
+                })
+                .filter(solidcraft_doc::is_placement)
+                .unwrap_or(m);
+            f.profile_frame = if new_o == dest && is_identity(&updated) { None } else { Some(updated) };
+        }
+    }
+    // Features outside `moved` whose captured profile sketch moved also need their frame rebased.
+    for f in &mut doc.features {
+        if moving.contains(&f.id) {
+            continue;
+        }
+        if let Some(m) = f.profile_frame
+            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
+            && moving.contains(&sketch_id)
+            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+        {
+            let old_lca = s.doc.common_ancestor(f.component, old_o);
+            let new_lca = s.doc.common_ancestor(f.component, dest);
+            let old_owner_in_lca = s.doc.component_transform_in(old_o, old_lca);
+            let new_owner_in_lca = s.doc.component_transform_in(dest, new_lca);
+            let sketch_delta = mat_mul(&to_dest, &s.doc.component_transform(old_o));
+            let updated = mat_inverse(&old_owner_in_lca)
+                .map(|inv_old_o| mat_mul(&mat_mul(&new_owner_in_lca, &sketch_delta), &mat_mul(&inv_old_o, &m)))
+                .filter(solidcraft_doc::is_placement)
+                .unwrap_or(m);
+            f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
         }
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
@@ -123,6 +167,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
             }
+            FeatureKind::Split { body, keep_name_at: Some(point), .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Use the target body's frame even when the split lives in a different component.
+                if let Some(FeatureKind::Split { keep_name_at: Some(saved), .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    point.0 = saved.0;
+                    if moved_bodies.contains(body.as_ref())
+                        && let Some(target) = s.model.state_before(f.id).body(body.as_ref())
+                    {
+                        let owner = s.doc.model_body_component(target);
+                        let delta = mat_mul(&to_dest, &s.doc.component_transform(owner));
+                        point.0 = solidcraft_doc::apply_point(&delta, point.0);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -141,7 +198,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((name, error)) = broken {
         return Err(bad(cmd, format!("moving would break {name}: {error}")));
     }
-    s.accept_computed(scratch);
+    s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
 }

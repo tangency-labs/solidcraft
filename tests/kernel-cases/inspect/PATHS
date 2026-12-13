@@ -10,8 +10,8 @@ crates/engine/src/cmd/compare.rs
 crates/engine/src/cmd/inspect.rs
 # What they measure with: the comparison of two surfaces, a face's isocurves, seam continuity,
 # body distance and mass properties.
-crates/kernel/src/iso.rs
-crates/kernel/src/continuity.rs
-crates/kernel/src/continuity_order.rs
-crates/kernel/src/distance.rs
+crates/kernel-solidcore/src/iso.rs
+crates/kernel-solidcore/src/continuity.rs
+crates/kernel-solidcore/src/continuity_order.rs
+crates/kernel-solidcore/src/distance.rs
 tests/kernel-cases/inspect/**

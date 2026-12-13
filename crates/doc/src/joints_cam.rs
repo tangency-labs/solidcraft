@@ -12,11 +12,12 @@
 //! oscillating one from its arm pointing away from the cam's axis) and stops where it first
 //! touches the profile: the follower stays in contact, as a spring would hold it.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::{Aabb2, Aabb3, Ring};
 
 use super::{JointKind, JointOrigin, MotionLink, Size, component_bodies, component_of, flip_of, occurrence_world, size_of};
@@ -103,7 +104,7 @@ pub fn lift_at(table: &[f64], x: f64) -> f64 {
 }
 
 fn rot(v: Vec2, a: f64) -> Vec2 {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -182,7 +183,7 @@ fn touches_turning(poly: &Ring<Vec2>, pivot: Vec2, arm: f64, r: f64, start: f64,
         if len <= 0.0 || !(h / len).is_finite() || (h / len).abs() > 1.0 {
             return Vec::new();
         }
-        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).acos());
+        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).det_acos());
         vec![base + spread, base - spread]
     };
     for (&p, &q) in poly.edges() {
@@ -324,8 +325,10 @@ fn cam_turned_occurrence(doc: &Document, cam: &super::Joint) -> u64 {
     }
 }
 
-/// The occurrence that slides along a slider joint (the moving side of the joint).
-fn slider_moving_occurrence(doc: &Document, j: &super::Joint) -> u64 {
+/// The occurrence that moves on joint `j` (slides along a slider, turns on a hinge): the side
+/// that is not grounded (the design itself is), else the side farther from the design through
+/// the other joints, else B.
+pub fn moving_occurrence(doc: &Document, j: &super::Joint) -> u64 {
     let a_grounded = j.a.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == j.a.occurrence && o.grounded);
     let b_grounded = j.b.occurrence == 0 || doc.occurrences.iter().any(|o| o.id == j.b.occurrence && o.grounded);
     if a_grounded && !b_grounded {
@@ -356,7 +359,7 @@ fn part_slides(doc: &Document, occ: Option<u64>, comp: Option<u64>) -> bool {
         if j.suppressed || j.kind != JointKind::Slider {
             return false;
         }
-        let moving = slider_moving_occurrence(doc, j);
+        let moving = moving_occurrence(doc, j);
         if occ.is_some_and(|o| moving == o) {
             return true;
         }
@@ -374,7 +377,7 @@ fn part_slides(doc: &Document, occ: Option<u64>, comp: Option<u64>) -> bool {
             if cost == 0
                 && other_occ != o
                 && other_occ != u64::MAX
-                && doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind == JointKind::Slider && slider_moving_occurrence(doc, j) == other_occ)
+                && doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind == JointKind::Slider && moving_occurrence(doc, j) == other_occ)
             {
                 return true;
             }
@@ -412,7 +415,13 @@ fn profile_not_on_cam_error(doc: &Document, cam: &super::Joint, profile_occ: Opt
 /// The profile's points in its component's coordinates, the occurrence placing them, and the
 /// profile's size. `fa`, `fb`: the cam joint's frames (picked edges continue along the edges in
 /// the plane square to the cam's axis).
-fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::Joint, (fa, fb): (&Mat, &Mat)) -> Result<(Vec<Vec3>, u64, f64)> {
+pub(crate) fn profile_points(
+    doc: &Document,
+    st: &ModelState,
+    p: &CamProfile,
+    cam: &super::Joint,
+    (fa, fb): (&Mat, &Mat),
+) -> Result<(Vec<Vec3>, u64, f64)> {
     let bad = |m: &str| DocError::Invalid(format!("cam: {m}"));
     match p {
         CamProfile::Sketch { sketch, curves } => {
@@ -431,7 +440,7 @@ fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::
             let lp = &sketch_profile(sk, curves).ok_or_else(|| bad("the sketch has no closed profile (or the cam's profile is gone)"))?.region.outer;
             let too_many = || bad(&format!("the profile is too detailed (more than {MAX_PROFILE_POINTS} points)"));
             let size = bounds_2d(&sampled(lp, 0.1).ok_or_else(too_many)?);
-            let pts = sampled(lp, tolerance(size)).ok_or_else(too_many)?;
+            let pts = sampled(lp, profile_tolerance(size)).ok_or_else(too_many)?;
             let pl = &sk.plane;
             Ok((pts.iter().map(|q| pl.origin + pl.x * q.x + pl.y * q.y).collect(), occ, size))
         }
@@ -449,11 +458,12 @@ fn profile_points(doc: &Document, st: &ModelState, p: &CamProfile, cam: &super::
                 return Err(bad("the cam has no body"));
             }
             // Each body sampled to its own size (a large part beside the cam leaves the cam fine).
-            // Each body's edges with the faces beside them.
-            let meshes: Vec<solidcraft_geom::Mesh> = bodies
+            // Each body's edges with the faces beside them. The mesh of a body is made once and
+            // kept with it, so a solve that reads the profile again does not mesh it again.
+            let meshes: Vec<std::sync::Arc<solidcraft_geom::Mesh>> = bodies
                 .iter()
-                .map(|b| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance(b.body.size()))))
-                .collect::<std::result::Result<_, _>>()?;
+                .map(|b| b.cam_mesh(|| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(profile_tolerance(b.body.size())))))
+                .collect::<crate::Result<_>>()?;
             let edges: Vec<(usize, &Vec<Vec3>, &[u32])> = meshes
                 .iter()
                 .enumerate()
@@ -614,7 +624,7 @@ pub fn sketch_profile<'a>(sk: &'a crate::SolvedSketch, curves: &[String]) -> Opt
 }
 
 /// A loop's polyline within `tol`, segment by segment: `None` past `MAX_PROFILE_POINTS` points.
-fn sampled(lp: &solidcore_record::Loop2, tol: f64) -> Option<Vec<Vec2>> {
+fn sampled(lp: &cad_values::Loop2, tol: f64) -> Option<Vec<Vec2>> {
     let mut out = Vec::new();
     for seg in &lp.segs {
         let p = seg.polyline(tol);
@@ -636,7 +646,8 @@ fn bounds_2d(pts: &[Vec2]) -> f64 {
 }
 
 /// The chord error a profile is sampled to: 0.1 µm per 100 mm of its size, at least 0.1 µm.
-fn tolerance(size: f64) -> f64 {
+/// The mesh a cam's profile is read from is made at that error.
+pub(crate) fn profile_tolerance(size: f64) -> f64 {
     1e-4 * (size / 100.0).max(1.0)
 }
 
@@ -920,6 +931,7 @@ pub fn follower_offset(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A circle of radius `r` about `c` as a polygon of `n` points (its sag is r·(1 − cos π/n)).
     fn circle(c: Vec2, r: f64, n: usize) -> Ring<Vec2> {
@@ -940,14 +952,14 @@ mod tests {
             let (d, at) = (rot(Vec2::X, -th), |h: f64| rot(Vec2::new(0.0, h), -th));
             for h in [0.0, 6.0, -12.0] {
                 let knife = first_contact_along(&poly, at(h), d, 0.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + (r * r - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + (r * r - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((knife - want).abs() < 1e-4, "knife θ {th} h {h}: {knife} vs {want}");
                 let roller = first_contact_along(&poly, at(h), d, 5.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + ((r + 5.0).powi(2) - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + ((r + 5.0).det_powi(2) - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((roller - want).abs() < 1e-4, "roller θ {th} h {h}: {roller} vs {want}");
             }
             let flat = first_contact_along(&poly, Vec2::ZERO, d, 0.0, true).unwrap_or(f64::NAN);
-            assert!((flat - (e * th.cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
+            assert!((flat - (e * th.det_cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
         }
         // A line past the cam misses it.
         assert_eq!(first_contact_along(&poly, Vec2::new(0.0, 50.0), Vec2::X, 0.0, false), None);
@@ -968,7 +980,7 @@ mod tests {
             let poly = circle(c, r, 4096);
             // The two circles meet at m ± n.
             let (dv, l) = (c - pivot, (c - pivot).len());
-            let a = (arm * arm - (r + roller).powi(2) + l * l) / (2.0 * l);
+            let a = (arm * arm - (r + roller).det_powi(2) + l * l) / (2.0 * l);
             let m = pivot + dv * (a / l);
             let n = dv.perp() * ((arm * arm - a * a).sqrt() / l);
             for turn in [1.0, -1.0] {
@@ -1024,7 +1036,7 @@ mod tests {
         let lobes: Ring<Vec2> = (0..240)
             .map(|k| {
                 let t = TAU * f64::from(k) / 240.0;
-                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).cos())
+                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).det_cos())
             })
             .collect();
         let e = arm_round(&lobes, Vec2::new(35.0, 0.0), 20.0).map_err(|e| e.to_string()).err().unwrap_or_default();
@@ -1037,9 +1049,9 @@ mod tests {
     /// from an empty table or at a non-finite angle.
     #[test]
     fn a_table_reads_smoothly_between_its_samples() {
-        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).cos()).collect();
+        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).det_cos()).collect();
         for x in [0.0, 0.0123, 1.0, 3.1, -2.5, 6.2, 40.0, -1e5] {
-            assert!((lift_at(&t, x) - x.cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
+            assert!((lift_at(&t, x) - x.det_cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
         }
         assert!(lift_at(&[], 1.0).is_nan() && lift_at(&t, f64::NAN).is_nan() && lift_at(&t, f64::INFINITY).is_nan());
         // A dwell up to a rise reads flat up to the rise: never below the dwell, nor past the rise.
@@ -1075,7 +1087,11 @@ mod tests {
             exprs: Default::default(),
             offset_xy: [0.0; 2],
             captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
+            dynamics: Vec::new(),
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,
@@ -1083,7 +1099,9 @@ mod tests {
             parent: 0,
             name: format!("O{id}"),
             transform: IDENTITY,
+            base_transform: None,
             grounded,
+            bom_type: None,
             expressed_moves: Vec::new(),
         };
         // 1 frame (grounded), 2 cam, 3-6 a rigid chain to the guide 7, 8 the piston, 9 crank, 10 rod.
@@ -1128,7 +1146,7 @@ mod tests {
         // A loop of many short edges goes round from one of them, found by their ends; past the
         // point cap it is refused, without going on round it.
         let ring = |n: usize| -> Vec<Vec<Vec3>> {
-            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).cos(), (TAU * k as f64 / n as f64).sin(), 0.0) * 100.0;
+            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).det_cos(), (TAU * k as f64 / n as f64).det_sin(), 0.0) * 100.0;
             (0..n).map(|k| vec![at(k), at(k + 1)]).collect()
         };
         let small = ring(10_000);
@@ -1153,6 +1171,7 @@ mod tests {
             b: JointOrigin { occurrence: b, ..origin.clone() },
             values: Vec::new(),
             limits: Vec::new(),
+            dynamics: Vec::new(),
             flip: false,
             offset: 0.0,
             angle: 0.0,
@@ -1160,6 +1179,9 @@ mod tests {
             exprs: Default::default(),
             offset_xy: [0.0; 2],
             captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
@@ -1168,8 +1190,10 @@ mod tests {
             parent: 0,
             name: format!("Occurrence{id}"),
             transform: IDENTITY,
+            base_transform: None,
             grounded,
             expressed_moves: Vec::new(),
+            bom_type: None,
         };
         let comp = |id: u64, name: &str| crate::Component { id, name: name.to_string(), ..crate::Component::default() };
 
@@ -1219,6 +1243,7 @@ mod tests {
             ratio: 1.0,
             offset: 0.0,
             lift: Vec::new(),
+            carried_cam: false,
         };
         let cam_def = Cam { profile: profile_ramp, follower: Follower::Knife, tip: None, reverse: false };
         let err_slider = setup(&doc, &st, &slider_cam_link, &cam_def).unwrap_err();

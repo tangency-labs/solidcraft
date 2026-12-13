@@ -141,6 +141,42 @@ fn vents() -> Value {
 mod tests {
     use solidcraft_geom::MeshGeom;
 
+    // Refs #2686: restoring a face extrusion after suppressing its earlier fillet.
+    #[test]
+    fn vent_top_extrusion_survives_fillet_suppression_and_restore() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::vents()).unwrap();
+        session
+            .execute(
+                "solid.extrude",
+                &serde_json::json!({
+                    "face": [60, 40, 4], "distance": 12, "operation": "join", "name": "Top"
+                }),
+            )
+            .unwrap();
+        // (120*80 - 18*6*14)*16; four R8 corner cutouts span that same height.
+        let square = 129408.0;
+        let rounded = square - (4.0 - std::f64::consts::PI) * cad_geom::det::powi(8.0_f64, 2) * 16.0;
+        for (feature, suppressed, expected) in
+            [("Top", true, None), ("Fillet1", true, None), ("Top", false, Some(square)), ("Fillet1", false, Some(rounded))]
+        {
+            session
+                .execute(
+                    "timeline.suppress",
+                    &serde_json::json!({
+                        "feature": feature, "suppressed": suppressed
+                    }),
+                )
+                .unwrap();
+            if let Some(expected) = expected {
+                let state = session.model.state();
+                assert_eq!(state.bodies.len(), 1);
+                let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+                assert!((volume - expected).abs() < 0.01, "{feature}: {volume} vs {expected}");
+            }
+        }
+    }
+
     #[test]
     fn plate_boss_and_bore_planes_follow_thickness_without_weak_face_references() {
         let mut session = crate::Session::default();
@@ -166,17 +202,17 @@ mod tests {
         let world = session.world_state().unwrap();
         let plate = world.body("Plate").unwrap().mesh();
         assert!((plate.bounds().max.z - 26.).abs() < 1e-6);
-        assert!(plate.contains(solidcore_record::Vec3::new(5., 25., 10.)));
-        assert!(plate.contains(solidcore_record::Vec3::new(40., 35., 24.)));
-        assert!(!plate.contains(solidcore_record::Vec3::new(40., 25., 24.)));
-        assert!(!plate.contains(solidcore_record::Vec3::new(40., 25., 2.)));
-        assert!(plate.contains(solidcore_record::Vec3::new(40., 35., 2.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(5., 25., 10.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 24.)));
+        assert!(!plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 24.)));
+        assert!(!plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 2.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 2.)));
         let reopened = crate::Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
         assert!((reopened.model.state().sketch(bore).unwrap().plane.origin.z - 26.).abs() < 1e-6);
         let reopened_world = reopened.world_state().unwrap();
         let reopened_plate = reopened_world.body("Plate").unwrap().mesh();
-        assert!(!reopened_plate.contains(solidcore_record::Vec3::new(40., 25., 2.)));
-        assert!(reopened_plate.contains(solidcore_record::Vec3::new(40., 35., 2.)));
+        assert!(!reopened_plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 2.)));
+        assert!(reopened_plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 2.)));
     }
 
     /// Every built-in sample builds without a failing feature or joint, and without a panic on

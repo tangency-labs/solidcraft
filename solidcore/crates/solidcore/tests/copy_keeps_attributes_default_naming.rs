@@ -15,7 +15,7 @@
 //! index share their key) is not an attribute naming: the copy's face, edge and vertex
 //! lists of one index merged and went to the vertex, which gave `(0, 4)`. The copy now
 //! refuses it (`InvalidInput`), for the copy's naming and for the source's
-//! (`plan/findings/topology.brep_p3--arena-identities-share-attribute-keys.md`).
+//! (finding `topology.brep_p3--arena-identities-share-attribute-keys`).
 
 #![allow(
     clippy::unwrap_used,

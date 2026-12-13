@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::curve::curve::Curve;
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
@@ -36,6 +37,70 @@ use solidcore_record::step::p21::{self, Entity, Exchange, Param};
 use solidcore_step::write::{GeomWriter, Writer, topology};
 
 type P = [f64; 3];
+
+/// A 2 x 3 x 5 box has volume 30 and area 2(6 + 10 + 15) = 62.
+/// Reverse each bound in turn, including the traversal's anchor and a z-facing
+/// face (whose wrong side cancels the volume about the box's midpoint).
+#[test]
+fn a_reversed_bound_in_a_closed_shell_keeps_the_box_volume() {
+    let mut k = Kernel::default();
+    let mut b = api::create_box(&mut k, Point3::new(1.0, -2.0, 4.0), 2.0, 3.0, 5.0).unwrap();
+    assert_reversed_bounds(&mut k, &mut b, 30.0, 62.0);
+}
+
+/// The centred unit cavity subtracts 1 from volume and adds 6 to area. Both
+/// shells must keep their absolute sides when either shell needs parity repair.
+#[test]
+fn a_reversed_bound_keeps_the_cavity_inside_the_material() {
+    let mut k = Kernel::default();
+    let outer = api::create_box(&mut k, Point3::new(1.0, -2.0, 4.0), 2.0, 3.0, 5.0).unwrap();
+    let cavity = api::create_box(&mut k, Point3::new(1.5, -1.0, 6.0), 1.0, 1.0, 1.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, cavity).unwrap();
+    assert_reversed_bounds(&mut k, &mut b, 29.0, 68.0);
+}
+
+fn assert_reversed_bounds(k: &mut Kernel, b: &mut Brep, volume: f64, area: f64) {
+    use solidcore::mass::integrator::properties::{brep_area, brep_mass_properties_default};
+    use solidcore_record::brep::{Loop, Shell};
+    let ex = p21::parse(&write_step("box", k, b)).unwrap();
+    let bounds: Vec<_> = ex.entities.iter().filter(|(_, e)| e.name() == "FACE_OUTER_BOUND").map(|(&id, _)| id).collect();
+    assert_eq!(bounds.len(), if volume == 30.0 { 6 } else { 12 });
+    for bound in bounds {
+        let mut reversed = ex.clone();
+        let params = &mut reversed.entities.get_mut(&bound).unwrap().records[0].params;
+        params[2] = Param::Enum(if flag(&params[2]) { "F" } else { "T" }.to_owned());
+        let read = solidcore_step::topology::read_solids(&reversed);
+        assert!(read.failures.is_empty(), "bound #{bound}: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1);
+        let record = &read.solids[0].brep;
+        for shell in &record.shells {
+            let Shell::Faces { faces, .. } = shell else { panic!("face shell") };
+            let mut traversal: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
+            for side in faces {
+                for bound in &record.faces[side.face as usize].loops {
+                    if let Loop::Edges { edges } = bound {
+                        for edge in edges {
+                            traversal.entry(edge.edge).or_default().push(edge.forward == side.forward);
+                        }
+                    }
+                }
+            }
+            for (edge, directions) in traversal {
+                assert_eq!(directions.len(), 2, "edge {edge}");
+                assert_ne!(directions[0], directions[1], "bound #{bound}: edge {edge} traverses the same way on both faces");
+            }
+        }
+        let mut back = solidcore_convert::brep::to_kernel_body(k, record, true).unwrap();
+        let a = brep_area(k, &mut back, 1e-9).unwrap();
+        assert!((a - area).abs() <= 1e-9, "bound #{bound}: area {a}, expected {area}");
+        for origin in [Point3::ZERO, Point3::new(0.0, 0.0, 100.0)] {
+            let mass = brep_mass_properties_default(k, &mut back, 1e-9, 1.0, origin).unwrap();
+            let v = mass.properties.volume;
+            assert!((v - volume).abs() <= 1e-9, "bound #{bound}: volume {v}, expected {volume}");
+            assert!(mass.centroid.distance(Point3::new(2.0, -0.5, 6.5)) <= 1e-9, "bound #{bound}: centroid {:?}", mass.centroid);
+        }
+    }
+}
 
 fn add(a: P, b: P) -> P {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -103,6 +168,7 @@ fn de_boor(p: usize, knots: &[f64], control: &[[f64; 4]], t: f64) -> [f64; 4] {
 enum IsoCurve {
     Line { origin: P, step: P },
     Circle { o: P, x: P, y: P, r: f64 },
+    Ellipse { o: P, x: P, y: P, a: f64, b: f64 },
     BSpline { degree: usize, points: Vec<P>, weights: Vec<f64>, knots: Vec<f64> },
 }
 
@@ -110,7 +176,8 @@ impl IsoCurve {
     fn at(&self, t: f64) -> P {
         match self {
             IsoCurve::Line { origin, step } => add(*origin, mul(t, *step)),
-            IsoCurve::Circle { o, x, y, r } => add(*o, add(mul(r * t.cos(), *x), mul(r * t.sin(), *y))),
+            IsoCurve::Circle { o, x, y, r } => add(*o, add(mul(r * det::cos(t), *x), mul(r * det::sin(t), *y))),
+            IsoCurve::Ellipse { o, x, y, a, b } => add(*o, add(mul(a * det::cos(t), *x), mul(b * det::sin(t), *y))),
             IsoCurve::BSpline { degree, points, weights, knots } => {
                 let control: Vec<[f64; 4]> = points.iter().zip(weights).map(|(q, w)| [q[0] * w, q[1] * w, q[2] * w, *w]).collect();
                 let h = de_boor(*degree, knots, &control, t);
@@ -125,7 +192,11 @@ impl IsoCurve {
             IsoCurve::Line { origin, step } => dot(sub(q, *origin), *step) / dot(*step, *step),
             IsoCurve::Circle { o, x, y, .. } => {
                 let d = sub(q, *o);
-                dot(d, *y).atan2(dot(d, *x))
+                det::atan2(dot(d, *y), dot(d, *x))
+            }
+            IsoCurve::Ellipse { o, x, y, a, b } => {
+                let d = sub(q, *o);
+                det::atan2(dot(d, *y) / b, dot(d, *x) / a)
             }
             IsoCurve::BSpline { knots, .. } => {
                 let (lo, hi) = (knots[0], knots[knots.len() - 1]);
@@ -214,8 +285,8 @@ enum IsoSurface {
 
 impl IsoSurface {
     fn at(&self, u: f64, v: f64) -> P {
-        let (su, cu) = u.sin_cos();
-        let (sv, cv) = v.sin_cos();
+        let (su, cu) = det::sin_cos(u);
+        let (sv, cv) = det::sin_cos(v);
         let around = |o: P, x: P, y: P, z: P, r: f64, h: f64| add(add(o, mul(h, z)), add(mul(r * cu, x), mul(r * su, y)));
         match self {
             IsoSurface::Plane { .. } => panic!("a plane is measured by its loops"),
@@ -244,7 +315,7 @@ impl IsoSurface {
     fn invert(&self, p: P) -> (Option<f64>, f64) {
         let polar = |o: P, x: P, y: P| {
             let d = sub(p, o);
-            (d, dot(d, y).atan2(dot(d, x)))
+            (d, det::atan2(dot(d, y), dot(d, x)))
         };
         match self {
             IsoSurface::Cylinder { o, x, y, z, .. } | IsoSurface::Cone { o, x, y, z, .. } => {
@@ -255,12 +326,12 @@ impl IsoSurface {
                 let (d, u) = polar(*o, *x, *y);
                 let s = (dot(d, *z) / r).clamp(-1.0, 1.0);
                 let pole = 1.0 - s.abs() < 1e-12;
-                ((!pole).then_some(u), s.asin())
+                ((!pole).then_some(u), det::asin(s))
             }
             IsoSurface::Torus { o, x, y, z, major, .. } => {
                 let (d, u) = polar(*o, *x, *y);
-                let radial = dot(d, *x).hypot(dot(d, *y));
-                (Some(u), dot(d, *z).atan2(radial - major))
+                let radial = det::hypot(dot(d, *x), dot(d, *y));
+                (Some(u), det::atan2(dot(d, *z), radial - major))
             }
             IsoSurface::Revolution { curve, o, d } => {
                 // the generator's point at the same height and distance from the axis, and
@@ -273,7 +344,7 @@ impl IsoSurface {
                 let (h, radial) = frame(p);
                 let gap = |t: f64| {
                     let (ht, rt) = frame(curve.at(t));
-                    (ht - h).hypot(norm(rt) - norm(radial))
+                    det::hypot(ht - h, norm(rt) - norm(radial))
                 };
                 let IsoCurve::BSpline { knots, .. } = curve else { panic!("a revolution of a {curve:?} without pcurves") };
                 let (lo, hi) = (knots[0], knots[knots.len() - 1]);
@@ -291,7 +362,7 @@ impl IsoSurface {
                     }
                 }
                 let (_, r0) = frame(curve.at(t));
-                let u = dot(*d, cross(r0, radial)).atan2(dot(r0, radial));
+                let u = det::atan2(dot(*d, cross(r0, radial)), dot(r0, radial));
                 (Some(u), t)
             }
             other => panic!("no inversion of {other:?}"),
@@ -449,6 +520,17 @@ impl File {
                     t1 -= tau;
                 }
             }
+        } else if let IsoCurve::Ellipse { .. } = curve {
+            let tau = std::f64::consts::TAU;
+            if along {
+                while t1 <= t0 + 1e-12 {
+                    t1 += tau;
+                }
+            } else {
+                while t1 >= t0 - 1e-12 {
+                    t1 -= tau;
+                }
+            }
         }
         let pieces = 64;
         let raw: Vec<(Option<f64>, f64)> =
@@ -500,6 +582,12 @@ impl File {
             "CIRCLE" => {
                 let (o, x, y, _) = self.frame(rid(&p[1]));
                 IsoCurve::Circle { o, x, y, r: real(&p[2]) }
+            }
+            "ELLIPSE" => {
+                let (o, x, y, _) = self.frame(rid(&p[1]));
+                let (a, b) = (real(&p[2]), real(&p[3]));
+                assert!(a >= b && b > 0.0, "#{id}: ELLIPSE semi_axis_1 ({a}) < semi_axis_2 ({b})");
+                IsoCurve::Ellipse { o, x, y, a, b }
             }
             "B_SPLINE_CURVE_WITH_KNOTS" => {
                 let points: Vec<P> = list(&p[2]).iter().map(|q| self.point(rid(q))).collect();
@@ -565,7 +653,7 @@ impl File {
             }
             "CONICAL_SURFACE" => {
                 let (o, x, y, z) = self.frame(rid(&p[1]));
-                IsoSurface::Cone { o, x, y, z, r: real(&p[2]), tan: real(&p[3]).tan() }
+                IsoSurface::Cone { o, x, y, z, r: real(&p[2]), tan: det::tan(real(&p[3])) }
             }
             "SPHERICAL_SURFACE" => {
                 let (o, x, y, z) = self.frame(rid(&p[1]));
@@ -683,6 +771,17 @@ fn half_moment(curve: &IsoCurve, a: P, b: P, along: bool) -> P {
                 t1 -= tau;
             }
         }
+    } else if let IsoCurve::Ellipse { .. } = curve {
+        let tau = std::f64::consts::TAU;
+        if along {
+            while t1 <= t0 + 1e-12 {
+                t1 += tau;
+            }
+        } else {
+            while t1 >= t0 - 1e-12 {
+                t1 -= tau;
+            }
+        }
     } else if norm(sub(a, b)) < 1e-9 {
         panic!("a closed B-spline edge");
     }
@@ -759,7 +858,7 @@ fn ring(file: &File, surface: &IsoSurface, surface_id: u64, face: u64, uses: &[(
             let end = *options[i][chosen[i]].last().unwrap();
             let j = (i + 1) % uses.len();
             let next = options[j][chosen[j]][0];
-            (end[0] - next[0]).hypot(end[1] - next[1]) < 1e-7 || degenerate(end, next)
+            det::hypot(end[0] - next[0], end[1] - next[1]) < 1e-7 || degenerate(end, next)
         });
         if joined {
             let r: Vec<[f64; 2]> = (0..uses.len()).flat_map(|i| options[i][chosen[i]].iter().copied()).collect();
@@ -1063,6 +1162,45 @@ fn a_cylinder_is_written_right_side_out() {
     assert_right_side_out("cylinder", &mut kernel, &mut brep, 250.0 * std::f64::consts::PI, 1e-9);
 }
 
+/// A 20 x 30 x 40 box with its four vertical edges, then all twelve, rounded R3
+/// (solidcore#3385): each round's face is a cone of no angle in the record, which STEP has no
+/// CONICAL_SURFACE for (its semi-angle must be above 0), so it is written as the cylinder it is.
+/// The four-round box reads back as one solid; the twelve-round box's corner patches are written
+/// as their NURBS, which the reader does not take back yet.
+#[test]
+fn a_rounded_box_is_written_with_cylinders_and_reads_back() {
+    use solidcore_record::brep::Curve as RC;
+    for vertical_only in [true, false] {
+        let body = solidcore_ops::make_box([0.0; 3], [20.0, 30.0, 40.0]).unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let edges: Vec<usize> = rec
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                !vertical_only
+                    || matches!(&e.curve, RC::Line { start, end }
+                        if (end[0] - start[0]).abs() < 1e-12 && (end[1] - start[1]).abs() < 1e-12)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let rounds = if vertical_only { 4 } else { 12 };
+        assert_eq!(edges.len(), rounds, "the box's edges to round");
+        let options = solidcore_ops::BlendOptions { contract: solidcore_ops::Contract::Proved, ..solidcore_ops::BlendOptions::default() };
+        solidcore_ops::blend_ordered(&body, &order, solidcore_ops::Blend::Round, &edges, &[3.0], &[], solidcore_ops::Corners::Filled, options)
+            .unwrap();
+        let header = solidcore_step::write::product::Header::default();
+        let text = solidcore_step::write::product::solidcore_bodies(&[("rounded box", &body)], &header).unwrap();
+        assert_eq!(text.matches("CYLINDRICAL_SURFACE").count(), rounds, "one cylinder per round");
+        assert!(!text.contains("CONICAL_SURFACE"), "a round written as a cone");
+        if vertical_only {
+            let read = solidcore_step::topology::read_solids(&p21::parse(&text).unwrap());
+            assert!(read.failures.is_empty(), "{:?}", read.failures);
+            assert_eq!(read.solids.len(), 1);
+        }
+    }
+}
+
 /// A sphere, a cone (a frustum) and a torus: their faces' loops run round closed surfaces,
 /// with seams and (the sphere's) poles.
 #[test]
@@ -1126,7 +1264,7 @@ fn an_inside_out_torus_is_written_right_side_out_and_reads_back() {
     assert!(!solid.sheet && solid.turned.is_empty(), "read back turned faces over: {:?} {:?}", solid.turned, solid.notes);
     let mut back = to_kernel_body(&mut kernel, &solid.brep, false).unwrap();
     let check = check_brep(&mut kernel, &mut back, CheckLevel::Level2).unwrap();
-    assert_eq!(check.pointers_status, 1000, "pointers");
+    assert_eq!(check.pointers, solidcore::topology::brep::validation::PointerCheck::Passed, "pointers");
     assert_eq!(check.assert_valid, Some(true), "{:?}", check.reports);
     let back_volume = brep_volume_default(&kernel, &mut back, 1e-9).unwrap();
     assert!((back_volume - expected).abs() <= 1e-9 * expected, "read-back volume {back_volume}, expected {expected}");
@@ -1144,7 +1282,7 @@ fn a_lofted_b_spline_solid_is_written_right_side_out() {
     let square = |r: f64, turn: f64, z: f64| -> Vec<Curve> {
         let corner = |i: usize| {
             let a = (45.0 + 90.0 * i as f64 + turn).to_radians();
-            [3.0 + r * a.cos(), 4.0 + r * a.sin(), 5.0 + z]
+            [3.0 + r * det::cos(a), 4.0 + r * det::sin(a), 5.0 + z]
         };
         (0..4).map(|i| segment(corner(i), corner((i + 1) % 4))).collect()
     };
@@ -1182,6 +1320,58 @@ fn a_cavity_is_written_as_a_void() {
     let cavity = api::create_box(&mut kernel, Point3::new(6.0, 7.0, 8.0), 3.0, 3.0, 3.0).unwrap();
     let mut solid = boolean_difference(&mut kernel, outer, cavity).unwrap();
     assert_right_side_out("cavity", &mut kernel, &mut solid, 973.0, 1e-12);
+}
+
+/// A small curved `BREP_WITH_VOIDS` placed far from the world origin keeps its void shell facing
+/// into the cavity on STEP round-trip instead of flipping to `V_outer + V_void` (#23913), whether
+/// `ORIENTED_CLOSED_SHELL` carries `.T.` or `.F.` (#3730), and whether the cavity's axis is
+/// aligned with the outer cylinder's or tilted off it (its curved faces then meet the world axes
+/// obliquely, which a world-origin quadrature of the faces' flux handles worst).
+#[test]
+fn a_far_from_origin_cylindrical_cavity_keeps_its_void_orientation() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::mass::integrator::properties::brep_mass_properties_default;
+    use solidcore::topology::brep::p5::transform;
+    let origin = Point3::new(500.0, 400.0, 300.0);
+    let expected = std::f64::consts::PI * (2.25_f64 * 2.25 * 5.0 - 1.2_f64 * 1.2 * 3.0);
+    for tilted in [false, true] {
+        let mut kernel = Kernel::default();
+        let outer = api::create_cylinder(&mut kernel, origin, 2.25, 5.0).unwrap();
+        let mut cavity = api::create_cylinder(&mut kernel, Point3::ZERO, 1.2, 3.0).unwrap();
+        // The cavity's centre stays at the outer cylinder's (500, 400, 302.5), its base half its
+        // height behind along its axis. Tilted, the axis leans by 7:24 and the cavity still lies
+        // inside the wall (reach 1.57 of 2.25 sideways, 1.78 of 2.5 along the axis).
+        let (base, x_axis) = if tilted {
+            (Point3::new(499.58, 400.0, 301.06), Vec3::new(0.96, 0.0, -0.28))
+        } else {
+            (Point3::new(500.0, 400.0, 301.0), Vec3::new(1.0, 0.0, 0.0))
+        };
+        let placement = Axis2Placement::new(base, x_axis, Vec3::new(0.0, 1.0, 0.0));
+        transform(&mut kernel, &mut cavity, &placement, None, false).unwrap();
+        let mut solid = boolean_difference(&mut kernel, outer, cavity).unwrap();
+        let ex = p21::parse(&write_step("far_cavity", &mut kernel, &mut solid)).unwrap();
+        for flip_oriented in [false, true] {
+            let mut case = ex.clone();
+            if flip_oriented {
+                for entity in case.entities.values_mut() {
+                    if entity.name() == "ORIENTED_CLOSED_SHELL" {
+                        let p = &mut entity.records[0].params[3];
+                        *p = Param::Enum(if flag(p) { "F" } else { "T" }.to_owned());
+                    }
+                }
+            }
+            let read = solidcore_step::topology::read_solids(&case);
+            assert!(read.failures.is_empty(), "tilted={tilted} flip={flip_oriented}: {:?}", read.failures);
+            assert_eq!(read.solids.len(), 1);
+            let mut back = solidcore_convert::brep::to_kernel_body(&mut kernel, &read.solids[0].brep, true).unwrap();
+            let mass = brep_mass_properties_default(&kernel, &mut back, 1e-8, 1.0, origin).unwrap();
+            assert!(
+                (mass.properties.volume - expected).abs() <= 1e-4,
+                "tilted={tilted} flip={flip_oriented}: volume {} != expected {expected}",
+                mass.properties.volume
+            );
+        }
+    }
 }
 
 /// A quadratic Bezier.
@@ -1453,4 +1643,184 @@ fn same_sense_follows_swapped_and_inside_out_parameterisations() {
         }
     }
     assert!(wrong.is_empty(), "same_sense against the loops: {wrong:?}");
+}
+
+/// Two equal-diameter perpendicular through-holes with intersecting axes cut into a 40 mm block
+/// (#22220): the cylinder-cylinder intersection produces analytic ellipses whose minor axis is the
+/// cylinder radius, so the writer must turn each ellipse a quarter turn to satisfy
+/// `semi_axis_1 >= semi_axis_2` (required by OpenCascade) while keeping vertices on-curve,
+/// orientation and signed volume (Steinmetz-corrected) intact.
+#[test]
+fn equal_diameter_perpendicular_intersecting_holes_are_written_valid_and_right_side_out() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::topology::brep::p5::transform;
+    use std::f64::consts::PI;
+
+    let mut kernel = Kernel::default();
+    let r = 5.0_f64;
+    let side = 40.0_f64;
+    let block = api::create_box(&mut kernel, Point3::new(3.0, 4.0, 5.0), side, side, side).unwrap();
+    let hole_z = api::create_cylinder(&mut kernel, Point3::new(23.0, 24.0, 0.0), r, 50.0).unwrap();
+    let mut hole_x = api::create_cylinder(&mut kernel, Point3::ZERO, r, 50.0).unwrap();
+    let to_x = Axis2Placement::new(Point3::new(-2.0, 24.0, 25.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0));
+    transform(&mut kernel, &mut hole_x, &to_x, None, false).unwrap();
+
+    let one = boolean_difference(&mut kernel, block, hole_z).unwrap();
+    let mut body = boolean_difference(&mut kernel, one, hole_x).unwrap();
+    let expected = det::powi(side, 3) - 2.0 * PI * r * r * side + 16.0 * det::powi(r, 3) / 3.0;
+
+    assert_right_side_out("intersecting equal holes", &mut kernel, &mut body, expected, 1e-4);
+
+    let text = write_step("intersecting equal holes", &mut kernel, &mut body);
+    let file = File { x: p21::parse(&text).unwrap() };
+    let ellipses: Vec<(f64, f64)> =
+        file.x.entities.values().filter(|e| e.name() == "ELLIPSE").map(|e| (real(&e.params()[2]), real(&e.params()[3]))).collect();
+    assert!(ellipses.len() >= 4, "expected analytic intersection ellipses, got {ellipses:?}");
+    for &(a, b) in &ellipses {
+        assert!(a >= b && b > 0.0, "ELLIPSE semi_axis_1 ({a}) < semi_axis_2 ({b})");
+    }
+
+    // Every elliptical EDGE_CURVE must keep both vertices on its normalized ELLIPSE.
+    let mut ellipse_edges = 0usize;
+    for (&id, ent) in &file.x.entities {
+        if ent.name() != "EDGE_CURVE" {
+            continue;
+        }
+        let curve = file.curve(rid(&ent.params()[3]));
+        if !matches!(curve, IsoCurve::Ellipse { .. }) {
+            continue;
+        }
+        ellipse_edges += 1;
+        for slot in [1, 2] {
+            let v = file.vertex(rid(&ent.params()[slot]));
+            let on_curve = curve.at(curve.param_of(v));
+            assert!(norm(sub(v, on_curve)) <= 1e-6, "EDGE_CURVE #{id} vertex {slot} lies off its normalized ELLIPSE");
+        }
+    }
+    assert!(ellipse_edges >= 4, "expected at least 4 elliptical EDGE_CURVEs, got {ellipse_edges}");
+}
+
+/// STEP export and re-import of filleted solids containing `TightCorner` faces (#17346 concave
+/// pocket and convex rounded box): ISO 10303-42 signed volume matches closed form, and
+/// re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
+#[test]
+fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volume() {
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::mass::integrator::properties::brep_mass_properties_default;
+    use solidcore::query::api_queries::{edge_closest_point, get_faces};
+    use solidcore::topology::EdgeId;
+    use solidcore::topology::brep::p2::is_manifold_solid;
+    use solidcore::topology::brep::validation::{CheckLevel, check_brep};
+    use std::f64::consts::PI;
+
+    let pick = |k: &Kernel, b: &Brep, p: [f64; 3]| -> EdgeId {
+        let q = Point3::new(p[0], p[1], p[2]);
+        b.edge_list()
+            .iter()
+            .copied()
+            .filter_map(|e| edge_closest_point(k, b, e, q).ok().map(|c| (c.closest.distance, e)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1
+    };
+
+    let d2 = 2.0 * (1.0 - 0.5_f64.sqrt());
+    // Place boxes away from the origin so no planar face passes through (0, 0, 0)
+    // (where the divergence integrand p·n is identically zero).
+    let ox = 3.0_f64;
+    let oy = 4.0_f64;
+    let oz = 5.0_f64;
+    let at = |x: f64, y: f64, z: f64| [ox + x, oy + y, oz + z];
+
+    // 1. Concave #17346 open pocket (r = 2, R = 5): 17 faces.
+    let mut k1 = Kernel::default();
+    let outer = api::create_box(&mut k1, Point3::new(ox, oy, oz), 40.0, 20.0, 20.0).unwrap();
+    let cut = api::create_box(&mut k1, Point3::new(ox + 10.0, oy, oz + 10.0), 20.0, 10.0, 10.0).unwrap();
+    let mut concave = boolean_difference(&mut k1, outer, cut).unwrap();
+    let v_edges = [pick(&k1, &concave, at(10.0, 10.0, 15.0)), pick(&k1, &concave, at(30.0, 10.0, 15.0))];
+    fillet_edges(&mut k1, &mut concave, &v_edges, 2.0, 1, 1, 1.0).unwrap();
+    let f_edges = [
+        pick(&k1, &concave, at(10.0, 5.0, 10.0)),
+        pick(&k1, &concave, at(20.0, 10.0, 10.0)),
+        pick(&k1, &concave, at(30.0, 5.0, 10.0)),
+        pick(&k1, &concave, at(10.0 + d2, 10.0 - d2, 10.0)),
+        pick(&k1, &concave, at(30.0 - d2, 10.0 - d2, 10.0)),
+    ];
+    fillet_edges(&mut k1, &mut concave, &f_edges, 5.0, 1, 1, 1.0).unwrap();
+    let concave_want =
+        14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+
+    // 2. Convex rounded box (r = 2, R = 5): 18 faces.
+    let mut k2 = Kernel::default();
+    let mut convex = api::create_box(&mut k2, Point3::new(ox, oy, oz), 40.0, 20.0, 20.0).unwrap();
+    let cv_edges = [
+        pick(&k2, &convex, at(0.0, 0.0, 10.0)),
+        pick(&k2, &convex, at(40.0, 0.0, 10.0)),
+        pick(&k2, &convex, at(40.0, 20.0, 10.0)),
+        pick(&k2, &convex, at(0.0, 20.0, 10.0)),
+    ];
+    fillet_edges(&mut k2, &mut convex, &cv_edges, 2.0, 1, 1, 1.0).unwrap();
+    let t_edges = [
+        pick(&k2, &convex, at(20.0, 0.0, 20.0)),
+        pick(&k2, &convex, at(40.0, 10.0, 20.0)),
+        pick(&k2, &convex, at(20.0, 20.0, 20.0)),
+        pick(&k2, &convex, at(0.0, 10.0, 20.0)),
+        pick(&k2, &convex, at(d2, d2, 20.0)),
+        pick(&k2, &convex, at(40.0 - d2, d2, 20.0)),
+        pick(&k2, &convex, at(40.0 - d2, 20.0 - d2, 20.0)),
+        pick(&k2, &convex, at(d2, 20.0 - d2, 20.0)),
+    ];
+    fillet_edges(&mut k2, &mut convex, &t_edges, 5.0, 1, 1, 1.0).unwrap();
+    let convex_want = 16_000.0
+        - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0
+        - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0
+        - 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+
+    for (name, k, body, want_faces, want_vol) in [
+        ("tight-corner concave #17346", &mut k1, &mut concave, 17usize, concave_want),
+        ("tight-corner convex box", &mut k2, &mut convex, 18usize, convex_want),
+    ] {
+        assert_eq!(get_faces(body).unwrap().len(), want_faces, "{name}: source face count");
+        assert_right_side_out(name, k, body, want_vol, 1e-4);
+
+        let text = write_step(name, k, body);
+        let ex = p21::parse(&text).unwrap();
+
+        // Kernel trims adapter for oblique seams on cylinders (e.g. the quarter-ellipse
+        // side seams of a TightCorner on flanking cylindrical rounds), matching SolidCraft's
+        // STEP importer (`read_solids_with`).
+        struct FoldedTrims;
+        impl solidcore_ops::pcurve::Trims for FoldedTrims {
+            fn trims(&self, face: &solidcore_ops::pcurve::TrimFace<'_>) -> Result<Vec<Vec<solidcore_record::brep::Curve2>>, String> {
+                face.loops
+                    .iter()
+                    .map(|l| {
+                        l.iter()
+                            .map(|u| {
+                                if let Some(pc) = &u.pcurve {
+                                    return Ok(pc.clone());
+                                }
+                                let e = &face.edges[u.edge as usize];
+                                solidcore_ops::pcurve::folded_pcurve(face.surface, face.nurbs, e.nurbs.unwrap_or(e.curve), e.interval)
+                                    .ok_or_else(|| format!("no folded pcurve for edge {}", u.edge))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+        }
+
+        let read = solidcore_step::topology::read_solids_with(&ex, &FoldedTrims);
+        assert!(read.failures.is_empty(), "{name}: STEP read failures: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1, "{name}: expected 1 re-imported solid");
+
+        let mut back =
+            solidcore_convert::brep::to_kernel_body(k, &read.solids[0].brep, true).unwrap_or_else(|e| panic!("{name}: to_kernel_body failed: {e:?}"));
+        assert_eq!(get_faces(&back).unwrap().len(), want_faces, "{name}: re-imported face count");
+        assert!(is_manifold_solid(&back).unwrap(), "{name}: re-imported body not manifold");
+        let lines = check_brep(k, &mut back, CheckLevel::Level2).unwrap().lines();
+        assert!(lines.is_empty(), "{name}: re-imported check_brep {lines:?}");
+        let got_vol = brep_mass_properties_default(k, &mut back, 1e-8, 1.0, Point3::ZERO).unwrap().properties.volume;
+        assert!((got_vol - want_vol).abs() <= 1e-8 * want_vol, "{name}: re-imported volume {got_vol} vs {want_vol}");
+    }
 }

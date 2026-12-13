@@ -4,7 +4,9 @@
 //! [`topology`] writes a schema 4 record's solids.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::geom::{
     Associated, Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind,
@@ -15,28 +17,123 @@ use crate::p21::Param;
 pub mod product;
 pub mod topology;
 
+/// Room for the longest text a finite `f64` makes: a sign, 17 mantissa digits, `.`, `e`, a sign
+/// and three exponent digits (24 in all).
+const REAL_MAX: usize = 32;
+
 /// A real as Part 21 writes it: always with a decimal point, exponent as `E`. Part 21 has no
 /// form for a value that is not finite: it is written as `0.`, and a [`Writer`] counts every one it
 /// writes ([`Writer::non_finite`]) so its caller can refuse the file.
 pub fn real(x: f64) -> String {
-    if !x.is_finite() {
-        return "0.".into();
+    let mut o = String::with_capacity(REAL_MAX);
+    real_into(x, &mut o);
+    o
+}
+
+/// [`real`] written straight into `o`: the same bytes, without the one to three `String`s `real`
+/// makes for each. A file's every coordinate goes through here ([`param`]), so the export of a
+/// large assembly makes none of them.
+pub fn real_into(x: f64, o: &mut String) {
+    // A whole number (most of a file's: an origin, an axis) needs no search for its shortest
+    // form: `{x:?}` writes its digits and `.0`, up to the 1E16 it starts writing exponents at.
+    let whole = x as i64;
+    if whole as f64 == x && whole.unsigned_abs() < 1_000_000_000_000_000 {
+        if x.is_sign_negative() {
+            o.push('-');
+        }
+        int_into(whole.unsigned_abs(), o);
+        o.push_str(".0");
+        return;
     }
-    let s = format!("{x:?}");
+    if !x.is_finite() {
+        o.push_str("0.");
+        return;
+    }
+    let mut t = RealText::default();
+    if write!(t, "{x:?}").is_ok() {
+        real_text(t.as_str(), o);
+    } else {
+        // Not reachable for a finite `f64` (whose shortest form is 24 bytes at most); keep the
+        // bytes exact all the same.
+        real_text(&format!("{x:?}"), o);
+    }
+}
+
+/// The Part 21 form of `{x:?}`'s text `s`: a decimal point in the mantissa, the exponent's `e`
+/// written `E`.
+fn real_text(s: &str, o: &mut String) {
     match s.split_once('e') {
         Some((m, e)) => {
-            let m = if m.contains('.') { m.to_string() } else { format!("{m}.") };
-            format!("{m}E{e}")
+            o.push_str(m);
+            if !m.contains('.') {
+                o.push('.');
+            }
+            o.push('E');
+            o.push_str(e);
         }
-        None if s.contains('.') => s,
-        None => format!("{s}."),
+        None => {
+            o.push_str(s);
+            if !s.contains('.') {
+                o.push('.');
+            }
+        }
+    }
+}
+
+/// `{x:?}` taken into a stack buffer of [`REAL_MAX`], so formatting a real allocates nothing.
+#[derive(Default)]
+struct RealText {
+    bytes: [u8; REAL_MAX],
+    len: usize,
+}
+
+impl RealText {
+    fn as_str(&self) -> &str {
+        match self.bytes.get(..self.len).map(std::str::from_utf8) {
+            Some(Ok(s)) => s,
+            _ => "",
+        }
+    }
+}
+
+impl std::fmt::Write for RealText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+        let slot = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        slot.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// `{i}` written straight into `o`: a file names its entities by the million.
+fn int_into(i: u64, o: &mut String) {
+    let mut digits = [0; 20]; // `u64::MAX` has 20
+    let (mut rest, mut unused) = (i, digits.len());
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0' + (rest % 10) as u8;
+        unused -= 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if let Some(Ok(text)) = digits.get(unused..).map(std::str::from_utf8) {
+        o.push_str(text);
     }
 }
 
 /// A string literal: quotes doubled, non-ASCII as `\X2\` runs (UCS-2, four hex digits) for the
 /// Basic Multilingual Plane and `\X4\` runs (eight hex digits) above it.
 pub fn string(s: &str) -> String {
-    let mut o = String::from("'");
+    let mut o = String::new();
+    string_into(s, &mut o);
+    o
+}
+
+/// [`string`] written straight into `o`.
+fn string_into(s: &str, o: &mut String) {
+    o.push('\'');
     for c in s.chars() {
         match c {
             '\'' => o.push_str("''"),
@@ -52,68 +149,118 @@ pub fn string(s: &str) -> String {
         }
     }
     o.push('\'');
-    o
 }
 
-fn param(p: &Param, o: &mut String) {
+/// Writes `p` into `o` and adds to `non_finite` the reals in it (lists and typed values included)
+/// that are not finite.
+fn param(p: &Param, o: &mut String, non_finite: &mut usize) {
     match p {
         Param::Int(i) => {
-            let _ = write!(o, "{i}");
+            if *i < 0 {
+                o.push('-');
+            }
+            int_into(i.unsigned_abs(), o);
         }
-        Param::Real(x) => o.push_str(&real(*x)),
-        Param::Str(s) => o.push_str(&string(s)),
+        Param::Real(x) => {
+            *non_finite += usize::from(!x.is_finite());
+            real_into(*x, o);
+        }
+        Param::Str(s) => string_into(s, o),
         Param::Enum(e) => {
-            let _ = write!(o, ".{e}.");
+            o.push('.');
+            o.push_str(e);
+            o.push('.');
         }
         Param::Ref(r) => {
-            let _ = write!(o, "#{r}");
+            o.push('#');
+            int_into(*r, o);
         }
-        Param::List(v) => {
-            o.push('(');
-            params(v, o);
-            o.push(')');
-        }
-        Param::Typed(name, v) => {
-            o.push_str(name);
-            o.push('(');
-            params(v, o);
-            o.push(')');
-        }
+        Param::List(v) => record("", v, o, non_finite),
+        Param::Typed(name, v) => record(name, v, o, non_finite),
         Param::Binary(b) => {
-            let _ = write!(o, "\"{b}\"");
+            o.push('"');
+            o.push_str(b);
+            o.push('"');
         }
         Param::Null => o.push('$'),
         Param::Derived => o.push('*'),
     }
 }
 
-/// How many reals in `v` (lists and typed values included) are not finite.
-fn non_finite(v: &[Param]) -> usize {
-    v.iter()
-        .map(|p| match p {
-            Param::Real(x) => usize::from(!x.is_finite()),
-            Param::List(v) | Param::Typed(_, v) => non_finite(v),
-            _ => 0,
-        })
-        .sum()
-}
-
-fn params(v: &[Param], o: &mut String) {
+/// `name(v)`: an entity's record, a typed value, or a list where `name` is empty.
+fn record(name: &str, v: &[Param], o: &mut String, non_finite: &mut usize) {
+    o.push_str(name);
+    o.push('(');
     for (i, p) in v.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
-        param(p, o);
+        param(p, o, non_finite);
+    }
+    o.push(')');
+}
+
+/// A hash of an entity's text: eight bytes at a time, each step a multiplication to 128 bits
+/// whose halves are folded together. It only says where to look, the text found there being
+/// compared, so it has no key.
+fn text_hash(text: &[u8]) -> u64 {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let fold = |x: u64| {
+        let product = u128::from(x) * u128::from(MIX);
+        (product >> 64) as u64 ^ product as u64
+    };
+    let (words, rest) = text.as_chunks::<8>();
+    let mut hash = MIX ^ text.len() as u64;
+    for word in words {
+        hash = fold(hash ^ u64::from_le_bytes(*word));
+    }
+    let rest = rest.iter().fold(0u64, |rest, byte| (rest << 8) | u64::from(*byte));
+    fold(hash ^ rest)
+}
+
+/// Hashes a key that is a [`text_hash`] already: it is its own hash.
+#[derive(Default)]
+struct Hashed(u64);
+
+impl Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = text_hash(bytes);
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
     }
 }
 
 /// A DATA section under construction. Entities are numbered from 1 in the order they are added;
 /// adding an entity identical to an earlier one returns the earlier one's id.
+///
+/// The entities are written into one text, the file's own: a large assembly has millions, and no
+/// text is made for each of them or copied after it.
 #[derive(Default)]
 pub struct Writer {
-    lines: Vec<String>,
-    shared: HashMap<String, u64>,
+    /// What comes before the entities ([`Writer::after`]), then each entity's line, `#id=body;`.
+    text: String,
+    /// Where the first entity's line starts in `text`.
+    data: usize,
+    /// Where each entity's line starts in `text`, in the order of the ids.
+    lines: Vec<usize>,
+    /// The shared entities' ids by their body's [`text_hash`], or the next free hash after it
+    /// when entities of another text have it.
+    shared: HashMap<u64, u64, BuildHasherDefault<Hashed>>,
     non_finite: usize,
+}
+
+/// The body of entity `id`, which is not the last line started.
+fn body<'t>(text: &'t str, lines: &[usize], id: u64) -> Option<&'t str> {
+    let next = usize::try_from(id).ok()?;
+    // `#`, the id's digits and `=` before it, `;` and a line end after it.
+    let start = lines.get(next.checked_sub(1)?)? + id.checked_ilog10()? as usize + 3;
+    text.get(start..lines.get(next)?.checked_sub(2)?)
 }
 
 impl Writer {
@@ -121,55 +268,94 @@ impl Writer {
         Self::default()
     }
 
-    fn push(&mut self, body: String) -> u64 {
-        if let Some(id) = self.shared.get(&body) {
-            return *id;
+    /// A DATA section written after `head`, in one text ([`Writer::into_text`]).
+    pub fn after(head: String) -> Self {
+        Self { data: head.len(), text: head, ..Self::default() }
+    }
+
+    /// Starts the next entity's line; where its body starts in the text.
+    fn begin(&mut self) -> usize {
+        self.lines.push(self.text.len());
+        self.text.push('#');
+        int_into(self.lines.len() as u64, &mut self.text);
+        self.text.push('=');
+        self.text.len()
+    }
+
+    /// Ends the line started, an entity of its own.
+    fn end(&mut self) -> u64 {
+        self.text.push_str(";\n");
+        self.lines.len() as u64
+    }
+
+    /// Ends the line started, whose body starts at `start`, or takes it back when an earlier
+    /// shared entity has the same body.
+    fn end_shared(&mut self, start: usize) -> u64 {
+        let id = self.lines.len() as u64;
+        let written = self.text.get(start..).unwrap_or_default();
+        let mut hash = text_hash(written.as_bytes());
+        let earlier = loop {
+            match self.shared.entry(hash) {
+                Entry::Vacant(free) => {
+                    free.insert(id);
+                    break None;
+                }
+                Entry::Occupied(used) if body(&self.text, &self.lines, *used.get()) == Some(written) => break Some(*used.get()),
+                Entry::Occupied(_) => hash = hash.wrapping_add(1),
+            }
+        };
+        let Some(earlier) = earlier else {
+            return self.end();
+        };
+        if let Some(line) = self.lines.pop() {
+            self.text.truncate(line);
         }
-        let id = self.push_distinct(&body);
-        self.shared.insert(body, id);
-        id
-    }
-
-    fn push_distinct(&mut self, body: &str) -> u64 {
-        let id = self.lines.len() as u64 + 1;
-        self.lines.push(format!("#{id}={body};"));
-        id
-    }
-
-    fn simple(name: &str, p: &[Param]) -> String {
-        let mut body = format!("{name}(");
-        params(p, &mut body);
-        body.push(')');
-        body
+        earlier
     }
 
     /// A simple entity instance, shared with an identical earlier one.
     pub fn add(&mut self, name: &str, p: &[Param]) -> u64 {
-        self.non_finite += non_finite(p);
-        self.push(Self::simple(name, p))
+        let start = self.begin();
+        record(name, p, &mut self.text, &mut self.non_finite);
+        self.end_shared(start)
+    }
+
+    /// [`Writer::add`] of an entity with an empty name and a list of reals: the points and
+    /// directions that are most of a file, without a [`Param`] for each number.
+    fn add_coords(&mut self, name: &str, coords: &[f64]) -> u64 {
+        let start = self.begin();
+        self.text.push_str(name);
+        self.text.push_str("('',(");
+        for (i, x) in coords.iter().enumerate() {
+            if i > 0 {
+                self.text.push(',');
+            }
+            self.non_finite += usize::from(!x.is_finite());
+            real_into(*x, &mut self.text);
+        }
+        self.text.push_str("))");
+        self.end_shared(start)
     }
 
     /// A simple entity instance of its own, even when an identical one exists: an entity whose
     /// identity matters (two vertices at one point are two vertices; a product is one product).
     pub fn add_distinct(&mut self, name: &str, p: &[Param]) -> u64 {
-        self.non_finite += non_finite(p);
-        self.push_distinct(&Self::simple(name, p))
+        self.begin();
+        record(name, p, &mut self.text, &mut self.non_finite);
+        self.end()
     }
 
     /// A complex entity instance; its records are written in alphabetical order, as Part 21 asks.
     pub fn add_complex(&mut self, records: &[(&str, Vec<Param>)]) -> u64 {
         let mut sorted: Vec<&(&str, Vec<Param>)> = records.iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
-        let mut body = String::from("(");
+        let start = self.begin();
+        self.text.push('(');
         for (name, p) in sorted {
-            self.non_finite += non_finite(p);
-            body.push_str(name);
-            body.push('(');
-            params(p, &mut body);
-            body.push(')');
+            record(name, p, &mut self.text, &mut self.non_finite);
         }
-        body.push(')');
-        self.push(body)
+        self.text.push(')');
+        self.end_shared(start)
     }
 
     /// How many reals that are not finite were written so far (each as `0.`). A file with any is
@@ -189,12 +375,12 @@ impl Writer {
 
     /// The DATA section's entity lines.
     pub fn data(&self) -> String {
-        let mut o = String::new();
-        for l in &self.lines {
-            o.push_str(l);
-            o.push('\n');
-        }
-        o
+        self.text.get(self.data..).unwrap_or_default().to_string()
+    }
+
+    /// The whole text: what it was written after ([`Writer::after`]) and the entity lines.
+    pub fn into_text(self) -> String {
+        self.text
     }
 
     /// A whole exchange file around the entities written so far.
@@ -282,15 +468,19 @@ pub struct GeomWriter<'w> {
     pub w: &'w mut Writer,
     /// The 2D parameter-space context pcurves refer to, once written.
     pcurve_context: Option<u64>,
+    /// How many surfaces [`GeomWriter::surface`] has written, found again or not.
+    #[cfg(test)]
+    pub(crate) surfaces_written: usize,
 }
 
 impl<'w> GeomWriter<'w> {
     pub fn new(w: &'w mut Writer) -> Self {
-        GeomWriter { w, pcurve_context: None }
-    }
-
-    fn coords(p: P3, dim: usize) -> Param {
-        reals(p.get(..dim).unwrap_or(&p))
+        GeomWriter {
+            w,
+            pcurve_context: None,
+            #[cfg(test)]
+            surfaces_written: 0,
+        }
     }
 
     pub fn point(&mut self, p: P3) -> u64 {
@@ -298,11 +488,11 @@ impl<'w> GeomWriter<'w> {
     }
 
     fn point_in(&mut self, p: P3, dim: usize) -> u64 {
-        self.w.add("CARTESIAN_POINT", &[s(), Self::coords(p, dim)])
+        self.w.add_coords("CARTESIAN_POINT", p.get(..dim).unwrap_or(&p))
     }
 
     fn direction_in(&mut self, d: P3, dim: usize) -> u64 {
-        self.w.add("DIRECTION", &[s(), Self::coords(d, dim)])
+        self.w.add_coords("DIRECTION", d.get(..dim).unwrap_or(&d))
     }
 
     pub fn direction(&mut self, d: P3) -> u64 {
@@ -385,27 +575,13 @@ impl<'w> GeomWriter<'w> {
                     .iter()
                     .map(|a| match a {
                         Associated::Pcurve(pc) => {
-                            let surf = self.surface(&pc.surface);
-                            let c2 = self.curve_in(&pc.curve, 2);
-                            let ctx = self.pcurve_context();
-                            let rep = self.w.add("DEFINITIONAL_REPRESENTATION", &[s(), list(vec![r(c2)]), r(ctx)]);
-                            r(self.w.add("PCURVE", &[s(), r(surf), r(rep)]))
+                            let surface = self.surface(&pc.surface);
+                            r(self.pcurve(surface, &pc.curve))
                         }
                         Associated::Surface(sf) => r(self.surface(sf)),
                     })
                     .collect();
-                let name = match kind {
-                    SurfaceCurveKind::Surface => "SURFACE_CURVE",
-                    SurfaceCurveKind::Seam => "SEAM_CURVE",
-                    SurfaceCurveKind::Intersection => "INTERSECTION_CURVE",
-                    SurfaceCurveKind::BoundedSurface => "BOUNDED_SURFACE_CURVE",
-                };
-                let m = e(match master {
-                    PreferredRep::Curve3d => "CURVE_3D",
-                    PreferredRep::PcurveS1 => "PCURVE_S1",
-                    PreferredRep::PcurveS2 => "PCURVE_S2",
-                });
-                self.w.add(name, &[s(), r(c3), list(items), m])
+                self.surface_curve(*kind, c3, items, *master)
             }
             Curve::Replica { parent, transform } => {
                 let c = self.curve_in(parent, 3);
@@ -420,6 +596,31 @@ impl<'w> GeomWriter<'w> {
                 self.w.add("OFFSET_CURVE_3D", &[s(), r(b), f(*distance), logical(*self_intersect), r(d)])
             }
         }
+    }
+
+    /// `curve`, in the (u, v) of `surface`, an entity written already.
+    fn pcurve(&mut self, surface: u64, curve: &Curve) -> u64 {
+        let c2 = self.curve_in(curve, 2);
+        let ctx = self.pcurve_context();
+        let rep = self.w.add("DEFINITIONAL_REPRESENTATION", &[s(), list(vec![r(c2)]), r(ctx)]);
+        self.w.add("PCURVE", &[s(), r(surface), r(rep)])
+    }
+
+    /// The curve on surfaces made of entities written already: the 3D curve and what is
+    /// associated with it.
+    fn surface_curve(&mut self, kind: SurfaceCurveKind, curve_3d: u64, associated: Vec<Param>, master: PreferredRep) -> u64 {
+        let name = match kind {
+            SurfaceCurveKind::Surface => "SURFACE_CURVE",
+            SurfaceCurveKind::Seam => "SEAM_CURVE",
+            SurfaceCurveKind::Intersection => "INTERSECTION_CURVE",
+            SurfaceCurveKind::BoundedSurface => "BOUNDED_SURFACE_CURVE",
+        };
+        let m = e(match master {
+            PreferredRep::Curve3d => "CURVE_3D",
+            PreferredRep::PcurveS1 => "PCURVE_S1",
+            PreferredRep::PcurveS2 => "PCURVE_S2",
+        });
+        self.w.add(name, &[s(), r(curve_3d), list(associated), m])
     }
 
     fn pcurve_context(&mut self) -> u64 {
@@ -471,6 +672,10 @@ impl<'w> GeomWriter<'w> {
 
     /// A surface.
     pub fn surface(&mut self, sf: &Surface) -> u64 {
+        #[cfg(test)]
+        {
+            self.surfaces_written += 1;
+        }
         match sf {
             Surface::Plane { position } => {
                 let p = self.placement(position);
@@ -546,6 +751,70 @@ impl<'w> GeomWriter<'w> {
                 ("REPRESENTATION_ITEM", vec![s()]),
                 ("SURFACE", vec![]),
             ]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_tests;
+
+#[cfg(test)]
+mod real_tests {
+    use super::{real, real_into};
+
+    /// The exact text each value must keep: Part 21's form of the shortest round-tripping decimal
+    /// (`{x:?}`), with a decimal point in the mantissa and the exponent written `E`. Pinned from
+    /// the writer's behaviour before [`real_into`] replaced the allocating form, so the change
+    /// cannot move a byte of a file.
+    #[test]
+    fn the_text_of_a_real_is_unchanged() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (-1.0, "-1.0"),
+            (0.5, "0.5"),
+            (0.1, "0.1"),
+            (1.0 / 3.0, "0.3333333333333333"),
+            (100.0, "100.0"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1.E16"),
+            (1e17, "1.E17"),
+            (1e-5, "1.E-5"),
+            (1e-6, "1.E-6"),
+            (1e-7, "1.E-7"),
+            (1.5e-7, "1.5E-7"),
+            (1.25e-7, "1.25E-7"),
+            (-1e-7, "-1.E-7"),
+            (2.5e20, "2.5E20"),
+            (-2.5e20, "-2.5E20"),
+            (3.0e100, "3.E100"),
+            (1e308, "1.E308"),
+            (f64::MAX, "1.7976931348623157E308"),
+            (f64::MIN_POSITIVE, "2.2250738585072014E-308"),
+            (5e-324, "5.E-324"),
+            (f64::EPSILON, "2.220446049250313E-16"),
+            (123456789012345678.0, "1.2345678901234568E17"),
+            // Part 21 has no form for these: they are written as `0.`, counted by the writer.
+            (f64::NAN, "0."),
+            (f64::INFINITY, "0."),
+            (f64::NEG_INFINITY, "0."),
+        ];
+        for &(x, want) in cases {
+            assert_eq!(real(x), want, "real({:?})", x.to_bits());
+            let mut into = String::new();
+            real_into(x, &mut into);
+            assert_eq!(into, want, "real_into({:?})", x.to_bits());
+        }
+    }
+
+    /// Every finite `f64`'s shortest form fits the stack buffer, so the allocating fallback of
+    /// [`real_into`] is never taken and the text stays exact for the whole domain.
+    #[test]
+    fn a_finite_reals_text_fits_the_stack_buffer() {
+        let longest = [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 5e-324, -f64::MAX, -1.7976931348623157e308, -0.30000000000000004, 9007199254740993.0];
+        for x in longest {
+            assert!(format!("{x:?}").len() < super::REAL_MAX, "{x:?} is longer than REAL_MAX");
         }
     }
 }

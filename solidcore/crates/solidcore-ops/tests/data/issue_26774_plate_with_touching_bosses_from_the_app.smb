@@ -1,0 +1,1326 @@
+Version 42
+Healer Version 10
+//Brep Starts
+1e0 0e0 0e0 - Color
+1e-5 - Brep ZoneTol3d
+1 - is Manifold:[1 = is, 0 = isn't]
+0 - has Composites:[1 = does, 0 = doesn't]
+
+//Region Data
+2 Regions In Brep
+0 - Start Region
+//Index, Flags, UserId1, UserId2, Number Of Shells, First Shell, Is void Region
+0 0 0 0 1 0 1
+1 0 0 0 1 1 0
+
+//Shell Data
+2 Shells In Brep
+//Index, Flags, UserId1, UserId2, 0(Faceuse), Orientation, Number Of Faceuses, Start Faceuse
+//Index, Flags, UserId1, UserId2, 1(WireEdge), Edge
+//Index, Flags, UserId1, UserId2, 2(Vertex), Vertex
+0 0 0 0 0 1 7 0
+1 0 0 0 0 1 7 7
+
+//Composite Face Data
+0 Composite Faces In Brep
+
+//Faceuse Data
+14 Faceuses In Brep
+//Index, Flags, UserId1, UserId2, Face, Orientation
+0 0 0 0 0 1
+1 0 0 0 1 1
+2 0 0 0 2 1
+3 0 0 0 3 1
+4 0 0 0 4 1
+5 0 0 0 5 1
+6 0 0 0 6 1
+7 0 0 0 0 0
+8 0 0 0 1 0
+9 0 0 0 2 0
+10 0 0 0 3 0
+11 0 0 0 4 0
+12 0 0 0 5 0
+13 0 0 0 6 0
+
+//Face Data
+7 Faces In Brep
+//Index, Flags, UserId1, UserId2, Tol, Surface, Outer Loop, # of Loops, Naturally Trimmed
+//UMin, UMax, VMin, VMax
+0 0 0 0 1e-5 0 0 1 2
+0e0 1.453322766091224e1 0e0 1e0
+1 0 0 0 1e-5 1 1 2 2
+0e0 1.1371714168500225e3 0e0 1.1371714168500225e3
+2 0 0 0 1e-5 2 3 1 2
+0e0 1.1371714168500225e3 0e0 1.1371714168500225e3
+3 0 0 0 1e-5 3 4 1 2
+0e0 1.5079644737231404e0 0e0 4.8e-1
+4 0 0 0 1e-5 4 5 1 2
+0e0 1.0403641837890134e0 0e0 1.0403641837890518e0
+5 0 0 0 1e-5 5 6 1 2
+0e0 1.5079644737231404e0 0e0 4.8e-1
+6 0 0 0 1e-5 6 7 1 2
+0e0 1.0403641837890134e0 0e0 1.0403641837890518e0
+
+//Loop Data
+8 Loops In Brep
+//Index, Flags, UserId1, UserId2, 0(Edgeuse), # Of Edgeuses, Start Edgeuse
+//Index, Flags, UserId1, UserId2, 1(Vertex), Vertex
+0 0 0 0 0 4 0
+1 0 0 0 0 1 4
+2 0 0 0 0 4 5
+3 0 0 0 0 1 9
+4 0 0 0 0 6 10
+5 0 0 0 0 2 16
+6 0 0 0 0 6 18
+7 0 0 0 0 2 24
+
+//Composite Edge Data
+0 Composite Edges In Brep
+
+//Edgeuse Data
+26 Edgeuses In Brep
+//Index, Flags, UserId1, UserId2, MateFlags, MateUserId1, MateUserId2, 0(Edge), Edge, Loop, Orientation, UV Curve, Next EU, Mate Next EU
+//Index, Flags, UserId1, UserId2, MateFlags, MateUserId1, MateUserId2, 1(Vertex), Vertex, Loop, Orientation, UV Curve
+//Index, Flags, UserId1, UserId2, MateFlags, MateUserId1, MateUserId2, 2(Wire Edge), Edge, Shell, Orientation, UV Curve
+//Index, Flags, UserId1, UserId2, MateFlags, MateUserId1, MateUserId2, 3(Vertex At Pole), Vertex, Loop, Orientation, UV Curve
+0 0 0 0 0 0 0 0 0 0 0 0 -1 -3
+1 0 0 0 0 0 0 0 1 0 1 1 9 1
+2 0 0 0 0 0 0 0 0 0 1 2 0 2
+3 0 0 0 0 0 0 0 2 0 0 3 -4 -5
+4 0 0 0 0 0 0 0 2 1 1 9999999 3 4
+5 0 0 0 0 0 0 0 3 2 0 9999999 -6 -21
+6 0 0 0 0 0 0 0 4 2 0 9999999 -7 -12
+7 0 0 0 0 0 0 0 5 2 0 9999999 -8 -13
+8 0 0 0 0 0 0 0 6 2 0 9999999 -9 -20
+9 0 0 0 0 0 0 0 1 3 0 9999999 -10 -2
+10 0 0 0 0 0 0 0 7 4 0 4 -11 -14
+11 0 0 0 0 0 0 0 4 4 1 5 6 11
+12 0 0 0 0 0 0 0 5 4 1 6 7 12
+13 0 0 0 0 0 0 0 7 4 1 7 10 13
+14 0 0 0 0 0 0 0 8 4 0 8 -15 -17
+15 0 0 0 0 0 0 0 9 4 0 9 -16 -18
+16 0 0 0 0 0 0 0 8 5 1 9999999 14 16
+17 0 0 0 0 0 0 0 9 5 1 9999999 15 17
+18 0 0 0 0 0 0 0 10 6 0 10 -19 -22
+19 0 0 0 0 0 0 0 6 6 1 11 8 19
+20 0 0 0 0 0 0 0 3 6 1 12 5 20
+21 0 0 0 0 0 0 0 10 6 1 13 18 21
+22 0 0 0 0 0 0 0 11 6 0 14 -23 -25
+23 0 0 0 0 0 0 0 12 6 0 15 -24 -26
+24 0 0 0 0 0 0 0 11 7 1 9999999 22 24
+25 0 0 0 0 0 0 0 12 7 1 9999999 23 25
+
+//Edge Data
+13 Edges In Brep
+//Index, Flags, UserId1, UserId2, Tol, Curve, Start Vertex, End Vertex, Primary Edgeuse, Param Min, Param Max
+0 0 0 0 1e-5 0 0 1 0 0e0 1e0
+1 0 0 0 1e-5 1 0 0 -2 0e0 1.453322766091224e1
+2 0 0 0 1e-5 2 1 1 3 0e0 1.453322766091224e1
+3 0 0 0 1e-5 3 2 3 5 6.510622922958994e-1 1e0
+4 0 0 0 1e-5 4 4 2 6 0e0 1.5106229229589932e-1
+5 0 0 0 1e-5 5 2 4 7 1.5106229229589932e-1 1e0
+6 0 0 0 1e-5 6 3 2 8 0e0 6.510622922958994e-1
+7 0 0 0 1e-5 7 4 5 10 0e0 4.8e-1
+8 0 0 0 1e-5 8 6 5 14 2.277965701014081e-1 1.5079644737231404e0
+9 0 0 0 1e-5 9 5 6 15 0e0 2.277965701014081e-1
+10 0 0 0 1e-5 10 3 7 18 0e0 4.8e-1
+11 0 0 0 1e-5 11 6 7 22 9.817788069629634e-1 1.5079644737231404e0
+12 0 0 0 1e-5 12 7 6 23 0e0 9.817788069629634e-1
+
+//Vertex Data
+8 Vertices In Brep
+//Index, Flags, UserId1, UserId2, Tol, X, Y, Z
+0 0 0 0 1e-5 5e2 0e0 0e0
+1 0 0 0 1e-5 5e2 0e0 1e0
+2 0 0 0 2.000000104389252e-5 3e2 -2.562130415733341e-14 1e0
+3 0 0 0 1e-5 3.001962883663579e2 3.781023469424417e-1 1e0
+4 0 0 0 1.0000000000027756e-5 3.001962883663579e2 -1.0190765305755828e-1 1e0
+5 0 0 0 1.0000000000027756e-5 3.001962883663579e2 -1.0190765305755828e-1 1.48e0
+6 0 0 0 1.5000001045012628e-5 2.9999999999999994e2 -2.4999999965313317e-6 1.48e0
+7 0 0 0 1e-5 3.001962883663579e2 3.781023469424417e-1 1.48e0
+
+// UV-Curve Data
+16 UV-Curves In Brep
+0 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+0e0 1e0
+0e0
+0e0
+1e0
+1e0
+1 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+1.453322766091224e1 0e0
+0e0
+0e0
+1.453322766091224e1
+1.453322766091224e1
+2 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+1.453322766091224e1 0e0
+1.453322766091224e1 1e0
+0e0
+0e0
+1e0
+1e0
+3 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 1e0
+1.453322766091224e1 1e0
+0e0
+0e0
+1.453322766091224e1
+1.453322766091224e1
+4 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+0e0 4.8e-1
+0e0
+0e0
+4.8e-1
+4.8e-1
+5 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+2.27796570101397e-1 0e0
+0e0
+0e0
+1.5106229229589932e-1
+1.5106229229589932e-1
+6 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+2.27796570101397e-1 0e0
+1.5079644737231404e0 0e0
+1.5106229229589932e-1
+1.5106229229589932e-1
+1e0
+1e0
+7 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+1.5079644737231404e0 0e0
+1.5079644737231404e0 4.8e-1
+0e0
+0e0
+4.8e-1
+4.8e-1
+8 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+2.277965701014081e-1 4.8e-1
+1.5079644737231404e0 4.8e-1
+2.277965701014081e-1
+2.277965701014081e-1
+1.5079644737231404e0
+1.5079644737231404e0
+9 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 4.8e-1
+2.277965701014081e-1 4.8e-1
+0e0
+0e0
+2.277965701014081e-1
+2.277965701014081e-1
+10 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+0e0 4.8e-1
+0e0
+0e0
+4.8e-1
+4.8e-1
+11 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 0e0
+9.817788069630732e-1 0e0
+0e0
+0e0
+6.510622922958994e-1
+6.510622922958994e-1
+12 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+9.817788069630164e-1 0e0
+1.5079644737224989e0 0e0
+6.510622922958994e-1
+6.510622922958994e-1
+1e0
+1e0
+13 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+1.5079644737231404e0 0e0
+1.5079644737231404e0 4.8e-1
+0e0
+0e0
+4.8e-1
+4.8e-1
+14 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+9.817788069629633e-1 4.8e-1
+1.5079644737231404e0 4.8e-1
+9.817788069629634e-1
+9.817788069629634e-1
+1.5079644737231404e0
+1.5079644737231404e0
+15 - UV-Curve:
+Object Type 14033
+Curve Dim 2
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+2 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+0e0 4.8e-1
+9.817788069629633e-1 4.8e-1
+0e0
+0e0
+9.817788069629634e-1
+9.817788069629634e-1
+
+// 3D-Curve Data
+13 3D-Curves In Brep
+0 - 3D-Curve
+Object Type 14033
+Curve Dim 3
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+5e2 0e0 0e0
+5e2 0e0 1e0
+0e0
+0e0
+1e0
+1e0
+1 - 3D-Curve
+Object Type 14033
+Curve Dim 3
+24 Number of Control Points 
+3 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+5e2 0e0 0e0
+4.975771728655019e2 2.440874202685532e1 0e0
+4.3570305227515485e2 5.633087341264307e1 0e0
+3.79e2 7.57e1 0e0
+2.2832431842664124e2 1.271691226121072e2 0e0
+1.141621592133206e2 9e1 0e0
+0e0 9e1 0e0
+-1.141621592133206e2 9e1 0e0
+-2.2832431842664124e2 1.271691226121072e2 0e0
+-3.79e2 7.57e1 0e0
+-4.3570305227515485e2 5.633087341264307e1 0e0
+-4.975771728655019e2 2.440874202685532e1 0e0
+-5e2 0e0 0e0
+-5.0310960886755964e2 -3.13277161098041e1 0e0
+-4.0828646045365804e2 -5.02787976053271e1 0e0
+-3.29e2 -6.57e1 0e0
+-1.8531813064167727e2 -9.364609792317219e1 0e0
+-9.265906532083864e1 -1.1e2 0e0
+0e0 -1.1e2 0e0
+9.265906532083864e1 -1.1e2 0e0
+1.8531813064167727e2 -9.364609792317219e1 0e0
+3.29e2 -6.57e1 0e0
+4.0828646045365804e2 -5.02787976053271e1 0e0
+5.0310960886755964e2 -3.13277161098041e1 0e0
+5e2 0e0 0e0
+0e0
+0e0
+0e0
+0e0
+1e0
+1e0
+1e0
+3.6572763815640164e0
+3.6572763815640164e0
+3.6572763815640164e0
+6.314552763128033e0
+6.314552763128033e0
+6.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+8.598015715677422e0
+8.598015715677422e0
+8.598015715677422e0
+1.0923890212020137e1
+1.0923890212020137e1
+1.0923890212020137e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+2 - 3D-Curve
+Object Type 14033
+Curve Dim 3
+24 Number of Control Points 
+3 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+6 BSplineCurveForm Enum
+5e2 0e0 1e0
+4.975771728655019e2 2.440874202685532e1 1e0
+4.3570305227515485e2 5.633087341264307e1 1e0
+3.79e2 7.57e1 1e0
+2.2832431842664124e2 1.271691226121072e2 1e0
+1.141621592133206e2 9e1 1e0
+0e0 9e1 1e0
+-1.141621592133206e2 9e1 1e0
+-2.2832431842664124e2 1.271691226121072e2 1e0
+-3.79e2 7.57e1 1e0
+-4.3570305227515485e2 5.633087341264307e1 1e0
+-4.975771728655019e2 2.440874202685532e1 1e0
+-5e2 0e0 1e0
+-5.0310960886755964e2 -3.13277161098041e1 1e0
+-4.0828646045365804e2 -5.02787976053271e1 1e0
+-3.29e2 -6.57e1 1e0
+-1.8531813064167727e2 -9.364609792317219e1 1e0
+-9.265906532083864e1 -1.1e2 1e0
+0e0 -1.1e2 1e0
+9.265906532083864e1 -1.1e2 1e0
+1.8531813064167727e2 -9.364609792317219e1 1e0
+3.29e2 -6.57e1 1e0
+4.0828646045365804e2 -5.02787976053271e1 1e0
+5.0310960886755964e2 -3.13277161098041e1 1e0
+5e2 0e0 1e0
+0e0
+0e0
+0e0
+0e0
+1e0
+1e0
+1e0
+3.6572763815640164e0
+3.6572763815640164e0
+3.6572763815640164e0
+6.314552763128033e0
+6.314552763128033e0
+6.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+8.598015715677422e0
+8.598015715677422e0
+8.598015715677422e0
+1.0923890212020137e1
+1.0923890212020137e1
+1.0923890212020137e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+3 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 2.4000499999997438e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+-1.2512804241945884e2 2.7853275241795927e-12 SmEllipse angular arc domain in degrees 
+2.400000000000349e-1 SmEllipse X_Axis radius 
+2.400000000000349e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+3 SmPolarConversion Number of Natural Knots 
+3 SmPolarConversion Number of Angles 
+2 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+6.510622922958994e-1 7.5e-1 1e0 
+-1.2512804241945884e2 -9.000000000000165e1 2.7853275241795927e-12 
+0 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+4 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+2.579758958209426e2 4.299598216159172e-6 8.599196527364752e-1 8.599196527364752e-1
+2.6529334073729706e2 4.420436276804385e-6 8.840872653140859e-1 8.840872653140859e-1
+3.0013809734694246e2 4.3716633642035124e-2 1e0 1e0
+2.1236848076137088e2 1.2856189858581704e-1 7.071067811865476e-1 7.071067811865476e-1
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+6.510622922958994e-1
+6.510622922958994e-1
+6.510622922958994e-1
+7.5e-1
+7.5e-1
+1e0
+1e0
+1e0
+4 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 -2.4000500000002561e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+2.763106879521218e-12 5.487195758054114e1 SmEllipse angular arc domain in degrees 
+2.400000000000349e-1 SmEllipse X_Axis radius 
+2.400000000000349e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+2 SmPolarConversion Number of Natural Knots 
+2 SmPolarConversion Number of Angles 
+1 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 1.5106229229589932e-1 
+2.763106879521218e-12 5.487195758054114e1 
+0 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+2 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+2.47008399246152e2 -4.115097577479798e-6 8.230195158724618e-1 8.230195158724618e-1
+2.579758958209425e2 -4.299598260224436e-6 8.599196527364752e-1 8.599196527364752e-1
+0e0
+0e0
+0e0
+1.5106229229589932e-1
+1.5106229229589932e-1
+1.5106229229589932e-1
+5 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 -2.4000500000002561e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+-3.051280424194588e2 2.8421709430404007e-12 SmEllipse angular arc domain in degrees 
+2.400000000000349e-1 SmEllipse X_Axis radius 
+2.400000000000349e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+1.5106229229589932e-1 2.5e-1 5e-1 7.5e-1 1e0 -3.051280424194588e2 -2.7000000000000165e2 -1.7999999999999724e2 -9.000000000000165e1 2.8421709430404007e-12 0 1 1 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+8 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+2.579758958209425e2 -4.299598260224436e-6 8.599196527364752e-1 8.599196527364752e-1
+2.651590184511544e2 -4.4204363220806675e-6 8.840872653140858e-1 8.840872653140858e-1
+2.9986190265305754e2 -4.371663364208639e-2 1e0 1e0
+2.1189558795055768e2 -1.2856189858585335e-1 7.071067811865476e-1 7.071067811865476e-1
+2.998037116336421e2 -3.7810234694249295e-1 1e0 1e0
+2.1209088709153144e2 -4.061555684253042e-1 7.071067811865476e-1 7.071067811865476e-1
+3.0013809734694246e2 -4.362933663579649e-1 1e0 1e0
+2.1236848076137088e2 -2.1085642745153765e-1 7.071067811865476e-1 7.071067811865476e-1
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+1.5106229229589932e-1
+1.5106229229589932e-1
+1.5106229229589932e-1
+2.5e-1
+2.5e-1
+5e-1
+5e-1
+7.5e-1
+7.5e-1
+1e0
+1e0
+1e0
+6 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 2.4000499999997438e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+2.763106879521218e-12 2.3487195758054114e2 SmEllipse angular arc domain in degrees 
+2.400000000000349e-1 SmEllipse X_Axis radius 
+2.400000000000349e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+4 SmPolarConversion Number of Natural Knots 
+4 SmPolarConversion Number of Angles 
+3 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 2.5e-1 5e-1 6.510622922958994e-1 
+2.763106879521218e-12 8.999999999999835e1 1.8000000000000276e2 2.3487195758054114e2 
+1 1 0 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+6 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+2.121731816203971e2 4.0615556842526795e-1 7.071067811865476e-1 7.071067811865476e-1
+2.9986190265305754e2 4.362933663579136e-1 1e0 1e0
+2.1189558795055768e2 2.1085642745150138e-1 7.071067811865476e-1 7.071067811865476e-1
+2.998037116336421e2 1.0190765305750707e-1 1e0 1e0
+2.468033102773251e2 4.115097535263568e-6 8.230195158724617e-1 8.230195158724617e-1
+2.579758958209426e2 4.299598216159172e-6 8.599196527364752e-1 8.599196527364752e-1
+0e0
+0e0
+0e0
+2.5e-1
+2.5e-1
+5e-1
+5e-1
+6.510622922958994e-1
+6.510622922958994e-1
+6.510622922958994e-1
+7 - 3D-Curve
+Object Type 14010
+Curve Dim 3
+3.001962883663579e2 -1.0190765305755828e-1 1e0 SmLine Line Point 
+0e0 0e0 1e0 SmLine Line Vector 
+-1.234567e6 1.234567e6 SmLine Line Domain 
+1e0 SmLine Line Scale 
+0 SmLine InsideOut Flag 
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+0 BSplineCurveForm Enum
+3.001962883663579e2 -1.0190765305755828e-1 -1.234566e6
+3.001962883663579e2 -1.0190765305755828e-1 1.234568e6
+-1.234567e6
+-1.234567e6
+1.234567e6
+1.234567e6
+8 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 -2.40005e-1 1.48e0 SmEllipse Axis Origin 
+8.178681931579774e-1 5.754056122601738e-1 0e0 SmEllipse X Axis
+-5.754056122601738e-1 8.178681931579774e-1 0e0 SmEllipse Y Axis
+5.48719575805428e1 3.5999999999999943e2 SmEllipse angular arc domain in degrees 
+2.4000000000002128e-1 SmEllipse X_Axis radius 
+2.4000000000002128e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+2.277965701014081e-1 3.769911184308022e-1 7.539822368615559e-1 1.130973355292357e0 1.5079644737231404e0 5.48719575805428e1 9.000000000000273e1 1.7999999999999937e2 2.7000000000000273e2 3.5999999999999943e2 0 1 1 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+8 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+2.579758958209426e2 -4.299598257716825e-6 1.2726810860499835e0 8.599196527364754e-1
+2.6515901845115457e2 -4.4204363185487705e-6 1.3084491526648478e0 8.840872653140863e-1
+2.9986190265305754e2 -4.371663364208084e-2 1.48e0 1e0
+2.1189558795055768e2 -1.2856189858582945e-1 1.0465180361560904e0 7.071067811865476e-1
+2.998037116336421e2 -3.781023469424417e-1 1.48e0 1e0
+2.1209088709153144e2 -4.0615556842526895e-1 1.0465180361560904e0 7.071067811865476e-1
+3.0013809734694246e2 -4.3629336635791915e-1 1.48e0 1e0
+2.1236848076137088e2 -2.1085642745152527e-1 1.0465180361560904e0 7.071067811865476e-1
+3.001962883663579e2 -1.0190765305755828e-1 1.48e0 1e0
+2.277965701014081e-1
+2.277965701014081e-1
+2.277965701014081e-1
+3.769911184308022e-1
+3.769911184308022e-1
+7.539822368615559e-1
+7.539822368615559e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+9 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 -2.40005e-1 1.48e0 SmEllipse Axis Origin 
+8.178681931579774e-1 5.754056122601738e-1 0e0 SmEllipse X Axis
+-5.754056122601738e-1 8.178681931579774e-1 0e0 SmEllipse Y Axis
+-6.2617170291312e-13 5.4871957580542755e1 SmEllipse angular arc domain in degrees 
+2.4000000000002128e-1 SmEllipse X_Axis radius 
+2.4000000000002128e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+2 SmPolarConversion Number of Natural Knots 
+2 SmPolarConversion Number of Angles 
+1 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 2.277965701014081e-1 
+-6.2617170291312e-13 5.4871957580542755e1 
+0 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+2 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 -1.0190765305755828e-1 1.48e0 1e0
+2.470083992461518e2 -4.115097576536109e-6 1.2180688834912425e0 8.230195158724612e-1
+2.579758958209426e2 -4.299598257716825e-6 1.2726810860499835e0 8.599196527364754e-1
+0e0
+0e0
+0e0
+2.277965701014081e-1
+2.277965701014081e-1
+2.277965701014081e-1
+10 - 3D-Curve
+Object Type 14010
+Curve Dim 3
+3.001962883663579e2 3.781023469424417e-1 1e0 SmLine Line Point 
+0e0 0e0 1e0 SmLine Line Vector 
+-1.234567e6 1.234567e6 SmLine Line Domain 
+1e0 SmLine Line Scale 
+0 SmLine InsideOut Flag 
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+0 BSplineCurveForm Enum
+3.001962883663579e2 3.781023469424417e-1 -1.234566e6
+3.001962883663579e2 3.781023469424417e-1 1.234568e6
+-1.234567e6
+-1.234567e6
+1.234567e6
+1.234567e6
+11 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 2.40005e-1 1.48e0 SmEllipse Axis Origin 
+8.178681931579774e-1 5.754056122601738e-1 0e0 SmEllipse X Axis
+-5.754056122601738e-1 8.178681931579774e-1 0e0 SmEllipse Y Axis
+-1.2512804241947077e2 -6.252776074688882e-13 SmEllipse angular arc domain in degrees 
+2.4000000000002128e-1 SmEllipse X_Axis radius 
+2.4000000000002128e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+3 SmPolarConversion Number of Natural Knots 
+3 SmPolarConversion Number of Angles 
+2 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+9.817788069629634e-1 1.130973355292357e0 1.5079644737231404e0 
+-1.2512804241947077e2 -8.999999999999727e1 -6.252776074688882e-13 
+0 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+4 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+2.5797589582094264e2 4.299598257714728e-6 1.2726810860499835e0 8.599196527364754e-1
+2.652933407372972e2 4.420436318545301e-6 1.3084491526648478e0 8.840872653140863e-1
+3.0013809734694246e2 4.371663364208084e-2 1.48e0 1e0
+2.1236848076137088e2 1.2856189858582945e-1 1.0465180361560904e0 7.071067811865476e-1
+3.001962883663579e2 3.781023469424417e-1 1.48e0 1e0
+9.817788069629634e-1
+9.817788069629634e-1
+9.817788069629634e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+12 - 3D-Curve
+Object Type 14021
+Curve Dim 3
+3e2 2.40005e-1 1.48e0 SmEllipse Axis Origin 
+8.178681931579774e-1 5.754056122601738e-1 0e0 SmEllipse X Axis
+-5.754056122601738e-1 8.178681931579774e-1 0e0 SmEllipse Y Axis
+-6.2617170291312e-13 2.3487195758052923e2 SmEllipse angular arc domain in degrees 
+2.4000000000002128e-1 SmEllipse X_Axis radius 
+2.4000000000002128e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+4 SmPolarConversion Number of Natural Knots 
+4 SmPolarConversion Number of Angles 
+3 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 3.7699111843080224e-1 7.539822368615559e-1 9.817788069629634e-1 
+-6.2617170291312e-13 9.000000000000273e1 1.7999999999999937e2 2.3487195758052923e2 
+1 1 0 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+6 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 3.781023469424417e-1 1.48e0 1e0
+2.121731816203971e2 4.0615556842526895e-1 1.0465180361560904e0 7.071067811865476e-1
+2.9986190265305754e2 4.3629336635791915e-1 1.48e0 1e0
+2.1189558795055768e2 2.1085642745152525e-1 1.0465180361560904e0 7.071067811865476e-1
+2.998037116336421e2 1.019076530575583e-1 1.48e0 1e0
+2.468033102773249e2 4.115097576536109e-6 1.2180688834912425e0 8.230195158724612e-1
+2.5797589582094264e2 4.299598257714728e-6 1.2726810860499835e0 8.599196527364754e-1
+0e0
+0e0
+0e0
+3.7699111843080224e-1
+3.7699111843080224e-1
+7.539822368615559e-1
+7.539822368615559e-1
+9.817788069629634e-1
+9.817788069629634e-1
+9.817788069629634e-1
+
+//Surface Data
+7 Surfaces In Brep
+0 - Surface
+Object Type 15002
+24 1
+3 1
+1
+1 BSplineSurface Knot Type Flag 
+9 BSplineSurfaceForm Flag 
+5e2 0e0 0e0 1e0
+5e2 0e0 1e0 1e0
+4.975771728655019e2 2.440874202685532e1 0e0 1e0
+4.975771728655019e2 2.440874202685532e1 1e0 1e0
+4.3570305227515485e2 5.633087341264307e1 0e0 1e0
+4.3570305227515485e2 5.633087341264307e1 1e0 1e0
+3.79e2 7.57e1 0e0 1e0
+3.79e2 7.57e1 1e0 1e0
+2.2832431842664124e2 1.271691226121072e2 0e0 1e0
+2.2832431842664124e2 1.271691226121072e2 1e0 1e0
+1.141621592133206e2 9e1 0e0 1e0
+1.141621592133206e2 9e1 1e0 1e0
+0e0 9e1 0e0 1e0
+0e0 9e1 1e0 1e0
+-1.141621592133206e2 9e1 0e0 1e0
+-1.141621592133206e2 9e1 1e0 1e0
+-2.2832431842664124e2 1.271691226121072e2 0e0 1e0
+-2.2832431842664124e2 1.271691226121072e2 1e0 1e0
+-3.79e2 7.57e1 0e0 1e0
+-3.79e2 7.57e1 1e0 1e0
+-4.3570305227515485e2 5.633087341264307e1 0e0 1e0
+-4.3570305227515485e2 5.633087341264307e1 1e0 1e0
+-4.975771728655019e2 2.440874202685532e1 0e0 1e0
+-4.975771728655019e2 2.440874202685532e1 1e0 1e0
+-5e2 0e0 0e0 1e0
+-5e2 0e0 1e0 1e0
+-5.0310960886755964e2 -3.13277161098041e1 0e0 1e0
+-5.0310960886755964e2 -3.13277161098041e1 1e0 1e0
+-4.0828646045365804e2 -5.02787976053271e1 0e0 1e0
+-4.0828646045365804e2 -5.02787976053271e1 1e0 1e0
+-3.29e2 -6.57e1 0e0 1e0
+-3.29e2 -6.57e1 1e0 1e0
+-1.8531813064167727e2 -9.364609792317219e1 0e0 1e0
+-1.8531813064167727e2 -9.364609792317219e1 1e0 1e0
+-9.265906532083864e1 -1.1e2 0e0 1e0
+-9.265906532083864e1 -1.1e2 1e0 1e0
+0e0 -1.1e2 0e0 1e0
+0e0 -1.1e2 1e0 1e0
+9.265906532083864e1 -1.1e2 0e0 1e0
+9.265906532083864e1 -1.1e2 1e0 1e0
+1.8531813064167727e2 -9.364609792317219e1 0e0 1e0
+1.8531813064167727e2 -9.364609792317219e1 1e0 1e0
+3.29e2 -6.57e1 0e0 1e0
+3.29e2 -6.57e1 1e0 1e0
+4.0828646045365804e2 -5.02787976053271e1 0e0 1e0
+4.0828646045365804e2 -5.02787976053271e1 1e0 1e0
+5.0310960886755964e2 -3.13277161098041e1 0e0 1e0
+5.0310960886755964e2 -3.13277161098041e1 1e0 1e0
+5e2 0e0 0e0 1e0
+5e2 0e0 1e0 1e0
+0e0
+0e0
+0e0
+0e0
+1e0
+1e0
+1e0
+3.6572763815640164e0
+3.6572763815640164e0
+3.6572763815640164e0
+6.314552763128033e0
+6.314552763128033e0
+6.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+7.314552763128033e0
+8.598015715677422e0
+8.598015715677422e0
+8.598015715677422e0
+1.0923890212020137e1
+1.0923890212020137e1
+1.0923890212020137e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.3249764708362852e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+1.453322766091224e1
+0e0
+0e0
+1e0
+1e0
+1 - Surface
+Object Type 15011
+5.685857084250113e2 -5.600011471189576e2 9.999999999999996e-1 SmPlane Placement Origin 
+0e0 1e0 3.905209041220845e-19 SmPlane Placement X Axis 
+-1e0 -1.5250657655633033e-37 3.905209041220845e-19 SmPlane Placement Y Axis 
+0e0 0e0 1.1371714168500225e3 1.1371714168500225e3 SmPlane AnalUVDomain 
+1e0 1e0 SmPlane UV Scale 
+1 1
+1 1
+0
+1 BSplineSurface Knot Type Flag 
+9 BSplineSurfaceForm Flag 
+5.685857084250113e2 -5.600011471189576e2 9.999999999999996e-1
+-5.685857084250113e2 -5.600011471189576e2 1e0
+5.685857084250113e2 5.771702697310649e2 1e0
+-5.685857084250113e2 5.771702697310649e2 1.0000000000000004e0
+0e0
+0e0
+1.1371714168500225e3
+1.1371714168500225e3
+0e0
+0e0
+1.1371714168500225e3
+1.1371714168500225e3
+2 - Surface
+Object Type 15011
+5.685857084250113e2 -5.600011471189576e2 0e0 SmPlane Placement Origin 
+-1e0 0e0 0e0 SmPlane Placement X Axis 
+0e0 1e0 0e0 SmPlane Placement Y Axis 
+0e0 0e0 1.1371714168500225e3 1.1371714168500225e3 SmPlane AnalUVDomain 
+1e0 1e0 SmPlane UV Scale 
+1 1
+1 1
+0
+1 BSplineSurface Knot Type Flag 
+9 BSplineSurfaceForm Flag 
+5.685857084250113e2 -5.600011471189576e2 0e0
+5.685857084250113e2 5.771702697310649e2 0e0
+-5.685857084250113e2 -5.600011471189576e2 0e0
+-5.685857084250113e2 5.771702697310649e2 0e0
+0e0
+0e0
+1.1371714168500225e3
+1.1371714168500225e3
+0e0
+0e0
+1.1371714168500225e3
+1.1371714168500225e3
+3 - Surface
+Object Type 15013
+2.400000000000349e-1 SmCone Radius of the cone in the plane passing through origin 
+0e0 SmCone SemiAngleDeg between -90 and 90 
+0 SmCone InsideOutFlag: FALSE= m_vPosition.ZAxis points from bot to top of Nurb, TRUE=Inverted 
+0 SmSurfOfRevolution Make Nurb GenCurve Flag, FALSE=Unbounded analytic, TRUE=bounded 
+1 SmSurfOfRevolution Planar Generator Curve 
+3e2 -2.4000500000002561e-1 1e0 SmSurfOfRevolution Placement Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmSurfOfRevolution Placement X Axis 
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmSurfOfRevolution Placement Y Axis 
+0e0 0e0 3.6e2 4.8e-1 SmSurfOfRevolution AnalUVDomain 
+0 SmSurfOfRevolution SwapUV Boolean 
+ SmSurfOfRevolution->GenCurve 
+Object Type 14010
+Curve Dim 3
+3.001962883663579e2 -1.0190765305755828e-1 1e0 SmLine Line Point 
+0e0 0e0 1e0 SmLine Line Vector 
+0e0 4.8e-1 SmLine Line Domain 
+1e0 SmLine Line Scale 
+0 SmLine InsideOut Flag 
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+0 BSplineCurveForm Enum
+3.001962883663579e2 -1.0190765305755828e-1 1e0
+3.001962883663579e2 -1.0190765305755828e-1 1.48e0
+0e0
+0e0
+4.8e-1
+4.8e-1
+ SmSurfOfRevolution->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+1 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 3.769911184308022e-1 7.539822368615559e-1 1.130973355292357e0 1.5079644737231404e0 0e0 8.99999999999976e1 1.7999999999999278e2 2.700000000000046e2 3.6e2 1 1 1 1 
+ SmPolarConversion->CurveBeingConverted 
+Object Type 14021
+Curve Dim 3
+3e2 -2.4000500000002561e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+0e0 3.6e2 SmEllipse angular arc domain in degrees 
+2.400000000000262e-1 SmEllipse X_Axis radius 
+2.400000000000262e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 3.769911184308022e-1 7.539822368615559e-1 1.130973355292357e0 1.5079644737231404e0 0e0 8.99999999999976e1 1.7999999999999278e2 2.700000000000046e2 3.6e2 1 1 1 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+8 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+2.121731816203971e2 6.673724238791426e-2 7.071067811865476e-1 7.071067811865476e-1
+2.9986190265305754e2 -4.371663364208084e-2 1e0 1e0
+2.1189558795055768e2 -1.2856189858582945e-1 7.071067811865476e-1 7.071067811865476e-1
+2.998037116336421e2 -3.781023469424417e-1 1e0 1e0
+2.1209088709153144e2 -4.0615556842526895e-1 7.071067811865476e-1 7.071067811865476e-1
+3.0013809734694246e2 -4.3629336635791915e-1 1e0 1e0
+2.1236848076137088e2 -2.1085642745152527e-1 7.071067811865476e-1 7.071067811865476e-1
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+0e0
+0e0
+0e0
+3.769911184308022e-1
+3.769911184308022e-1
+7.539822368615559e-1
+7.539822368615559e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+8 1
+2 1
+1
+1 BSplineSurface Knot Type Flag 
+4 BSplineSurfaceForm Flag 
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+3.001962883663579e2 -1.0190765305755828e-1 1.48e0 1e0
+2.121731816203971e2 6.673724238791426e-2 7.071067811865476e-1 7.071067811865476e-1
+2.121731816203971e2 6.673724238791426e-2 1.0465180361560904e0 7.071067811865476e-1
+2.9986190265305754e2 -4.371663364208084e-2 1e0 1e0
+2.9986190265305754e2 -4.371663364208084e-2 1.48e0 1e0
+2.1189558795055768e2 -1.2856189858582945e-1 7.071067811865476e-1 7.071067811865476e-1
+2.1189558795055768e2 -1.2856189858582945e-1 1.0465180361560904e0 7.071067811865476e-1
+2.998037116336421e2 -3.781023469424417e-1 1e0 1e0
+2.998037116336421e2 -3.781023469424417e-1 1.48e0 1e0
+2.1209088709153144e2 -4.0615556842526895e-1 7.071067811865476e-1 7.071067811865476e-1
+2.1209088709153144e2 -4.0615556842526895e-1 1.0465180361560904e0 7.071067811865476e-1
+3.0013809734694246e2 -4.3629336635791915e-1 1e0 1e0
+3.0013809734694246e2 -4.3629336635791915e-1 1.48e0 1e0
+2.1236848076137088e2 -2.1085642745152527e-1 7.071067811865476e-1 7.071067811865476e-1
+2.1236848076137088e2 -2.1085642745152527e-1 1.0465180361560904e0 7.071067811865476e-1
+3.001962883663579e2 -1.0190765305755828e-1 1e0 1e0
+3.001962883663579e2 -1.0190765305755828e-1 1.48e0 1e0
+0e0
+0e0
+0e0
+3.769911184308022e-1
+3.769911184308022e-1
+7.539822368615559e-1
+7.539822368615559e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+0e0
+0e0
+4.8e-1
+4.8e-1
+4 - Surface
+Object Type 15011
+3.005201820918945e2 -7.601870918945067e-1 1.4800000000000004e0 SmPlane Placement Origin 
+0e0 1e0 -4.268593794075904e-16 SmPlane Placement X Axis 
+-1e0 0e0 0e0 SmPlane Placement Y Axis 
+0e0 0e0 1.0403641837890134e0 1.0403641837890518e0 SmPlane AnalUVDomain 
+1e0 1e0 SmPlane UV Scale 
+1 1
+1 1
+0
+1 BSplineSurface Knot Type Flag 
+9 BSplineSurfaceForm Flag 
+3.005201820918945e2 -7.601870918945067e-1 1.4800000000000004e0
+2.994798179081055e2 -7.601870918945067e-1 1.4800000000000004e0
+3.005201820918945e2 2.801770918945067e-1 1.48e0
+2.994798179081055e2 2.801770918945067e-1 1.48e0
+0e0
+0e0
+1.0403641837890134e0
+1.0403641837890134e0
+0e0
+0e0
+1.0403641837890518e0
+1.0403641837890518e0
+5 - Surface
+Object Type 15013
+2.400000000000349e-1 SmCone Radius of the cone in the plane passing through origin 
+0e0 SmCone SemiAngleDeg between -90 and 90 
+0 SmCone InsideOutFlag: FALSE= m_vPosition.ZAxis points from bot to top of Nurb, TRUE=Inverted 
+0 SmSurfOfRevolution Make Nurb GenCurve Flag, FALSE=Unbounded analytic, TRUE=bounded 
+1 SmSurfOfRevolution Planar Generator Curve 
+3e2 2.4000499999997438e-1 1e0 SmSurfOfRevolution Placement Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmSurfOfRevolution Placement X Axis 
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmSurfOfRevolution Placement Y Axis 
+0e0 0e0 3.6e2 4.8e-1 SmSurfOfRevolution AnalUVDomain 
+0 SmSurfOfRevolution SwapUV Boolean 
+ SmSurfOfRevolution->GenCurve 
+Object Type 14010
+Curve Dim 3
+3.001962883663579e2 3.781023469424417e-1 1e0 SmLine Line Point 
+0e0 0e0 1e0 SmLine Line Vector 
+0e0 4.8e-1 SmLine Line Domain 
+1e0 SmLine Line Scale 
+0 SmLine InsideOut Flag 
+1 Number of Control Points 
+1 Degree 
+0 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+0 BSplineCurveForm Enum
+3.001962883663579e2 3.781023469424417e-1 1e0
+3.001962883663579e2 3.781023469424417e-1 1.48e0
+0e0
+0e0
+4.8e-1
+4.8e-1
+ SmSurfOfRevolution->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+1 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 3.7699111843080224e-1 7.539822368615559e-1 1.130973355292357e0 1.5079644737231404e0 0e0 8.99999999999976e1 1.7999999999999278e2 2.700000000000046e2 3.6e2 1 1 1 1 
+ SmPolarConversion->CurveBeingConverted 
+Object Type 14021
+Curve Dim 3
+3e2 2.4000499999997438e-1 1e0 SmEllipse Axis Origin 
+8.178681931579611e-1 5.754056122601968e-1 -0e0 SmEllipse X Axis
+-5.754056122601968e-1 8.178681931579611e-1 0e0 SmEllipse Y Axis
+0e0 3.6e2 SmEllipse angular arc domain in degrees 
+2.400000000000262e-1 SmEllipse X_Axis radius 
+2.400000000000262e-1 SmEllipse Y_Axis radius 
+0 SmEllipse InsideOut Flag 
+ SmEllipse->PolarConverter 
+1 SmPolarConversion PolarConversionPossible - TRUE=tables are initialized 
+5 SmPolarConversion Number of Natural Knots 
+5 SmPolarConversion Number of Angles 
+4 SmPolarConversion Number of ExactConversion Flags 
+0 SmPolarConversion TRUE = Has Curve for stored conversions, FALSE = back pointer 
+0e0 3.7699111843080224e-1 7.539822368615559e-1 1.130973355292357e0 1.5079644737231404e0 0e0 8.99999999999976e1 1.7999999999999278e2 2.700000000000046e2 3.6e2 1 1 1 1 
+Has No Copy of SmPolarConversion->CurveBeingConverted 
+8 Number of Control Points 
+2 Degree 
+1 RationalFlag 
+3 Dimension 
+1 Knot Type Enum: 1=2d NonRational, 2=3d NonRational, 3=2d Rational, 4=3d Rational
+1 BSplineCurveForm Enum
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+2.121731816203971e2 4.0615556842526895e-1 7.071067811865476e-1 7.071067811865476e-1
+2.9986190265305754e2 4.3629336635791915e-1 1e0 1e0
+2.1189558795055768e2 2.1085642745152525e-1 7.071067811865476e-1 7.071067811865476e-1
+2.998037116336421e2 1.019076530575583e-1 1e0 1e0
+2.1209088709153144e2 -6.673724238791427e-2 7.071067811865476e-1 7.071067811865476e-1
+3.0013809734694246e2 4.371663364208084e-2 1e0 1e0
+2.1236848076137088e2 1.2856189858582945e-1 7.071067811865476e-1 7.071067811865476e-1
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+0e0
+0e0
+0e0
+3.7699111843080224e-1
+3.7699111843080224e-1
+7.539822368615559e-1
+7.539822368615559e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+8 1
+2 1
+1
+1 BSplineSurface Knot Type Flag 
+4 BSplineSurfaceForm Flag 
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+3.001962883663579e2 3.781023469424417e-1 1.48e0 1e0
+2.121731816203971e2 4.0615556842526895e-1 7.071067811865476e-1 7.071067811865476e-1
+2.121731816203971e2 4.0615556842526895e-1 1.0465180361560904e0 7.071067811865476e-1
+2.9986190265305754e2 4.3629336635791915e-1 1e0 1e0
+2.9986190265305754e2 4.3629336635791915e-1 1.48e0 1e0
+2.1189558795055768e2 2.1085642745152525e-1 7.071067811865476e-1 7.071067811865476e-1
+2.1189558795055768e2 2.1085642745152525e-1 1.0465180361560904e0 7.071067811865476e-1
+2.998037116336421e2 1.019076530575583e-1 1e0 1e0
+2.998037116336421e2 1.019076530575583e-1 1.48e0 1e0
+2.1209088709153144e2 -6.673724238791427e-2 7.071067811865476e-1 7.071067811865476e-1
+2.1209088709153144e2 -6.673724238791427e-2 1.0465180361560904e0 7.071067811865476e-1
+3.0013809734694246e2 4.371663364208084e-2 1e0 1e0
+3.0013809734694246e2 4.371663364208084e-2 1.48e0 1e0
+2.1236848076137088e2 1.2856189858582945e-1 7.071067811865476e-1 7.071067811865476e-1
+2.1236848076137088e2 1.2856189858582945e-1 1.0465180361560904e0 7.071067811865476e-1
+3.001962883663579e2 3.781023469424417e-1 1e0 1e0
+3.001962883663579e2 3.781023469424417e-1 1.48e0 1e0
+0e0
+0e0
+0e0
+3.7699111843080224e-1
+3.7699111843080224e-1
+7.539822368615559e-1
+7.539822368615559e-1
+1.130973355292357e0
+1.130973355292357e0
+1.5079644737231404e0
+1.5079644737231404e0
+1.5079644737231404e0
+0e0
+0e0
+4.8e-1
+4.8e-1
+6 - Surface
+Object Type 15011
+3.005201820918945e2 -2.8017709189450674e-1 1.4800000000000004e0 SmPlane Placement Origin 
+0e0 1e0 -4.268593794075904e-16 SmPlane Placement X Axis 
+-1e0 0e0 0e0 SmPlane Placement Y Axis 
+0e0 0e0 1.0403641837890134e0 1.0403641837890518e0 SmPlane AnalUVDomain 
+1e0 1e0 SmPlane UV Scale 
+1 1
+1 1
+0
+1 BSplineSurface Knot Type Flag 
+9 BSplineSurfaceForm Flag 
+3.005201820918945e2 -2.8017709189450674e-1 1.4800000000000004e0
+2.994798179081055e2 -2.8017709189450674e-1 1.4800000000000004e0
+3.005201820918945e2 7.601870918945066e-1 1.48e0
+2.994798179081055e2 7.601870918945066e-1 1.48e0
+0e0
+0e0
+1.0403641837890134e0
+1.0403641837890134e0
+0e0
+0e0
+1.0403641837890518e0
+1.0403641837890518e0

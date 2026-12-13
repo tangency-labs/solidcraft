@@ -13,6 +13,7 @@
 use serde_json::json;
 use solidcraft_engine::doc::point_cloud::UNITS;
 
+use crate::import_options::{Prompt, enqueue};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, file_load, ui_kit};
 
@@ -29,6 +30,10 @@ pub struct Ask {
     pub mesh: bool,
     /// Move it to the origin as it comes in (`origin`); off until ticked.
     pub origin: bool,
+    /// The destination tab when inserting into a design.
+    pub tab: Option<u64>,
+    /// More files chosen with the first. They take the same unit and the same origin tick.
+    pub also: Vec<String>,
 }
 
 /// Files that state no unit of their own and take one when imported.
@@ -44,7 +49,8 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     if !needs_unit(path) {
         return false;
     }
-    app.mesh_units = Some(Ask { path: path.into(), insert, choice: default_choice(), mesh: false, origin: false });
+    let tab = insert.then(|| app.docs.active_tab());
+    enqueue(app, Prompt::Mesh(Ask { path: path.into(), insert, choice: default_choice(), mesh: false, origin: false, tab, also: Vec::new() }));
     true
 }
 
@@ -55,8 +61,37 @@ pub fn ask_ply_as_mesh(app: &mut SolveApp, path: &str) -> bool {
     if !solidcraft_engine::io::is_ply_path(path) {
         return false;
     }
-    app.mesh_units = Some(Ask { path: path.into(), insert: true, choice: default_choice(), mesh: true, origin: false });
+    let tab = Some(app.docs.active_tab());
+    enqueue(app, Prompt::Mesh(Ask { path: path.into(), insert: true, choice: default_choice(), mesh: true, origin: false, tab, also: Vec::new() }));
     true
+}
+
+/// Insert Mesh chose these files. STL, OBJ and PLY share one unit dialog; every other mesh starts
+/// at once. Cancelling the dialog imports none of the files that were waiting for a unit.
+pub fn insert_chosen(app: &mut SolveApp, paths: Vec<String>) {
+    let mut units = Vec::new();
+    for path in paths {
+        if needs_unit(&path) || solidcraft_engine::io::is_ply_path(&path) {
+            units.push(path);
+        } else {
+            app.insert_path_async(&path);
+        }
+    }
+    if !units.is_empty() {
+        ask_batch(app, units);
+    }
+}
+
+/// Hold `paths` for one unit answer. The first is the dialog's file; the rest are [`Ask::also`].
+fn ask_batch(app: &mut SolveApp, mut paths: Vec<String>) {
+    let Some(first) = paths.first().cloned() else { return };
+    paths.remove(0);
+    let mesh = solidcraft_engine::io::is_ply_path(&first);
+    if !mesh && !needs_unit(&first) {
+        return;
+    }
+    let tab = Some(app.docs.active_tab());
+    enqueue(app, Prompt::Mesh(Ask { path: first, insert: true, choice: default_choice(), mesh, origin: false, tab, also: paths }));
 }
 
 /// The unit chosen when the dialog opens: millimetres, the unit a file is read in without one.
@@ -72,19 +107,17 @@ fn unit_at(choice: usize) -> &'static str {
 /// The dialog, while a file waits for its unit.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut ask) = app.mesh_units.clone() else { return };
-    let file = std::path::Path::new(&ask.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| ask.path.clone());
+    let file = file_label(&ask);
     // The symbols themselves (mm, cm, m, in, ft), as everywhere else units are chosen.
     let names: Vec<&str> = UNITS.iter().map(|(name, _)| *name).collect();
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_mesh_units"), "import", solidcraft_ui_text::tr("ui.point_cloud_units")).show(ctx, true, |ui| {
-            ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
-            ui_kit::choice_row(ui, solidcraft_ui_text::tr("ui.units"), "mesh_units", &mut ask.choice, &names);
-            let origin = ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.mesh_import_origin"), &mut ask.origin)
-                .backing_on_hover_text(solidcraft_ui_text::tr("ui.mesh_import_origin_tip"));
-            // Named like the dialog's buttons: outside a labelled row the checkbox's own handle
-            // is a bare `dialog:`, which scripts can't tell apart.
-            crate::scenario::publish_handle("mesh_units:origin", origin.rect.center());
-        });
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_mesh_units"), "import", tr!("ui.point_cloud_units")).show(ctx, true, |ui| {
+        ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
+        ui_kit::choice_row(ui, tr!("ui.units"), "mesh_units", &mut ask.choice, &names);
+        let origin = ui_kit::checkbox(ui, tr!("ui.mesh_import_origin"), &mut ask.origin).backing_on_hover_text(tr!("ui.mesh_import_origin_tip"));
+        // Named like the dialog's buttons: outside a labelled row the checkbox's own handle
+        // is a bare `dialog:`, which scripts can't tell apart.
+        crate::scenario::publish_handle("mesh_units:origin", origin.rect.center());
+    });
     for (handle, key) in [("mesh_units:ok", "dialog:ok"), ("mesh_units:cancel", "dialog:cancel")] {
         if let Some(at) = crate::scenario::handle_at(key) {
             crate::scenario::publish_handle(handle, at);
@@ -93,25 +126,56 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             app.mesh_units = None;
-            let _ = file_load::begin_request(app, request(&ask));
+            for request in requests(&ask) {
+                let _ = file_load::begin_request(app, request);
+            }
         }
         ui_kit::Action::Cancel => app.mesh_units = None,
         ui_kit::Action::None if closed => app.mesh_units = None,
         _ => app.mesh_units = Some(ask),
     }
+    if app.mesh_units.is_none() && !app.import_options_waiting.is_empty() {
+        ctx.request_repaint();
+    }
 }
 
 /// The import the dialog's answer starts: the file with its unit, and `origin` when ticked (left
 /// out otherwise, so the command's default stands).
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+/// One file shows its name. A selection shows every name, so the one unit answer is for all of them.
+fn file_label(ask: &Ask) -> String {
+    let mut names = Vec::with_capacity(1 + ask.also.len());
+    names.push(file_name(&ask.path));
+    names.extend(ask.also.iter().map(|path| file_name(path)));
+    names.join(", ")
+}
+
 fn request(ask: &Ask) -> file_load::Request {
-    let kind = if ask.insert { file_load::Kind::Insert } else { file_load::Kind::Open };
-    let mut request = file_load::Request::new(&ask.path, kind);
-    request.mesh = ask.mesh;
+    request_path(&ask.path, ask.insert, ask.mesh, ask)
+}
+
+fn request_path(path: &str, insert: bool, mesh: bool, ask: &Ask) -> file_load::Request {
+    let kind = if insert { file_load::Kind::Insert } else { file_load::Kind::Open };
+    let mut request = file_load::Request::new(path, kind);
+    request.tab = ask.tab;
+    request.mesh = mesh;
     request.options.insert("units".into(), json!(unit_at(ask.choice)));
     if ask.origin {
         request.options.insert("origin".into(), json!(true));
     }
     request
+}
+
+/// The first file, then each file chosen with it, all with the dialog's unit.
+fn requests(ask: &Ask) -> Vec<file_load::Request> {
+    let mut out = vec![request(ask)];
+    for path in &ask.also {
+        out.push(request_path(path, true, solidcraft_engine::io::is_ply_path(path), ask));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -154,6 +218,10 @@ mod tests {
         file_load::begin(&mut app, "part.stl", true);
         let ask = app.mesh_units.clone().expect("asked");
         assert_eq!((ask.path.as_str(), ask.insert, unit_at(ask.choice)), ("part.stl", true, "mm"));
+        let tab = app.docs.current_tab();
+        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+        assert_ne!(app.docs.current_tab(), tab);
+        assert_eq!(request(&ask).tab, Some(tab), "the destination was chosen before the question");
         assert!(app.file_load.idle(), "nothing is imported until OK");
     }
 
@@ -217,6 +285,40 @@ mod tests {
         assert!(h.app.mesh_units.is_none(), "Escape gives the question up: nothing is imported");
         assert!(h.app.home.open, "Escape does not close the start page behind the question");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn several_meshes_share_one_unit() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        insert_chosen(&mut app, vec!["a.stl".into(), "b.obj".into(), "c.ply".into()]);
+        let held = app.mesh_units.clone().expect("one dialog for the files that have no unit");
+        assert_eq!(held.path, "a.stl");
+        assert_eq!(held.also, vec!["b.obj".to_string(), "c.ply".to_string()]);
+        assert!(!held.mesh, "an STL is already a mesh");
+        held_shares_the_answer(&held);
+        assert_eq!(file_label(&held), "a.stl, b.obj, c.ply");
+    }
+
+    #[test]
+    fn a_ply_chosen_with_other_meshes_stays_a_mesh() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        insert_chosen(&mut app, vec!["scan.ply".into(), "part.stl".into()]);
+        let held = app.mesh_units.clone().expect("asked");
+        assert!(held.mesh, "the PLY is inserted as a mesh");
+        assert_eq!(held.also, vec!["part.stl".to_string()]);
+        let sent = requests(&held);
+        assert!(sent[0].mesh);
+        assert!(!sent[1].mesh);
+    }
+
+    fn held_shares_the_answer(held: &Ask) {
+        let mut held = held.clone();
+        held.choice = 3;
+        held.origin = true;
+        let sent = requests(&held);
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|r| r.options.get("units") == Some(&json!("in")) && r.options.get("origin") == Some(&json!(true))));
+        assert!(sent[2].mesh, "the PLY is inserted as a mesh");
     }
 
     #[test]

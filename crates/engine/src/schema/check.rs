@@ -57,7 +57,80 @@ pub fn input_schema_for<T: JsonSchema>() -> Schema {
 
 /// The JSON Schema (2020-12) of what `T` serializes to: a command's result.
 pub fn output_schema_for<T: JsonSchema>() -> Schema {
-    SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>()
+    let schema = SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>();
+    let mut value = schema.clone().to_value();
+    // All object replies share optional command-dispatch metadata. Describe it here rather
+    // than duplicating a transport field in every operation's domain result type.
+    fn common(node: &mut Value) {
+        if let Some(object) = node.as_object_mut() {
+            if (object.get("type").and_then(Value::as_str) == Some("object") || object.contains_key("properties"))
+                && let Some(properties) = object.entry("properties").or_insert_with(|| json!({})).as_object_mut()
+            {
+                properties
+                    .insert("finished_sketch".into(), json!({"type":"string","description":"Name of the sketch finished before this edit started."}));
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(branches) = object.get_mut(key).and_then(Value::as_array_mut) {
+                    for branch in branches {
+                        common(branch);
+                    }
+                }
+            }
+        }
+    }
+    common(&mut value);
+    if let Some(definitions) = value.get_mut("$defs").and_then(Value::as_object_mut) {
+        for definition in definitions.values_mut() {
+            common(definition);
+        }
+    }
+    Schema::try_from(value).unwrap_or(schema)
+}
+
+/// The output schema the command `id` publishes: its reply type's (`output`), and for a
+/// `sketch.*` command also `created`, the ids it added, which `Session::with_created` puts in
+/// every such reply that is an object, whether or not the reply type describes it. A reply type
+/// that describes `created` itself keeps its own description.
+pub fn published_output_schema(id: &str, output: crate::cmd::SchemaFn) -> Value {
+    let mut value = output().to_value();
+    if !id.starts_with("sketch.") {
+        return value;
+    }
+    let mut created = output_schema_for::<super::sketch_shapes::Created>().to_value();
+    if let Some(o) = created.as_object_mut() {
+        o.retain(|key, _| !matches!(key.as_str(), "$schema" | "title"));
+        if let Some(properties) = o.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.remove("finished_sketch");
+        }
+        o.insert("description".into(), json!("What the command added to its sketch: the ids the sketch has now and did not before."));
+    }
+    // A reply object: the root, a branch of it, or a type a branch names by `$ref`.
+    fn add(node: &mut Value, created: &Value, refs: &mut Vec<String>) {
+        let Some(object) = node.as_object_mut() else { return };
+        if let Some(name) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+            refs.push(name.to_string());
+        }
+        if (object.get("type").and_then(Value::as_str) == Some("object") || object.contains_key("properties"))
+            && let Some(properties) = object.entry("properties").or_insert_with(|| json!({})).as_object_mut()
+        {
+            properties.entry("created").or_insert_with(|| created.clone());
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = object.get_mut(key).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    add(branch, created, refs);
+                }
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    add(&mut value, &created, &mut refs);
+    for name in refs {
+        if let Some(definition) = value.get_mut("$defs").and_then(|d| d.get_mut(&name)) {
+            add(definition, &created, &mut Vec::new());
+        }
+    }
+    value
 }
 
 /// One way a call breaks a contract.
@@ -127,7 +200,8 @@ impl<P: DeserializeOwned + JsonSchema + 'static> Contract for TypedContract<P> {
 }
 
 /// The most keys of one call that are looked at, and the longest key given a suggestion.
-pub(crate) const MAX_KEYS: usize = 64;
+#[doc(hidden)]
+pub const MAX_KEYS: usize = 64;
 const MAX_KEY_LEN: usize = 64;
 const MAX_MESSAGE_LEN: usize = 300;
 const MAX_WHOLE_LEN: usize = 4096;
@@ -170,7 +244,7 @@ fn error_path(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
 
 /// The top-level property names of a schema, following `allOf`/`anyOf`/`oneOf` and `$ref`s
 /// into the root's `$defs`.
-pub(crate) fn schema_keys(root: &Value) -> BTreeSet<String> {
+pub fn schema_keys(root: &Value) -> BTreeSet<String> {
     fn walk(root: &Value, node: &Value, out: &mut BTreeSet<String>, depth: usize) {
         if depth > 16 {
             return;
@@ -245,6 +319,12 @@ fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
         .map(|(_, a)| a.clone())
 }
 
+/// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract
+/// check uses, so the handler and the check say the same thing about the same mistake.
+pub(crate) fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
+    serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, parse_issue(&e).message))
+}
+
 /// A deserialization failure as an issue, in the engine's style.
 pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> Issue {
     let path = error_path(e);
@@ -312,9 +392,24 @@ pub fn run_checked_as(s: &mut Session, p: &Value, id: &str, handler: Run) -> Res
 /// this is exactly `handler(s, p)`.
 pub fn run_checked(s: &mut Session, p: &Value, id: &str, contract: &dyn Contract, handler: Run) -> Result<Value> {
     let level = s.param_check;
+    checked_value(level, p, id, contract, || handler(s, p))
+}
+
+/// Check a read-only query against its registered command contract without
+/// constructing or cloning an editing session on the caller's thread.
+pub fn run_read_query_checked(level: ParamCheck, p: &Value, id: &str, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    run_detached_checked(level, p, id, handler)
+}
+
+pub(crate) fn run_detached_checked(level: ParamCheck, p: &Value, id: &str, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let Some(contract) = crate::cmd::find_command(id).and_then(|command| command.contract) else { return handler() };
+    checked_value(level, p, id, contract, handler)
+}
+
+fn checked_value(level: ParamCheck, p: &Value, id: &str, contract: &dyn Contract, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let recording = record::enabled();
     if level == ParamCheck::Off && !recording {
-        return handler(s, p);
+        return handler();
     }
     let issues = contract.check(p);
     if level == ParamCheck::Strict
@@ -325,7 +420,7 @@ pub fn run_checked(s: &mut Session, p: &Value, id: &str, contract: &dyn Contract
         }
         return Err(bad(id, first.message.clone()));
     }
-    let result = handler(s, p);
+    let result = handler();
     if recording && !issues.is_empty() {
         record::note(id, &issues, Some(&result), p);
     }
