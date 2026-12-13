@@ -222,17 +222,6 @@ pub fn squared_up(rotation: [Vec3; 3], edge: Vec3) -> [Vec3; 3] {
     }
 }
 
-/// `r` as a turn by an angle (radians) about an axis; no turn in the stub build.
-#[must_use]
-pub fn axis_angle(r: [Vec3; 3]) -> (Vec3, f64) {
-    match which(OpKind::Arrange) {
-        #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.axis_angle(r),
-        #[cfg(not(feature = "solidcore"))]
-        Which::Stub => (Vec3::new(0.0, 0.0, 1.0), 0.0),
-    }
-}
-
 /// `v` given in the frame `rows`, back in space; `v` itself in the stub build.
 #[must_use]
 pub fn out_of_frame(rows: [Vec3; 3], v: Vec3) -> Vec3 {

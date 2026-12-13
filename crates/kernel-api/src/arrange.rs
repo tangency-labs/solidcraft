@@ -253,9 +253,6 @@ pub trait Arrange: Backend {
     /// `rotation` turned further about Z so `edge` runs along X.
     fn squared_up(&self, rotation: [Vec3; 3], edge: Vec3) -> [Vec3; 3];
 
-    /// `r` as a turn by an angle (radians) about an axis.
-    fn axis_angle(&self, r: [Vec3; 3]) -> (Vec3, f64);
-
     /// `v` given in the frame `rows`, back in space: the inverse of [`Arrange::in_frame`].
     fn out_of_frame(&self, rows: [Vec3; 3], v: Vec3) -> Vec3;
 

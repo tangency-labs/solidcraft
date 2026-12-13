@@ -398,13 +398,6 @@ pub fn squared_up(rotation: [Vec3; 3], edge: Vec3) -> [Vec3; 3] {
     record_turn(kl::squared_up(turn(rotation), vec3(edge)))
 }
 
-/// [`kl::axis_angle`] on the record's vectors.
-#[must_use]
-pub fn axis_angle(r: [Vec3; 3]) -> (Vec3, f64) {
-    let (axis, angle) = kl::axis_angle(turn(r));
-    (record_vec3(axis), angle)
-}
-
 /// [`kl::out_of_frame`] on the record's vectors.
 #[must_use]
 pub fn out_of_frame(rows: [Vec3; 3], v: Vec3) -> Vec3 {

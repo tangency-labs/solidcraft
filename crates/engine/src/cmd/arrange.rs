@@ -18,8 +18,8 @@ use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_kernel::arrange::{
     ArrangeItem, ArrangeMethod, ArrangeOptions, COARSEN_BUDGET, FlatSide, Footprint, Hurry, IDENTITY, MAX_COPIES, MAX_IMPROVE, MAX_OBSTACLES,
-    MAX_ROTATIONS, Placement2, Shadow, Shape2, apart, arrange_hurried, axis_angle, coarsen, flat_face_at, flat_sides, footprint, footprint_of,
-    in_frame, margin_line, parallel, plane_frame, pointing_down, ready_for_footprints, side_at, squared_up, turned_about,
+    MAX_ROTATIONS, Placement2, Shadow, Shape2, apart, arrange_hurried, coarsen, flat_face_at, flat_sides, footprint, footprint_of, in_frame,
+    margin_line, parallel, plane_frame, pointing_down, ready_for_footprints, side_at, squared_up, turned_about,
 };
 
 use solidcraft_doc::expr::Kind;
@@ -648,7 +648,11 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             let r = solidcraft_kernel::arrange::spun_about_z(down.map_or(IDENTITY, |d| d.rotation), pl.angle);
             // In the sheet's frame; in the world, into that frame, turned, and back.
             let turn_in_sheet = |v: Vec3| solidcraft_kernel::arrange::out_of_frame(r, v);
-            let (axis, turn) = axis_angle(IDENTITY.map(|e| to_world(turn_in_sheet(to_local(e)))));
+            // The images of X, Y and Z are the turn's columns; read as axis and angle the way
+            // `solid.move` reads a matrix (`move_matrix_params`).
+            let [c0, c1, c2] = IDENTITY.map(|e| to_world(turn_in_sheet(to_local(e))));
+            let column = |c: Vec3| [c.x, c.y, c.z, 0.0];
+            let (axis, turn) = super::component::matrix::axis_angle(&[column(c0), column(c1), column(c2), [0.0, 0.0, 0.0, 1.0]]);
             let dz = match down {
                 Some(d) => d.lift + sheet_z,
                 None => sheet_z - lows.get(i).copied().unwrap_or(sheet_z),

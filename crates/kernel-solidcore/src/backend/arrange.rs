@@ -154,10 +154,6 @@ impl Arrange for Solidcore {
         ops::squared_up(rotation, edge)
     }
 
-    fn axis_angle(&self, r: [Vec3; 3]) -> (Vec3, f64) {
-        ops::axis_angle(r)
-    }
-
     fn out_of_frame(&self, rows: [Vec3; 3], v: Vec3) -> Vec3 {
         ops::out_of_frame(rows, v)
     }
