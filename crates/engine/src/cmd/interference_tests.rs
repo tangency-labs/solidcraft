@@ -1227,12 +1227,9 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
     let mut thread_engagements = Vec::new();
-    let hits = crate::cmd::thread_engagement::ThreadIndex::new(&st).sift(
-        hits,
-        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
-        ignore_engaged,
-        &mut thread_engagements,
-    );
+    let thread_index = crate::cmd::thread_engagement::ThreadIndex::new(&st);
+    let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
     let mut hits = hits;
     {
@@ -1245,6 +1242,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
+        thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
         checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },

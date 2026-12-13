@@ -47,7 +47,10 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
      (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
-     or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
+     or 100) → anchors, samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
+     bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
+     rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
+     length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
      length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
      samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
@@ -525,6 +528,27 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => (None, None),
     };
+    let rounded_samples =
+        (!corners.is_empty()).then(|| rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))).transpose()?;
+    // The cable along the path the route lays at each pose: the solved shape with lengths, the
+    // rounded centreline with `round` corners, or else the polyline, which is then the path.
+    let routed_mm: Vec<Option<f64>> = match (solved_at.as_deref(), rounded_samples.as_deref()) {
+        (Some(solved), _) => solved
+            .iter()
+            .map(|pose| match pose {
+                PoseSolved::Leaned { shape, .. } => Some(shape.length_mm()),
+                PoseSolved::Failed(_) | PoseSolved::Refused(_) => None,
+            })
+            .collect(),
+        (None, Some(samples)) => samples
+            .iter()
+            .map(|sample| match sample.outcome {
+                RoundedOutcome::Fits(length_mm) => Some(length_mm),
+                _ => None,
+            })
+            .collect(),
+        (None, None) => measured.lengths_mm.iter().copied().map(Some).collect(),
+    };
     let solved_interference = match (&solved_targets, solved_at.as_deref()) {
         (Some((targets, od, deadline)), Some(solved)) => {
             Some(solved_interference(solved, targets, &solved_frames, &solved_requested, &solved_reached, *od, *deadline, cmd)?)
@@ -538,6 +562,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             anchors: count,
             samples: sampled.len(),
             lengths_mm: measured.lengths_mm,
+            routed_mm,
             length: RouteLength { min_mm: measured.min_mm, max_mm: measured.max_mm, swing_mm: measured.swing_mm },
             worst: RoutePose { sample: measured.longest_sample, length_mm: measured.max_mm },
             shortest: RoutePose { sample: measured.shortest_sample, length_mm: measured.min_mm },
@@ -547,12 +572,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
-            rounded: (!corners.is_empty())
-                .then(|| {
-                    let samples = rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-                    rounded_reply(samples, &corners)
-                })
-                .transpose()?,
+            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners)).transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),

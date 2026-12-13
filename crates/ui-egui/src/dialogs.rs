@@ -1043,6 +1043,9 @@ pub struct Dialog {
     profile_invert_sketch: Option<u64>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
+    /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
+    /// (#21969): the form offers Keep as Surface, which saves `stays_surface: true`.
+    pub(crate) legacy_closed_sheet: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
@@ -1446,6 +1449,7 @@ impl Dialog {
             auto: None,
             auto_targets: AutoTargets::default(),
             new_sketch: false,
+            legacy_closed_sheet: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
             path_plane_grip: None,
@@ -1465,13 +1469,19 @@ impl Dialog {
     }
 
     /// A component picked in the browser is not a body selection. A command that takes bodies,
-    /// Move/Copy included, still starts with that component's bodies.
+    /// Move/Copy included, still starts with that component's bodies. New Component takes none
+    /// from the design's own row: that row stands for every body of the design, those of other
+    /// components too, which OK would move into the new component (#31308).
     fn take_component_bodies(app: &SolveApp, d: &mut Dialog) {
         if app.tree.picked_components.is_empty() {
             return;
         }
+        let new_component = matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::NewComponent { .. }));
         let mut names = Vec::new();
         for id in &app.tree.picked_components {
+            if new_component && *id == 0 {
+                continue;
+            }
             for name in crate::browser::bodies_of_component(app, *id) {
                 if !names.contains(&name) {
                     names.push(name);
@@ -1539,7 +1549,7 @@ impl Dialog {
                     auto_op: true,
                     smart: crate::smart_extrude::Smart { auto_to_object: app.preferences.extrude_auto_to_object, ..Default::default() },
                     distance2: crate::length_input::default(&s.doc, "10"),
-                    taper: "0 deg".into(),
+                    taper: "0°".into(),
                     taper_present: false,
                     taper2: String::new(),
                     to_offset: String::new(),
@@ -2090,6 +2100,16 @@ impl Dialog {
                 inp.items.push(whole_sketch);
                 continue;
             }
+            // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
+            // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
+            // takes it: a circle is no axis.
+            let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
+                .then(|| match sel {
+                    Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
+                    _ => None,
+                })
+                .flatten();
+            let sel = as_curve.as_ref().unwrap_or(sel);
             // Planar-only inputs take planar faces only.
             let planar_ok = match sel {
                 Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
@@ -2098,6 +2118,7 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
+                    && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty())
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
@@ -13209,7 +13230,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 auto_op: false,
                 smart: crate::smart_extrude::Smart { manual_dir: true, auto_to_object: app.preferences.extrude_auto_to_object, ..Default::default() },
                 distance2: extent.distance2.as_deref().map(str::to_string).unwrap_or_else(|| length_default(s, "10")),
-                taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
+                taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0°".into()),
                 taper_present: extent.taper.is_some(),
                 taper2: extent.taper2.as_deref().map(str::to_string).unwrap_or_default(),
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
@@ -14979,6 +15000,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
         }
     }
+    d.legacy_closed_sheet = legacy_closed_sheet(app, &f);
     // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK. A cut
     // names the material it keeps there (#29393), never a piece it split a body into.
     let names = if solidcraft_engine::doc::keeps_removed_material(&f.kind) { &f.kept_names } else { &f.body_names };
@@ -15001,6 +15023,28 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     // A construction plane, axis or point: its tool's Type row (#30164).
     auto::for_edit(&mut d);
     Some(d)
+}
+
+/// Whether `f` is a surface feature saved before `stays_surface` (#21969) whose result closed
+/// and so is a solid: Surface Revolve, Sweep, Loft, Offset or Ruled Surface making a body whose
+/// shells all close, or Extend closing the body it extends. Read from the model as it was before
+/// the edit opened.
+pub(crate) fn legacy_closed_sheet(app: &SolveApp, f: &solidcraft_engine::doc::Feature) -> bool {
+    let extended = match &f.kind {
+        FeatureKind::SurfaceRevolve { stays_surface: false, .. }
+        | FeatureKind::SurfaceSweep { stays_surface: false, .. }
+        | FeatureKind::SurfaceLoft { stays_surface: false, .. }
+        | FeatureKind::SurfaceOffset { stays_surface: false, .. }
+        | FeatureKind::SurfaceRuled { stays_surface: false, .. } => None,
+        FeatureKind::SurfaceExtend { stays_surface: false, body, .. } => Some(body.0.as_str()),
+        _ => return false,
+    };
+    let session = app.editing_state.as_ref().map_or(&app.session, |e| &e.original);
+    let st = crate::open_meshing::session_world(session);
+    match extended {
+        Some(name) => st.body(name).is_some_and(|b| !b.body.is_mesh() && b.is_closed()),
+        None => st.bodies.iter().any(|b| b.feature == f.id && !b.body.is_mesh() && b.is_closed()),
+    }
 }
 
 #[cfg(test)]
