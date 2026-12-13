@@ -259,7 +259,16 @@ fn weld_timing_on_the_playground_models() {
                 continue;
             };
             // as saved and read back
-            let record = WeldRecord { id: 1, number: 1, label: None, settings: picked, symbol: None, symbol_place: None };
+            let record = WeldRecord {
+                id: 1,
+                number: 1,
+                label: None,
+                settings: picked,
+                symbol: None,
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+            };
             let w = serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings;
             solidcraft_profile::reset();
             solidcraft_profile::set_enabled(true);
@@ -296,7 +305,16 @@ fn weld_timing_on_the_playground_models() {
         };
         for (k, w) in placed.iter().enumerate() {
             let n = u32::try_from(k + 1).unwrap();
-            s.doc_mut().welds.push(WeldRecord { id: 1_000_000 + u64::from(n), number: n, label: None, settings: w.clone(), symbol: None, symbol_place: None });
+            s.doc_mut().welds.push(WeldRecord {
+                id: 1_000_000 + u64::from(n),
+                number: n,
+                label: None,
+                settings: w.clone(),
+                symbol: None,
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+            });
         }
         let start = Instant::now();
         let shown = s.with_weld_beads(world.clone());

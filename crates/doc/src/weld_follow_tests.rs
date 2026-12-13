@@ -52,7 +52,8 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
+    let record =
+        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -473,7 +474,16 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
     let welds = welds
         .into_iter()
         .zip(1u32..)
-        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .map(|(settings, n)| WeldRecord {
+            id: u64::from(n),
+            number: n,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
@@ -731,7 +741,16 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
     let st = model.state();
     assert_eq!(st.bodies.len(), 2);
     let weld = fillet(&st, 0.0);
-    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord {
+        id: 3,
+        number: 1,
+        label: None,
+        settings: weld.clone(),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    }];
     model.lay_weld_beads(&doc);
     let welded = model.state();
     assert_eq!(welded.bodies.len(), 3);
@@ -779,7 +798,16 @@ fn a_built_weld_s_notices_are_kept_with_its_beads() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     let st = model.state();
-    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord {
+        id: 7,
+        number: 1,
+        label: None,
+        settings: fillet(&st, 0.0),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    }];
     assert_eq!(model.weld_notices(7), None, "not laid yet");
     model.lay_weld_beads(&doc);
     let notices = model.weld_notices(7).expect("laid");

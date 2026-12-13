@@ -4,7 +4,8 @@ use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind,
-    WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
+    WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -17,12 +18,21 @@ const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
+const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
+const SYMBOL_DELETE: TypedContract<WeldSymbolDeleteParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
         .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
-        .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
+        .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>)
+        .params("id?: weld graphic identity; ids?: several, removed in one undo step → deleted (the first), all? (when several)"),
+    CommandSpec::new("weld.suppress", "Suppress Weld", crate::checked!("weld.suppress", suppress))
+        .icon("suppress").contract(&SUPPRESS).output(output_schema_for::<WeldSuppressed>)
+        .params("ids: weld graphic identities; suppressed: bool (true: no bead built or drawn, no symbol; false: back) → ids, suppressed"),
+    CommandSpec::new("weld.symbol.delete", "Delete Weld Symbol", crate::checked!("weld.symbol.delete", symbol_delete))
+        .icon("delete").contract(&SYMBOL_DELETE).output(output_schema_for::<WeldSymbolDeleted>)
+        .params("ids: weld graphic identities; restore?: bool, the symbols come back → ids, deleted; the beads stay"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -169,7 +179,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         return Err(bad(CMD, "too many document identities"));
     }
     let id = s.doc_mut().allocate_id()?;
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
     if let Some((world, beads)) = placed {
         s.keep_weld_beads(id, &world, beads);
     }
@@ -215,11 +225,11 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
         let record = doc.welds.iter().find(|w| w.id == id).cloned().ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
         doc.welds = vec![record];
     }
-    let numbers: Vec<u32> = doc.welds.iter().map(|w| w.number).collect();
+    let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
     let welds = follow_document(&mut doc, &state)
         .into_iter()
         .zip(numbers)
-        .map(|(w, number)| {
+        .map(|(w, (number, suppressed))| {
             let mut entry = WeldStatusEntry {
                 id: w.id,
                 number: format!("W{number}"),
@@ -254,6 +264,11 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 WeldStatus::Failed(why) => (entry.status, entry.why) = (WeldStatusKind::Failed, Some(why)),
                 WeldStatus::Suppressed(why) => (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(why)),
+            }
+            // suppressed itself (weld.suppress, W87): found as it would build, but not built
+            if suppressed {
+                (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("W{number} is suppressed")));
+                entry.notes.clear();
             }
             entry
         })
@@ -358,9 +373,52 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.delete";
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
-    let record = s.doc_mut().welds.remove(index);
-    serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    let ids = named_welds(s, CMD, params.id.into_iter().chain(params.ids).collect())?;
+    s.doc_mut().welds.retain(|w| !ids.contains(&w.id));
+    let all = if ids.len() > 1 { ids.clone() } else { Vec::new() };
+    serde_json::to_value(WeldDeleted { deleted: ids[0], all, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// `ids` without repeats, each an existing weld's, and at least one: else a refusal, so a command
+/// over several welds changes all of them or none.
+fn named_welds(s: &Session, cmd: &str, mut ids: Vec<u64>) -> Result<Vec<u64>> {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.retain(|id| seen.insert(*id));
+    if ids.is_empty() {
+        return Err(bad(cmd, "no weld named"));
+    }
+    if ids.len() > MAX_WELDS {
+        return Err(bad(cmd, "too many welds named"));
+    }
+    if ids.iter().any(|id| !s.doc.welds.iter().any(|w| w.id == *id)) {
+        return Err(bad(cmd, "weld graphic does not exist"));
+    }
+    Ok(ids)
+}
+/// W87: suppress welds (no bead built or drawn, no symbol) or bring them back, one undo step.
+fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.suppress";
+    let params: WeldSuppressParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let ids = named_welds(s, CMD, params.ids)?;
+    // Asking for what they already are changes nothing (no undo step).
+    if s.doc.welds.iter().any(|w| ids.contains(&w.id) && w.suppressed != params.suppressed) {
+        for w in s.doc_mut().welds.iter_mut().filter(|w| ids.contains(&w.id)) {
+            w.suppressed = params.suppressed;
+        }
+    }
+    serde_json::to_value(WeldSuppressed { ids, suppressed: params.suppressed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// W87: delete welds' symbols from the model (the beads stay), or bring them back, one undo step.
+fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.symbol.delete";
+    let params: WeldSymbolDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let ids = named_welds(s, CMD, params.ids)?;
+    let deleted = !params.restore.unwrap_or(false);
+    if s.doc.welds.iter().any(|w| ids.contains(&w.id) && w.symbol_deleted != deleted) {
+        for w in s.doc_mut().welds.iter_mut().filter(|w| ids.contains(&w.id)) {
+            w.symbol_deleted = deleted;
+        }
+    }
+    serde_json::to_value(WeldSymbolDeleted { ids, deleted, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.symbol.place";

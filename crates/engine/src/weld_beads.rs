@@ -422,6 +422,8 @@ impl Session {
             .doc
             .welds
             .iter()
+            // a suppressed weld is neither built nor drawn (W87)
+            .filter(|weld| !weld.suppressed)
             .filter_map(|weld| {
                 let name = weld.name();
                 let current = held.built.get(&weld.id).is_some_and(|b| b.settings == weld.settings && b.name == name && untouched(b, &model));
@@ -448,6 +450,7 @@ impl Session {
             .doc
             .welds
             .iter()
+            .filter(|weld| !weld.suppressed)
             .map(|weld| weld.id)
             .filter(|id| {
                 !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
@@ -485,7 +488,7 @@ impl Session {
         }
         let is_moved = |name: &str| moved.iter().any(|m| m == name);
         let mut carried = Vec::new();
-        for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id)) {
+        for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id) && !w.suppressed) {
             let Some(Ok(beads)) = held.built.get(&weld.id).map(|b| &b.beads) else { continue };
             let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
             if beads.is_empty() || !picked.iter().any(|b| is_moved(b)) {
@@ -535,6 +538,16 @@ impl Session {
     pub fn weld_of_body(&self, name: &str) -> Option<u64> {
         let held = self.weld_beads.lock().ok()?;
         held.built.iter().find(|(_, b)| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name))).map(|(id, _)| *id)
+    }
+
+    /// The names of the beads the view draws for welds `ids` (W87: a lit weld's beads).
+    pub fn weld_bead_names(&self, ids: &[u64]) -> Vec<String> {
+        let Ok(held) = self.weld_beads.lock() else { return Vec::new() };
+        ids.iter()
+            .filter_map(|id| held.built.get(id))
+            .filter_map(|b| b.beads.as_ref().ok())
+            .flat_map(|beads| beads.iter().map(|bead| bead.name.clone()))
+            .collect()
     }
 
     /// Whether weld `id`'s beads are hidden (its own eye).

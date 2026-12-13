@@ -2760,6 +2760,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::Section { plane: 1 },
         Target::Analysis,
         Target::Weld { id: 1 },
+        Target::WeldSymbol { id: 1 },
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
         Target::Timeline { feature },
     ] {
@@ -2777,6 +2778,35 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         check(&rows);
     }
     check(&context_menu::radial_items(&app));
+}
+
+/// W87: Ctrl clicks pick several welds; the menu of one of them suppresses, hides and deletes them
+/// all in one step each, a symbol's menu deletes the symbols only (Add Symbol brings them back),
+/// and a menu on a weld outside the picks acts on it alone.
+#[test]
+fn a_weld_menu_acts_on_every_picked_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|_| app.run("weld.create", json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+    // the menu is built before it runs: `run_item` needs the app mutably
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    assert_eq!(crate::browser::selected_welds(&app), [ids[0], ids[2]]);
+    let flags = |app: &SolveApp| app.session.doc.welds.iter().map(|w| (w.suppressed, w.symbol_deleted)).collect::<Vec<_>>();
+    run(&mut app, Target::Weld { id: ids[2] }, "Suppress");
+    assert_eq!(flags(&app), [(true, false), (false, false), (true, false)]);
+    run(&mut app, Target::Weld { id: ids[0] }, "Unsuppress");
+    run(&mut app, Target::Weld { id: ids[0] }, "Show/Hide");
+    assert!(app.session.weld_hidden(ids[0]) && !app.session.weld_hidden(ids[1]) && app.session.weld_hidden(ids[2]));
+    run(&mut app, Target::WeldSymbol { id: ids[2] }, "Delete");
+    assert_eq!(flags(&app), [(false, true), (false, false), (false, true)], "the symbols go, the welds stay");
+    run(&mut app, Target::Weld { id: ids[0] }, &crate::i18n::tr_dyn("ui.weld.add_symbol"));
+    assert_eq!(flags(&app), [(false, false); 3]);
+    run(&mut app, Target::Weld { id: ids[1] }, "Delete");
+    assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [ids[0], ids[2]], "only the weld the menu was opened on");
 }
 
 #[test]

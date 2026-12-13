@@ -1369,6 +1369,16 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
     assert!(crate::scenario::handle_at("row:Weld Symbols").is_some(), "{:?}", crate::browser::drawn_rows());
     assert!(crate::scenario::handle_at("row:W1").is_some());
+    // its row says its size and shape (W87), and its own eye hides it alone
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert!(caption.starts_with("W1 ") && caption.contains('4') && caption.contains('⊿'), "{caption}");
+    click(&mut h, "eye:W1");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none(), "its own eye hides it");
+    assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");
+    click(&mut h, "eye:W1");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_some());
     let steps = h.app.session.undo.len();
     click(&mut h, "eye:Weld Symbols");
     h.frames(2);
