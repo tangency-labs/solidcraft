@@ -603,6 +603,81 @@ fn settle_planar_trims(
     Ok(())
 }
 
+/// A bilinear net with one repeated side has three control points and lies
+/// in their plane. Give these walls planar charts and remove redundant planar joins
+/// from the cavity's source. The outer operand keeps its original faces.
+fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
+    use crate::surface::surface::{Surface, SurfaceKind};
+
+    let mut candidates = Vec::new();
+    for face in bp1::faces(source, None)? {
+        kernel.check_cancelled(OP_SHELL)?;
+        if open.contains(&face) {
+            continue;
+        }
+        let Some(SurfaceKind::BSpline(surface)) =
+            source.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            continue;
+        };
+        let Some(net) = surface.gw_nurb() else {
+            continue;
+        };
+        if net.degrees() != (1, 1) || net.n() != 1 || net.m() != 1 || net.is_rational() {
+            continue;
+        }
+        let [a, b, c, d] = [
+            net.cpt(0, 0)?,
+            net.cpt(0, 1)?,
+            net.cpt(1, 0)?,
+            net.cpt(1, 1)?,
+        ];
+        if a == b || a == c || b == d || c == d {
+            candidates.push(face);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    let triangles = bp3::edit_brep(kernel, source, |k, source, scope| {
+        let mut triangles = BTreeSet::new();
+        for face in candidates {
+            if replace_planar_chart(k, source, face, scope.env)? {
+                triangles.insert(face);
+            }
+        }
+        Ok(triangles)
+    })?;
+    if triangles.is_empty() {
+        return Ok(false);
+    }
+
+    let mut joins = Vec::new();
+    let mut ends = BTreeSet::new();
+    for edge in bp1::edges(source, None)? {
+        let faces = crate::topology::edge::faces(source, edge, None)?;
+        let [a, b] = faces.as_slice() else {
+            continue;
+        };
+        if open.contains(a) || open.contains(b) || !(triangles.contains(a) || triangles.contains(b))
+        {
+            continue;
+        }
+        if super::consumed::plane(source, *a)?.is_some()
+            && super::consumed::plane(source, *b)?.is_some()
+        {
+            joins.push(edge);
+            let (start, end) = crate::topology::edge::start_end_vertices(source, edge)?;
+            ends.extend([start, end].into_iter().flatten());
+        }
+    }
+    let ends: Vec<_> = ends.into_iter().collect();
+    crate::topology::brep::p5::remove_topological_joins(kernel, source, &joins, &ends)?;
+    source.refresh_cached_topology();
+    Ok(true)
+}
+
 /// The projection of `p` onto planar face `f`'s plane, in the face's parameters; `None`
 /// where `f` is not planar.
 fn plane_uv(b: &Brep, f: FaceId, p: crate::math::Point3) -> Result<Option<crate::math::Point2>> {
@@ -4529,8 +4604,9 @@ fn run_shell_offset(
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
-        let recharted = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        (was_clipped || recharted).then_some((source, open))
+        let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
+        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
+        (was_clipped || seams || triangles).then_some((source, open))
     } else {
         None
     };
@@ -5015,6 +5091,22 @@ fn put_planar_face_on_its_plane(
     f: FaceId,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
+    let mut stores = NotificationStores {
+        records: &mut *notifications.records,
+        attributes: &mut *notifications.attributes,
+        key_of: notifications.result_key_of,
+    };
+    NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |k, env| {
+        replace_planar_chart(k, b, f, env).map(drop)
+    })
+}
+
+fn replace_planar_chart(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+) -> Result<bool> {
     use crate::nurbs::knots::Side;
     use crate::surface::plane::p1::Plane;
     use crate::surface::surface::Surface;
@@ -5025,11 +5117,11 @@ fn put_planar_face_on_its_plane(
         OFFSET_FACE_NO_SURFACE,
     )?;
     if surface.is_kind_of(Plane::TYPE)? {
-        return Ok(());
+        return Ok(false);
     }
     let planar = surface.is_planar(kernel, crate::math::EFF_ZERO)?;
     if !planar.is_planar {
-        return Ok(());
+        return Ok(false);
     }
     let origin = planar.point;
     let mut normal = planar.normal;
@@ -5087,34 +5179,27 @@ fn put_planar_face_on_its_plane(
         &domain,
     );
     plane.make_nurb()?;
-    let face_ref = (notifications.result_key_of)(EntityRef::Face(f));
-    let mut stores = NotificationStores {
-        records: &mut *notifications.records,
-        attributes: &mut *notifications.attributes,
-        key_of: notifications.result_key_of,
-    };
-    NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |kernel, env| {
-        crate::topology::brep::p2::replace_surface(
+    let face_ref = (env.key_of)(EntityRef::Face(f));
+    crate::topology::brep::p2::replace_surface(
+        kernel,
+        b,
+        env,
+        f,
+        Surface::from(plane),
+        face_ref,
+        crate::topology::brep::p2::OldSurface::Delete,
+        true,
+    )?;
+    for &e in &seams {
+        crate::topology::brep::p4::delete_edge(
             kernel,
             b,
-            env,
-            f,
-            Surface::from(plane),
-            face_ref,
-            crate::topology::brep::p2::OldSurface::Delete,
-            true,
+            &mut crate::topology::brep::p4::DeleteEnv::from_notify(env),
+            e,
+            None,
         )?;
-        for &e in &seams {
-            crate::topology::brep::p4::delete_edge(
-                kernel,
-                b,
-                &mut crate::topology::brep::p4::DeleteEnv::from_notify(env),
-                e,
-                None,
-            )?;
-        }
-        Ok(())
-    })
+    }
+    Ok(true)
 }
 
 fn check_shell_radius(radius: f64, tolerance: f64) -> Result<()> {
