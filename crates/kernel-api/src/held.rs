@@ -607,6 +607,17 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     fn edge_chain(&self, _seeds: &[u64], _passed_over: &[u64], _angles: ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
         None
     }
+
+    /// The body with the two faces either side of each of `edges` (its [`HeldTopology`] ids:
+    /// edges between two faces of one shell on one plane) joined into one face, those edges and
+    /// the vertices left on no other edge taken away, every other edge kept as it is. What a
+    /// boolean or a shell asks after it splits a plane into faces it need not keep apart (the
+    /// faces of one construction plane). Held by this kernel, with its history over `[self]`
+    /// (each face from the faces it is made of). `Ok(None)` when it joins nothing (the edges
+    /// cannot be told from the ones kept). `None`: the router merges the record's faces.
+    fn merge_faces(&self, _edges: &[u64]) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
 }
 
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
