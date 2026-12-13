@@ -23,6 +23,13 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+/// Whether the stored settings were saved before a one-time migration of [`migrate`] (they lack its
+/// marker): what they read as is not on disk yet, so the host writes it at start instead of waiting
+/// for the next change.
+pub fn migration_unwritten(_stored: Option<&str>) -> bool {
+    false
+}
+
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -13138,6 +13145,58 @@ mod tests {
         assert_eq!(h.app.preferences.hide_origin, Automatic, "Restore Defaults");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.hide_origin, Shown);
+    }
+
+    /// Settings saved while Shown was the default read as Automatic once; the marker keeps that from
+    /// happening again, so a Shown chosen afterwards stays, and Hidden is never touched.
+    #[test]
+    fn saved_shown_origin_becomes_automatic_once() {
+        use OriginDisplay::{Automatic, Hidden, Shown};
+        const MARKER: &str = "origin_display_migrated";
+        let marker = |p: &Prefs| serde_json::to_value(p).unwrap()[MARKER].clone();
+
+        // An older file: Shown (as `false`), no marker.
+        let old = lenient(&json!({"hide_origin":false, "zoom_reverse":true}));
+        assert_eq!((old.hide_origin, old.zoom_reverse), (Automatic, true), "old Shown");
+        assert_eq!(marker(&old), json!(true), "the marker is set");
+        // The file the app writes next carries both, and reads the same again.
+        let written = serde_json::to_value(&old).unwrap();
+        assert_eq!((written["hide_origin"].clone(), written[MARKER].clone()), (json!("automatic"), json!(true)));
+        assert_eq!(lenient(&written).hide_origin, Automatic, "read again");
+        // Shown chosen afterwards is saved as `false` with the marker, and stays.
+        let mut chosen = old.clone();
+        chosen.hide_origin = Shown;
+        let written = serde_json::to_value(&chosen).unwrap();
+        assert_eq!((written["hide_origin"].clone(), written[MARKER].clone()), (json!(false), json!(true)));
+        assert_eq!(lenient(&written).hide_origin, Shown, "chosen after the migration");
+
+        // A file that has the marker keeps its Shown.
+        let kept = lenient(&json!({"hide_origin":false, MARKER:true, "zoom_reverse":true}));
+        assert_eq!((kept.hide_origin, marker(&kept)), (Shown, json!(true)), "Shown with the marker");
+        // Hidden stays Hidden, with or without the marker; the marker is set.
+        for saved in [json!({"hide_origin":true}), json!({"hide_origin":"hidden"})] {
+            let read = lenient(&saved);
+            assert_eq!((read.hide_origin, marker(&read)), (Hidden, json!(true)), "{saved}");
+        }
+        assert_eq!(lenient(&json!({"hide_origin":true, MARKER:true})).hide_origin, Hidden);
+        // A file that never saved the choice, and a fresh one, are Automatic with the marker.
+        let none = lenient(&json!({"zoom_reverse":true}));
+        assert_eq!((none.hide_origin, marker(&none)), (Automatic, json!(true)), "no choice saved");
+        let fresh = Prefs::default();
+        assert_eq!((fresh.hide_origin, marker(&fresh)), (Automatic, json!(true)), "fresh");
+        // A value this version can't read elsewhere in the file takes the lenient path, which migrates too.
+        let partial = lenient(&json!({"hide_origin":false, "msaa":"lots"}));
+        assert_eq!((partial.hide_origin, marker(&partial)), (Automatic, json!(true)), "lenient path");
+        let partial = lenient(&json!({"hide_origin":false, MARKER:true, "msaa":"lots"}));
+        assert_eq!(partial.hide_origin, Shown, "lenient path, with the marker");
+
+        // The host writes the migrated file at start: only an older file lacks the marker on disk.
+        let on_disk = |prefs: serde_json::Value| Some(json!({"preferences": prefs}).to_string());
+        assert!(migration_unwritten(on_disk(json!({"hide_origin":false})).as_deref()));
+        assert!(migration_unwritten(on_disk(json!({"hide_origin":true})).as_deref()));
+        assert!(!migration_unwritten(on_disk(json!({"hide_origin":false, MARKER:true})).as_deref()));
+        assert!(!migration_unwritten(None), "nothing stored: nothing to migrate");
+        assert!(!migration_unwritten(Some("not json")));
     }
 
     /// The snap-suppress choice and Direct interaction read in the user's language: the classic
