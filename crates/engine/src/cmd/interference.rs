@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
-use solidcraft_kernel::Body;
 use solidcraft_kernel::profile::KernelTimes;
+use solidcraft_kernel::{Body, KernelFormMask};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -210,6 +210,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let taken = |name: &String| is_subject(name) || in_against(name);
     let (meshes_left, bodies): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) =
         st.bodies.iter().filter(|b| taken(&b.name)).partition(|b| b.body.is_mesh());
+    // The kernel forms this call makes (the exact box of a body placed with a turn, the contact
+    // tests, the booleans) are let go when it returns, as inspect.clearance lets go of its own; a
+    // form a body held before stays.
+    let initial_forms: Vec<KernelFormMask> = bodies.iter().map(|b| b.body.kernel_forms_snapshot()).collect();
+    let _form_guard = super::clearance::KernelFormGuard { bodies: &bodies, initial: &initial_forms };
     // Each body's roles, for `against`.
     let roles: Vec<(bool, bool)> = bodies.iter().map(|b| (is_subject(&b.name), in_against(&b.name))).collect();
 
