@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "craft-embed"
-version = "0.61.0"
+version = "0.63.0"
 dependencies = [
  "ash",
  "eframe",
@@ -7225,6 +7225,7 @@ dependencies = [
  "arboard",
  "cad-geom",
  "cad-values",
+ "craft-embed",
  "craft-plugin",
  "craft-plugin-wasm",
  "dhat",
