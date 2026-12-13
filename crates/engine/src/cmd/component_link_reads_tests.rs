@@ -1168,3 +1168,88 @@ fn the_next_command_pins_dropped_link_names_and_leaves_other_sketches_alone() {
     assert!(links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
     assert_eq!(&s.doc.sketch(plain).unwrap().clone(), &plain_before);
 }
+
+#[test]
+fn update_links_allows_failing_features_only_when_requested() {
+    let _failed_guard = super::FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let save_part = |path: &Path, extra_height: f64, broken: bool, cache: bool| -> Option<String> {
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"}));
+        run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"}));
+        run(&mut part, "solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"}));
+        run(
+            &mut part,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": extra_height, "corner": [40, 0, 0], "operation": "new", "name": "Extra"}),
+        );
+        if broken {
+            run(&mut part, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        }
+        let err = part.model.results.iter().find_map(|r| r.error.clone());
+        assert_eq!(err.is_some(), broken, "expected broken={broken}, got {err:?}");
+        run(&mut part, "file.save", json!({"path": path, "cache": cache}));
+        err
+    };
+    let total_volume = |s: &mut Session| -> f64 { run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN) };
+
+    let dir = scratch("allow-failing-features");
+    let part_path = dir.join("part.sc");
+
+    save_part(&part_path, 10.0, false, true);
+    let mut top = Session::default();
+    let inserted = run(&mut top, "component.insert_design", json!({"path": &part_path, "name": "Part", "structure": false}));
+    let comp = inserted["component"].as_u64().unwrap();
+    let vol_initial = total_volume(&mut top);
+    assert!(vol_initial > 8800.0 && vol_initial < 9000.0, "unexpected initial volume {vol_initial}");
+
+    // Update the linked design with a modified surviving body while `Round` fails.
+    let feature_err = save_part(&part_path, 15.0, true, true).expect("broken feature error");
+    super::clear_failed_design_reads();
+
+    // Default `component.update_links` refuses the broken part (single-component and whole-doc).
+    let err = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+    assert!(err.contains("fix it before linking it"), "{err}");
+    let batch_err = top.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert!(batch_err.contains("fix it before linking it"), "{batch_err}");
+
+    // Opting in via `allow_failing_features: true` bypasses refusal caches, updates the
+    // surviving solid bodies (`Block` 8000 + `Extra` 1500), and reports `Round` in warnings.
+    let updated = run(&mut top, "component.update_links", json!({"component": comp, "allow_failing_features": true}));
+    assert_eq!(updated["updated"], json!(["Part"]), "{updated}");
+    assert_eq!(updated["failed"], json!([]), "{updated}");
+    let warnings: Vec<String> = updated["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+    assert!(warnings.iter().any(|w| w.contains("Round") && w.contains(&feature_err)), "{warnings:?}");
+    assert!((total_volume(&mut top) - 9500.0).abs() < 1e-6, "expected 9500.0 surviving volume, got {}", total_volume(&mut top));
+
+    // Even after a successful opt-in update on those bytes, default `update_links` must NOT hit
+    // `READS` (`unchanged_read`) and must still refuse until the design is fixed.
+    let still_refused = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+    assert!(still_refused.contains("fix it before linking it"), "{still_refused}");
+
+    // Unchanged re-run with `allow_failing_features: true` succeeds as `unchanged` and keeps
+    // reporting the failing feature warning.
+    let reread = run(&mut top, "component.update_links", json!({"component": comp, "allow_failing_features": true}));
+    assert_eq!(reread["unchanged"], json!(["Part"]), "{reread}");
+    let reread_warnings: Vec<String> = reread["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+    assert!(reread_warnings.iter().any(|w| w.contains("Round")), "{reread_warnings:?}");
+
+    // Nested left-out sub-assembly linking a broken leaf also updates when requested.
+    let leaf_path = dir.join("leaf.sc");
+    let sub_path = dir.join("sub.sc");
+    save_part(&leaf_path, 10.0, false, true);
+    {
+        let mut sub = Session::default();
+        run(&mut sub, "component.insert_design", json!({"path": &leaf_path, "name": "Leaf"}));
+        run(&mut sub, "file.save", json!({"path": &sub_path, "linked_bodies": false}));
+    }
+    let mut parent = Session::default();
+    let sub_comp = run(&mut parent, "component.insert_design", json!({"path": &sub_path, "name": "Sub"}))["component"].as_u64().unwrap();
+    save_part(&leaf_path, 20.0, true, false).expect("broken nested leaf");
+    let sub_err = parent.execute("component.update_links", &json!({"component": sub_comp})).unwrap_err().to_string();
+    assert!(sub_err.contains("fix it before linking it"), "{sub_err}");
+    let sub_ok = run(&mut parent, "component.update_links", json!({"allow_failing_features": true}));
+    assert_eq!(sub_ok["updated"], json!(["Sub"]), "{sub_ok}");
+    assert!((total_volume(&mut parent) - 10000.0).abs() < 1e-6, "expected 10000.0 surviving volume, got {}", total_volume(&mut parent));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

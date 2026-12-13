@@ -121,7 +121,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: id or name (default: every linked component); components?: a list of ids or names, which goes on past a design it \
          cannot read (that one keeps its bodies, is named in failed and gets a warning); linked_bodies?: all|folder (a linked design that \
          was itself saved without the bodies of its linked designs: which of those files are read for them; default all; folder: only \
-         files in this design's folder or the linked design's own, and a linked design reaching further is not read) — reads the linked design or STEP files again and replaces \
+         files in this design's folder or the linked design's own, and a linked design reaching further is not read); allow_failing_features?: \
+         bool (default false: refuses a linked design with a failing feature; true: updates from surviving solid bodies and records failing \
+         features in warnings) — reads the linked design or STEP files again and replaces \
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
          design did not, as one undo step; → updated, unchanged, failed ([{component, name, error}]), warnings (also \
          features that newly fail and joints whose faces are gone or that no longer solve); a file an importer plugin read is read again by that plugin when its bytes changed, not when they did not, and not at all, with no plugin run, while it is outside the design's folder and its folder is not allowed (Preferences, General); a plugin that is gone, turned off or not the one named keeps the bodies and is named in failed; a KiCad board opened from a .kicad_pcb is read again by SolidCraft with the options it was opened with, replacing the component's bodies, under the same folder rule",
@@ -677,12 +679,28 @@ struct Reading {
     /// [`LinkedRead::Folder`] a design below a link of the outermost design is kept for that link
     /// (the key's last part), whose folder decides what it may read.
     read: Option<SharedReadCache>,
+    /// Whether `component.update_links` explicitly allowed linked designs with failing features
+    /// to update from their surviving solid bodies and report those failures as warnings.
+    allow_failing_features: bool,
 }
 
 impl Reading {
     fn empty() -> Self {
-        Reading { opening: Vec::new(), which: LinkedRead::All, refused: 0, outside: 0, again: 0, budget: 1, read: None }
+        Reading {
+            opening: Vec::new(),
+            which: LinkedRead::All,
+            refused: 0,
+            outside: 0,
+            again: 0,
+            budget: 1,
+            read: None,
+            allow_failing_features: false,
+        }
     }
+}
+
+fn allow_failing_features() -> bool {
+    READING.with(|reading| reading.borrow().allow_failing_features)
 }
 
 thread_local! {
@@ -726,6 +744,7 @@ impl BranchReading {
         which: LinkedRead,
         budget: usize,
         read: Option<SharedReadCache>,
+        allow_failing_features: bool,
         parent_tid: std::thread::ThreadId,
         pool_depth: usize,
     ) -> Self {
@@ -734,7 +753,7 @@ impl BranchReading {
             cache.register_join(parent_tid, me, pool_depth);
             (cache.clone(), parent_tid, me, pool_depth)
         });
-        let branch = Reading { opening, which, refused: 0, outside: 0, again: 0, budget, read };
+        let branch = Reading { opening, which, refused: 0, outside: 0, again: 0, budget, read, allow_failing_features };
         let saved = READING.with(|r| r.replace(branch));
         BranchReading { saved: Some(saved), join_edge }
     }
@@ -809,6 +828,10 @@ impl Opening {
     /// `file` is being opened, or has its links read again. The outermost entry sets which files
     /// the reads below it may take; `which` of an entry inside another is not used.
     pub(super) fn enter(file: Option<&str>, which: LinkedRead) -> Opening {
+        Self::enter_with_failing_features(file, which, false)
+    }
+
+    pub(super) fn enter_with_failing_features(file: Option<&str>, which: LinkedRead, allow_failing_features: bool) -> Opening {
         READING.with(|reading| {
             let mut reading = reading.borrow_mut();
             if reading.opening.is_empty() {
@@ -818,6 +841,7 @@ impl Opening {
                 reading.again = 0;
                 reading.budget = link_cores();
                 reading.read = Some(SharedReads::new());
+                reading.allow_failing_features = allow_failing_features;
             }
             reading.opening.push(file.map(|file| absolute(Path::new(file))));
         });
@@ -833,6 +857,7 @@ impl Drop for Opening {
             if reading.opening.is_empty() {
                 reading.read = None;
                 reading.budget = 1;
+                reading.allow_failing_features = false;
             }
         });
     }
@@ -928,9 +953,9 @@ pub(super) fn read_left_out_bodies_with_repairs(
     let _opening = Opening::enter(from, which);
     let mut prefetched_steps: std::collections::HashMap<usize, StepReadOnce> = std::collections::HashMap::new();
     let mut prefetched_designs: std::collections::HashMap<usize, ReadOnce> = std::collections::HashMap::new();
-    let (budget, parent_opening, parent_which, parent_refused, parent_again, shared_read) = READING.with(|reading| {
+    let (budget, parent_opening, parent_which, parent_refused, parent_again, shared_read, parent_allow_failing) = READING.with(|reading| {
         let r = reading.borrow();
-        (r.budget, r.opening.clone(), r.which, r.refused, r.again, r.read.clone())
+        (r.budget, r.opening.clone(), r.which, r.refused, r.again, r.read.clone(), r.allow_failing_features)
     });
     if links.len() > 1 && budget > 1 && parent_refused == 0 && parent_again == 0 && !solidcraft_doc::progress::cancelled() {
         enum LeftOutJob {
@@ -1071,6 +1096,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                                         parent_which,
                                         child_budget,
                                         shared_read.clone(),
+                                        parent_allow_failing,
                                         parent_tid,
                                         pool_depth,
                                     );
@@ -2839,10 +2865,12 @@ fn evaluate_parsed_design(
     }
     let has_own_links = !doc.links.is_empty();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
+    let allow_failing = allow_failing_features();
     // Fast-fail before adopting states or evaluating features when this build's current saved
     // model cache already records a non-suppressed feature failure for the exact same settings
     // (only for leaf designs with no links of their own, so fixing a nested link takes effect).
-    if configuration.is_none()
+    if !allow_failing
+        && configuration.is_none()
         && !has_own_links
         && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
         && let Some(saved_ref) = saved.as_ref()
@@ -2914,7 +2942,8 @@ fn evaluate_parsed_design(
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
             *part.doc_mut() = next;
             part.refresh();
-            if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
+            if !allow_failing
+                && let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
                 && let Some(e) = failed.error.clone()
             {
                 let reason = FailedDesignReason::LinkParametersFailed(e);
@@ -2930,7 +2959,8 @@ fn evaluate_parsed_design(
         }
     }
     settle_pending_import_checks(&mut part);
-    if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
+    if !allow_failing
+        && let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
         && let Some(e) = failed.error.clone()
     {
         let reason = FailedDesignReason::FeatureFailed(e);
@@ -2943,6 +2973,7 @@ fn evaluate_parsed_design(
         }
         return Err(reason.to_error(&shown));
     }
+    let has_failing_features = record_failing_feature_warnings(&part, &shown, &mut load_warnings);
     // These bodies were refused during this evaluation, not merely mentioned in historical
     // reader warnings. Keep their reasons with recurring source notes even for an unchanged
     // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
@@ -2956,6 +2987,7 @@ fn evaluate_parsed_design(
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
     if let Some(file) = source.file()
         && !has_left_out_links
+        && !has_failing_features
     {
         remember_read(
             file,
@@ -2975,6 +3007,17 @@ fn evaluate_parsed_design(
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images))
 }
 
+fn record_failing_feature_warnings(part: &Session, shown: &str, warnings: &mut Vec<String>) -> bool {
+    let mut any = false;
+    for r in &part.model.results {
+        if let Some(err) = r.error.as_deref() {
+            any = true;
+            warnings.push(format!("{shown}: linked with failing feature `{}` ({err})", r.name));
+        }
+    }
+    any
+}
+
 /// [`design_bodies`], with `reuse` taking the design's evaluation from the local store of reused
 /// imports when it holds one for these bytes, and keeping it there otherwise
 /// (`solidcraft_io::ImportCache`, with its trust rules: only this build's evaluation of exactly
@@ -2991,7 +3034,8 @@ fn design_bodies_reusing(
     joints: bool,
     reuse: bool,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
-    let failed_key = failed_design_key(source, bytes, configuration, validation);
+    let allow_failing = allow_failing_features();
+    let failed_key = (!allow_failing).then(|| failed_design_key(source, bytes, configuration, validation)).flatten();
     if let Some(key) = failed_key.as_ref()
         && !is_cancelled()
         && let Some(reason) = lookup_failed_design_read(key)
@@ -3095,7 +3139,9 @@ fn settle_pending_import_checks(part: &mut Session) {
 /// which a link that is rigid throughout has no use for.
 fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) -> Result<(Linked, tree::SourceTree)> {
     let name = part.doc.name.clone();
-    if let Some(e) = part.model.results.iter().find_map(|r| r.error.clone()) {
+    if !allow_failing_features()
+        && let Some(e) = part.model.results.iter().find_map(|r| r.error.clone())
+    {
         return Err(EngineError::Other(format!("{shown}: the design has a feature that fails ({e}); fix it before linking it")));
     }
     let mut source = match (structure, joints) {
@@ -5225,9 +5271,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     // A batch goes on past a source it cannot read: that link keeps its bodies and is named in
     // `failed`, so the others still come in as one step (#9743).
     let go_on = p.get("component").is_none();
+    let allow_failing_features = match p.get("allow_failing_features") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad(cmd, "`allow_failing_features` must be true or false")),
+    };
     let failing_before: std::collections::BTreeMap<u64, String> = s.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     // Linked designs saved without bodies of their own follow the caller's rule as they open.
-    let _reading = Opening::enter(s.path.as_deref(), LinkedRead::read(p, cmd)?);
+    let _reading = Opening::enter_with_failing_features(s.path.as_deref(), LinkedRead::read(p, cmd)?, allow_failing_features);
     let links: Vec<(u64, DesignLink)> =
         s.doc.links.iter().filter(|(c, _)| only.as_ref().is_none_or(|o| o.contains(c))).map(|(c, l)| (*c, l.clone())).collect();
     let own = s.path.clone();
@@ -5400,9 +5451,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             #[cfg(test)]
             step_reads: usize,
         }
-        let (parent_opening, parent_which, shared_read) = READING.with(|r| {
+        let (parent_opening, parent_which, shared_read, parent_allow_failing) = READING.with(|r| {
             let r = r.borrow();
-            (r.opening.clone(), r.which, r.read.clone())
+            (r.opening.clone(), r.which, r.read.clone(), r.allow_failing_features)
         });
         let workers = cores.min(eval_jobs.len());
         let child_budget = (cores / workers.max(1)).max(1);
@@ -5432,8 +5483,15 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                         // A window running this off its thread names the design being read again (#5329).
                         solidcraft_doc::progress::item(Some((&job.display_name, job.slot, count)));
-                        let branch =
-                            BranchReading::enter(parent_opening.clone(), parent_which, child_budget, shared_read.clone(), parent_tid, pool_depth);
+                        let branch = BranchReading::enter(
+                            parent_opening.clone(),
+                            parent_which,
+                            child_budget,
+                            shared_read.clone(),
+                            parent_allow_failing,
+                            parent_tid,
+                            pool_depth,
+                        );
                         let run = || eval_job_sequential(job, validation);
                         #[cfg(test)]
                         let (result, evals, reuses, step_reads) = measure_eval_counts(run);
