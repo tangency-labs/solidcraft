@@ -3541,7 +3541,8 @@ pub fn certify_regular_on(
     let mut examined = 0usize;
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
-    // a patch left neither certified nor split: its box is as small as the parameters go
+    // a patch not searched in full: its box is as small as the parameters go in a direction,
+    // so a quarter was left out or none could be split off
     let mut unsplittable = false;
     #[cfg(test)]
     COPIES_SEARCHED.with(|c| c.set(0));
@@ -3572,6 +3573,12 @@ pub fn certify_regular_on(
             [um, u1, vm, v1],
         ];
         let searched = searched_quarters(&ranges);
+        if searched.contains(&false) {
+            // A quarter left out still holds half of this patch's polynomial: the forms are split
+            // at their own middle, and only the range's label, rounded to the parameters,
+            // collapsed. That half is not searched, so the face is not proved regular.
+            unsplittable = true;
+        }
         if searched
             .iter()
             .zip(&ranges)
@@ -3648,9 +3655,10 @@ pub fn certify_regular_on(
 
 /// Which of a box's four quarters `ranges` [`certify_regular_on`] searches: each but one that
 /// lies inside another quarter, or is a copy of an earlier one. Where a box is as narrow as the
-/// parameters go in a direction, its middle there falls on an end, so a quarter is a side of zero
-/// width inside the one beside it, or the box itself; the quarter holding it is searched whole,
-/// so leaving it out skips no part of the box (#3447).
+/// parameters go in a direction, its middle there falls on an end, so a quarter's range is a side
+/// of zero width inside the one beside it, or the box itself (#3447). Its forms are still half of
+/// the patch's, so a box with a quarter left out is not searched in full, and the caller does not
+/// call the face regular.
 fn searched_quarters(ranges: &[[f64; 4]; 4]) -> [bool; 4] {
     let within = |inner: &[f64; 4], outer: &[f64; 4]| {
         let [a0, a1, b0, b1] = *inner;
@@ -5481,6 +5489,37 @@ mod tests {
             copies, 0,
             "{copies} copies of an unsplittable box searched again"
         );
+    }
+
+    /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
+    /// patch above at its corner. Its middle in u rounds to an end, so the quarters on that side
+    /// are left out, while their forms are half of the patch's and hold the corner. The face is
+    /// therefore not proved regular, and no copy is searched. On the old code the halves kept
+    /// certified and the face was called regular.
+    #[test]
+    fn a_quarter_left_out_keeps_the_face_from_being_proved_regular() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = 1.0_f64.next_up();
+        let u = vec![1.0, 1.0, 1.0, h, h, h];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, u, v).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &patch, 0.5, None).unwrap(),
+            Regularity::NotCertified
+        );
+        let copies = COPIES_SEARCHED.with(core::cell::Cell::get);
+        assert_eq!(copies, 0, "{copies} copies searched");
     }
 
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
