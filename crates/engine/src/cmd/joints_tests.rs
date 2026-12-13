@@ -7595,14 +7595,15 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
 
 /// `joint.inspect` of every joint names each side's placement, component and path, and says where
 /// its origin is, from lookups made once: a search of the design for each took 14 s for 10,000
-/// joints among 100,000 placements.
+/// joints among 100,000 placements. The test counts the passes over the design, not the seconds,
+/// so a loaded machine cannot fail it.
 #[test]
 fn inspecting_the_most_joints_looks_their_parts_up_once() {
     let n = 100_000u64;
     let mut s = hinged_to_root(n, 10_000);
-    let started = std::time::Instant::now();
+    super::solve_counts::take_worlds();
     let r = run(&mut s, "joint.inspect", json!({}));
-    let took = started.elapsed();
+    let passes = super::solve_counts::take_worlds();
     let joints = r["joints"].as_array().expect("joints");
     assert_eq!(joints.len(), 10_000);
     // The first joint's B side is on placement 100,000, inside component 99,999's placement.
@@ -7615,8 +7616,8 @@ fn inspecting_the_most_joints_looks_their_parts_up_once() {
     assert_eq!(joints[0]["a"]["occurrence_name"], json!("root"));
     let last = &joints[9_999]["b"];
     assert_eq!((last["occurrence_name"].as_str(), last["path"].as_str()), (Some("O90001"), Some("O90001")), "{last}");
-    // Before, it took 14 s on an Apple M-series laptop.
-    assert!(took < std::time::Duration::from_secs(3), "joint.inspect took {took:?}");
+    // Where every placement is was worked out once for the 20,000 sides, not once for each.
+    assert_eq!(passes, 1, "joint.inspect worked out the placements' places {passes} times");
 }
 
 /// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
@@ -7707,16 +7708,16 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
     let samples = [0usize, 5_000, 9_999];
     let expected: Vec<Option<Vec<f64>>> =
         samples.iter().map(|&i| solidcraft_doc::joints::values_holding_poses(&s.doc, &st, &s.doc.assembly.joints[i])).collect();
-    let started = std::time::Instant::now();
+    super::solve_counts::take_worlds();
     super::hold_after_body_move(&mut s, &[moved].into());
-    let took = started.elapsed();
+    let passes = super::solve_counts::take_worlds();
     for (&i, want) in samples.iter().zip(&expected) {
         let want = want.as_ref().expect("a hinge between two placements has values that hold them");
         assert_eq!(&s.doc.assembly.joints[i].values, want, "joint {i}");
     }
     assert_ne!(s.doc.assembly.joints[0].values, vec![0.5], "the first joint takes the values that hold its parts");
-    // Before, it took about 5 s on an Apple M-series laptop.
-    assert!(took < std::time::Duration::from_secs(2), "the hold took {took:?}");
+    // Where every placement is was worked out once for all the joints, not once for each.
+    assert_eq!(passes, 1, "the hold worked out the placements' places {passes} times");
 }
 
 /// A grounded 10 mm cube G with `n` cubes P1…Pn stacked on it, each held to the one below by a
