@@ -64,14 +64,19 @@ use crate::blend::fillet_section::certificate::{
 };
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::station::{nurbs_partials, span, Nurbs};
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
     inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
     NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::srf_basic::Direction;
+use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::surface::implicit::Implicit;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -1292,6 +1297,53 @@ impl Net {
 }
 
 impl Net {
+    /// The original trim coordinates still address this form, including its knot domains.
+    pub(super) fn keeps_trim_parameters(&self, form: &BSplineSurface) -> bool {
+        self.offset.is_none() && form.gw_nurb() == Some(&self.nurb)
+    }
+
+    /// A straight, isoparametric trim along a clamped boundary of the net. The
+    /// extracted control row lies on the net and the UV trim supplies its range.
+    pub(super) fn boundary_trim(&self, trim: &Curve) -> Result<Option<(BSplineCurve, Extent1d)>> {
+        let line;
+        let form = match trim.kind() {
+            CurveKind::BSpline(form) => form,
+            CurveKind::Line(curve) => {
+                line = curve.base_with_nurb()?;
+                &*line
+            }
+            _ => return Ok(None),
+        };
+        let Some(nurb) = form.gw_nurb() else {
+            return Ok(None);
+        };
+        if nurb.degree() != 1 || nurb.cpts().len() != 2 || nurb.is_rational() {
+            return Ok(None);
+        }
+        let ends = form.ends()?;
+        let (a, b) = (ends.start, ends.end);
+        let [(u0, u1), (v0, v1)] = self.range;
+        let (at, direction, start, end, lower, upper) = if a.x == b.x && (a.x == u0 || a.x == u1) {
+            (a.x, Direction::V, a.y, b.y, v0, v1)
+        } else if a.y == b.y && (a.y == v0 || a.y == v1) {
+            (a.y, Direction::U, a.x, b.x, u0, u1)
+        } else {
+            return Ok(None);
+        };
+        if !(start.is_finite() && end.is_finite()) {
+            return Ok(None);
+        }
+        let (lo, hi) = (start.min(end), start.max(end));
+        if !(lower <= lo && lo < hi && hi <= upper) {
+            return Ok(None);
+        }
+        let curve = extract_iso_crv(&self.nurb, at, direction)?;
+        Ok(Some((
+            BSplineCurve::from_nurb(curve, 3, false),
+            Extent1d::from_min_max(lo, hi),
+        )))
+    }
+
     /// The sides (`BoxSide::ALL` order) whose boundary row lies on the plane `plane` within
     /// `tolerance` and passes the vertex `p` within it: the row is then where the plane and
     /// the net meet at that vertex, the corner's curve there. On the plane: every control

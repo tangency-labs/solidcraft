@@ -587,10 +587,11 @@ mated, ends at its new vertex (a lamina edge still ends at its vertex's image); 
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
-quadric can meet tangentially along an edge. The Bernstein identity test places the
-edge's rational curve on the quadric to rounding. Opposite signed plane heights
-enclose a crossing on the edge's trimmed interval. The control hull of that bracket
-bounds the distance from the old vertex (`kept_rail_corner` in `reach.rs`).
+quadric can meet tangentially along an edge. The spline's UV trim identifies the
+isoparametric boundary row and its interval on the kept surface. A Bernstein identity
+places that row on the quadric to rounding. Opposite signed plane heights enclose a
+crossing inside the trim. The control hull of the bracket bounds the distance from
+the old vertex (`kept_rail_corner` in `reach.rs`).
 For a round that carries an [exact definition](definitions-and-certificates.md#33-exact-rounds),
 the reach check verifies that its rational form represents the definition with bound zero.
 This lets the check use the round's surface while its definition is still attached.

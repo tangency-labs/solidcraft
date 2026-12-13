@@ -41,8 +41,9 @@ use crate::blend::fillet_section::series::V3;
 use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::Failure;
-use crate::error::{Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::certified;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -51,6 +52,7 @@ use crate::math::{Point2, EFF_ZERO};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::p2::IsoCurveOptions;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{ExtendedSides, SideExtension};
@@ -1228,6 +1230,10 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
+    curve_pieces(nurb, edge::interval(b, e)?)
+}
+
+fn curve_pieces(nurb: &NlCurve, interval: Extent1d) -> Result<Option<Vec<Piece>>> {
     let control = |c: CPoint| {
         if c.w == NOW {
             [c.x, c.y, c.z, 1.0]
@@ -1248,7 +1254,6 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     // the Bézier extraction inserts up to `p + 1` knots into each span
     #[allow(clippy::cast_precision_loss)] // a degree
     let extraction = (nurb.degree() + 2) as f64 * certified::gamma(4) * size;
-    let interval = edge::interval(b, e)?;
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
     for seg in create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))? {
@@ -3068,40 +3073,53 @@ fn vertex_edges_between(
     Ok(found)
 }
 
-/// A kept spline and quadric with a common rail. Their input edge is the curve the
-/// topology keeps. Prove its rational form lies on the quadric to rounding, then bound a
-/// crossing of the moved plane on the edge's own parameter interval. In particular a
-/// nearby row of the net cannot supply the crossing.
+/// A kept spline and quadric with a common rail. Lift the net's own UV trim to its
+/// boundary row and prove that row on the quadric to rounding. Bound a crossing of
+/// the moved plane inside the trim.
 fn kept_rail_corner(
     k: &Kernel,
     b: &Brep,
     at: &Corner,
     p: Vec3,
-    [quadric, net]: [FaceId; 2],
+    (quadric, face, net): (FaceId, FaceId, &net::Net),
     plane: Tangent,
     support: &Implicit,
 ) -> Result<Option<f64>> {
+    k.check_cancelled(LOCAL_OP)?;
+    let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+        return Ok(None);
+    };
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(None);
+    };
+    if !net.keeps_trim_parameters(&form) {
+        return Ok(None);
+    }
     let mut nearest = None;
-    for e in vertex_edges_between(b, at.vertex, quadric, net)? {
+    for e in vertex_edges_between(b, at.vertex, quadric, face)? {
         k.check_cancelled(LOCAL_OP)?;
-        let Some(curve) = edge::curve(b, e)? else {
-            continue;
-        };
-        let form = match curve.kind() {
-            CurveKind::BSpline(form) => form,
-            CurveKind::Ellipse(ellipse) => ellipse.base(),
-            _ => continue,
-        };
-        if form.gw_nurb().is_none() || !implicit::curve_lies_on(form, support)? {
-            continue;
-        }
-        let Some(pieces) = edge_pieces(b, e)? else {
-            continue;
-        };
-        for piece in pieces {
+        for eu in edge::edgeuses(b, e, None, Some(EntityRef::Face(face)))? {
             k.check_cancelled(LOCAL_OP)?;
-            if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
-                nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+            let (Some(trim), _) = eu::uv_trim_curve(b, eu)? else {
+                continue;
+            };
+            let Some((rail, interval)) = net.boundary_trim(trim)? else {
+                continue;
+            };
+            let Some(nurb) = rail.gw_nurb() else {
+                continue;
+            };
+            if !implicit::curve_lies_on(&rail, support)? {
+                continue;
+            }
+            let Some(pieces) = curve_pieces(nurb, interval)? else {
+                continue;
+            };
+            for piece in pieces {
+                k.check_cancelled(LOCAL_OP)?;
+                if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                    nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+                }
             }
         }
     }
@@ -3418,7 +3436,7 @@ fn kept_straight_edge_corner(
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
 /// the same way. When only the plane moves across the kept edge shared by the quadric
-/// and the net, their corner lies on that edge ([`kept_rail_corner`]). Two quadrics that
+/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]). Two quadrics that
 /// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
 /// in no one point, and the edges' meetings stand.
 ///
@@ -4441,7 +4459,9 @@ fn corner(
                     }
                     // Opposite signs on the shared trim identify a corner on the kept edge.
                     let rail = match (quadric, net, others.len()) {
-                        (Some(qf), Some(nf), 2) => kept_rail_corner(k, b, at, p, [qf, nf], x, q)?,
+                        (Some(qf), Some(nf), 2) => {
+                            kept_rail_corner(k, b, at, p, (qf, nf, n), x, q)?
+                        }
                         _ => None,
                     };
                     Some(match rail {
