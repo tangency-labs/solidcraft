@@ -61,6 +61,7 @@ use crate::math::{Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQR
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
@@ -71,8 +72,9 @@ use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::brep::planar_section::face_planar_section_curves;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge::NotifyEnv;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::classify_free_curve_on_face;
-use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_overflow";
 
@@ -439,13 +441,16 @@ pub struct LoopCurve {
 }
 
 /// `sm_Extension`: a support face continued to the rails that run past its foot into the
-/// material: the loop on its plane and the face's edges along that loop.
+/// material: the loop on its plane (or curved surface when [`Self::surface`] is `Some`) and the
+/// face's edges along that loop.
 #[derive(Debug, Clone)]
 pub struct Extension {
-    /// A point of the face's plane.
+    /// A point of the face's plane (unused when `surface` is `Some`).
     pub at: Point3,
-    /// The plane's unit normal.
+    /// The plane's unit normal (unused when `surface` is `Some`).
     pub normal: Vec3,
+    /// For a curved (non-planar) face extension: the parent face's cloned surface.
+    pub surface: Option<Surface>,
     /// The loop, as it runs.
     pub lp: Vec<LoopCurve>,
     /// The face's edges the loop runs along (the material it stops at).
@@ -462,6 +467,19 @@ impl Extension {
         Self {
             at,
             normal,
+            surface: None,
+            lp: Vec::new(),
+            along: Vec::new(),
+            along_pieces: Vec::new(),
+            foot_runs: Vec::new(),
+        }
+    }
+
+    fn on_surface(surface: Surface) -> Self {
+        Self {
+            at: Point3::ZERO,
+            normal: Vec3::ZERO,
+            surface: Some(surface),
             lp: Vec::new(),
             along: Vec::new(),
             along_pieces: Vec::new(),
@@ -703,6 +721,113 @@ fn edge_arcs(
     Ok(arcs)
 }
 
+/// Determines whether a curved extension's candidate loop `lp` is oriented anticlockwise with
+/// respect to the parent face `f`'s natural surface normal (`OrientType::Same`), from exact
+/// boundary-edge topology and curve tangents (no sampled polygon).
+///
+/// On `f`'s `OrientType::Same` faceuse, `f` lies on the left of every non-seam boundary edgeuse.
+/// An extension face adjacent to `f` outside `f` therefore lies on the left of `lp` (anticlockwise
+/// w.r.t. the surface normal) iff `lp` traverses each shared non-seam boundary edge opposite to
+/// `f`'s `OrientType::Same` edgeuse. Returns `None` if no non-seam boundary edge establishes the
+/// orientation or if two boundary pieces disagree.
+fn curved_loop_ccw(
+    k: &Kernel,
+    target: &Brep,
+    same_fu_eus: &[EdgeuseId],
+    boundary: &[(EdgeId, usize)],
+    lp: &[LoopCurve],
+) -> Result<Option<bool>> {
+    let mut decided: Option<bool> = None;
+    for &(e, lp_idx) in boundary {
+        let mut matched: Option<EdgeuseId> = None;
+        let mut multiple = false;
+        for &eu in same_fu_eus {
+            if eu1::edge(target, eu)? == Some(e) {
+                if matched.is_some() {
+                    multiple = true;
+                    break;
+                }
+                matched = Some(eu);
+            }
+        }
+        // Skip seam/slit edges (two opposite edgeuses on the same faceuse) and edges not on `f`.
+        let (Some(eu), false) = (matched, multiple) else {
+            continue;
+        };
+        let Some(lp_curve) = lp.get(lp_idx) else {
+            return Ok(None);
+        };
+        let lp_ivl = lp_curve.curve.natural_interval();
+        let d_lp = lp_curve
+            .curve
+            .evaluate(k, lp_ivl.evaluate(0.5), 1, true, false)?;
+        let [p_mid, d1_lp, ..] = *d_lp.as_slice() else {
+            return Ok(None);
+        };
+        let t_loop_raw = if lp_curve.orient == OrientType::Same {
+            d1_lp
+        } else {
+            -d1_lp
+        };
+        let Ok(t_loop) = t_loop_raw.unitize() else {
+            return Ok(None);
+        };
+        let e_curve =
+            edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+        let e_ivl = edge::interval(target, e)?;
+        let dropped = e_curve.drop_point(
+            k,
+            &e_ivl,
+            p_mid,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !dropped.success {
+            return Ok(None);
+        }
+        let d_e = e_curve.evaluate(k, dropped.parameter, 1, true, false)?;
+        let [_, d1_e, ..] = *d_e.as_slice() else {
+            return Ok(None);
+        };
+        let eu_orient = eu1::orientation(target, eu)?;
+        let t_eu_raw = if eu_orient == OrientType::Same {
+            d1_e
+        } else {
+            -d1_e
+        };
+        let Ok(t_eu) = t_eu_raw.unitize() else {
+            return Ok(None);
+        };
+        let dot = t_loop.dot(t_eu);
+        if dot.abs() <= 0.5 {
+            return Ok(None);
+        }
+        let piece_ccw = dot < 0.0;
+        if let Some(prev) = decided {
+            if prev != piece_ccw {
+                return Ok(None);
+            }
+        } else {
+            decided = Some(piece_ccw);
+        }
+    }
+    Ok(decided)
+}
+
+/// Reverses a loop in place, flipping every curve's traversal orientation.
+fn reverse_loop(lp: &mut [LoopCurve]) {
+    lp.reverse();
+    for c in lp {
+        c.orient = if c.orient == OrientType::Same {
+            OrientType::Opposite
+        } else {
+            OrientType::Same
+        };
+    }
+}
+
 /// `sm_LoopPolygon`: a loop's sampled polygon on the plane `(at, x, y)`, in order (16
 /// points per curve, its end left out).
 fn loop_polygon(
@@ -797,6 +922,21 @@ struct Way {
     verts: Vec<VertexId>,
 }
 
+/// Underlying surface representation used while building extension loops for a face.
+enum ExtendSurface {
+    Planar {
+        at: Point3,
+        normal: Vec3,
+        x: Vec3,
+        y: Vec3,
+    },
+    Curved {
+        surface: Box<Surface>,
+        natural: Extent2d,
+        same_fu_eus: Vec<EdgeuseId>,
+    },
+}
+
 /// `sm_Extend`: the extension of the planar support face `f` of `target` to the kept
 /// rails on its plane that run off it into the material: a chamfer's leg past its wall's
 /// foot (the wall carries on down to the leg), an end rib under a lip standing on the end
@@ -818,7 +958,7 @@ struct Way {
 /// Crate-private: its rails come only from the trim at creases, which keeps the sheet's
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
 /// plane its tangent Defect names.
-#[allow(clippy::too_many_lines)] // one fork routine
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one fork routine
 pub fn extend(
     k: &Kernel,
     target: &mut Brep,
@@ -827,6 +967,7 @@ pub fn extend(
     blended: &[EdgeId],
     tol: f64,
     continued_rim: Option<&std::collections::BTreeSet<EdgeId>>,
+    allow_curved: bool,
 ) -> Result<ExtendOutcome> {
     let fills_void = continued_rim.is_some();
     // the runs of the rails off the face, in the material
@@ -874,7 +1015,9 @@ pub fn extend(
                 };
                 let end = piece.ends.get(slot).copied().unwrap_or(Vec3::UNDEF);
                 if pc == PointClassType::Edge
-                    && cross.is_some_and(|e| continued_rim.is_some_and(|rim| rim.contains(&e)))
+                    && cross.is_some_and(|e| {
+                        allow_curved || continued_rim.is_some_and(|rim| rim.contains(&e))
+                    })
                 {
                     if let Some(crossing) = piece.crosses.get_mut(slot) {
                         *crossing = cross;
@@ -912,12 +1055,46 @@ pub fn extend(
 
     let surface =
         face::p2::surface(target, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-    let Some((at, normal)) = plane_of(k, surface)? else {
-        return Ok(ExtendOutcome::Refused(
-            "Fillet Error: a blend's rail runs past the boundary of a face that is not planar into the material",
-        ));
+    let ext_surf = match plane_of(k, surface)? {
+        Some((at, normal)) => {
+            let (x, y) = plane_axes(normal)?;
+            ExtendSurface::Planar { at, normal, x, y }
+        }
+        None if allow_curved => {
+            let cloned = surface.clone_for_evaluation()?;
+            let natural = cloned.natural_uv_domain_with_nurb(k)?;
+            let (fu0, fu1) = face::p2::faceuses(target, f)?;
+            let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
+                target
+                    .faceuse(fu)
+                    .is_ok_and(|rec| rec.orientation == OrientType::Same)
+            });
+            let Some(same_fu) = same_fu else {
+                return Ok(ExtendOutcome::Refused(
+                    "Fillet Error: a curved face to extend has no naturally oriented faceuse",
+                ));
+            };
+            let same_fu_eus = eu1::faceuse_edgeuses(target, same_fu, false, None)?;
+            ExtendSurface::Curved {
+                surface: Box::new(cloned),
+                natural,
+                same_fu_eus,
+            }
+        }
+        None => {
+            return Ok(ExtendOutcome::Refused(
+                "Fillet Error: a blend's rail runs past the boundary of a face that is not planar into the material",
+            ));
+        }
     };
-    let (x, y) = plane_axes(normal)?;
+    let make_ext = |ext_surf: &ExtendSurface| -> Result<Extension> {
+        match ext_surf {
+            ExtendSurface::Planar { at, normal, .. } => Ok(Extension::new(*at, *normal)),
+            ExtendSurface::Curved { surface, .. } => {
+                Ok(Extension::on_surface(surface.clone_for_evaluation()?))
+            }
+        }
+    };
     let face_edges = face::p4::edges(target, f, None, false, None)?;
 
     let run = |i: usize| -> Result<&OffRun> { runs.get(i).ok_or_else(|| null_defect(CHAIN_RUNS)) };
@@ -1167,8 +1344,9 @@ pub fn extend(
             if c0 == c1 {
                 let arcs = edge_arcs(k, target, c1, ends[1], ends[0], tol)?;
                 for arc in arcs {
-                    let mut ext = Extension::new(at, normal);
+                    let mut ext = make_ext(&ext_surf)?;
                     chain_loop(&mut ext)?;
+                    let mut boundary: Vec<(EdgeId, usize)> = Vec::new();
                     let mut from = ends[1];
                     for piece in arc {
                         let (a, bb) = curve_ends(k, &piece)?;
@@ -1177,20 +1355,51 @@ pub fn extend(
                         } else {
                             a
                         };
+                        let idx = ext.lp.len();
                         add_curve(k, &mut ext.lp, piece, from, to)?;
+                        boundary.push((c1, idx));
                         ext.along_pieces.push((from, to));
                         from = to;
                     }
-                    if takes_off(
-                        k,
-                        target,
-                        &ext,
-                        &runs,
-                        &chain,
-                        (at, normal, x, y),
-                        blended,
-                        fills_void,
-                    )? {
+                    let accepted = match &ext_surf {
+                        ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                            k,
+                            target,
+                            &ext,
+                            &runs,
+                            &chain,
+                            (*at, *normal, *x, *y),
+                            blended,
+                            fills_void,
+                        )?,
+                        ExtendSurface::Curved {
+                            surface,
+                            natural,
+                            same_fu_eus,
+                        } => {
+                            if let Some(ccw) = takes_off_on_surface(
+                                k,
+                                target,
+                                &ext,
+                                &runs,
+                                &chain,
+                                surface,
+                                natural,
+                                same_fu_eus,
+                                &boundary,
+                                blended,
+                                fills_void,
+                            )? {
+                                if !ccw {
+                                    reverse_loop(&mut ext.lp);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if accepted {
                         candidates.push(ext);
                     }
                 }
@@ -1201,8 +1410,9 @@ pub fn extend(
             if continued_rim.is_some_and(|rim| way.edges.iter().any(|e| !rim.contains(e))) {
                 continue;
             }
-            let mut ext = Extension::new(at, normal);
+            let mut ext = make_ext(&ext_surf)?;
             chain_loop(&mut ext)?;
+            let mut boundary: Vec<(EdgeId, usize)> = Vec::new();
             // the end to the way's first vertex
             let here = ends[1];
             let first_v = way.verts.first().ok_or_else(|| null_defect(WAY_VERTS))?;
@@ -1216,7 +1426,11 @@ pub fn extend(
                     Some(line)
                 };
                 if let Some(piece) = piece {
+                    let idx = ext.lp.len();
                     add_curve(k, &mut ext.lp, piece, here, first_p)?;
+                    if let Some(c) = crosses[1] {
+                        boundary.push((c, idx));
+                    }
                 }
                 if crosses[1].is_some() {
                     ext.along_pieces.push((here, first_p));
@@ -1229,7 +1443,9 @@ pub fn extend(
                     way.verts.get(i + 1).ok_or_else(|| null_defect(WAY_VERTS))?,
                 );
                 let (pa, pb) = (vertex::point(target, *va)?, vertex::point(target, *vb)?);
+                let idx = ext.lp.len();
                 add_curve(k, &mut ext.lp, curve, pa, pb)?;
+                boundary.push((e, idx));
                 ext.along.push(e);
             }
             // the way's last vertex to the start
@@ -1244,22 +1460,55 @@ pub fn extend(
                     Some(line)
                 };
                 if let Some(piece) = piece {
+                    let idx = ext.lp.len();
                     add_curve(k, &mut ext.lp, piece, last_p, ends[0])?;
+                    if let Some(c) = crosses[0] {
+                        boundary.push((c, idx));
+                    }
                 }
                 if crosses[0].is_some() {
                     ext.along_pieces.push((last_p, ends[0]));
                 }
             }
-            if takes_off(
-                k,
-                target,
-                &ext,
-                &runs,
-                &chain,
-                (at, normal, x, y),
-                blended,
-                fills_void,
-            )? {
+            let accepted = match &ext_surf {
+                ExtendSurface::Planar { at, normal, x, y } => takes_off(
+                    k,
+                    target,
+                    &ext,
+                    &runs,
+                    &chain,
+                    (*at, *normal, *x, *y),
+                    blended,
+                    fills_void,
+                )?,
+                ExtendSurface::Curved {
+                    surface,
+                    natural,
+                    same_fu_eus,
+                } => {
+                    if let Some(ccw) = takes_off_on_surface(
+                        k,
+                        target,
+                        &ext,
+                        &runs,
+                        &chain,
+                        surface,
+                        natural,
+                        same_fu_eus,
+                        &boundary,
+                        blended,
+                        fills_void,
+                    )? {
+                        if !ccw {
+                            reverse_loop(&mut ext.lp);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if accepted {
                 candidates.push(ext);
             }
         }
@@ -1376,10 +1625,134 @@ fn takes_off(
     Ok(belongs)
 }
 
+/// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
+/// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
+/// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
+/// and checks that the step lies in the material and on the blended edge's side of the chain.
+///
+/// Returns `Ok(Some(ccw))` when accepted (where `ccw` is `true` if `ext.lp` is already
+/// anticlockwise w.r.t. `surface`'s natural normal), or `Ok(None)` when rejected.
+#[allow(clippy::too_many_arguments)]
+fn takes_off_on_surface(
+    k: &Kernel,
+    target: &mut Brep,
+    ext: &Extension,
+    runs: &[OffRun],
+    chain: &[(usize, bool)],
+    surface: &Surface,
+    natural: &Extent2d,
+    same_fu_eus: &[EdgeuseId],
+    boundary: &[(EdgeId, usize)],
+    blended: &[EdgeId],
+    fills_void: bool,
+) -> Result<Option<bool>> {
+    let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
+        return Ok(None);
+    };
+    let &(r, rev) = chain.first().ok_or_else(|| null_defect(CHAIN_RUNS))?;
+    let mid_run = runs.get(r).ok_or_else(|| null_defect(CHAIN_RUNS))?;
+    let ivl = mid_run.curve.natural_interval();
+    let d = mid_run
+        .curve
+        .evaluate(k, ivl.evaluate(0.5), 1, true, false)?;
+    let [p, d1, ..] = *d.as_slice() else {
+        return Err(defect(
+            "a run's curve evaluated with one derivative gives no derivative: a curve's \
+             evaluation returns its point and each derivative asked for",
+        ));
+    };
+    let dropped_p = surface.drop_point::<NoObject>(k, p, natural, &DropPointOptions::default())?;
+    if !dropped_p.success {
+        return Ok(None);
+    }
+    let normal = surface
+        .evaluate_normal(k, dropped_p.result_uv, Side::Left, Side::Left)?
+        .unitize()
+        .map_err(|e| {
+            Failure::new(
+                OP,
+                BlendFailure::Defect {
+                    why: "curved extension surface normal vanished at run midpoint",
+                },
+            )
+            .caused_by(e)
+            .into_error()
+        })?;
+    let tan = if rev { -d1 } else { d1 };
+    let len = mid_run.ends[0].distance(mid_run.ends[1]);
+    let Ok(inward) = normal.cross(tan).unitize() else {
+        return Ok(None);
+    };
+    let side = if ccw { 1.0 } else { -1.0 };
+    let mut step = 0.01 * len;
+    if let Some(rest) = ext.lp.get(chain.len()..) {
+        for c in rest {
+            let dropped = c.curve.drop_point(
+                k,
+                &c.curve.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success && dropped.distance > 0.0 {
+                step = step.min(0.5 * dropped.distance);
+            }
+        }
+    }
+    let raw_probe = p + inward * (side * step);
+    let dropped_probe =
+        surface.drop_point::<NoObject>(k, raw_probe, natural, &DropPointOptions::default())?;
+    if !dropped_probe.success {
+        return Ok(None);
+    }
+    let probe = surface.evaluate_point(k, dropped_probe.result_uv)?;
+    let location = material_location(k, target, probe)?;
+    let mut belongs = location
+        == if fills_void {
+            MaterialLocation::Outside
+        } else {
+            MaterialLocation::Inside
+        };
+    let mut nearest = BIG_DOUBLE;
+    let mut toward = Vec3::UNDEF;
+    for &e in blended {
+        let curve =
+            edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+        let dropped = curve.drop_point(
+            k,
+            &edge::interval(target, e)?,
+            p,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !dropped.success || dropped.distance >= nearest {
+            continue;
+        }
+        nearest = dropped.distance;
+        toward = curve.evaluate_point(k, dropped.parameter)?;
+    }
+    if nearest == BIG_DOUBLE {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::NoBlendedEdgeNearExtension,
+        ));
+    }
+    let mut off = toward - p;
+    off = off - normal * off.dot(normal);
+    if off.dot(inward) * side <= 0.0 {
+        belongs = false;
+    }
+    Ok(belongs.then_some(ccw))
+}
+
 /// `sm_MakeExtensionFace`: the face on the plane through `ext.at` square to `ext.normal`
-/// bounded by `ext`'s loop (whose curves it takes), in `b`'s infinite region: the plane
-/// over the loop's box, notified through `env` (a hundredth of its diagonal and ten tolerances more), the loop
-/// anticlockwise.
+/// (or on `ext.surface` for a curved extension) bounded by `ext`'s loop (whose curves it takes),
+/// in `b`'s infinite region: the plane over the loop's box, notified through `env` (a hundredth
+/// of its diagonal and ten tolerances more), the loop anticlockwise.
 ///
 /// Crate-private: its extensions come only from [`extend`], whose loops hold their chain's
 /// runs and whose normals are unit (from [`plane_of`]), so no caller builds the empty loop or
@@ -1395,42 +1768,44 @@ pub fn make_extension_face(
     mut ext: Extension,
     tol: f64,
 ) -> Result<FaceId> {
-    let (x, y) = plane_axes(ext.normal)?;
-    // the loop's points in the plane's coordinates, in its order: its box and signed area
-    let mut uv = Vec::new();
-    loop_polygon(k, &ext.lp, ext.at, x, y, &mut uv)?;
-    let Some(&p0) = uv.first() else {
-        return Err(defect(
-            "an extension's loop gives no points: only `extend` (crate-private) builds an \
-             extension, its loop starting with its chain's runs (a chain holds at least one), \
-             each sampled at 16 points",
-        ));
-    };
-    let mut bbox = Extent2d::from_points(p0, p0);
-    for &p in &uv {
-        bbox.add_point(p);
-    }
-    let area = twice_area(&uv);
-    if area < 0.0 {
-        ext.lp.reverse();
-        for c in &mut ext.lp {
-            c.orient = if c.orient == OrientType::Same {
-                OrientType::Opposite
-            } else {
-                OrientType::Same
-            };
+    let (surface, natural) = if let Some(surface) = ext.surface.take() {
+        if ext.lp.is_empty() {
+            return Err(defect("a curved extension's loop is empty"));
         }
-    }
-    let margin = 0.01 * bbox.size().length() + 10.0 * tol;
-    let domain = Extent2d::from_bounds(
-        bbox.min().x - margin,
-        bbox.min().y - margin,
-        bbox.max().x + margin,
-        bbox.max().y + margin,
-    );
-    let plane = Plane::new(ext.at, x, y, Vec2::new(1.0, 1.0), &domain);
-    let surface = Surface::from(plane);
-    let natural = surface.natural_uv_domain_with_nurb(k)?;
+        let natural = surface.natural_uv_domain_with_nurb(k)?;
+        (surface, natural)
+    } else {
+        let (x, y) = plane_axes(ext.normal)?;
+        // the loop's points in the plane's coordinates, in its order: its box and signed area
+        let mut uv = Vec::new();
+        loop_polygon(k, &ext.lp, ext.at, x, y, &mut uv)?;
+        let Some(&p0) = uv.first() else {
+            return Err(defect(
+                "an extension's loop gives no points: only `extend` (crate-private) builds an \
+                 extension, its loop starting with its chain's runs (a chain holds at least one), \
+                 each sampled at 16 points",
+            ));
+        };
+        let mut bbox = Extent2d::from_points(p0, p0);
+        for &p in &uv {
+            bbox.add_point(p);
+        }
+        let area = twice_area(&uv);
+        if area < 0.0 {
+            reverse_loop(&mut ext.lp);
+        }
+        let margin = 0.01 * bbox.size().length() + 10.0 * tol;
+        let domain = Extent2d::from_bounds(
+            bbox.min().x - margin,
+            bbox.min().y - margin,
+            bbox.max().x + margin,
+            bbox.max().y + margin,
+        );
+        let plane = Plane::new(ext.at, x, y, Vec2::new(1.0, 1.0), &domain);
+        let surface = Surface::from(plane);
+        let natural = surface.natural_uv_domain_with_nurb(k)?;
+        (surface, natural)
+    };
     let input = FaceCurvesInput {
         loops: vec![ext.lp.len()],
         curves_3d: Some(ext.lp.iter().map(|c| Some(c.curve.clone())).collect()),

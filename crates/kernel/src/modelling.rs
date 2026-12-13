@@ -11,7 +11,8 @@
 //! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
 //! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
-//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
+//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
+//! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
 //! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
@@ -273,11 +274,39 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// The union of `bodies` in one operation, its history over `bodies` in order; at least one
+/// body. Made by the registered kernel the route asks first for booleans when it holds (or
+/// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's
+/// ([`solidcraft_kernel_solidcore::union_all`]).
+///
+/// # Errors
+/// The run was cancelled, no bodies, or the kernel's refusal (too many bodies, a result its
+/// check refuses).
+pub fn union_all(bodies: &[&Body]) -> Result<Body> {
+    if bodies.len() >= 2 && !solidcraft_kernel_solidcore::watch::cancelled() && !bodies.iter().any(|b| b.is_mesh()) {
+        let what = OpKind::Boolean.name();
+        let operands = match crate::held_kernel::holds_all(bodies, what) {
+            Some(Ok(operands)) => Some(operands),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        if let Some(operands) = operands {
+            let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = operands.iter().map(crate::held_kernel::Operand::held).collect();
+            if let Some(made) = crate::held_kernel::ask(what, |k| k.union_all(&held)) {
+                return made.and_then(|made| adopt::union_all(made, bodies));
+            }
+        }
+    }
+    crate::held_kernel::reran(OpKind::Boolean.name(), || solidcraft_kernel_solidcore::union_all(bodies))
+}
+
 /// The boolean of two bodies the registered kernel the route asks first holds, made by that
 /// kernel and adopted (`adopt::boolean`). A tool apart from the body is no kernel's work
 /// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
 /// does not take the boolean: solidcore runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    // Marked whoever makes it: a held kernel's result is of the family too.
+    crate::result_versions::mark(OpKind::Boolean);
     let what = OpKind::Boolean.name();
     // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
     let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
@@ -305,6 +334,7 @@ fn held_one<T>(
         &dyn HeldBody,
     ) -> Option<std::result::Result<(std::sync::Arc<dyn HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -321,6 +351,7 @@ fn held_body_as(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(std::sync::Arc<dyn HeldBody>) -> Result<Body>,
 ) -> Option<Result<Body>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -524,6 +555,30 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     }
 }
 
+/// The faces `faces` (indices in the body's face order) deleted and the gap healed by extending
+/// their neighbours: solidcore's adapter's Delete Face, which the router does not hold. A result
+/// of the offset family, marked so here ([`crate::result_versions::mark_family`]): the adapter's
+/// function runs no routed operation that would mark it, so a saved Delete Face carried no offset
+/// number and an offset change never rebuilt it.
+///
+/// # Errors
+/// The kernel's refusal (a gap the neighbours cannot close, a check of the heal that fails or
+/// cannot run).
+pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces(body, faces)
+}
+
+/// [`delete_faces`], growing the pick where it refuses (solidcore's adapter's
+/// `delete_faces_grown`): of the offset family too.
+///
+/// # Errors
+/// The plain pick's refusal, where no grown pick heals either.
+pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_kernel_solidcore::Grown> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
+}
+
 /// The faces nearest `at` moved `distance` along their normals.
 ///
 /// # Errors
@@ -585,6 +640,7 @@ fn held_as<M, T>(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
     adopt: impl FnOnce(M) -> Result<T>,
 ) -> Option<Result<T>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -754,6 +810,22 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
     }
     match which(OpKind::Split) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.trim_keep(body, tool, keep)),
+    }
+}
+
+/// Two surface bodies trimmed by each other, `a` keeping what `keep_a` says and `b` what `keep_b`
+/// says, one that stops short of the other extended to meet it first when `extend` is set
+/// (`solidcraft_kernel_solidcore::mutual_trim`). Routed here so that it is marked a split
+/// ([`crate::result_versions`]): a saved result names the split family's number. The results'
+/// histories are over `[a]` and `[b]`.
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
     }
 }
 
@@ -1031,6 +1103,12 @@ mod tests {
         }
         assert!(got[0].held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the box");
         assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+        // The cylinder and the sphere are named from what the loopback gives of their faces and
+        // topology: no record of either is made.
+        for (what, held) in [("cylinder", &got[2]), ("sphere", &got[3])] {
+            assert!(held.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the {what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the
@@ -1277,6 +1355,36 @@ mod tests {
         }
         assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
         assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
+    }
+
+    /// With the loopback registered, a union of several bodies it holds in one operation is
+    /// made by it, held by it, with solidcore's shape, history over every operand and the
+    /// operands' construction roles; no operand's record is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_unites_the_bodies_it_holds_at_once() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let v = Vec3::new;
+        let make = || {
+            let bodies = [
+                box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap(),
+                box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap(),
+                cylinder(v(25.0, 10.0, 0.0), v(0.0, 0.0, 1.0), 4.0, 20.0).unwrap(),
+            ];
+            let refs: Vec<&Body> = bodies.iter().collect();
+            (union_all(&refs).unwrap(), bodies)
+        };
+        let (want, _) = make();
+        let (got, operands) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the union");
+        assert_eq!(got.record(), want.record(), "solidcore's shape, to the bit");
+        assert!(want.history().is_some_and(|h| h.operands == 3), "solidcore's union has its history over all three");
+        assert_eq!(got.history(), want.history(), "solidcore's history");
+        assert!(want.face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the union keeps the boxes' roles");
+        assert_eq!(got.face_sources(), want.face_sources(), "solidcore's construction sources");
+        for operand in &operands {
+            assert!(!operand.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
     }
 
     /// With no kernel registered, every routed fillet and chamfer is solidcore's own: the same

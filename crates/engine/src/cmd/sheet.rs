@@ -1641,7 +1641,12 @@ fn measure_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => Some(super::face::face_ref(s, f, Some(&body), cmd)?),
         None => None,
     };
-    let m = measure(s, cmd, &body, face, &[])?;
+    // The body as it is shown, each placement of a component its own (`body` and `face` are not
+    // mapped into the component's frame): the surface point is where the body is, so it picks
+    // the same side again.
+    let world = s.world_state()?;
+    let mb = world.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let m = solidcraft_doc::measure_sheet_body(mb, face, &[], &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = SheetBodyMeasure {
         thickness_mm: m.thickness,
         bend_radii_mm: m.radii,
@@ -1686,9 +1691,12 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
     let picked = library_material(cmd, p, &mut rule)?;
-    for (k, slot) in rule.fields_mut() {
+    // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
+    // `0.05 in` in an inch design.
+    let kinds = rule.fields().map(|(_, _, kind)| kind);
+    for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
-            *slot = e.into();
+            *slot = s.doc.with_design_unit(&e, kind);
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());

@@ -1,0 +1,1 @@
+offset: shells of a block with a half-ball dimple on a side face now build (#31454)
