@@ -49,12 +49,12 @@ use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, Ver
 use solidcore::{Kernel, Point3, Vec3};
 
 use crate::blend::middle;
-use crate::body::{Body, LocateCache, RayCache};
+use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, measure_body, note, note_back, read_body, read_body_locate, read_else_edit, run_on,
-    with_body, with_body_rays, Answer, Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -361,36 +361,6 @@ pub(crate) fn locate_points_with_tolerances(
                 body_tol
             };
             locate(k, &mut classifier, tol, p)
-        })
-        .collect()
-}
-
-/// [`locate_points`] through the classifier the body keeps in `slot` ([`LocateCache`],
-/// #11615): made by the first classification of the B-rep as it stands and used by the next,
-/// where [`locate_points`] makes a copy of the B-rep and its search trees on every call. Where
-/// the copy cannot be made, [`locate_points`] answers.
-fn locate_points_kept(
-    k: &Kernel,
-    b: &Brep,
-    slot: &mut Option<Box<LocateCache>>,
-    points: &[[f64; 3]],
-) -> Vec<std::result::Result<Located, LocateFailure>> {
-    let kept = LocateCache::kept(slot, k, b, || {
-        brep_zone_tol_3d(k, b, SmallTopoType::NormalSize)
-    });
-    let Ok(kept) = kept else {
-        return locate_points(k, b, points);
-    };
-    let tol = kept.tol;
-    points
-        .iter()
-        .map(|&p| {
-            let p = point(p).map_err(|_| LocateFailure::NotFinite)?;
-            let pc = kept
-                .classifier
-                .point_3d_classify(k, p, tol, true)
-                .map_err(LocateFailure::Classify)?;
-            located(kept.classifier.brep(), &pc)
         })
         .collect()
 }
@@ -1277,8 +1247,8 @@ impl Body {
     /// the rule of the mass properties too); the kernel's status.
     pub fn classify_point(&self, p: [f64; 3]) -> Result<PointClass> {
         point(p)?;
-        read_body_locate("classify_point", self, |k, b, slot| {
-            Ok(point_class(one(locate_points_kept(k, b, slot, &[p]))))
+        read_body("classify_point", self, |k, b| {
+            Ok(point_class(one(locate_points(k, b, &[p]))))
         })?
     }
 
@@ -1293,8 +1263,8 @@ impl Body {
     /// Per point: [`Error::Argument`] for a coordinate that is not finite; the kernel's status.
     /// The call: those of the session's call.
     pub fn locate_points(&self, points: &[[f64; 3]]) -> Result<Vec<Result<PointLocation>>> {
-        read_body_locate("locate_points", self, |k, b, slot| {
-            Ok(locate_points_kept(k, b, slot, points)
+        read_body("locate_points", self, |k, b| {
+            Ok(locate_points(k, b, points)
                 .into_iter()
                 .map(point_location)
                 .collect())
@@ -1313,8 +1283,8 @@ impl Body {
         if points.iter().all(|&p| point(p).is_err()) {
             return Ok(points.iter().map(|_| Err(Error::Argument)).collect());
         }
-        read_body_locate("classify_points", self, |k, b, slot| {
-            Ok(locate_points_kept(k, b, slot, points)
+        read_body("classify_points", self, |k, b| {
+            Ok(locate_points(k, b, points)
                 .into_iter()
                 .map(point_class)
                 .collect())
@@ -4142,52 +4112,6 @@ pub(crate) mod tests {
         assert_eq!(
             crate::stitch::merge_faces(b, &order, &[]).map(|_| ()),
             Err(unsure)
-        );
-    }
-
-    /// #11615: a body keeps the classifier its classifications build, so classifying point
-    /// after point on the same B-rep makes the copy and its search trees once, not once a
-    /// call (on a block with modelled threads each made them again, 5 to 9 ms a call, nine
-    /// calls a hole). The kept classifier answers as a new one does; a change of the B-rep
-    /// drops it, and the next call makes it again for the changed B-rep.
-    #[test]
-    fn a_body_classifies_through_one_kept_classifier_until_it_changes() {
-        use crate::body::LOCATE_BUILDS;
-        all_fixes();
-        let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
-        let points = [
-            [0.5, 1.0, 1.5],
-            [5.0, 1.0, 1.5],
-            [1.0, 1.0, 1.5],
-            [0.0, 0.0, 0.0],
-        ];
-        let fresh = session::run("locate", |k| Ok(Some(locate_points(k, &b.lock(), &points))))
-            .unwrap()
-            .unwrap();
-        LOCATE_BUILDS.with(|c| c.set(0));
-        let mut kept = Vec::new();
-        for &p in &points {
-            kept.push(b.classify_point(p).unwrap());
-        }
-        assert_eq!(b.classify_points(&points).unwrap().len(), 4);
-        assert_eq!(
-            LOCATE_BUILDS.with(std::cell::Cell::get),
-            1,
-            "one classifier for five calls"
-        );
-        let expected: Vec<PointClass> =
-            fresh.into_iter().map(|l| point_class(l).unwrap()).collect();
-        assert_eq!(kept, expected, "the kept classifier answers as a new one");
-        // any mutable access of the B-rep drops it
-        {
-            // the guard ends with this block, so the next classification can take the lock
-            let _opened: &mut Brep = &mut b.lock();
-        }
-        assert_eq!(b.classify_point(points[0]).unwrap(), expected[0]);
-        assert_eq!(
-            LOCATE_BUILDS.with(std::cell::Cell::get),
-            2,
-            "made again after a change"
         );
     }
 
