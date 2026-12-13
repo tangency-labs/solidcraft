@@ -5054,6 +5054,68 @@ mod tests {
         assert!((area(&s, "Floor") - 70.0).abs() < 1e-9);
     }
 
+    /// A sheet in a component placed 50 mm along X is cut where it is shown, by a tool of the root
+    /// that the root, the active component, reads where it is shown too. The floor is drawn at
+    /// local x -50…-40 (y 0…10), so it is shown at x 0…10. A cutting sheet at x = 3 (a tool face
+    /// of it, or the sheet whole) keeps x > 3: 7 × 10 = 70. A sketch arc of radius 8 about the
+    /// origin keeps the quarter disc 16 pi. Read at the floor's local x -50…-40 none of them
+    /// reaches the floor.
+    #[test]
+    fn trim_of_a_sheet_in_a_placed_component_by_a_tool_of_the_root_cuts_where_it_is_shown() {
+        for form in ["body", "face", "curves"] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "FloorPart", "grounded": false}));
+            sheet(&mut s, "XY", "Floor", [-50.0, 0.0], [-40.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "FloorPart:1", "space": "world", "translate": [50, 0, 0]}));
+            let (params, want) = if form == "curves" {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+                let r = 8.0 / 2f64.sqrt();
+                run(&mut s, "sketch.arc.three_point", json!({"start": [8, 0], "end": [0, 8], "through": [r, r]}));
+                run(&mut s, "sketch.finish", json!({}));
+                (json!({"body": "Floor", "curves": {"sketch": "Cut"}, "keep": [1, 1, 0]}), 16.0 * std::f64::consts::PI)
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall sketch"}));
+                let made = run(&mut s, "sketch.line", json!({"points": [[3, -5], [3, 15]]}));
+                let ids = made["created"]["curves"].clone();
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch": "Wall sketch", "curves": ids, "start_offset": -5, "distance": 10, "body_name": "Wall"}),
+                );
+                let tool = if form == "face" { json!({"body": "Wall", "point": [3, 5, 0]}) } else { json!({"body": "Wall"}) };
+                (json!({"body": "Floor", "tool": tool, "keep": [6, 5, 0]}), 70.0)
+            };
+            run(&mut s, "surface.trim", params);
+            let check = |s: &Session| {
+                assert!((area(s, "Floor") - want).abs() < 1e-3, "{form}: {} vs {want}: {:?}", area(s, "Floor"), bbox(s, "Floor"));
+                let bb = bbox(s, "Floor");
+                assert!(bb.min.x > -1e-6 && bb.max.x <= 10.0 + 1e-6, "{form}: the piece is where the floor is shown: {bb:?}");
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+    }
+
+    /// `trim-tool-moved-part-0.62.0.sc`: a floor drawn at x -7…13 in a part moved 7 mm along x
+    /// (shown at 0…20), trimmed by a root sheet at x = 2 keeping x > 6, saved by SolidCraft 0.62.0.
+    /// That cut the floor where it is modelled, at x = 2 of the drawing: 11 × 10 = 110. It opens
+    /// showing what it saved; the rebuild beside the window cuts it where it is shown (18 × 10 =
+    /// 180), says that the floor came out differently, and Undo shows the rebuilt one.
+    #[test]
+    fn a_trim_by_a_tool_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trim-tool-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "shown as saved: {}", area(&s, "Floor"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Floor came out differently"), "{said}");
+        assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Floor") - 180.0).abs() < 1e-6, "the rebuilt trim: {}", area(&s, "Floor"));
+    }
+
     /// A U-shaped sheet (legs at x = 0 and 10, 10 high; base along y = 0; 10 deep) cut by the
     /// plane y = 5: one point keeps its side (both legs' tops, 100), a list of points the regions
     /// they pick (one leg's top, 50; the base region, 200).
