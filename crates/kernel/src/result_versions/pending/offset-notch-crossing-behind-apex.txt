@@ -1,0 +1,1 @@
+offset: the put-back of chamfers and rounds that meet in a notch reaches their crossing behind its apex on walls that are not planes, where the reblend failed (#28112)
