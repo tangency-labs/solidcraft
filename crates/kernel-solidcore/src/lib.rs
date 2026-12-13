@@ -134,6 +134,8 @@ mod issue_2005_tests;
 #[cfg(test)]
 mod issue_29710_tests;
 #[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
@@ -315,6 +317,7 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
