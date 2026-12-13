@@ -173,12 +173,28 @@ pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
 }
 pub use solidcraft_viewport_gpu::DeviceLost;
 
+/// Whether headless picture workers (Home thumbnails, save previews) may share the window's
+/// GPU device from background threads. OpenGL uses a single WGL/EGL context per device, so
+/// off-thread captures bounce that context against the window thread while it paints.
+#[cfg(not(target_arch = "wasm32"))]
+fn can_capture_off_thread(backend: wgpu::Backend) -> bool {
+    backend != wgpu::Backend::Gl
+}
+
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
 /// designs and saves) on the app's own device, with the viewport's pipelines (native only: a
 /// browser cannot wait for the GPU to hand a picture back); where the device cannot, the CPU
 /// rasterizer draws them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
+    let backend = rs.adapter.get_info().backend;
+    if !can_capture_off_thread(backend) {
+        log::info!(
+            "pictures of the model are drawn by the CPU rasterizer: {backend:?} uses one context and cannot be shared with background capture threads"
+        );
+        install_cpu_picture_renderer();
+        return;
+    }
     match solidcraft_viewport_gpu::capture::Capturer::new(&rs.adapter, rs.device.clone(), rs.queue.clone()) {
         Ok(capturer) => install_capturer(capturer.watching(solidcraft_viewport_egui::window_device(rs).lost.flag())),
         Err(e) => {
@@ -1197,6 +1213,16 @@ mod tests {
         assert_eq!(super::scene_sample_choices(Backend::BrowserWebGpu, vec![1, 4]), [1, 4]);
         assert_eq!(super::scene_sample_choices(Backend::Gl, vec![1, 4]), [1]);
         assert_eq!(super::scene_sample_choices(Backend::Vulkan, vec![1, 2, 4, 8]), [1, 2, 4, 8]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opengl_keeps_off_thread_picture_captures_on_the_cpu_rasterizer() {
+        use egui_wgpu::wgpu::Backend;
+        assert!(!super::can_capture_off_thread(Backend::Gl));
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+            assert!(super::can_capture_off_thread(backend), "{backend:?}");
+        }
     }
 
     #[test]

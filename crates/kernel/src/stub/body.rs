@@ -50,6 +50,9 @@ pub struct Body {
     paint: Option<Arc<Paint>>,
 }
 
+/// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
+pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
+
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
 static NO_TOPOLOGY: Topology =
     Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
@@ -145,6 +148,12 @@ impl Body {
         self.held.counts().map_or_else(|| unanswered("Body::edge_count", 0), |(_, edges)| edges)
     }
 
+    /// The record prepared for hidden lines: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
+        unanswered("Body::outline_prepared", None)
+    }
+
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
     #[must_use]
     pub fn is_mesh(&self) -> bool {
@@ -206,6 +215,9 @@ impl Body {
 
     /// Drops the kernel forms kept for the body. The stub keeps none.
     pub fn release_kernel_form(&self) {}
+
+    /// Hands the kernel forms kept for the body to `out`. The stub keeps none.
+    pub fn take_kernel_form(&self, _out: &mut Vec<LetGoForm>) {}
 
     /// Edges with polylines.
     ///

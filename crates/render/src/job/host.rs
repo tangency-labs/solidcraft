@@ -580,6 +580,11 @@ pub struct JobStatus {
     pub preview: Option<PreviewInfo>,
     pub textures: Option<super::textures::TextureSummary>,
     pub options: JobOptions,
+    /// Whether [`JobStatus::options`] are the job's own. A job the host renders itself (a CPU
+    /// ray-traced or raster image) takes no job options, so `options` holds only the defaults
+    /// of a registered executor's options (the GPU path tracer's), which the job never uses.
+    #[serde(skip)]
+    pub options_apply: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<JobEnvironmentInfo>,
     pub job: JobId,
@@ -609,6 +614,8 @@ struct Record {
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
+    /// [`JobStatus::options_apply`].
+    options_apply: bool,
     environment: Option<JobEnvironmentInfo>,
     id: JobId,
     scene_generation: u64,
@@ -681,6 +688,7 @@ impl JobHandle {
             preview: data.preview.as_ref().map(|preview| preview.info.clone()),
             textures: self.0.textures.clone(),
             options: self.0.options()?,
+            options_apply: self.0.options_apply,
             environment: self.0.environment.clone(),
             job: self.0.id,
             scene_generation: self.0.scene_generation,
@@ -2721,6 +2729,9 @@ impl ImageHost {
             presentation: None,
             textures,
             options: retained_options,
+            // A registered executor runs the job with these options; the host's own CPU path
+            // refuses any but the defaults.
+            options_apply: self.0.executor.is_some(),
             environment: environment_info,
             _request_reservation: request_reservation,
             id,
@@ -2861,6 +2872,8 @@ impl ImageHost {
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
+            // The presentation it regrades with.
+            options_apply: true,
             environment: None,
             _request_reservation: option_reservation,
             id,
