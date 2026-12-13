@@ -2645,14 +2645,14 @@ fn tilted_circular_nurbs_edges_project_as_ellipses() {
 /// through (10, 5), #31921), and refused the pick when it was not (the 40 mm one).
 #[test]
 fn a_split_face_edge_on_a_cylinder_projects_as_itself() {
-    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
     for height in [30.0, 40.0] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": height, "body_name": "Body3"}));
         run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 10]], "body": "Body3", "plane": {"origin": [0, 0, 20], "normal": [0, -sin, cos]}}));
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
         // A point on the edge, 60° round from +X, on the long piece of the split.
-        let (x, y) = (5.0, 10.0 * 60f64.to_radians().sin());
+        let (x, y) = (5.0, 10.0 * 60f64.to_radians().det_sin());
         let r = run(&mut s, "sketch.project", json!({"refs": [{"edge": [x, y, 20.0 + y * sin / cos], "body": "Body3"}]}));
         let st = s.model.state();
         let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
