@@ -1517,9 +1517,14 @@ pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
 /// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
 /// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
 /// stops the work.
-fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+pub(crate) fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
     if edges.is_empty() {
         return Ok(Vec::new());
+    }
+    // A body another kernel holds: its kernel's exact answer, when it gives one, so no record of
+    // it is made.
+    if let Some(given) = body.held_edges_within(edges, angle) {
+        return Ok(given);
     }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
