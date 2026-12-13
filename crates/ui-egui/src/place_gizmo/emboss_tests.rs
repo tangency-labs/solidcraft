@@ -594,10 +594,8 @@ fn a_drag_keeps_the_offset_on_the_turn_round_a_cylinder_it_was_typed_on() {
     // of 120 mm.
     let dropped = on_wall((18.0 / RADIUS).to_degrees(), 30.0);
     drag_marker(&mut h, dropped);
-    let (x, step) = (
-        number(&fields(&h)[0], "mm"),
-        crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default()),
-    );
+    let (x, step) =
+        (number(&fields(&h)[0], "mm"), crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default()));
     assert!((x - (10.0 + TURN)).abs() <= step / 2.0 + 1e-9, "the nearest step to 135.66 mm, not 10 mm: {x}");
     assert!(place(&h).0.dist(Vec3::from(dropped)) <= step / 2.0 + 1e-6, "which is built within half a step of the pointer: {:?}", place(&h).0);
 }

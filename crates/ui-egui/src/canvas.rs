@@ -693,7 +693,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     if matches!(d.kind, Kind::TransformFace { .. }) {
         if let Some(t) = crate::dialogs::transform_face::triad(app, &d)
-            && let Some(g) = crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
+            && let Some(g) =
+                crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
         {
             crate::dialogs::transform_face::drag(app, &mut d, g);
         }
@@ -2657,7 +2658,18 @@ fn drag_arrow(
     decimals: u8,
     value: &mut String,
 ) -> Option<Pos2> {
-    drag_arrow_looked(doc, ui, painter, proj, (base, bs, n), (l, signed, clear_px, false), id, (half_height, decimals, grid_ctx), ArrowLook::Plain, value)
+    drag_arrow_looked(
+        doc,
+        ui,
+        painter,
+        proj,
+        (base, bs, n),
+        (l, signed, clear_px, false),
+        id,
+        (half_height, decimals, grid_ctx),
+        ArrowLook::Plain,
+        value,
+    )
 }
 
 /// The colour of a second arrow beside one drawn in `ink` (a pattern's extent beside its

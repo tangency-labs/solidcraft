@@ -503,10 +503,9 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
 fn viewport_grid(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     ui_kit::settings_section(ui, "viewport_grid", tr!(app, "prefs.grid"), |ui| {
         ui_kit::settings_form(ui, label_width, |ui| {
-            let match_unit = ui_kit::row(ui, tr!(app, "prefs.grid_match_design_unit"), |ui| {
-                ui_kit::checkbox(ui, "", &mut app.preferences.grid_match_design_unit)
-            })
-            .backing_on_hover_text(tr!(app, "prefs.grid_match_design_unit_hint"));
+            let match_unit =
+                ui_kit::row(ui, tr!(app, "prefs.grid_match_design_unit"), |ui| ui_kit::checkbox(ui, "", &mut app.preferences.grid_match_design_unit))
+                    .backing_on_hover_text(tr!(app, "prefs.grid_match_design_unit_hint"));
             crate::scenario::publish_target("prefs:grid_match_design_unit", match_unit.rect);
             ui_kit::row(ui, tr!(app, "prefs.grid_unit"), |ui| {
                 let shown = crate::prefs::grid_length_unit(&app.preferences, &app.session.doc.units);

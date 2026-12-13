@@ -160,7 +160,11 @@ fn minor_grid_lines_fade_by_screen_spacing() {
     let h_px = 2.0 * hh / minor * 3.0;
     let ctx = GridDrawContext { ladder, viewport_height_px: h_px };
     let weight = |off: f64| {
-        grid_lines_with(hh, off, minor * 5.0, 10, ctx).iter().filter(|l| l.major == 0.0 && (l.offset - off).abs() < 1e-6 * minor).map(|l| l.weight).sum::<f32>()
+        grid_lines_with(hh, off, minor * 5.0, 10, ctx)
+            .iter()
+            .filter(|l| l.major == 0.0 && (l.offset - off).abs() < 1e-6 * minor)
+            .map(|l| l.weight)
+            .sum::<f32>()
     };
     let at_minor = (minor / (2.0 * hh / h_px) - 3.0).abs();
     assert!(at_minor < 0.15, "minor spacing is about 3 px: {at_minor}");

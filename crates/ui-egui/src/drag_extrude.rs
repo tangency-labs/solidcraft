@@ -28,7 +28,7 @@ const PX_PER_STEP: f32 = 44.0;
 /// Sideways step ladder in design units from the nested grid (fine and minor at each level).
 fn grid_step_ladder(ladder: GridLadder, scale: f64) -> Vec<f64> {
     let n = f64::from(ladder.uniform_factor().max(2));
-    let mut out = Vec::new();
+    let mut out: Vec<f64> = Vec::new();
     for k in -4..=6 {
         let minor = ladder.minor_at_level(k);
         let fine = minor / n;
@@ -56,12 +56,7 @@ fn nearest_step(steps: &[f64], step: f64) -> usize {
     if steps.is_empty() {
         return 0;
     }
-    steps
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (a / step).det_ln().abs().total_cmp(&(b / step).det_ln().abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    steps.iter().enumerate().min_by(|(_, a), (_, b)| (*a / step).det_ln().abs().total_cmp(&(*b / step).det_ln().abs())).map(|(i, _)| i).unwrap_or(0)
 }
 
 /// The ladder position `dx` screen points sideways from `base`, clamped to the ladder.
