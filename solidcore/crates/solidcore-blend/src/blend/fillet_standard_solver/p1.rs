@@ -2570,7 +2570,164 @@ pub(crate) fn circle_swept_or_revolved(
             }
         }
     }
+    if sweep && !rails_match_linear_param(rail1, rail2, approx_tol_3d)? {
+        sweep = false;
+    }
+    if revolve {
+        if let Some((ref_frame, _, _, end_ang)) = &arc {
+            if !rails_match_revolve_param(k, ref_frame, *end_ang, rail1, rail2, approx_tol_3d)? {
+                revolve = false;
+            }
+        }
+    }
     Ok((sweep, revolve, arc))
+}
+
+/// Sample parameters spanning `rail1`'s natural interval (all unique knots, span midpoints, and
+/// the `0.34567` parameter checked during rail trimming) used to verify that a ruled or revolved
+/// fillet surface shortcut stays parameter-synchronized with its rails.
+fn rail_sync_sample_params(rail1: &BSplineCurve) -> Result<Vec<f64>> {
+    let ivl = rail1.natural_interval();
+    let (knots, _) = rail1.knots(None)?;
+    let mut params = Vec::new();
+    params.push(ivl.min());
+    for pair in knots.windows(2) {
+        if let &[a, b] = pair {
+            let lo = a.max(ivl.min());
+            let hi = b.min(ivl.max());
+            if hi > lo {
+                params.push(0.5 * (lo + hi));
+            }
+            if hi > ivl.min() && hi < ivl.max() {
+                params.push(hi);
+            }
+        }
+    }
+    params.push(ivl.evaluate(0.34567));
+    params.push(ivl.max());
+    Ok(params)
+}
+
+/// Whether `rail1` and `rail2` stay within `approx_tol_3d` of `surface`'s `v_min`/`v_max`
+/// iso-parameter curves at the same `u` parameters across `rail1`'s interval.
+pub(crate) fn rails_match_surface_iso_v(
+    k: &Kernel,
+    surface: &BSplineSurface,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    let uv_domain = surface.natural_uv_domain();
+    let (v_min, v_max) = (uv_domain.min().y, uv_domain.max().y);
+    let surf = Surface::from(surface.clone());
+    let r1_start = rail1.evaluate_point(ivl.min())?;
+    let s_min = surf.evaluate_point(k, Point2::new(ivl.min(), v_min))?;
+    let s_max = surf.evaluate_point(k, Point2::new(ivl.min(), v_max))?;
+    let (v1, v2) = if r1_start.distance(s_min) <= r1_start.distance(s_max) {
+        (v_min, v_max)
+    } else {
+        (v_max, v_min)
+    };
+    for t in rail_sync_sample_params(rail1)? {
+        let p1 = rail1.evaluate_point(t)?;
+        let q1 = surf.evaluate_point(k, Point2::new(t, v1))?;
+        if p1.distance(q1) > approx_tol_3d {
+            return Ok(false);
+        }
+        let p2 = rail2.evaluate_point(t)?;
+        let q2 = surf.evaluate_point(k, Point2::new(t, v2))?;
+        if p2.distance(q2) > approx_tol_3d {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `rail1` and `rail2` are linearly parameterized to within `approx_tol_3d`, matching
+/// a degree-1 ruled surface reparameterized to `rail1`'s interval.
+fn rails_match_linear_param(
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    let len = ivl.length();
+    if len <= 0.0 {
+        return Ok(false);
+    }
+    let (r1_a, r1_b) = (
+        rail1.evaluate_point(ivl.min())?,
+        rail1.evaluate_point(ivl.max())?,
+    );
+    let (r2_a, r2_b) = (
+        rail2.evaluate_point(ivl.min())?,
+        rail2.evaluate_point(ivl.max())?,
+    );
+    for t in rail_sync_sample_params(rail1)? {
+        let s = (t - ivl.min()) / len;
+        let q1 = r1_a + (r1_b - r1_a) * s;
+        if rail1.evaluate_point(t)?.distance(q1) > approx_tol_3d {
+            return Ok(false);
+        }
+        let q2 = r2_a + (r2_b - r2_a) * s;
+        if rail2.evaluate_point(t)?.distance(q2) > approx_tol_3d {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `rail1` and `rail2` stay parameter-synchronized (within `approx_tol_3d`) with the
+/// rational surface of revolution built by [`BSplineSurface::create_surf_of_revolution`] and
+/// affinely reparameterized to `rail1`'s interval.
+///
+/// Cubic arc-length-parameterized rails traced on freeform/loft faces can pass `is_arc` while
+/// differing from a rational quadratic revolution's `u`-parameterization by orders of magnitude
+/// more than `approx_tol_3d`; taking the revolved shortcut in that case breaks rail trimming.
+fn rails_match_revolve_param(
+    k: &Kernel,
+    ref_frame: &Axis2Placement,
+    end_ang: f64,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    let p1 = rail1.evaluate_point(ivl.min())?;
+    let p2 = rail2.evaluate_point(ivl.min())?;
+    let second = if p1.distance(p2) > EFF_ZERO {
+        p2
+    } else {
+        p1 + ref_frame.z_axis()
+    };
+    let gen = BSplineCurve::create_line_segment(3, p1, second)?;
+    let mut surface = BSplineSurface::create_surf_of_revolution(
+        k,
+        &gen,
+        ref_frame.origin(),
+        ref_frame.z_axis(),
+        end_ang,
+        false,
+        None,
+    )?;
+    reparameterize_to_rail(&mut surface, rail1)?;
+    if p1.distance(p2) > EFF_ZERO {
+        rails_match_surface_iso_v(k, &surface, rail1, rail2, approx_tol_3d)
+    } else {
+        let uv_domain = surface.natural_uv_domain();
+        let v_min = uv_domain.min().y;
+        let surf = Surface::from(surface);
+        for t in rail_sync_sample_params(rail1)? {
+            let q = surf.evaluate_point(k, Point2::new(t, v_min))?;
+            if rail1.evaluate_point(t)?.distance(q) > approx_tol_3d
+                || rail2.evaluate_point(t)?.distance(q) > approx_tol_3d
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Whether two lines' directions differ by more than `SM_EFF_ZERO_SQRT` (the sweep
@@ -4355,5 +4512,84 @@ mod tests {
                 .create_surface_from_curves(&k, &mut hc, &mut a, &mut b, 1e-6, false),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn circle_swept_or_revolved_rejects_out_of_sync_arc_parameterization() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let sweep_deg = 80.75_f64;
+        let tol = 4e-5;
+
+        // Coaxial rational quadratic arcs match `create_surf_of_revolution` parameterization.
+        let quad_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("quadratic arc")
+        };
+        let q_center = Curve::from(quad_arc(0.0, 24.08));
+        let q_r1 = quad_arc(0.0, 24.88);
+        let q_r2 = quad_arc(-0.8, 24.08);
+        let (_, revolve_quad, _) =
+            circle_swept_or_revolved(&k, &q_center, &q_r1, &q_r2, tol).expect("quad check");
+        assert!(
+            revolve_quad,
+            "coaxial rational quadratic arcs must keep the revolved shortcut"
+        );
+
+        // Joining two equal rational quadratic halves of the same 80.75-deg circle gives an
+        // exact circle (`is_arc` succeeds) whose two-span parameterization differs from the
+        // single-span rational revolution by ~0.16 >> tol at t = 0.34567; the revolved shortcut
+        // must be declined so the skinned surface stays parameter-synchronized with its rails.
+        let two_span_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            let a = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                0.5 * sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("first half arc");
+            let b = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.5 * sweep_deg,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("second half arc");
+            BSplineCurve::create_by_joining(&mut [a, b], None).expect("joined arc")
+        };
+        let mut c_center = Curve::from(two_span_arc(0.0, 24.08));
+        let mut c_r1 = two_span_arc(0.0, 24.88);
+        let mut c_r2 = two_span_arc(-0.8, 24.08);
+        let (_, revolve_two_span, arc_two_span) =
+            circle_swept_or_revolved(&k, &c_center, &c_r1, &c_r2, tol).expect("two-span check");
+        assert!(
+            arc_two_span.is_some(),
+            "two-span arc must still be recognized as an arc geometrically"
+        );
+        assert!(
+            !revolve_two_span,
+            "two-span arc must reject the single-span rational revolved shortcut"
+        );
+        let surf = CircularCrossSectionFsg::default()
+            .create_surface_from_curves(&k, &mut c_center, &mut c_r1, &mut c_r2, tol, false)
+            .expect("skinned fallback must succeed");
+        assert!(
+            rails_match_surface_iso_v(&k, &surf, &c_r1, &c_r2, tol).expect("iso check"),
+            "skinned fallback must stay parameter-synchronized with both rails"
+        );
     }
 }
