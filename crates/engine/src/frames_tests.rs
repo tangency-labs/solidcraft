@@ -2920,3 +2920,67 @@ fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works
     assert!(near(after.0, before.0 + Vec3::new(0.0, 0.0, 80.0)), "{after:?} from {before:?}");
     assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
 }
+
+/// Surface Trim on a part moved and turned, with the part, the root or another component active,
+/// the moves captured or not: the points to keep and a cutting plane are read where the part is
+/// shown. A 20 x 10 floor (XY, x -10…10) and a 10 x 20 wall (YZ, z -10…10) cut by each other keep
+/// the floor's x 0…10 and the wall's z 0…10; the floor cut by the plane x = 2 keeps x 2…10. With the
+/// root or another component active the keep points stayed in the world (or in the active
+/// component's frame): the mutual trim kept the wall's lower half without a word, and the plane
+/// was refused ("the tool does not cross the selected faces"). With the part active, a tool face
+/// and curves (cut along the part's Z) trim as before.
+#[test]
+fn surface_trim_keeps_and_planes_map_into_a_moved_and_turned_part() {
+    let sheets = |s: &mut Session| {
+        for (plane, name, p0, p1) in [("XY", "Floor", [-10, 0], [10, 10]), ("YZ", "Wall", [0, -10], [10, 10])] {
+            let sketch = format!("{name} sketch");
+            run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        }
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(s, "sketch.line", json!({"points": [[3, -1], [3, 11]], "ids": ["c"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let x_span = |s: &Session, body: &str| {
+        let (lo, hi) = own_bounds(s, body);
+        (lo.x, hi.x, lo.z, hi.z)
+    };
+    let close = |got: (f64, f64, f64, f64), want: (f64, f64, f64, f64)| {
+        [(got.0, want.0), (got.1, want.1), (got.2, want.2), (got.3, want.3)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
+    };
+    for placing in PLACINGS {
+        let (mut s, f) = turned_part(sheets, true, placing);
+        let mutual = json!({"body": "Floor", "keep": shown(&f, 5.0, 5.0, 0.0), "with": "Wall", "keep_with": [shown(&f, 0.0, 5.0, 5.0)]});
+        run(&mut s, "surface.trim", mutual);
+        let (floor, wall) = (x_span(&s, "Floor"), x_span(&s, "Wall"));
+        assert!(close(floor, (0.0, 10.0, 0.0, 0.0)), "{placing:?}: floor {floor:?}");
+        assert!(close(wall, (0.0, 0.0, 0.0, 10.0)), "{placing:?}: wall {wall:?}");
+
+        let (mut s, f) = turned_part(sheets, true, placing);
+        let n = solidcraft_doc::apply_vector(&f, Vec3::new(1.0, 0.0, 0.0));
+        let plane =
+            json!({"body": "Floor", "plane": {"origin": shown(&f, 2.0, 0.0, 0.0), "normal": [n.x, n.y, n.z]}, "keep": shown(&f, 5.0, 5.0, 0.0)});
+        run(&mut s, "surface.trim", plane);
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (2.0, 10.0, 0.0, 0.0)), "{placing:?}: floor cut by the plane {floor:?}");
+    }
+    for captured in [true, false] {
+        let (mut s, f) = turned_part(sheets, true, (Active::Part, captured));
+        run(
+            &mut s,
+            "surface.trim",
+            json!({"body": "Floor", "tool": {"body": "Wall", "point": shown(&f, 0.0, 5.0, 5.0)}, "keep": shown(&f, 5.0, 5.0, 0.0)}),
+        );
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (0.0, 10.0, 0.0, 0.0)), "captured {captured}: floor cut by the wall's face {floor:?}");
+
+        let (mut s, f) = turned_part(sheets, true, (Active::Part, captured));
+        let z = solidcraft_doc::apply_vector(&f, Vec3::new(0.0, 0.0, 1.0));
+        let curves = json!({"sketch": "Cut", "direction": [z.x, z.y, z.z]});
+        run(&mut s, "surface.trim", json!({"body": "Floor", "curves": curves, "keep": shown(&f, 5.0, 5.0, 0.0)}));
+        let floor = x_span(&s, "Floor");
+        assert!(close(floor, (3.0, 10.0, 0.0, 0.0)), "captured {captured}: floor cut along the curves {floor:?}");
+    }
+}
