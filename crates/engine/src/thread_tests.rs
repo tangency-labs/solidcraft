@@ -1868,9 +1868,12 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
 /// the circle r + d = 5.1 + 1 = 6.1 (its apex 6.1 below the top, at z = 23.9), and the Thread
 /// leaves that cone where it is: it sets the wall to M12's minor diameter D1 = 10.106 first (the
 /// cone meets that wall at z = 23.9 + 5.053 = 28.953, the wall's free top end), and its groove,
-/// cut on that wall, runs out a pitch (1.75) past that end through the chamfer, to z = 30.70,
-/// past the top: everywhere the cone crosses the groove's radii (up to its root, 6, at
-/// z = 29.9) the groove is cut. Cutting solids commutes, so the result is the threaded block cut
+/// cut on that wall, runs out a pitch (1.75) past that end through the chamfer, to z = 30.703.
+/// The turns this run-out leaves out, which the threaded block's longer wall would have, are
+/// centred above z = 30.703, and the groove is widest at D1 (3P/4 = 1.3125), so their lower
+/// edge is at or above 30.703 - 0.656 = 30.047, above the top face: everywhere the cone crosses
+/// the groove's radii (up to its root, 6, at z = 29.9) the groove is cut as it is on the threaded
+/// block. Cutting solids commutes, so the result is the threaded block cut
 /// by that cone (the countersink of foot 6.1): the same volume, the same faces, and no face left
 /// standing inside the cone.
 #[test]
@@ -1893,9 +1896,12 @@ fn a_chamfer_before_the_thread_trims_the_thread_as_the_countersink_of_the_thread
 /// #12993's first order on a shaft: the 1 mm chamfer of an M12 boss's top rim (Ø12 × 20), made
 /// before its modelled thread. The chamfer is the cone at 45° through the circle 6 - 1 = 5 on the
 /// top face (z = 20) and the circle 6 on the side 1 mm below it; the boss's top end stays free
-/// (the chamfer steps in from the thread's face), so the groove runs out through the chamfer
-/// past the top. The result is the threaded boss kept within that cone (solid.cone, intersect:
-/// radius 5 + 21 = 26 at z = -1, its apex 26 above that, at z = 25), with the same faces.
+/// (the chamfer steps in from the thread's face), so the groove runs out a pitch past the
+/// side's end at z = 19, through the chamfer, to z = 20.75. The turns this run-out leaves out
+/// are centred above 20.75, and their lower edge clears the cone everywhere: at r = 6 it is at
+/// 19.98 (the cone is at 19 there), at r = 5 at 20.56 (the cone is at 20). The result is the
+/// threaded boss kept within that cone (solid.cone, intersect: radius 5 + 21 = 26 at z = -1, its
+/// apex 26 above that, at z = 25), with the same faces.
 #[test]
 fn a_chamfer_before_the_thread_on_a_boss_trims_the_thread_as_the_shafts_chamfer() {
     let boss = |chamfer: bool| {
