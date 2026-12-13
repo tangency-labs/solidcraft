@@ -1133,6 +1133,13 @@ mod local_operation {
 /// vertex's gap, 4.7505e-4 in both bodies (`base_geometry[267]`, `feature0_geometry[171]`,
 /// main 4.4536e-4), and three values of `feature0_geometry` move from main's 2.2107e-4 to
 /// 4.2002e-4. All are classed against main's values like any moved value.
+///
+/// `add_by_faces_extrusion` and `attributes_add_by_faces_extrusion` list 32 values each,
+/// 16 in each body, since #30942 extends a side whose rows are straight lines as Ruled
+/// instead of mirroring it (`surface::extend`). The two forms give the same lines, so only
+/// last bits move: each value is 1 or 2 ulps from main's, at 2.5, 5, 7.5 and 10 mm. 30 of
+/// the 32 come closer to those round coordinates, and two leave 10 by one ulp. Over the 32
+/// values the distance to the round coordinates goes from 8.0e-14 to 4.7e-14.
 mod feature_executive {
     use super::{certify_body, plain_digest, Class, FALSE_POSITIVES};
     use crate::units::blend_feature_executive::{result_breps, Runner};
