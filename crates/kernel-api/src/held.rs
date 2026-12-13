@@ -558,10 +558,26 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body under the affine `matrix` (4x4, by columns) the router does not move as a rigid
+    /// motion ([`HeldBody::moved`]): a mirror image, a scaling or a shear. Held by the kernel,
+    /// with its history over `[self]`
+    /// (each face from the face it is: a mirror image may number them afresh). What Mirror and a
+    /// scaled copy ask. `None`: the router maps the record.
+    fn transformed(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The body's volume, area and centre, integrated by its kernel on its exact faces: what
     /// measuring the body reads. `None`: the router integrates the record's (a fallback for a
     /// kernel outside solidcore).
     fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        None
+    }
+
+    /// The exact area (mm²) of face `face` (its [`HeldTopology`] id), as trimmed, to within
+    /// `accuracy` of it (relative), `Ok(None)` when the kernel cannot tell: what telling a face of
+    /// no area from a sliver asks. `None`: the router integrates the record's.
+    fn face_area(&self, _face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
         None
     }
 
@@ -593,6 +609,31 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// picked, to refuse rounding a join with nothing to round. `None`: the router reads the
     /// record's.
     fn edges_within(&self, _edges: &[u64], _angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        None
+    }
+
+    /// How far `point` is from the body's faces, each by its [`HeldTopology`] id: the exact
+    /// distance to the trimmed face (its rims included, never its display triangles), for every
+    /// face within `reach` of it, and perhaps others past the reach, but always the nearest face.
+    /// What finding the face a point lies on (a saved pick, a name's face) asks. `None`: the router
+    /// measures the record's.
+    fn face_distances(&self, _point: [f64; 3], _reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        None
+    }
+
+    /// Whether this body and `other` (both this kernel's) share no interior volume, certified:
+    /// `Some(true)` apart or touching flush with no overlap, `Some(false)` an overlap proved,
+    /// `None` undecided. What an interference or clearance check asks of each pair of parts.
+    /// `None` (the outer one): the router decides on the records, as for a body of another kernel.
+    fn interiors_disjoint(&self, _other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        None
+    }
+
+    /// The point of the faces `faces`, or else of the edges `edges` (its [`HeldTopology`] ids; one
+    /// list is empty), nearest `point`, on the exact trimmed faces or edges, and how far it is:
+    /// `Ok(None)` when it finds none. What following a picked place on a face asks. `None`: the
+    /// router measures the record's.
+    fn closest_to_point(&self, _point: [f64; 3], _faces: &[u64], _edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
         None
     }
 
