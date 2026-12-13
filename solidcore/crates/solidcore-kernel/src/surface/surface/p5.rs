@@ -2485,6 +2485,35 @@ fn surface_identical_solutions<O: SolutionObject>(
     // If the parent thinks they're identical, then they are.
     let (pair, preferred) = base.identical_solutions_in(sol1, sol2, domains)?;
     if pair == SolutionPairType::Identical {
+        // Not upstream (tangency-labs/solidcraft#29889): the parent calls two solutions
+        // identical when each parameter agrees within 1e-4 of its interval, which on a
+        // large curve or surface is far more than the solve's tolerance. A 40 m torus
+        // cut by a plane 2e-5 inside its seam's tangency crosses the seam at two points
+        // 1.39 apart, within that band in every parameter (1.75e-5 of the seam's [0, 1],
+        // 1.39 of the plane's 1.7e5): the second crossing replaced the first, and the
+        // curve through the first was traced without its start point. Two crossings of a
+        // curve and a surface are one point only where they are one point in space, so
+        // two single values whose surface points lie farther apart than the solve's
+        // tolerance stay distinct (as `classify_curve_surface_xsect_point_with` parts a
+        // tangent point from its band, tangency-labs/solidcraft#19692).
+        if require_single
+            && sol1.solution_type == SolutionType::SingleValue
+            && sol2.solution_type == SolutionType::SingleValue
+        {
+            if let Some(surf) = surface {
+                let uv1 = Point2::new(sol1.start.param(uv_at)?, sol1.start.param(uv_at + 1)?);
+                let uv2 = Point2::new(sol2.start.param(uv_at)?, sol2.start.param(uv_at + 1)?);
+                // (points that cannot be evaluated keep the parent's verdict)
+                if let (Some(pt1), Some(pt2)) = (
+                    ignored(surf.evaluate_point(k, uv1))?,
+                    ignored(surf.evaluate_point(k, uv2))?,
+                ) {
+                    if !pt1.closer_than(base.tolerance_3d, pt2) {
+                        return Ok((SolutionPairType::DiffParameters, None));
+                    }
+                }
+            }
+        }
         return Ok((pair, preferred));
     }
 
