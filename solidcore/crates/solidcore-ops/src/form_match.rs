@@ -1,6 +1,6 @@
 //! Pass ordered Match samples and their control responses to the kernel.
 use solidcore::eval::plan::SurfaceJet;
-use solidcore::geom::form_match as kernel;
+use solidcore::form_match as kernel;
 use solidcore_convert::{record_list, vec3};
 use solidcore_record::Vec3;
 
@@ -26,12 +26,12 @@ pub struct Jet {
 impl Jet {
     fn kernel(self) -> SurfaceJet {
         SurfaceJet {
-            point: vec3(self.point),
-            du: vec3(self.du),
-            dv: vec3(self.dv),
-            duu: vec3(self.duu),
-            duv: vec3(self.duv),
-            dvv: vec3(self.dvv),
+            point: self.point,
+            du: self.du,
+            dv: self.dv,
+            duu: self.duu,
+            duv: self.duv,
+            dvv: self.dvv,
         }
     }
 }

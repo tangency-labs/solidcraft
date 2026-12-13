@@ -1,6 +1,30 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+use crate::ui_kit::toast::{
+    self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
+    countdown_arc,
+};
+
+fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
+    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
+    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
+}
+
+fn paint_toast_with(
+    ui: &egui::Ui,
+    free: Rect,
+    text: String,
+    lead: ToastLead,
+    actions: &[(&str, ToastKind)],
+) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
+    let place = match ToastPlace::current(ui.ctx()) {
+        ToastPlace::Corner => toast::Place::Corner,
+        ToastPlace::Centre => toast::Place::Centre,
+    };
+    toast::show(ui, free, place, text, lead, actions, Default::default()).map(|shown| (shown.rect, shown.clicked, shown.buttons))
+}
+
 fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
 }
@@ -2248,7 +2272,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.preferences.escape_closes_analyses = escape_closes;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
@@ -2348,7 +2372,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
         // One tap, like ui.key, rather than a held Escape that makes the next press a repeat.
         let mut escape = crate::test_support::key(egui::Key::Escape);
         escape.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
-        let _output = h.ctx.run_ui(
+        let mut output = h.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(h.ctx.content_rect()),
                 time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2365,6 +2389,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
                 }
             },
         );
+        output.textures_delta.clear();
         assert!(passes >= 2, "the frame must actually repeat its layout");
         assert_eq!(h.app.session.status_items(), before, "{owner} owns one Escape over every pass");
         assert!(!h.app.prefs_window.shell.open && h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open);
@@ -2487,7 +2512,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
     let mut tap = crate::test_support::key(egui::Key::Escape);
     tap.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
     let mut passes = 0;
-    let _output = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(ctx.content_rect()),
             time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2505,6 +2530,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
             }
         },
     );
+    output.textures_delta.clear();
     assert!(passes >= 2, "the policy transition must actually cross a layout re-pass");
 }
 
@@ -3667,4 +3693,94 @@ fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fa
     h.app.set_status("Posted on a fresh app", false);
     h.frame();
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
+}
+
+/// Project to Surface keeps a curve picked from another sketch lit in the selection colour, as it
+/// does a curve of the open sketch, through the right-click that ends the picks (#15083).
+#[test]
+fn a_curve_picked_from_another_sketch_stays_lit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+    // On XZ the sketch's y runs along world -Z: l0 runs x -8..8 at z 10, y 40.
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.app.viewport.hover = None;
+    let proj = display_proj(&h.app);
+    let sel = Tokens::view().sel_edge;
+    let middle = proj.to_screen(cad_values::Vec3::new(0.0, 40.0, 10.0)).unwrap();
+    fn lit(shape: &Shape, sel: Color32, at: Pos2) -> bool {
+        let near =
+            |pts: &[Pos2]| pts.windows(2).any(|w| ((w[0].x + w[1].x) / 2.0 - at.x).abs() < 20.0 && ((w[0].y + w[1].y) / 2.0 - at.y).abs() < 20.0);
+        match shape {
+            Shape::LineSegment { points, stroke } => stroke.color == sel && stroke.width >= 3.0 && near(points),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == sel) && p.stroke.width >= 3.0 && near(&p.points),
+            Shape::Vec(shapes) => shapes.iter().any(|s| lit(s, sel, at)),
+            _ => false,
+        }
+    }
+    let paint = |h: &Harness| {
+        let tool = h.app.tool.clone().unwrap();
+        draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj))
+    };
+    assert!(!paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "nothing is picked yet");
+    h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l0"}).to_string());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
+    h.app.tool.as_mut().unwrap().picks.push("|".into());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
+}
+
+#[test]
+fn notices_stack_status_above_safe_graphics_in_both_placements() {
+    for place in [ToastPlace::Corner, ToastPlace::Centre] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.toast_place = place;
+        h.app.safe_graphics = true;
+        h.frames(3);
+        let alone = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        h.app.set_status("Opened", false);
+        h.frames(2);
+        let bottom = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        let top = crate::scenario::rect_of("toast").unwrap();
+        assert_eq!(alone, bottom);
+        assert!((bottom.top() - top.bottom() - Tokens::get().space_8).abs() < 0.01);
+        let alignment = match place {
+            ToastPlace::Corner => bottom.right() - top.right(),
+            ToastPlace::Centre => bottom.center().x - top.center().x,
+        };
+        assert!(alignment.abs() < 0.01);
+    }
+}
+
+#[test]
+fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    crate::viewport_status_fixture::control(&mut h.app, &json!({"preset":"row"})).unwrap();
+    h.app.viewport.gpu_preparing = true;
+    let reply = h.call("ui.describe", json!({"module":"viewport_overlay"}));
+    let module = &reply["result"]["modules"][0];
+    assert_eq!(module["role"], "viewport_overlay");
+    let children = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    let zebra = children.iter().find(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/status/")).unwrap();
+    assert_eq!(zebra["kind"]["status_item"]["value"]["msg"]["id"], "ui.viewport_status_stripes");
+    assert_eq!(zebra["hints"]["anchor"], json!({"viewport":"top_centre"}));
+    let statuses: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/fixture/")).collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["id"], "viewport_overlay/fixture/zebra");
+    assert_eq!(statuses[1]["kind"]["status_item"]["value"]["user"], "Z 20 mm");
+    assert!(statuses.iter().all(|n| n["hints"]["anchor"] == json!({"viewport":"top_centre"})));
+    let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
+    assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
+    assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
 }

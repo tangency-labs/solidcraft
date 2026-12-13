@@ -9,6 +9,13 @@ use solidcraft_engine::doc::FeatureKind;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String], at: Pos2) -> bool {
     match item.id.as_str() {
+        "component.update_links" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::network_prompt::update_links_for(app, Some(vec![component]));
+            } else {
+                crate::network_prompt::update_links(app);
+            }
+        }
         "parts.resize" => {
             if let Some(component) = id_of(p, "component") {
                 crate::dialogs_part_size::open(app, component);
@@ -32,6 +39,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.relinkSourceNames" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::start_with(app, component, None, true);
+            }
+        }
+        "ui.changeConfiguration" => {
+            if let (Some(component), Some(occurrence)) = (id_of(p, "component"), id_of(p, "occurrence")) {
+                crate::linked_source::start_configuration(app, component, occurrence);
             }
         }
         "ui.extractComponent" => {
@@ -171,9 +183,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let Some(path) = path else { return };
                 let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
-                    crate::toolbar::exported(app, &path, &result);
-                }
+                // Written on the file worker, as File › Export is.
+                crate::file_load::export(app, &path, params, false);
             });
         }
         "ui.groupFeatures" => {
@@ -252,7 +263,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::dialogs_move::open_on_occurrence(app, path, false);
             }
         }
-        "ui.canvasVisible" | "ui.canvasLocked" => drop(app.run("canvas.edit", p.clone())),
+        "ui.canvasVisible" | "ui.canvasLocked" => {
+            // One `canvas.edit` for each canvas, merged into one undo step.
+            let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+            for canvas in p.get("canvases").and_then(Value::as_array).into_iter().flatten() {
+                let mut params = p.clone();
+                if let Some(params) = params.as_object_mut() {
+                    params.remove("canvases");
+                    params.insert("canvas".into(), canvas.clone());
+                }
+                let _ = app.run("canvas.edit", params);
+            }
+            crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+        }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
                 let d = match item.id.as_str() {

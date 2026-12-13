@@ -7,6 +7,7 @@
 //! are ~1. Dragging an endpoint of `l1` must keep the sketch solved: the cursor may not leave the
 //! constraint manifold, and the rank analysis may not hide `l1`'s coupling below its tolerance.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -58,7 +59,7 @@ fn dragging_the_midpoint_line_end_keeps_the_sketch_solved() {
     assert!(rep.ok(), "the drag broke the sketch: {:?}", rep.failing);
     // `l1.end` stayed on the 50-degree line through the origin: the angle dimension held.
     let at = sk.points[e1].pos;
-    let off = (at.y.atan2(at.x) - 50f64.to_radians()).abs();
+    let off = (at.y.det_atan2(at.x) - 50f64.to_radians()).abs();
     assert!(off < 1e-3, "l1.end went to {at:?} (off its line by {off} rad)");
 }
 
@@ -94,7 +95,7 @@ fn an_angle_keeps_a_short_infinite_reference_horizontal_or_vertical() {
             let actual = (sk.points[end].pos - origin).normalized().expect("the reference retains a direction");
             assert!(actual.dist(direction) < 1e-6, "vertical={vertical}, length={length}: reference rotated to {actual:?}");
             let arm_direction = (sk.points[arm_end].pos - origin).normalized().unwrap();
-            let angle = actual.cross(arm_direction).atan2(actual.dot(arm_direction));
+            let angle = actual.cross(arm_direction).det_atan2(actual.dot(arm_direction));
             assert!((angle - 30f64.to_radians()).abs() < 1e-6, "the free line must satisfy the angle: {angle}");
         }
     }

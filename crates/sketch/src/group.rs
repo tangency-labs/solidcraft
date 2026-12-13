@@ -12,6 +12,7 @@
 //! its curves, its axis included, is held where it is. Closing it ([`Sketch::close_group`])
 //! captures the new shape into the same group, with the curves drawn while it was open as members.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -227,7 +228,7 @@ fn check_length(id: &str, l: f64) -> Result<()> {
 
 /// A tidy length near `l`: 1, 2 or 5 times a power of ten.
 pub(crate) fn tidy(l: f64) -> f64 {
-    let p = 10f64.powf(l.log10().floor());
+    let p = 10f64.det_powf(l.det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).min_by(|a, b| (a - l).abs().total_cmp(&(b - l).abs())).unwrap_or(l)
 }
 
@@ -1031,7 +1032,7 @@ impl Sketch {
         if l == axis || u.len2() <= 1e-24 || w.len2() <= 1e-24 {
             return None;
         }
-        let theta = (u.x * w.y - u.y * w.x).abs().atan2(u.dot(w));
+        let theta = (u.x * w.y - u.y * w.x).abs().det_atan2(u.dot(w));
         let mut candidates = vec![ConstraintKind::Parallel { a: l, b: axis }, ConstraintKind::Perpendicular { a: l, b: axis }];
         for value in [theta, std::f64::consts::PI - theta] {
             for flip in [false, true] {
