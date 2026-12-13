@@ -229,9 +229,9 @@ mod tests {
 
     /// A stored face or edge pick on a body a kernel outside the tree holds is checked by that
     /// kernel, within the allowance solidcore gives a pick on its own record (a thousandth of the
-    /// box diagonal, here 0.0374): on, near and off a face, an edge and a corner, as many faces
-    /// and edges keep the pick as on solidcore's box of the same corners, and the probe is never
-    /// asked for a record.
+    /// box diagonal, here 0.0374): on, near and off a face, an edge and a corner, and just past a
+    /// face's side (the face no longer keeps it, the edge does), as many faces and edges keep the
+    /// pick as on solidcore's box of the same corners, and the probe is never asked for a record.
     #[test]
     fn a_stored_pick_on_a_probe_box_is_checked_by_its_kernel() {
         use solidcraft_kernel_probe::ProbeBox;
@@ -250,6 +250,9 @@ mod tests {
             ([0.0, 0.0, 15.0], (2, 1)),
             ([0.02, 0.02, 15.0], (2, 1)),
             ([0.0, 0.0, 0.0], (3, 3)),
+            // Off the top face's side by 0.02: the side face and the edge keep it, the top does not.
+            ([-0.02, 10.0, 30.0], (1, 1)),
+            ([5.0, -0.03, 30.0], (1, 1)),
             ([5.0, 10.0, 15.0], (0, 0)),
         ];
         for (p, want) in cases {

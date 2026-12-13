@@ -384,6 +384,13 @@ impl HeldBody for ProbeBox {
         if !(point.iter().all(|v| v.is_finite()) && tolerance.is_finite() && tolerance >= 0.0) {
             return Some(Err(BackendError::Invalid("a point or tolerance that is not finite".into())));
         }
+        // On the face itself: its foot on the plane within the face's sides (as solidcore's trim
+        // test decides), then within `tolerance` of the plane.
+        let (a, _) = axis_side(f);
+        let within = (0..3).filter(|&k| k != a).all(|k| point[k] >= self.min[k] - TOLERANCE && point[k] <= self.max[k] + TOLERANCE);
+        if !within {
+            return Some(Ok(None));
+        }
         let near = self.face_nearest(f, point);
         Some(Ok((distance(near, point) <= tolerance).then_some(near)))
     }
