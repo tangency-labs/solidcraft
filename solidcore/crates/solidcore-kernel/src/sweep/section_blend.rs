@@ -16,6 +16,7 @@
 //! | [`section_frames`], [`FrameOptions`] | (none; SolidCraft's `section_frames`, `bridge::frames`) |
 //! | [`section_frames_outward`] | (none; the frames leaving each edge outward, for a blend between edges) |
 //! | [`point_frames`]   | (none; SolidCraft's `chain_frames`, a section with no face behind it) |
+//! | [`position_frames`] | (none; a section held by position alone, at stations given) |
 //! | [`open_section_turns`] | (none; SolidCraft's `open_sections`, the turn of each open section) |
 //!
 //! **The surface.** The sections run along u, each sampled at the same stations along v. Section
@@ -985,6 +986,33 @@ pub fn point_frames(points: &[Point3], leave: Vec3, stations: usize) -> Result<V
         });
     }
     Ok(out)
+}
+
+const OP_POSITIONS: &str = "sweep::section_blend::position_frames";
+
+/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
+/// one frame at each of `stations` as given, leaving along `leave` made a unit vector, with no
+/// bend.
+///
+/// # Errors
+/// `InvalidInput` for a `leave` that is not finite or has no length.
+pub fn position_frames(stations: &[Point3], leave: Vec3) -> Result<Vec<SectionFrame>> {
+    let invalid = |reason| SolidError::invalid_input(OP_POSITIONS, reason);
+    if !finite(leave) {
+        return Err(invalid("a leave direction that is not finite"));
+    }
+    let leave = leave
+        .unitize()
+        .map_err(|_| invalid("a leave direction of no length"))?;
+    Ok(stations
+        .iter()
+        .map(|&p| SectionFrame {
+            p,
+            leave,
+            bend: Vec3::ZERO,
+            bend_change: Vec3::ZERO,
+        })
+        .collect())
 }
 
 const OP_TURNS: &str = "sweep::section_blend::open_section_turns";

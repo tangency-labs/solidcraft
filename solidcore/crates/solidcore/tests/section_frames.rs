@@ -14,7 +14,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    open_section_turns, point_frames, section_frames, section_frames_outward, FrameOptions,
+    open_section_turns, point_frames, position_frames, section_frames, section_frames_outward,
+    FrameOptions,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -545,6 +546,35 @@ fn malformed_point_chains_are_refused() {
         point_frames(&[Point3::ZERO, Point3::ZERO], Vec3::Z, 5),
         "a chain of no length",
     );
+}
+
+/// A section held by position alone keeps its stations, leaves along the unit of `leave` and
+/// bends nowhere; a `leave` not finite or of no length is refused.
+#[test]
+fn position_frames_keep_their_stations_and_leave_along_a_unit_vector() {
+    let pts = [Point3::ZERO, Point3::new(1.0, 2.0, 3.0)];
+    let frames = position_frames(&pts, Vec3::new(0.0, 0.0, 5.0)).unwrap();
+    assert_eq!(frames.iter().map(|f| f.p).collect::<Vec<_>>(), pts.to_vec());
+    for f in &frames {
+        assert_eq!(f.leave, Vec3::Z);
+        assert_eq!((f.bend, f.bend_change), (Vec3::ZERO, Vec3::ZERO));
+    }
+    for (bad, why) in [
+        (
+            Vec3::new(f64::NAN, 0.0, 1.0),
+            "a leave direction that is not finite",
+        ),
+        (
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+            "a leave direction that is not finite",
+        ),
+        (Vec3::ZERO, "a leave direction of no length"),
+    ] {
+        match position_frames(&pts, bad) {
+            Err(SolidError::InvalidInput { reason, .. }) => assert_eq!(reason, why),
+            other => panic!("{other:?}: expected {why:?}"),
+        }
+    }
 }
 
 /// Four open sections up a ladder, the second and fourth drawn back: each of those is turned,

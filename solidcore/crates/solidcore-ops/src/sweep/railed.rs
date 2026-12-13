@@ -628,25 +628,25 @@ pub fn point_frames(
 }
 
 /// The frames of a cross-section held by position alone (an interior section, or an end at G0):
-/// one frame at each of `stations`, leaving along `leave` made a unit vector, with no bend. The
-/// stations are used as given; a section picked from a body's edges takes them from the chain.
+/// one frame at each of `stations`, leaving along `leave` made a unit vector, with no bend
+/// ([`solidcore::sweep::section_blend::position_frames`]). The stations are used as given; a
+/// section picked from a body's edges takes them from the chain.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `leave` that is not finite or has no length.
 pub fn position_frames(stations: &[[f64; 3]], leave: [f64; 3]) -> Result<Vec<BlendFrame>> {
-    let finite = leave.iter().all(|x| x.is_finite());
-    let unit = Vec3::new(leave[0], leave[1], leave[2]).unitize();
-    let unit = unit.map_err(|_| Error::Argument)?;
-    if !finite {
-        return Err(Error::Argument);
-    }
-    Ok(stations
-        .iter()
-        .map(|&p| BlendFrame {
-            p,
-            leave: [unit.x, unit.y, unit.z],
-            bend: [0.0; 3],
-            bend_change: [0.0; 3],
+    use solidcore::sweep::section_blend::position_frames as kernel_frames;
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let stations: Vec<Vec3> = stations.iter().map(|&p| v(p)).collect();
+    let frames = kernel_frames(&stations, v(leave)).map_err(|_| Error::Argument)?;
+    Ok(frames
+        .into_iter()
+        .map(|f| BlendFrame {
+            p: arr(f.p),
+            leave: arr(f.leave),
+            bend: arr(f.bend),
+            bend_change: arr(f.bend_change),
         })
         .collect())
 }
