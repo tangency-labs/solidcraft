@@ -602,8 +602,9 @@ impl<'a> Tree<'a> {
     }
 
     /// The press-in hardware of the parts `list` lists (#20112): the mounting holes each listed
-    /// part's sheet bodies still have, one for each hole, times the part's placements in the list,
-    /// gathered by kind, thread and length, in that order. A hole a later feature cut away is none.
+    /// part's sheet bodies still have, one for each hole, times the part's placements in the list
+    /// (each its typed number of pieces), gathered by kind, thread and length, in that order. A
+    /// hole a later feature cut away is none.
     pub fn press_in_hardware(&self, list: &Bom) -> Vec<HardwareCount> {
         let mut found: Vec<HardwareCount> = Vec::new();
         let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
@@ -620,7 +621,14 @@ impl<'a> Tree<'a> {
             {
                 placed.insert(*first, row.count);
             }
-            for (component, times) in placed {
+            for (component, placements) in placed {
+                // A placement of a part typed as a whole number of pieces is that many parts, as
+                // its row counts it; a length or a part fraction leaves it one.
+                let pieces = match self.amounts.get(&component) {
+                    Some(Some(Amount::Pieces(n))) if n.fract() == 0.0 => *n as u64,
+                    _ => 1,
+                };
+                let times = placements.saturating_mul(pieces);
                 let own = per_part.entry(component).or_insert_with(|| self.hardware_of(component));
                 for one in own.iter() {
                     HardwareCount::add(&mut found, one, one.count.saturating_mul(times));
@@ -931,11 +939,17 @@ impl<'a> Tree<'a> {
 
     /// What one body weighs, in grams: its volume, measured once for the model
     /// ([`ModelBody::volume`]), scaled by a body offset as the offset scales what is drawn (a
-    /// damaged file's scaled offset weighs what is drawn).
+    /// damaged file's scaled offset weighs what is drawn). A sheet's perforation holes, which its
+    /// body does not have, come off it, as the physical properties take them off; holes that
+    /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+        let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
+            Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
+            None => 0.0,
+        };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| v * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 

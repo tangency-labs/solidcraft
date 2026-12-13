@@ -533,7 +533,7 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let id = ui.scope_id().with("plugin-tabs");
             let mut active = ui.ctx().data_mut(|data| data.get_temp::<usize>(id).filter(|index| *index < tabs.len()).unwrap_or_default());
             let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_str()).collect();
-            crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() });
+            inset(ui, |ui| crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() }));
             ui.ctx().data_mut(|data| data.insert_temp(id, active));
             if let Some(tab) = tabs.get(active) {
                 draw_above(ui, panel, tab.child, actions, units, depth + 1, below);
@@ -558,16 +558,16 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
                 });
             }
         }
-        model::Widget::Toolbar(buttons) => {
+        model::Widget::Toolbar(buttons) => inset(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for spec in buttons {
                     button(ui, panel, spec, actions);
                 }
             });
-        }
-        model::Widget::Button(spec) => button(ui, panel, spec, actions),
+        }),
+        model::Widget::Button(spec) => inset(ui, |ui| button(ui, panel, spec, actions)),
         model::Widget::Table(spec) => above(ui, below, |ui| table(ui, panel, spec, actions, units)),
-        model::Widget::ItemList(spec) => {
+        model::Widget::ItemList(spec) => inset(ui, |ui| {
             let rows = panel.data.rows(&spec.bind);
             if rows.is_empty() {
                 ui.label(tr!("ui.plugin_panel_empty"));
@@ -602,12 +602,13 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
                     data.insert_temp(selected_id, selected);
                 }
             });
-        }
-        model::Widget::Form(spec) => form(ui, panel, spec, actions, units),
-        model::Widget::Text(text) | model::Widget::EmptyState(text) => {
-            ui.label(text);
-        }
-        model::Widget::Progress(path) => {
+        }),
+        model::Widget::Form(spec) => inset(ui, |ui| form(ui, panel, spec, actions, units)),
+        model::Widget::Text(text) | model::Widget::EmptyState(text) => inset(ui, |ui| {
+            let response = ui.label(text);
+            crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:text:{index}", panel.plugin, panel.panel.id), response.rect);
+        }),
+        model::Widget::Progress(path) => inset(ui, |ui| {
             let amount = match panel.data.get(path) {
                 Some(model::UiValue::Number(value)) => *value,
                 Some(model::UiValue::Integer(value)) => *value as f64,
@@ -616,12 +617,20 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let fraction = amount.clamp(0.0, 1.0) as f32;
             crate::ui_kit::progress(ui, &format!("plugin_panel:{}:{}", panel.plugin, panel.panel.id), fraction);
             ui.label(format!("{:.0} %", fraction * 100.0));
-        }
-        model::Widget::Controls(controls) => kit_controls(ui, panel, controls, actions),
-        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => {
+        }),
+        model::Widget::Controls(controls) => inset(ui, |ui| kit_controls(ui, panel, controls, actions)),
+        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
             ui.label(tr!("ui.plugin_panel_newer"));
-        }
+        }),
     });
+}
+
+/// Draws a widget that is not a table as far from the panel's sides as a table's card is
+/// (`ui_kit::table_custom`'s outer margin), so text, buttons and tables share one left and right
+/// edge instead of only the tables being set in (#29501).
+fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let side = solidcraft_theme::Tokens::get().space_12 as i8;
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(side, 0)).show(ui, add).inner
 }
 
 fn height_id(ui: &egui::Ui, child: u32) -> egui::Id {
