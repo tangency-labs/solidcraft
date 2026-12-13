@@ -67,6 +67,7 @@ pub mod held;
 pub mod history;
 pub mod hlr;
 pub mod import;
+pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
@@ -115,6 +116,7 @@ pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,
     LeftOut, StepImport, StepMetadata, StepNode,
 };
+pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};

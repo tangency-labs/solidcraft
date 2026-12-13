@@ -161,6 +161,30 @@ pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChec
 /// A body read from a STEP file, over this build's body.
 pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
 
+/// The kernel case of the failure `run` gives ([`solidcraft_kernel_api::KernelCase`]): the
+/// operation (the command `command`, run again with nothing taken from a cache) traced by the
+/// kernel that runs it, its failing call and the calls that made its operands written as one
+/// entry of that kernel's rig. `commit` names the build.
+///
+/// # Errors
+/// Why there is no case: the operation builds now, its failure is no kernel call's, or this build
+/// has no kernel that traces.
+pub fn kernel_case<T, E: std::fmt::Display>(
+    command: &str,
+    commit: &str,
+    run: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<solidcraft_kernel_api::KernelCase, String> {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::traced_case(command, commit, run)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = (command, commit, run);
+        Err("this build has no kernel that traces its operations".into())
+    }
+}
+
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
 /// dropped.
 #[cfg(feature = "solidcore")]
