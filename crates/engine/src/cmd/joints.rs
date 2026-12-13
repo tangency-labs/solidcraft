@@ -273,6 +273,8 @@ pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) 
         s.doc.occurrences.iter().filter(|o| components.contains(&o.component)).map(|o| o.id).collect();
     let moved = |occ: u64| moved_occurrences.contains(&occ);
     let worlds = std::cell::LazyCell::new(|| {
+        #[cfg(test)]
+        solve_counts::worlds_computed();
         // The first occurrence of an id is the one `occurrence_world` finds.
         let mut at = std::collections::HashMap::new();
         for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
@@ -4742,6 +4744,17 @@ pub(super) mod solve_counts {
     thread_local! {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         static COPIES: Cell<usize> = const { Cell::new(0) };
+        static WORLDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A pass over the whole design worked out where every placement is.
+    pub fn worlds_computed() {
+        WORLDS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The passes since the last call.
+    pub fn take_worlds() -> usize {
+        WORLDS.with(|c| c.replace(0))
     }
 
     /// `apply_solution` copied the design to write a solution to it.
