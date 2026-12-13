@@ -120,7 +120,7 @@ pub(super) fn field(ctx: &egui::Context, field: &mut Field<'_>, enabled: bool) {
 pub(super) fn block(ctx: &egui::Context, key: &str, title: &str, body: impl FnOnce()) {
     let opened = active(ctx, |p| {
         let Some(id) = fields::child(p.parent(), key) else { return false };
-        let kind = NodeKind::Group { purpose: GroupPurpose::Section, label: Some(Text::User(title.to_owned())), children: Vec::new() };
+        let kind = NodeKind::Group { purpose: GroupPurpose::Section, label: Some(fields::text(title)), children: Vec::new() };
         p.blocks.push(Node { id, kind, hints: Default::default() });
         true
     });
@@ -205,7 +205,7 @@ pub(crate) fn show<R>(
         p.phase = None;
         p.signal = None;
         p.previous.clear();
-        let kind = NodeKind::Group { purpose: GroupPurpose::Section, label: Some(Text::User(header.title.to_owned())), children: Vec::new() };
+        let kind = NodeKind::Group { purpose: GroupPurpose::Section, label: Some(fields::text(header.title)), children: Vec::new() };
         if let NodeKind::Group { children, .. } = std::mem::replace(&mut p.tree.root.kind, kind) {
             remember(children, &mut p.previous);
         }

@@ -5,8 +5,8 @@ use crate::tool_form::{Accessory as A, Content as C, Control as K, Element as E,
 use crate::ui_intent::{Availability, Cardinality, ChoiceOption, CommitPolicy, TextRole, ValueData as Data, ValueNode, ValueType as Ty};
 use std::ops::RangeInclusive;
 
-fn text(s: &str) -> Text {
-    Text::User(s.to_owned())
+pub(super) fn text(s: &str) -> Text {
+    Text::User(solidcraft_ui_text::tr_label(s).to_owned())
 }
 pub(super) fn deferred(label: &str) -> NodeKind {
     NodeKind::Deferred { key: label.to_owned(), placeholder: Some(text(label)) }
@@ -273,7 +273,8 @@ impl Panel {
                     .iter_mut()
                     .filter_map(|row| {
                         let id = child(&id, row.name)?;
-                        let kind = Binding { panel: self, id: &id, enabled, help: row.hint }.string(row.name, row.value, Ty::Expression, 4096);
+                        let label = format!("ui.weld.dim.{}", row.name);
+                        let kind = Binding { panel: self, id: &id, enabled, help: row.hint }.string(&label, row.value, Ty::Expression, 4096);
                         Some(Node { id, kind, hints: Default::default() })
                     })
                     .collect(),
@@ -311,7 +312,7 @@ impl Panel {
                 | A::Removable { label, summary: s, .. }
                 | A::Catalog { label, current: s, .. },
             )
-            | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: text(s) },
+            | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: Text::User((*s).to_owned()) },
             E::Accessory(A::GeometryPick(p, ..)) => deferred(p.label),
             E::Accessory(
                 A::ImageChoice { label, .. }

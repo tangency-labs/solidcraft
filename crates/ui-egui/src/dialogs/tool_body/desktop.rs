@@ -25,9 +25,8 @@ impl<'a> DesktopToolBody<'a> {
 impl ToolBody for DesktopToolBody<'_> {
     fn picks(&mut self, picks: Picks<'_>) {
         let range = picks.roles();
-        for (index, input) in range.clone().zip(picks.inputs()) {
-            placeholder(self.ui.ctx(), &format!("pick:{index}"), input.label);
-        }
+        // input_rows_range renders each visible pick as a GeometryPick field,
+        // which already supplies the adapter's node and stable draft ID.
         let show = |ui: &mut egui::Ui| input_rows_range(picks.dialog, ui, picks.session, self.names, range);
         match picks.layout {
             PickLayout::Inline => show(self.ui),

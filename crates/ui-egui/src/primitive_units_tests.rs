@@ -75,6 +75,20 @@ fn tool_form_tree(h: &Harness) -> Value {
     panel.clone()
 }
 
+// Check every text slot, including nested groups, choice labels and deferred placeholders.
+fn assert_resolved_tool_text(cmd: &str, value: &Value) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| assert_resolved_tool_text(cmd, item)),
+        Value::Object(object) => {
+            if let Some(text) = object.get("user").and_then(Value::as_str) {
+                assert!(!text.starts_with("ui."), "{cmd} exposed a message id: {text}");
+            }
+            object.values().for_each(|item| assert_resolved_tool_text(cmd, item));
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn tool_form_describes_open_tool_families() {
     for cmd in ["solid.box", "solid.fillet", "solid.hole", "weld.create", "sketch.mirror"] {
@@ -91,8 +105,32 @@ fn tool_form_describes_open_tool_families() {
             root["kind"]["group"]["children"].as_array().unwrap().iter().any(|n| !n["id"].as_str().unwrap().contains("footer:")),
             "{cmd}: {view}"
         );
+        assert_resolved_tool_text(cmd, root);
         let node: crate::ui_intent::Node = serde_json::from_value(root.clone()).unwrap();
-        assert!(crate::ui_intent::validate(&node).is_ok(), "{cmd}: {node:?}");
+        // Tree validation checks ID uniqueness, including nested groups.
+        if let Err(errors) = crate::ui_intent::validate(&node) {
+            panic!("{cmd}: {errors:?}");
+        }
+        let children = root["kind"]["group"]["children"].as_array().unwrap();
+        if cmd == "solid.box" {
+            for name in ["length", "width", "height", "body_name"] {
+                let id = format!("tool/{name}");
+                let field = children.iter().find(|n| n["id"] == id).unwrap();
+                assert_eq!(field["kind"]["value"]["label"]["user"], solidcraft_ui_text::tr_by_id(&format!("ui.{name}")));
+            }
+        }
+        let expected: &[&str] = match cmd {
+            "solid.box" => &["Point"],
+            "solid.fillet" => &["Edges"],
+            "solid.hole" => &["Face", "Reference 1", "Reference 2", "Target Bodies"],
+            _ => continue,
+        };
+        let picks: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("tool/pick")).collect();
+        assert_eq!(picks.len(), expected.len(), "{cmd}: {picks:?}");
+        for (i, label) in expected.iter().enumerate() {
+            assert_eq!(picks[i]["id"], format!("tool/pick_{i}"));
+            assert_eq!(picks[i]["kind"]["deferred"]["placeholder"]["user"], solidcraft_ui_text::tr_label(label));
+        }
     }
 }
 
