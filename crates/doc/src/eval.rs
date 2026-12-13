@@ -3970,6 +3970,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved extensions up to a body or face, in a design with placed components, stopped at
+        // the target's modelled place rather than where it is shown (#31347): they rebuild once.
+        "extend-up-to-shown-31347".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
@@ -7984,7 +7991,12 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
             if reads.all {
                 return false;
             }
-            reads.bodies.into_iter().collect()
+            let mut reads: Vec<String> = reads.bodies.into_iter().collect();
+            // A Thicken's slab is built from its sheets, which a pose-only feature can move too.
+            if let FeatureKind::Thicken { bodies, .. } = kind {
+                reads.extend(bodies.iter().map(|b| b.0.clone()));
+            }
+            reads
         }
         _ => return false,
     };

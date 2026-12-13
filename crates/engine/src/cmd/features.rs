@@ -1508,6 +1508,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
+    // With the history rolled back, a name a feature after the marker gives its body is numbered
+    // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
+    // the name and the later features that name it, and the later body would be renamed.
+    let later = super::clipboard::later_body_names(s);
+    if !later.is_empty() {
+        let state = s.model.state();
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
+            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            taken.push(n.clone());
+        }
+    }
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
@@ -4098,6 +4110,11 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     // A body that is one of several placements of a part is made independent first, so the
     // combine takes this placement only.
     let (target, tools, made_independent) = separate_placements(s, cmd, &target, tools, keep_tools, op == Operation::Join)?;
+    // The copies now precede the suppressed Combine. Its replacement and any transfer
+    // of the result to a new component belong after that slot.
+    if let Some(at) = s.redefining.and_then(|id| s.doc.feature_index(id)) {
+        s.doc_mut().marker = Some(at + 1);
+    }
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
@@ -4896,7 +4913,7 @@ fn finish_pattern(
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
-    let previous = s.pattern_edit.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
+    let previous = s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
@@ -4978,7 +4995,7 @@ fn finish_pattern(
     // pattern made with a component placed moved or turned active: its feature goes into that
     // component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
-    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
     let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.

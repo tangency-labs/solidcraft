@@ -1043,7 +1043,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 base_layer
             };
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     shaped.push(DxfEntity { layer: layer.into(), shape });
                 }
                 continue;
@@ -1128,7 +1128,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     entities.push(DxfEntity { layer: base_layer.into(), shape });
                 }
                 continue;
@@ -1192,7 +1192,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
 /// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
 /// scaled to the file's unit. A curve that ends where it starts goes as a closed path, so a whole
 /// ellipse can be one ELLIPSE.
-fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, scale: f64) -> Result<Vec<solidcraft_io::DxfShape>> {
+pub(super) fn curve_dxf_shapes(
+    cmd: &str,
+    sk: &Sketch,
+    i: usize,
+    style: solidcraft_io::DxfPathStyle,
+    scale: f64,
+) -> Result<Vec<solidcraft_io::DxfShape>> {
     let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
     match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => return Ok(vec![solidcraft_io::DxfShape::Line(pt(*a), pt(*b))]),
@@ -1207,7 +1213,7 @@ fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, s
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&segs), style)
     };
     let id = sk.curves.get(i).map_or("?", |c| c.id.as_str());
-    Ok(shapes.map_err(|e| EngineError::Other(format!("sketch.export_dxf: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
+    Ok(shapes.map_err(|e| EngineError::Other(format!("{cmd}: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
 }
 
 fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
