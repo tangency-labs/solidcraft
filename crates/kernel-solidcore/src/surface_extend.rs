@@ -5,7 +5,9 @@
 //!
 //! - natural: the surface itself continued (a B-spline's end spans as their own polynomials,
 //!   which keeps a plane, a cylinder or any conic section on itself);
-//! - tangent: continued tangent to the surface across the edge (G1);
+//! - tangent: continued flat, tangent to the surface across the edge (G1): each line of the
+//!   surface across the edge goes on straight along its tangent there (solidcore's Ruled
+//!   continuation), so a bent surface runs off straight instead of curling back;
 //! - curvature: continued keeping the surface's curvature across the edge too (G2).
 //!
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
@@ -80,7 +82,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// Continued tangent to the surface across the edge (G1).
+    /// Continued flat, tangent to the surface across the edge (G1): straight along the
+    /// surface's tangent there, never bending.
     Tangent,
     /// Continued keeping the surface's curvature across the edge (G2).
     Curvature,
@@ -468,7 +471,9 @@ fn edge_middle(r: &brep::Brep, e: usize) -> Result<Vec3> {
 fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
     let how = match mode {
         ExtendMode::Natural => Continuation::Natural,
-        ExtendMode::Tangent => Continuation::Tangent,
+        // Tangent goes on flat, straight along the surface's tangent across the edge: the
+        // mirrored run-off (SMLib's Tangent) bends back the way the surface came.
+        ExtendMode::Tangent => Continuation::Ruled,
         ExtendMode::Curvature => Continuation::Curvature,
         ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
     };

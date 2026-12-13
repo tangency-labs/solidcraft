@@ -133,6 +133,7 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
+        Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet(sheet, &order, edge, distance, how))
 }

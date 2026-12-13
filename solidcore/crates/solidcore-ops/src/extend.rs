@@ -64,6 +64,9 @@ pub enum Continuation {
     Tangent,
     /// Curvature continuous.
     Curvature,
+    /// Tangent continuous and flat: each row goes on straight along its end tangent, so the
+    /// extension does not bend back the way a mirrored (Tangent) one does.
+    Ruled,
 }
 
 /// Points sampled along a side to find whether an edge runs along all of it.
@@ -341,6 +344,7 @@ pub fn extend_sheet(
         Continuation::Natural => Continuity::Natural,
         Continuation::Tangent => Continuity::Tangent,
         Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
     };
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {

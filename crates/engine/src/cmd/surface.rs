@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -4469,7 +4469,9 @@ mod tests {
     /// strip stays one face. The distance is measured across the surface (the run-off's section
     /// is 5 long, whatever its curvature) and the strip is its section swept 20 along z, so each
     /// run-off adds 5 × 20: 10 · π/2 · 20 + 100 = 414.159265, exact to 1e-6. Areas are SMLib's,
-    /// integrated on the exact surfaces. Undo, redo and reopening; the default saves nothing new.
+    /// integrated on the exact surfaces. Tangent goes on flat: the side at (0, 10) leaves along
+    /// -x, so its run-off is the plane y = 10 out to x = -5; curvature bends on round the axis,
+    /// short of x = -5 and below y = 10. Undo, redo and reopening; the default saves nothing new.
     #[test]
     fn extend_a_cylinder_strip_every_way() {
         let pi = std::f64::consts::PI;
@@ -4500,6 +4502,12 @@ mod tests {
             let want = 10.0 * pi / 2.0 * 20.0 + 5.0 * 20.0;
             // SMLib's area, integrated on the exact surface to 1e-8: the run-off is exactly 5 long.
             assert!((area(&s, "Strip") - want).abs() < want * 1e-6, "{mode}: {} vs {want}", area(&s, "Strip"));
+            let bb = bbox(&s, "Strip");
+            if mode == "tangent" {
+                assert!((bb.min.x + 5.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "tangent runs off flat: {bb:?}");
+            } else {
+                assert!(bb.min.x > -5.0 + 0.1, "curvature bends on: {bb:?}");
+            }
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             assert!((area(&cold, "Strip") - area(&s, "Strip")).abs() < 1e-9, "{mode}");
             run(&mut s, "edit.undo", json!({}));
@@ -4921,7 +4929,7 @@ mod tests {
     }
 
     /// A law extension refuses what it can't build, leaving the design as it was: an angle
-    /// without law, an angle at or past ±90° or not an angle (true, empty, too long), a strip
+    /// without law, an angle past ±90° or not an angle (true, empty, too long), a strip
     /// folding over itself (the cylinder's top arc leaning 60° in, 15 long, past its axis), a plane
     /// it never reaches, a whole body, the bounds.
     #[test]
@@ -4933,7 +4941,7 @@ mod tests {
         let top = [10.0 * (std::f64::consts::PI / 4.0).det_cos(), 10.0 * (std::f64::consts::PI / 4.0).det_sin(), 20.0];
         for p in [
             json!({"body": "Strip", "edges": [top], "distance": 5, "angle": "10 deg"}),
-            json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "90 deg"}),
+            json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "91 deg"}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "-95 deg"}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "5 mm"}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": true}),
@@ -4958,14 +4966,14 @@ mod tests {
     /// Law extension up to a face, as the Extend window sends it (#22415): the square sheet's edge
     /// at x = 10 at 30° up to a box's bottom face at z = 2 (its plane extended) stops the strip 4
     /// long: 100 + 10 × 4 = 140, its far edge at z = 2, x = 10 + 4 cos 30° = 13.464102. A refused
-    /// angle (90°) leaves the sheet's 100.
+    /// angle (100°) leaves the sheet's 100.
     #[test]
     fn extend_by_law_up_to_a_face() {
         let mut s = Session::default();
         square_sheet(&mut s);
         run(&mut s, "solid.box", json!({"corner": [30, -5, 2], "length": 5, "width": 20, "height": 10, "body_name": "Block"}));
         let before = s.doc.features.len();
-        let p = json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "90 deg"});
+        let p = json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "100 deg"});
         assert!(s.execute("surface.extend", &p).is_err(), "{p}");
         assert_eq!(s.doc.features.len(), before);
         assert!((area(&s, "Sheet") - 100.0).abs() < 1e-9);
@@ -4977,6 +4985,42 @@ mod tests {
         assert!((area(&s, "Sheet") - 140.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         let bb = bbox(&s, "Sheet");
         assert!((bb.max.z - 2.0).abs() < 1e-9 && (bb.max.x - (10.0 + 4.0 * 30f64.to_radians().det_cos())).abs() < 1e-9, "{bb:?}");
+    }
+
+    /// A perpendicular extension is a law strip at a right angle: the square sheet's edge at x = 10
+    /// with 90° stands up along the face's normal, a 10 × 5 wall to z = 5 (area 150, still at
+    /// x = 10); -90° hangs it below, to z = -5. On the quarter cylinder's straight side at (0, 10)
+    /// the wall stands along the surface's normal there (±y), at x = 0: one angle out to y = 15,
+    /// the other in to y = 5, inside the strip's own reach (its top y = 10).
+    #[test]
+    fn extend_perpendicular_stands_square_to_the_surface() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        for (angle, z) in [("90 deg", 5.0), ("-90 deg", -5.0)] {
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": angle}));
+            assert!((area(&s, "Sheet") - 150.0).abs() < 1e-9, "{angle}: {}", area(&s, "Sheet"));
+            let bb = bbox(&s, "Sheet");
+            let (lo, hi) = if z > 0.0 { (0.0, z) } else { (z, 0.0) };
+            assert!((bb.max.x - 10.0).abs() < 1e-9 && (bb.min.z - lo).abs() < 1e-9 && (bb.max.z - hi).abs() < 1e-9, "{angle}: {bb:?}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Sheet") - area(&s, "Sheet")).abs() < 1e-9, "{angle}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let mut s = Session::default();
+        quarter_cylinder(&mut s, "Strip");
+        let pi = std::f64::consts::PI;
+        let mut tops = Vec::new();
+        for angle in ["90 deg", "-90 deg"] {
+            run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[0, 10, 10]], "distance": 5, "mode": "law", "angle": angle}));
+            let want = 10.0 * pi / 2.0 * 20.0 + 5.0 * 20.0;
+            assert!((area(&s, "Strip") - want).abs() < want * 1e-6, "{angle}: {} vs {want}", area(&s, "Strip"));
+            let bb = bbox(&s, "Strip");
+            assert!(bb.min.x.abs() < 1e-6, "the wall stays at x = 0: {angle}: {bb:?}");
+            tops.push(bb.max.y);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        tops.sort_by(f64::total_cmp);
+        assert!((tops[0] - 10.0).abs() < 1e-6 && (tops[1] - 15.0).abs() < 1e-6, "{tops:?}");
     }
 
     /// The planned surface commands are registered but refuse to run: disabled with the
