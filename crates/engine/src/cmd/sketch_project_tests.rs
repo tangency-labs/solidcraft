@@ -1624,6 +1624,86 @@ fn drawing_on_a_model_vertex_projects_it() {
     assert!(si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "point_on_curve"), "{si}");
 }
 
+/// A model vertex or edge snapped to while drawing in a sketch of a moved and turned part, or
+/// given as a constraint's operand there, is picked where the world shows it, as
+/// `sketch.project`'s references are: it lands on that corner and that edge. They used to be
+/// looked for at the world point in the part's own frame, and were refused ("the vertex no
+/// longer exists").
+#[test]
+fn drawing_on_a_model_vertex_of_a_moved_part_projects_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 1, 0], "angle": "30 deg", "origin": [40, 0, 0]}));
+    let frame = s.active_component_frame();
+    let world = |x: f64, y: f64, z: f64| {
+        let p = solidcraft_doc::apply_point(&frame, cad_values::Vec3::new(x, y, z));
+        [p.x, p.y, p.z]
+    };
+    // The part's own XY plane: its top corner (30, 20, 10) projects to (30, 20) there, and a
+    // point on its top front edge to the line y = 0.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let [x, y, z] = world(30.0, 20.0, 10.0);
+    for corner in [json!({"vertex": [x, y, z]}), json!(format!("vertex:{x},{y},{z}"))] {
+        let r = run(&mut s, "sketch.line", json!({"points": [corner, [60, 45]]}));
+        let l = ids(&r["curves"])[0].clone();
+        let si = inspect(&mut s);
+        let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == l).unwrap()["start"].clone();
+        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+        assert!(p["link"].is_string(), "{p}");
+        let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+        assert!((at[0] - 30.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{corner}: {at:?}");
+    }
+    let r = run(&mut s, "sketch.line", json!({"points": [{"on_edge": world(15.0, 0.0, 10.0)}, [15, -15]]}));
+    let l = ids(&r["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == l).unwrap()["start"].clone();
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+    let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+    assert!((at[0] - 15.0).abs() < 1e-6 && at[1].abs() < 1e-6, "{at:?}");
+    // A constraint's operand on the model is picked in the world alike: a point made coincident
+    // with the corner goes to (30, 20).
+    run(&mut s, "sketch.point", json!({"point": [3, 4], "id": "free"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "free", "b": {"vertex": [x, y, z]}}));
+    let si = inspect(&mut s);
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == "free").unwrap().clone();
+    let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+    assert!((at[0] - 30.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{at:?}");
+}
+
+/// A sketch on a face of a part's first placement reads the model where that placement is, even
+/// with another placement of the part active: a snap to the first placement's corner lands on it
+/// as it did before the other placement was activated.
+#[test]
+fn a_face_sketch_snaps_where_its_own_placement_is() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let other = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let first = s.doc.occurrences.iter().find(|o| o.id != other).unwrap().id;
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": first, "path": [first]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [15, 10, 10]}, "project_edges": false}));
+    let snapped = |s: &mut Session| {
+        let before: Vec<Value> = inspect(s)["points"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+        run(s, "sketch.point", json!({"point": {"vertex": [30, 20, 10]}}));
+        let si = inspect(s);
+        let p = si["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| !before.contains(&p["id"]) && p["link"].is_string())
+            .unwrap_or_else(|| panic!("{si}"))
+            .clone();
+        [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()]
+    };
+    let at_first = snapped(&mut s);
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": other, "path": [other]}));
+    let at_other = snapped(&mut s);
+    assert!((at_first[0] - at_other[0]).abs() < 1e-6 && (at_first[1] - at_other[1]).abs() < 1e-6, "{at_first:?} {at_other:?}");
+}
+
 #[test]
 fn fit_curves_to_a_mesh_section() {
     let mut s = Session::default();
@@ -1638,6 +1718,42 @@ fn fit_curves_to_a_mesh_section() {
     assert_eq!(c["type"], "circle");
     assert!(c.get("link").is_none());
     assert!(s.execute("sketch.fit_curves_to_section", &json!({"body": "nope"})).is_err());
+}
+
+/// Fit Curves to Section takes a part's further placement by the name the world gives it, as
+/// Intersect does, and fits that placement's section. A 30 x 20 x 10 box in a part, placed again
+/// 50 mm up: the plane z = 55 crosses only the second placement, in a 30 x 20 rectangle. The name
+/// used to be refused ("no body `Body1 (Part:2)`").
+#[test]
+fn fit_curves_to_the_section_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 50]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 55}));
+    let r = run(&mut s, "sketch.fit_curves_to_section", json!({"body": "Body1 (Part:2)"}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 4, "{r}");
+    let si = inspect(&mut s);
+    assert!(si["links"].as_array().unwrap().is_empty(), "{si}");
+    let mut corners: Vec<[i64; 2]> = si["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"] != "origin")
+        .map(|p| [p["at"][0].as_f64().unwrap().round() as i64, p["at"][1].as_f64().unwrap().round() as i64])
+        .collect();
+    corners.sort();
+    corners.dedup();
+    assert_eq!(corners, [[0, 0], [0, 20], [30, 0], [30, 20]], "{si}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A move not yet captured counts too: the first placement moved up to z = 100, uncaptured,
+    // is fitted where it is shown, on the plane z = 105.
+    let first = s.doc.occurrences.iter().map(|o| o.id).min().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [0, 0, 100], "capture": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 105}));
+    let r = run(&mut s, "sketch.fit_curves_to_section", json!({"body": "Body1"}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 4, "{r}");
 }
 
 /// A 60 x 40 x 12 mm plate with its four upright edges rounded (radius 10), a boss of radius 12
@@ -6233,6 +6349,39 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
 }
 
+/// An open spline edge: a D (an open fit spline closed by a line) extruded 10, the spline's top
+/// edge rounded r 2. Its traced rails run past the edge's vertices; the round is built on the run
+/// of the profile they cover, so its rim on the top face is one compact spline (the traced build
+/// gave 193 and 199 control points to the two edges along the spline), the offset of the profile
+/// by the radius, and a sketch on the top face finds the one region inside it.
+#[test]
+fn a_filleted_open_spline_edges_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 14], [30, 20], [50, 12], [60, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new_body", "body_name": "D"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 20, 10]], "radius": 2}));
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "D").unwrap();
+    let record = body.body.record();
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let rim = record.edges.iter().find(|e| on_top(e) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    assert!(rim_points < 193 / 2, "the rim holds {rim_points} control points");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 5, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{}", si["profiles"]);
+}
+
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
 /// sketch Top on its top face holding the rim as the two splines s1 and s2 (the budget split the
 /// rail), and Extrude2, a 3 mm boss on the profile named by exactly those curves. The rim is read
@@ -7309,4 +7458,65 @@ fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
     let (end, point, after) = last(&s);
     assert_eq!(after, count, "the constraint is kept");
     assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
+}
+
+/// Offset Curve from an imported ellipse rim (#31155). The edge picked, its nearest point (where
+/// the link finds the edge again) and the side come from the curve closest-point query on the
+/// edge's parameter curve, which #31155 answers with the certified ellipse method for an ellipse
+/// record. An imported ELLIPSE edge keeps its ellipse as its curve but is parameterised on its
+/// NURBS form, and that form is what the query gets, so this offset is unchanged by it (checked
+/// bit for bit against main). `elliptic_segment.step`: the part of a 10 x 6 elliptic cylinder
+/// (about the z axis, 5 high) past x = 5. Offset 1 mm into its top from the elliptic rim: on a
+/// plane the offset is the ordinary one, so every point of it lies 1 from the rim (Eberly's
+/// distance) within the fit's tolerance, and the edge point is the rim point picked. The run
+/// prints the result bit for bit (`OFFSET-RESULT`), so main and a branch can be compared.
+#[test]
+fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
+    use cad_geom::ellipse_distance::Ellipse;
+    use solidcraft_kernel::curves::{CurveAt, CurveOrder, curve_at};
+    use solidcraft_sketch::LinkSource;
+    let dir = std::env::temp_dir().join(format!("solidcraft-offset-ellipse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("elliptic_segment.step");
+    std::fs::write(&path, include_str!("../../../../tests/step-regressions/elliptic_segment.step")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| !b.body.is_mesh()).expect("the part");
+    let kind = |c: &solidcraft_kernel::api::record::brep::Curve| serde_json::to_value(c).ok().and_then(|v| v["kind"].as_str().map(str::to_owned));
+    let rims: Vec<_> = body.body.record().edges.iter().filter(|e| kind(&e.curve).as_deref() == Some("ellipse")).collect();
+    let forms: Vec<_> = rims.iter().filter_map(|e| kind(e.parameters())).collect();
+    eprintln!("OFFSET-KINDS rims {} parameterised on {forms:?}", rims.len());
+    assert!(rims.len() == 2 && forms.iter().all(|k| k == "rational_spline"), "two ellipse rims on their NURBS forms: {forms:?}");
+    let rim =
+        Ellipse { center: cad_values::Vec3::new(0.0, 0.0, 5.0), u: cad_values::Vec3::new(10.0, 0.0, 0.0), v: cad_values::Vec3::new(0.0, 6.0, 0.0) };
+    let on_rim = cad_values::Vec3::new(10.0 * 30f64.to_radians().det_cos(), 6.0 * 30f64.to_radians().det_sin(), 5.0);
+    let from = LinkSource::Edge { body: String::new(), at: on_rim };
+    let src = LinkSource::FaceOffset {
+        body: String::new(),
+        at: cad_values::Vec3::new(7.0, 0.0, 5.0),
+        from: Box::new(from),
+        distance: 1.0,
+        tolerance: None,
+    };
+    let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
+    let mut far = 0.0f64;
+    for (c, [lo, hi]) in &r.curves {
+        for k in 0..=64 {
+            let t = lo + (hi - lo) * f64::from(k) / 64.0;
+            let p = match curve_at(c, t, CurveOrder::Point).unwrap() {
+                Some(CurveAt::Point(p)) => p,
+                other => panic!("{other:?}"),
+            };
+            far = far.max((rim.nearest(p).dist(p) - 1.0).abs());
+        }
+    }
+    assert!(!r.curves.is_empty() && far <= solidcraft_sketch::FACE_OFFSET_TOLERANCE, "off by {far}: {r:?}");
+    let e = r.edge_at.expect("the edge point");
+    assert!(rim.nearest(e).dist(e) < 1e-9 && e.dist(on_rim) < 1e-9, "the edge point {e:?} is the rim point picked");
+    eprintln!(
+        "OFFSET-RESULT {}",
+        serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
+    );
 }

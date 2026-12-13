@@ -7,7 +7,9 @@
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
+use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+};
 use solidcore_record::projection::PlanarSpline;
 
 use crate::Backend;
@@ -152,6 +154,16 @@ pub trait Curves: Backend {
     fn plane_section(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<PlaneSection, CurveRefused>;
     /// The point of `curve` nearest `p`, within `tolerance`; `None` where the solve finds none.
     fn closest_point(&self, curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>, CurveRefused>;
+    /// The closest points of `ellipse` (an ellipse or circle record) over `range` of its
+    /// parameter and `target`, with whether they are proved closest and how much lower the true
+    /// distance could be. The search asks `cancelled` as it goes.
+    fn ellipse_closest(
+        &self,
+        ellipse: &Curve,
+        range: [f64; 2],
+        target: &EllipseTarget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EllipseClosest, CurveRefused>;
     /// The isolated points where `curve` over `interval` crosses `plane`.
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `a` and `b` cross within `tolerance`, in space or as seen `along` a direction.
