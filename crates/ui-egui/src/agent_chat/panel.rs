@@ -2234,6 +2234,8 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     let current = view.current.clone();
     // An advertised (even empty) config list replaces the older ACP model/mode pickers.
     let modern = chat.config_options.is_some();
+    let starting = chat.state() == State::Starting;
+    let show_connect = starting || !chat.state().running();
     ui.horizontal_wrapped(|ui| {
         let label = current.as_ref().map_or_else(
             || tr_by_id(if chat.detecting.is_some() { "ui.agent_chat_detecting" } else { "ui.agent_chat_none_found_short" }).to_string(),
@@ -2244,7 +2246,8 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         let mode_name = (!modern && !chat.modes.is_empty())
             .then(|| chat.modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone()));
         let mode_width = mode_name.as_deref().map(|name| picker_width(ui, name));
-        let w = (ui.available_width() - mode_width.map_or(4.0, |m| m + 46.0) - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
+        let connect_w = if show_connect { 96.0 } else { 0.0 };
+        let w = (ui.available_width() - connect_w - mode_width.map_or(4.0, |m| m + 46.0) - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
         let mut picked: Option<String> = None;
         let mut add = false;
         let combo = ui
@@ -2344,18 +2347,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                 None => {}
             }
         }
-    });
-    if let Some(warning) = &view.model_warning {
-        ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
-    }
-    if let Some(options) = chat.config_options.clone() {
-        config_selects(chat, ui, &options);
-    } else if let Some(entry) = current.as_ref() {
-        service_tier_picker(chat, ui, entry);
-    }
-    let starting = chat.state() == State::Starting;
-    if starting || !chat.state().running() {
-        ui.horizontal(|ui| {
+        if show_connect {
             let b = if starting {
                 ui_kit::button(ui, tr!("ui.agent_chat_stop"), ui_kit::Button::Normal).backing_on_hover_text(tr!("ui.agent_chat_stop_tip"))
             } else {
@@ -2366,7 +2358,15 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             if b.clicked() {
                 chat.actions.push(if starting { PanelAction::Disconnect } else { PanelAction::Connect });
             }
-        });
+        }
+    });
+    if let Some(warning) = &view.model_warning {
+        ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+    }
+    if let Some(options) = chat.config_options.clone() {
+        config_selects(chat, ui, &options);
+    } else if let Some(entry) = current.as_ref() {
+        service_tier_picker(chat, ui, entry);
     }
     if chat.state().shows_auth_status()
         && let Some(a) = &chat.auth_status
