@@ -7,12 +7,12 @@
 use serde_json::Value;
 
 use super::CommandSpec;
-use solidcraft_doc::display_state::NamedDisplayState;
+use solidcraft_doc::display_state::{DisplayScope, NamedDisplayState};
 
 use crate::params::{bad, str_};
 use crate::schema::display::{
     DisplayApplied, DisplayApplyParams, DisplayDeleteParams, DisplayDeleted, DisplayListParams, DisplayListResult, DisplayRenameParams,
-    DisplayRenamed, DisplaySaveParams, DisplaySaved,
+    DisplayRenamed, DisplaySaveParams, DisplayScopeParam, DisplaySaved,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SAVE_CONTRACT)
         .output(output_schema_for::<DisplaySaved>)
         .params(
-        "name? (replaces the state of that name, keeping its place in the list). Saves what is shown now and how the bodies look (colours, appearances); the camera is not stored, Named Views do that",
+        "name? (replaces the state of that name, keeping its place in the list), scope? (`all`, the default, or `configuration`: the active configuration's own state, offered only while it is active). Saves what is shown now and how the bodies look (colours, appearances); the camera is not stored, Named Views do that",
     ),
     CommandSpec::new("display.apply", "Apply Display State", crate::checked!("display.apply", apply))
         .icon("list")
@@ -60,20 +60,54 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only(),
 ];
 
-fn state_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
+/// Where the state `p.state` is: its scope and place in that scope's list.
+fn state_at(s: &Session, p: &Value, cmd: &str) -> Result<(DisplayScope, usize)> {
     let k = str_(p, "state").ok_or_else(|| bad(cmd, "`state` must be a display state name"))?;
-    s.doc.display_states.iter().position(|v| v.name == k).ok_or_else(|| bad(cmd, format!("no display state `{k}`")))
+    let (scope, _) = s.doc.find_display_state(k).ok_or_else(|| bad(cmd, format!("no display state `{k}`")))?;
+    let list = match scope {
+        DisplayScope::All => &s.doc.display_states,
+        DisplayScope::Configuration(id) => s.doc.config_display_states.get(&id).ok_or_else(|| bad(cmd, format!("no display state `{k}`")))?,
+    };
+    let i = list.iter().position(|v| v.name == k).ok_or_else(|| bad(cmd, format!("no display state `{k}`")))?;
+    Ok((scope, i))
+}
+
+fn scope_param(scope: DisplayScope) -> DisplayScopeParam {
+    match scope {
+        DisplayScope::All => DisplayScopeParam::All,
+        DisplayScope::Configuration(_) => DisplayScopeParam::Configuration,
+    }
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "display.save";
-    let n = s.doc.display_states.len();
+    let n = s.doc.visible_display_states().count();
+    let given = match p.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<DisplayScopeParam>(v.clone()).map_err(|_| bad(cmd, "`scope` must be `all` or `configuration`"))?),
+    };
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.len() <= 128 => n.to_string(),
         Some(_) => return Err(bad(cmd, "`name` is too long")),
-        None => (n + 1..).map(|k| format!("Display State{k}")).find(|x| !s.doc.display_states.iter().any(|v| v.name == *x)).unwrap_or_default(),
+        None => (n + 1..).map(|k| format!("Display State{k}")).find(|x| s.doc.find_display_state(x).is_none()).unwrap_or_default(),
     };
-    if n >= 1000 && !s.doc.display_states.iter().any(|v| v.name == name) {
+    // A state of that name keeps its scope; a new one is every configuration's unless asked.
+    let existing = s.doc.find_display_state(&name).map(|(scope, _)| scope);
+    let scope = match (existing, given) {
+        (Some(have), Some(want)) if scope_param(have) != want => {
+            return Err(bad(cmd, format!("a display state called `{name}` already exists for {}", if want == DisplayScopeParam::All { "the active configuration" } else { "every configuration" })));
+        }
+        (Some(have), _) => have,
+        (None, Some(DisplayScopeParam::Configuration)) => match s.doc.active_configuration_id() {
+            Some(id) => DisplayScope::Configuration(id),
+            None => return Err(bad(cmd, "`scope: configuration` needs an active configuration")),
+        },
+        (None, _) => DisplayScope::All,
+    };
+    if existing.is_none() && s.doc.display_state_name_taken(&name) {
+        return Err(bad(cmd, format!("another configuration has a display state called `{name}`")));
+    }
+    if n >= 1000 && existing.is_none() {
         return Err(bad(cmd, "too many display states"));
     }
     let snapshot = s.capture_visibility();
@@ -81,17 +115,21 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.doc_mut();
     // Updating a state keeps its place in the list.
     let state = NamedDisplayState { name: name.clone(), snapshot, appearances: Some(looks) };
-    match d.display_states.iter().position(|x| x.name == name) {
-        Some(i) => d.display_states[i] = state,
-        None => d.display_states.push(state),
+    let list = d.display_states_mut(scope);
+    match list.iter().position(|x| x.name == name) {
+        Some(i) => list[i] = state,
+        None => list.push(state),
     }
-    reply(cmd, DisplaySaved { state: name, param_warnings: Vec::new() })
+    reply(cmd, DisplaySaved { state: name, scope: scope_param(scope), param_warnings: Vec::new() })
 }
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "display.apply";
-    let i = state_index(s, p, cmd)?;
-    let state = s.doc.display_states[i].clone();
+    let (scope, i) = state_at(s, p, cmd)?;
+    let state = match scope {
+        DisplayScope::All => s.doc.display_states[i].clone(),
+        DisplayScope::Configuration(id) => s.doc.config_display_states[&id][i].clone(),
+    };
     // The visibility goes where `browser.visibility` puts it (the session's own lists), and the
     // looks into the design: the command's undo step covers both.
     s.apply_visibility(&state.snapshot);
@@ -103,13 +141,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "display.rename";
-    let i = state_index(s, p, cmd)?;
+    let (scope, i) = state_at(s, p, cmd)?;
     let name =
         str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
-    if s.doc.display_states.iter().enumerate().any(|(j, v)| j != i && v.name == name) {
+    // A name is used once, among every configuration's states and each configuration's own.
+    if name != str_(p, "state").unwrap_or_default() && s.doc.display_state_name_taken(name) {
         return Err(bad(cmd, format!("another display state is called `{name}`")));
     }
-    if let Some(v) = s.doc_mut().display_states.get_mut(i) {
+    if let Some(v) = s.doc_mut().display_states_mut(scope).get_mut(i) {
         v.name = name.to_string();
     }
     reply(cmd, DisplayRenamed { state: name.to_string(), param_warnings: Vec::new() })
@@ -117,11 +156,19 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "display.delete";
-    let i = state_index(s, p, cmd)?;
-    let v = s.doc_mut().display_states.remove(i);
+    let (scope, i) = state_at(s, p, cmd)?;
+    let v = s.doc_mut().display_states_mut(scope).remove(i);
+    // An empty list of a configuration is no list.
+    if let DisplayScope::Configuration(id) = scope {
+        if s.doc.config_display_states.get(&id).is_some_and(Vec::is_empty) {
+            s.doc_mut().config_display_states.remove(&id);
+        }
+    }
     reply(cmd, DisplayDeleted { deleted: v.name, param_warnings: Vec::new() })
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    reply("display.list", DisplayListResult { states: s.doc.display_states.clone(), param_warnings: Vec::new() })
+    let configuration = s.doc.configs.active_row().map(|r| r.name.clone());
+    let configuration_states = s.doc.active_configuration_id().and_then(|id| s.doc.config_display_states.get(&id).cloned()).unwrap_or_default();
+    reply("display.list", DisplayListResult { states: s.doc.display_states.clone(), configuration, configuration_states, param_warnings: Vec::new() })
 }

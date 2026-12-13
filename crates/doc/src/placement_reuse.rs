@@ -1156,6 +1156,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         annotations: _,
         // Display states change no geometry.
         display_states: _,
+        config_display_states: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
         plugin_data_omissions: _,

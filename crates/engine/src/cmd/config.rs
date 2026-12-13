@@ -467,6 +467,8 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
+        // Its own display states go with it (#5309).
+        s.doc_mut().config_display_states.remove(&removed.id);
         return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {

@@ -198,6 +198,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.newView" => drop(crate::browser::save_view(app, None)),
         "ui.displaySave" => crate::browser::save_display_state(app, None),
+        "ui.displaySaveConfiguration" => crate::browser::save_display_state_in(app, None, true),
         "ui.displayUpdate" => {
             if let Some(v) = p.get("state").and_then(Value::as_str) {
                 crate::browser::save_display_state(app, Some(v));

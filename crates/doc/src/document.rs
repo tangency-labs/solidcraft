@@ -7185,6 +7185,12 @@ pub struct Document {
     /// Saving, updating, renaming and deleting them are undo steps, and so is applying one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_states: Vec<crate::display_state::NamedDisplayState>,
+    /// Display states that belong to one configuration (#5309), by the configuration row's id.
+    /// They are offered and applied while that configuration is active, next to `display_states`
+    /// (those of every configuration). Kept apart from `configs`, so saving one is never a change
+    /// to the model. A state of a deleted configuration is dropped with it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub config_display_states: std::collections::BTreeMap<u64, Vec<crate::display_state::NamedDisplayState>>,
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
@@ -7697,6 +7703,7 @@ impl Document {
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             display_states: Vec::new(),
+            config_display_states: std::collections::BTreeMap::new(),
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
@@ -7780,7 +7787,7 @@ impl Document {
             if let Some(c) = self.body_components.remove(old) {
                 self.body_components.insert(new.to_string(), c);
             }
-            for state in &mut self.display_states {
+            for state in self.display_states.iter_mut().chain(self.config_display_states.values_mut().flatten()) {
                 state.rename_body(old, new);
             }
         }

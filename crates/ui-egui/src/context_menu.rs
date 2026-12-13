@@ -286,15 +286,25 @@ fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value)
 /// The viewport menu's Display States submenu: save what is shown now, and switch to a saved state.
 fn display_states_item(app: &SolveApp) -> Item {
     let mut item = act("ui.displayStates", solidcraft_ui_text::tr("ui.displayStates"), "folder");
-    item.children.push(act("ui.displaySave", solidcraft_ui_text::tr("cmd.display_save"), "list"));
-    let states = &app.session.doc.display_states;
+    item.children.extend(display_save_items(app));
+    let states: Vec<_> = app.session.doc.visible_display_states().take(50).collect();
     if !states.is_empty() {
         item.children.push(Item::sep());
     }
-    for s in states.iter().take(50) {
+    for (_, s) in states {
         item.children.push(act("ui.displayApply", &s.name, "list").with(json!({ "state": s.name })));
     }
     item
+}
+
+/// The ways to save what is shown now: for every configuration, and (with one active) for the
+/// active configuration only (#5309).
+fn display_save_items(app: &SolveApp) -> Vec<Item> {
+    vec![
+        act("ui.displaySave", solidcraft_ui_text::tr("cmd.display_save"), "list"),
+        act("ui.displaySaveConfiguration", solidcraft_ui_text::tr("ui.displaySaveForConfiguration"), "list")
+            .on(app.session.doc.active_configuration_id().is_some()),
+    ]
 }
 
 /// A view action (`ui.*`).
@@ -882,7 +892,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
-        Target::DisplayStates => vec![act("ui.displaySave", solidcraft_ui_text::tr("cmd.display_save"), "list")],
+        Target::DisplayStates => display_save_items(app),
         Target::DisplayState { name } => crate::browser::display_state_items(name),
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
@@ -3938,7 +3948,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
         Target::DisplayStates => true,
-        Target::DisplayState { name } => doc.display_states.iter().any(|v| v.name == *name),
+        Target::DisplayState { name } => doc.find_display_state(name).is_some(),
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
@@ -4314,6 +4324,7 @@ mod tests {
             "ui.findJoint",
             "ui.newView",
             "ui.displaySave",
+            "ui.displaySaveConfiguration",
             "ui.displayUpdate",
             "ui.displayApply",
             "ui.saveSection",

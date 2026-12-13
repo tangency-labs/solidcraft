@@ -13,6 +13,22 @@ pub struct DisplaySaveParams {
     /// State" and the first number no state's name has.
     #[serde(default)]
     pub name: Option<String>,
+    /// Whose the new state is: `all` (every configuration's, the default) or `configuration` (the
+    /// active configuration's own: it is offered and applied only while that configuration is
+    /// active, and goes when the configuration is deleted). A state that exists keeps its scope
+    /// when it is replaced; naming another one is refused.
+    #[serde(default)]
+    pub scope: Option<DisplayScopeParam>,
+}
+
+/// Whose a display state is (#5309).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayScopeParam {
+    /// Every configuration's.
+    All,
+    /// The active configuration's own.
+    Configuration,
 }
 
 /// What `display.save` returns.
@@ -20,6 +36,8 @@ pub struct DisplaySaveParams {
 pub struct DisplaySaved {
     /// The name the state was kept under.
     pub state: String,
+    /// Whose the state is.
+    pub scope: DisplayScopeParam,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -104,9 +122,16 @@ pub struct DisplayStateEntry {
 /// What `display.list` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DisplayListResult {
-    /// The design's display states, in the order they were made.
+    /// The design's display states of every configuration, in the order they were made.
     #[schemars(with = "Vec<DisplayStateEntry>")]
     pub states: Vec<solidcraft_doc::display_state::NamedDisplayState>,
+    /// The name of the active configuration, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    /// The active configuration's own display states, in the order they were made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<DisplayStateEntry>")]
+    pub configuration_states: Vec<solidcraft_doc::display_state::NamedDisplayState>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

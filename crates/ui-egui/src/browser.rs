@@ -3261,7 +3261,7 @@ fn display_state_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
     if !open {
         return;
     }
-    let names: Vec<String> = app.session.doc.display_states.iter().map(|v| v.name.clone()).collect();
+    let names: Vec<String> = app.session.doc.visible_display_states().map(|(_, v)| v.name.clone()).collect();
     let active = app.session.active_display_state().map(str::to_string);
     let hint_on = solidcraft_ui_text::tr("ui.displayStateActive");
     let hint_off = solidcraft_ui_text::tr("ui.apply");
@@ -3305,7 +3305,14 @@ pub fn apply_display_state(app: &mut SolveApp, name: &str) {
 
 /// Save what is shown now as a display state (`name` replaces that state).
 pub fn save_display_state(app: &mut SolveApp, name: Option<&str>) {
-    if app.run("display.save", json!({ "name": name })).is_ok() {
+    save_display_state_in(app, name, false);
+}
+
+/// Save what is shown now as a display state; `configuration`: of the active configuration only,
+/// offered while it is active (#5309). A state that exists keeps its scope.
+pub fn save_display_state_in(app: &mut SolveApp, name: Option<&str>, configuration: bool) {
+    let scope = if configuration { Some("configuration") } else { None };
+    if app.run("display.save", json!({ "name": name, "scope": scope })).is_ok() {
         app.tree.collapsed.remove("displaystates");
         app.tree.expanded.insert("displaystates".into());
     }

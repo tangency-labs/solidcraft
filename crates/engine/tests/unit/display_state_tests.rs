@@ -215,3 +215,83 @@ fn a_state_keeps_the_looks_of_a_renamed_body() {
     let looks = s.doc.display_states[0].appearances.as_ref().unwrap();
     assert!(looks.bodies.contains_key("Renamed") && !looks.bodies.contains_key(&n[4]));
 }
+
+// ---- Display states of one configuration (#5309) ----
+
+fn two_configurations() -> (Session, Vec<String>) {
+    let (mut s, n) = session();
+    s.execute("config.row", &json!({"name": "A"})).unwrap();
+    s.execute("config.row", &json!({"name": "B"})).unwrap();
+    (s, n)
+}
+
+fn listed(s: &mut Session) -> (Vec<String>, Vec<String>) {
+    let r = s.execute("display.list", &json!({})).unwrap();
+    let names = |k: &str| r[k].as_array().map(|a| a.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default();
+    (names("states"), names("configuration_states"))
+}
+
+/// A configuration's own state is offered and applied only while that configuration is active;
+/// switching configuration neither applies nor drops it.
+#[test]
+fn a_configuration_has_display_states_of_its_own() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    hide(&mut s, &[&n[1]]);
+    let saved = s.execute("display.save", &json!({"name": "Lid off", "scope": "configuration"})).unwrap();
+    assert_eq!(saved["scope"], "configuration");
+    s.execute("display.save", &json!({"name": "Everywhere"})).unwrap();
+    assert_eq!(listed(&mut s), (vec!["Everywhere".to_string()], vec!["Lid off".to_string()]));
+    assert_eq!(s.active_display_state(), Some("Everywhere"), "the first of the states that match");
+
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    assert_eq!(listed(&mut s), (vec!["Everywhere".to_string()], vec![]));
+    assert!(s.execute("display.apply", &json!({"state": "Lid off"})).is_err(), "another configuration's state is not on offer");
+    assert_eq!(s.doc.config_display_states.len(), 1, "but it is kept");
+
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+    s.execute("display.apply", &json!({"state": "Lid off"})).unwrap();
+    assert_eq!(hidden(&s), vec![n[1].clone()]);
+}
+
+/// `scope: configuration` needs an active configuration; a state keeps its scope when replaced.
+#[test]
+fn a_configuration_state_needs_a_configuration_and_keeps_its_scope() {
+    let (mut s, _) = two_configurations();
+    assert!(s.execute("display.save", &json!({"name": "X", "scope": "configuration"})).is_err());
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    s.execute("display.save", &json!({"name": "X", "scope": "configuration"})).unwrap();
+    let again = s.execute("display.save", &json!({"name": "X"})).unwrap();
+    assert_eq!(again["scope"], "configuration", "an update keeps its scope");
+    assert!(s.execute("display.save", &json!({"name": "X", "scope": "all"})).is_err(), "naming another scope is refused");
+    assert_eq!(s.doc.config_display_states.values().map(Vec::len).sum::<usize>(), 1);
+}
+
+/// A name is used once among all of them, also across configurations that are not active.
+#[test]
+fn a_display_state_name_is_used_once_across_configurations() {
+    let (mut s, _) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    s.execute("display.save", &json!({"name": "Lid off", "scope": "configuration"})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    assert!(s.execute("display.save", &json!({"name": "Lid off"})).is_err());
+    s.execute("display.save", &json!({"name": "Other"})).unwrap();
+    assert!(s.execute("display.rename", &json!({"state": "Other", "name": "Lid off"})).is_err());
+}
+
+/// Deleting a configuration drops its states; undo brings both back. A body rename reaches them.
+#[test]
+fn a_deleted_configuration_takes_its_display_states_and_undo_returns_them() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    hide(&mut s, &[&n[0]]);
+    s.execute("display.save", &json!({"name": "Mine", "scope": "configuration"})).unwrap();
+    s.execute("body.rename", &json!({"body": &n[0], "name": "Renamed"})).unwrap();
+    let state = &s.doc.config_display_states.values().next().unwrap()[0];
+    assert!(state.snapshot.visibility.hidden_bodies.contains(&"Renamed".to_string()), "the state follows the rename");
+    s.execute("config.row", &json!({"name": "A", "delete": true})).unwrap();
+    assert!(s.doc.config_display_states.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.config_display_states.values().map(Vec::len).sum::<usize>(), 1);
+}

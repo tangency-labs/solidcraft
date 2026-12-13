@@ -5,6 +5,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -15,6 +16,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -25,6 +27,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -35,6 +38,7 @@
     "cmd.display_list": "Anzeigezustände auflisten",
     "cmd.display_rename": "Anzeigezustand umbenennen",
     "cmd.display_save": "Neuer Anzeigezustand",
+    "ui.displaySaveForConfiguration": "Neuer Anzeigezustand für diese Konfiguration",
     "ui.displayStateActive": "Aktiver Anzeigezustand",
     "ui.displayStates": "Anzeigezustände",
     "ui.displayUpdate": "Auf aktuelle Anzeige aktualisieren"
@@ -45,6 +49,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -55,6 +60,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -65,6 +71,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -75,6 +82,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -85,6 +93,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -95,6 +104,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -105,6 +115,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -115,6 +126,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -125,6 +137,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -135,6 +148,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -145,6 +159,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -155,6 +170,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -165,6 +181,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -175,6 +192,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -185,6 +203,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -195,6 +214,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -205,6 +225,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -215,6 +236,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -225,6 +247,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -235,6 +258,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -245,6 +269,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"
@@ -255,6 +280,7 @@
     "cmd.display_list": "List Display States",
     "cmd.display_rename": "Rename Display State",
     "cmd.display_save": "New Display State",
+    "ui.displaySaveForConfiguration": "New Display State for This Configuration",
     "ui.displayStateActive": "Active display state",
     "ui.displayStates": "Display States",
     "ui.displayUpdate": "Update to What Is Shown Now"

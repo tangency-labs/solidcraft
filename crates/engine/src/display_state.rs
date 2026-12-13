@@ -22,8 +22,8 @@ impl Session {
     /// looks of states that store them), if any.
     pub fn active_display_state(&self) -> Option<&str> {
         self.doc
-            .display_states
-            .iter()
+            .visible_display_states()
+            .map(|(_, d)| d)
             .find(|d| d.snapshot.matches(&self.visibility) && d.appearances.as_ref().is_none_or(|a| *a == self.doc.appearances))
             .map(|d| d.name.as_str())
     }

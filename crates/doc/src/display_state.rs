@@ -60,3 +60,48 @@ impl NamedDisplayState {
         }
     }
 }
+
+/// Whose a display state is: every configuration's, or one configuration's (#5309).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayScope {
+    All,
+    /// The configuration row with this id.
+    Configuration(u64),
+}
+
+impl crate::Document {
+    /// The id of the active configuration's row, when there is one.
+    pub fn active_configuration_id(&self) -> Option<u64> {
+        self.configs.active_row().map(|r| r.id)
+    }
+
+    /// The display states on offer now: those of every configuration, then those of the active
+    /// configuration. A name is used once among them.
+    pub fn visible_display_states(&self) -> impl Iterator<Item = (DisplayScope, &NamedDisplayState)> {
+        let own = self.active_configuration_id().and_then(|id| self.config_display_states.get(&id).map(|v| (id, v)));
+        self.display_states
+            .iter()
+            .map(|s| (DisplayScope::All, s))
+            .chain(own.into_iter().flat_map(|(id, v)| v.iter().map(move |s| (DisplayScope::Configuration(id), s))))
+    }
+
+    /// The display state on offer with this name, and whose it is.
+    pub fn find_display_state(&self, name: &str) -> Option<(DisplayScope, &NamedDisplayState)> {
+        self.visible_display_states().find(|(_, s)| s.name == name)
+    }
+
+    /// Does any display state have this name, among every configuration's and each configuration's
+    /// own (also those of configurations that are not active)? A name is used once, so a state
+    /// can always be found by it.
+    pub fn display_state_name_taken(&self, name: &str) -> bool {
+        self.display_states.iter().chain(self.config_display_states.values().flatten()).any(|s| s.name == name)
+    }
+
+    /// The list that holds the states of `scope`, for changing them.
+    pub fn display_states_mut(&mut self, scope: DisplayScope) -> &mut Vec<NamedDisplayState> {
+        match scope {
+            DisplayScope::All => &mut self.display_states,
+            DisplayScope::Configuration(id) => self.config_display_states.entry(id).or_default(),
+        }
+    }
+}
