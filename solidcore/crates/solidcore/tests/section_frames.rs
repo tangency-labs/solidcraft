@@ -635,10 +635,7 @@ fn malformed_position_queries_are_refused() {
         section_positions(&k, &b, &[top_front], Vec3::ZERO, 5),
         "a leave direction of no length",
     );
-    invalid(
-        section_positions(&k, &b, &[], Vec3::Y, 5),
-        "an empty chain",
-    );
+    invalid(section_positions(&k, &b, &[], Vec3::Y, 5), "an empty chain");
     invalid(
         section_positions(&k, &b, &[top_front, bottom_back], Vec3::Y, 5),
         "a chain whose edges do not join end to start",

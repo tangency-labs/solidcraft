@@ -674,8 +674,13 @@ pub fn section_positions_ordered(
             chain.push(e);
         }
         Ok(
-            match kernel_positions(k, b, &chain, Vec3::new(leave[0], leave[1], leave[2]), stations)
-            {
+            match kernel_positions(
+                k,
+                b,
+                &chain,
+                Vec3::new(leave[0], leave[1], leave[2]),
+                stations,
+            ) {
                 Ok(frames) => Ok(frames
                     .into_iter()
                     .map(|f| BlendFrame {

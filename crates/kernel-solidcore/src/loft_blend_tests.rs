@@ -519,7 +519,8 @@ fn a_section_held_by_position_sits_on_the_stations_its_frames_read() {
         .unwrap()
         .remove(0);
     let k = std::f64::consts::FRAC_1_SQRT_2;
-    let rim: Vec<Vec3> = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].iter().map(|&(a, b)| Vec3::new(20.0 * k * a, 10.0 * k * b, h)).collect();
+    let rim: Vec<Vec3> =
+        [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].iter().map(|&(a, b)| Vec3::new(20.0 * k * a, 10.0 * k * b, h)).collect();
 
     // A wall of three cubic spans, closed by lines; its top edge.
     let spans = [
@@ -549,7 +550,9 @@ fn a_section_held_by_position_sits_on_the_stations_its_frames_read() {
     let mid = 35.0 + 5.0 * (quarter / 2.0).det_cos();
     let line_arc_line = [Vec3::new(40.0, 7.5, h), Vec3::new(mid, 15.0 + 5.0 * (quarter / 2.0).det_sin(), h), Vec3::new(17.5, 20.0, h)];
 
-    for (name, body, picks) in [("ellipse rim", &ellipse, &rim[..]), ("spline wall edge", &wall, &edge[..]), ("line, arc, line", &plate, &line_arc_line[..])] {
+    for (name, body, picks) in
+        [("ellipse rim", &ellipse, &rim[..]), ("spline wall edge", &wall, &edge[..]), ("line, arc, line", &plate, &line_arc_line[..])]
+    {
         let leave = Vec3::new(0.0, 0.0, 1.0);
         let frames = section_frames(body, picks, leave, 33).unwrap();
         let held = section_positions(body, picks, leave, 33).unwrap();
