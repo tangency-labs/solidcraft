@@ -313,6 +313,8 @@ pub struct FilletCorner {
     /// Such a cap has an edge for each piece, four or five in all
     /// ([`FilletCorner::turned_back_cap`]).
     pub(crate) turned_back_arcs: [Option<EdgeId>; 2],
+    /// The cap follows this boundary of the continued end face, up to the rail crossing.
+    pub(crate) continued_foot: Option<Box<(EdgeId, Curve)>>,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
     /// Roll-over ([`crate::blend::blend_corner::rollover`]), the concave chain's: a rail end
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
@@ -707,6 +709,7 @@ impl FilletCorner {
             tight_corner: None,
             end_cap: None,
             turned_back_arcs: [None, None],
+            continued_foot: None,
             roll_over: false,
             seam_short_of_rails: None,
             seam_cap: None,

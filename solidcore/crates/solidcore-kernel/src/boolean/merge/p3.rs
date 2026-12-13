@@ -359,7 +359,10 @@ impl BooleanDriver for DependencyMerge {
             ));
         };
         engine.intersector.set_intersect_lamina_edges(*lamina_edges);
-        engine.intersector.recheck_difference_regions = operation == BooleanOperation::Difference;
+        engine.intersector.recheck_mated_regions = matches!(
+            operation,
+            BooleanOperation::Difference | BooleanOperation::Intersection
+        );
         let mut kernels = BooleanKernels {
             primary: k,
             other: None,

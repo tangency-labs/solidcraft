@@ -164,13 +164,21 @@ impl PlannedChamferRing {
     /// Those of the edits.
     pub fn remove(mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         if self.0.opened_chamfer_supports {
-            Context::with_committed_notifications(k, |k| {
-                b.with_rollback_untouched(|b| self.0.do_removal(k, b), Result::is_ok)
-            })
+            commit_ring_removal(k, b, |k, b| self.0.do_removal(k, b))
         } else {
             self.0.do_removal(k, b)
         }
     }
+}
+
+fn commit_ring_removal(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edit: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
+) -> Result<()> {
+    Context::with_committed_notifications(k, |k| {
+        b.with_rollback_untouched(|b| edit(k, b), Result::is_ok)
+    })
 }
 
 /// `lNumSamples`: the samples taken along each rail.
@@ -863,18 +871,29 @@ impl RingFilletRemoval {
     }
 
     /// `RemoveFace`: collects the ring's topology, intersects the tangent surfaces,
-    /// finds the side edges' extensions, then edits the B-rep.
+    /// finds the side edges' extensions, then edits the B-rep. A failed chamfer
+    /// removal restores the input topology and geometry and discards edit notifications.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for a face that is not a removable ring fillet or when the sharp edge
     /// cannot be found exactly ([`RingFilletRemoval::not_exact`] then tells); those of
-    /// the intersections and the edits.
+    /// the intersections and the edits. For chamfers, also the snapshot errors
+    /// of [`Brep::snapshot`].
     pub fn remove_face(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
-        self.plan(k, b)?;
-
-        // Everything is known: change the Brep.
-        self.do_removal(k, b)
+        let chamfer = self.kind == RingRails::Chamfer;
+        let mut edit = |k: &mut Kernel, b: &mut Brep| {
+            self.plan(k, b)?;
+            self.do_removal(k, b)
+        };
+        if chamfer {
+            k.check_cancelled(OP)?;
+            // Collecting the topology can make UV trims before we know whether the
+            // supports need opening. Include those writes in the transaction.
+            commit_ring_removal(k, b, edit)
+        } else {
+            edit(k, b)
+        }
     }
 
     /// The stages of [`Self::remove_face`] before the B-rep changes. `CollectRingTopology`
@@ -2090,6 +2109,31 @@ mod tests {
         assert!(trimmed_uses(&b).is_empty());
     }
 
+    #[test]
+    fn a_refused_direct_ring_chamfer_does_not_add_planning_trims() {
+        let (mut k, mut b, wall) = trimless_cylinder();
+        let faces = b.face_list().to_vec();
+        let edges = b.edge_list().to_vec();
+        let vertices = b.vertex_list().to_vec();
+        let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+        let mut removal = RingFilletRemoval::new(wall, 1e-6).for_rails(RingRails::Chamfer);
+        let refusal = removal.remove_face(&mut k, &mut b).unwrap_err();
+        assert_eq!(
+            refusal.blend_failure(),
+            Some(&BlendFailure::RemovalRefused(
+                R::ChamferNeighboursNotCoaxial
+            ))
+        );
+        assert_eq!(b.face_list(), faces);
+        assert_eq!(b.edge_list(), edges);
+        assert_eq!(b.vertex_list(), vertices);
+        assert_eq!(
+            crate::topology::brep::p1::shells(&mut k, &b, None).unwrap(),
+            shells
+        );
+        assert!(trimmed_uses(&b).is_empty());
+    }
+
     /// As `nurb_fillet.smb` face 7: closed rails, not tangent, no ring chamfer. It gets the
     /// four-sided removal's refusal and UV trim curves, none made by the ring test.
     #[test]
@@ -2248,6 +2292,103 @@ mod tests {
         assert_eq!(b.face_list(), faces);
         assert_eq!(b.edge_list(), edges);
         assert_eq!(trimmed_uses(&b), trims);
+    }
+
+    #[test]
+    fn a_direct_ring_chamfer_removal_only_publishes_committed_edits() {
+        use crate::geom::context::NotifyCallback;
+        use crate::geom::object::ObjectRef;
+        use crate::kernel::CancelToken;
+        use crate::topology::brep::p3::{notify_serial, topology_ref};
+        use crate::topology::topology::TrackTopologyChanges;
+        use crate::topology::BrepId;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct Observer(Arc<Mutex<Vec<NotifyOperation>>>);
+        impl NotifyCallback for Observer {
+            fn execute(
+                &mut self,
+                operation: NotifyOperation,
+                _caller: ObjectRef,
+                _first: Option<ObjectRef>,
+                _second: Option<ObjectRef>,
+                _third: Option<ObjectRef>,
+            ) -> Result<()> {
+                self.0.lock().unwrap().push(operation);
+                Ok(())
+            }
+        }
+
+        // Cancel at the last poll of the same removal, after it has started editing.
+        // Count on a successful run so the test needs no fixed number of solver steps.
+        let mut budget = u64::MAX;
+        for commit in [true, false] {
+            let (mut k, mut b, chamfer) = boss_with_a_chamfer_past_its_top();
+            let tol = crate::topology::face::p2::tolerance(&b, chamfer).unwrap();
+            let faces = b.face_list().to_vec();
+            let edges = b.edge_list().to_vec();
+            let vertices = b.vertex_list().to_vec();
+            let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+            let trims = trimmed_uses(&b);
+            let serial = notify_serial(&mut k.context, &mut b).unwrap();
+            let tracker = TrackTopologyChanges::new(
+                Some(BrepId::from_index(0)),
+                1,
+                true,
+                Some(&mut k.context),
+            );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            k.context
+                .set_user_notify_callback(Some(Box::new(Observer(events.clone()))));
+            let token = CancelToken::after_polls(budget);
+            k.set_cancel_token(token.clone());
+
+            let mut removal = RingFilletRemoval::new(chamfer, tol).for_rails(RingRails::Chamfer);
+            let result = removal.remove_face(&mut k, &mut b);
+            if commit {
+                result.unwrap();
+                assert!(removal.opened_chamfer_supports);
+                assert_eq!(
+                    (
+                        b.face_list().len(),
+                        b.edge_list().len(),
+                        b.vertex_list().len(),
+                    ),
+                    (3, 3, 2)
+                );
+                let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+                assert_eq!(shells.len(), 2);
+                for id in shells {
+                    assert!(b.shell(id).unwrap().is_closed(&b, id).unwrap());
+                }
+                let sharp = removal.sharp_edge().unwrap();
+                let vertex = edge::start_vertex(&b, sharp).unwrap().unwrap();
+                let point = vertex::point(&b, vertex).unwrap();
+                assert!((Vec3::new(point.x, point.y, 0.0).length() - 20.0).abs() <= tol);
+                assert!((point.z - 15.0).abs() <= tol);
+                assert!(tracker
+                    .rm_list()
+                    .contains(&topology_ref(serial, EntityRef::Face(chamfer)).key));
+                assert!(events.lock().unwrap().contains(&NotifyOperation::PreEdit));
+                budget = token.polls().unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(SolidError::Cancelled { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(b.face_list(), faces);
+                assert_eq!(b.edge_list(), edges);
+                assert_eq!(b.vertex_list(), vertices);
+                assert_eq!(
+                    crate::topology::brep::p1::shells(&mut k, &b, None).unwrap(),
+                    shells
+                );
+                assert_eq!(trimmed_uses(&b), trims);
+                assert!(tracker.lists().notify_events.is_empty());
+                assert!(events.lock().unwrap().is_empty());
+            }
+        }
     }
 
     /// A plate (r 20, z 0 to 10) with a drafted hole (r 3 at z -1 to r 3.2 at z 11) countersunk
