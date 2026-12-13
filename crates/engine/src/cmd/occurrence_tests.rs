@@ -4468,3 +4468,33 @@ fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
         assert!(reply.get("angle_note").is_none(), "{reply}");
     }
 }
+
+/// `changed` counts the hide and show settings a call really changes, not the targets it
+/// names: showing bodies that already show changes nothing, and a body, placement or folder
+/// already hidden adds nothing when it is hidden again.
+#[test]
+fn visibility_changed_counts_only_the_states_that_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    let (_, first) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    let changed = |s: &mut Session, p: Value| run(s, "browser.visibility", p)["changed"].clone();
+
+    // Bodies: none is hidden, so showing them changes nothing.
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": true})), json!(0));
+    assert_eq!(changed(&mut s, json!({"items": ["A"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"items": ["A", "B"], "visible": false})), json!(1), "A was hidden already");
+    assert_eq!(s.visibility.hidden_bodies, ["A", "B"]);
+    // Placements.
+    assert_eq!(changed(&mut s, json!({"paths": [[first]], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"paths": [[first], [second]], "visible": false})), json!(1), "the first was hidden already");
+    // Browser folders.
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(1));
+    assert_eq!(changed(&mut s, json!({"tree_folders": ["c0/sketches"], "visible": false})), json!(0));
+    // Showing every body shows the two hidden bodies and the two hidden placements, once.
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(4));
+    assert_eq!(changed(&mut s, json!({"folder": "bodies", "visible": true})), json!(0));
+    assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
+}

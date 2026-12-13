@@ -10,8 +10,8 @@
 //! whole circle).
 
 use super::EvalSurface;
-use crate::eval::vec::VecExt as _;
-use crate::math::Vec3;
+use crate::plan::vec::VecExt as _;
+use cad_values::Vec3;
 
 /// The parameter box of a surface and its periods.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -452,7 +452,7 @@ pub fn qualified_parameters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::plan::EvalCurve;
+    use crate::plan::EvalCurve;
 
     fn cylinder() -> EvalSurface {
         EvalSurface::Revolved {
