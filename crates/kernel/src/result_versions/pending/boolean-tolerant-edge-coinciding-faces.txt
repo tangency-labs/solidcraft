@@ -1,1 +1,0 @@
-boolean: a tolerant edge on two coinciding faces is split where it crosses the other face (#13645)

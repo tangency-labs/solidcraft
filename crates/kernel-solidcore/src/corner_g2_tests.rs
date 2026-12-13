@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 use solidcraft_geom::prelude::*;
@@ -387,7 +388,7 @@ fn curvature_rounds_meet_at_a_g2_corner() {
     assert!(smlib_n > 0 && smlib_clear <= CURVATURE_SHARE / 5.0, "SMLib's own corner: {smlib_clear} over {smlib_n} stations");
     // Both differ only within the setback cube (side 1.5 r = 7.5) at the corner.
     let (a, b) = (measure(&g2).unwrap().volume, measure(&smlib_corner).unwrap().volume);
-    assert!((a - b).abs() < 7.5f64.powi(3), "{a} vs {b}");
+    assert!((a - b).abs() < 7.5f64.det_powi(3), "{a} vs {b}");
 }
 
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5 (tangency-labs/solidcraft#13913):

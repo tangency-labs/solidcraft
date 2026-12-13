@@ -4,10 +4,14 @@
 //! pointer in the plane through it that faces the view. Each frame runs `occurrence.drag`; the
 //! whole drag is one undo step, and Escape puts everything back as it was.
 //!
-//! Floating chains move together whichever member is grabbed. Parts held
-//! by joints to something fixed go to `joint_drag`; grounded parts and the active component's
-//! own bodies are left to the selection box. Both drags grab the part [`grabbed_face`] finds: a
-//! selected part under the pointer comes first, even behind another part (#15648).
+//! In Assemble mode the part that moves does not depend on the active component: it is the
+//! outermost placement on the grabbed body's path from the design root that is not grounded
+//! ([`assemble_placement_of`]). A press on a part that can't move (grounded all the way down, or
+//! a plain body that is in no component) says why in the status line and draws no selection box.
+//!
+//! Floating chains move together whichever member is grabbed. Parts held by joints to something
+//! fixed go to `joint_drag`. Both drags grab the part [`grabbed_face`] finds: a selected part
+//! under the pointer comes first, even behind another part (#15648).
 
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
@@ -39,9 +43,47 @@ pub struct Drag {
     snap: Option<Arc<crate::assemble_snap::Points>>,
     /// The point the part snapped to in the last frame, drawn while the drag lasts.
     pub(crate) snapped: Option<crate::assemble_snap::Snapped>,
+    /// The faces the part came flush with in the last frame, lit while the drag lasts.
+    pub(crate) flush: Option<crate::assemble_snap::Flush>,
+    /// The bodies that move with the drag, drawn see-through while it lasts so the faces behind
+    /// them show (`viewport::assemble_ghosted`).
+    pub(crate) ghost: Arc<Vec<String>>,
 }
 
-/// The placement a drag on `body` moves: the one on its path just inside the active placement.
+/// Why a press in Assemble mode on a body moves nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Stuck {
+    /// The body is in no component: only a component's placement moves.
+    PlainBody,
+    /// Every placement on the body's path is grounded; the innermost one's name.
+    Grounded(String),
+    /// The first placement that is not grounded can't be dragged: the engine's reason (held by
+    /// joints, a rigid group or a linked subassembly).
+    Held(String),
+}
+
+/// The placement an Assemble-mode drag on `body` moves, with the placements that move with it
+/// (`Session::drag_group`): the outermost one on the body's path from the design root that is
+/// not grounded, whichever component is active. A part inside a grounded assembly moves inside
+/// it; a free assembly moves whole.
+pub(crate) fn assemble_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<u64>>), Stuck> {
+    let s = &app.session;
+    let path = s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == body).map(|f| f.2).unwrap_or_default();
+    let mut grounded = None;
+    for end in 1..=path.len() {
+        let prefix = &path[..end];
+        let Ok(placement) = s.occurrence_placement(prefix) else { continue };
+        if placement.grounded {
+            grounded = Some(placement.name);
+            continue;
+        }
+        return s.drag_group(prefix).map(|group| (prefix.to_vec(), group)).map_err(|why| Stuck::Held(why.to_string()));
+    }
+    Err(grounded.map_or(Stuck::PlainBody, Stuck::Grounded))
+}
+
+/// The placement a drag on `body` moves outside Assemble mode (and what Ground acts on): the one
+/// on its path just inside the active placement.
 pub(crate) fn placement_of(app: &SolveApp, body: &str) -> Option<Vec<u64>> {
     let s = &app.session;
     let (_, _, path, _) = s.doc.body_frames(&s.model.state()).into_iter().find(|f| f.0 == body)?;
@@ -68,7 +110,7 @@ pub(crate) fn grabbed_face(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(Stri
 }
 
 /// [`grabbed_face`] with the face's index on its body.
-fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)> {
+pub(crate) fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)> {
     let faces = |hits: Vec<Hit>| {
         hits.into_iter().take_while(|h| matches!(h, Hit::Face { .. } | Hit::Edge { .. } | Hit::Vertex { .. })).filter_map(|h| match h {
             Hit::Face { body, index, point } => Some((body, index, point)),
@@ -85,24 +127,68 @@ fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)
     faces(crate::viewport::pick_all(app, proj, p)).find(|(body, ..)| crate::selection::holds_body(s, body)).or(Some(front))
 }
 
+/// The bodies a drag of the placement `path` moves: those placed under it, or under a placement
+/// of `group` that moves with it. Sorted.
+pub(crate) fn moving_bodies(app: &SolveApp, path: &[u64], group: &[Vec<u64>]) -> Vec<String> {
+    let s = &app.session;
+    let mut bodies: Vec<String> = s
+        .doc
+        .body_frames(&s.model.state())
+        .into_iter()
+        .filter(|(_, _, at, _)| at.starts_with(path) || group.iter().any(|g| at.starts_with(g)))
+        .map(|(name, ..)| name)
+        .collect();
+    bodies.sort();
+    bodies
+}
+
+/// The bodies drawn see-through while a part is dragged or turned in Assemble mode.
+pub(crate) fn ghosted(app: &SolveApp) -> Option<&[String]> {
+    app.viewport
+        .occurrence_drag
+        .as_ref()
+        .map(|d| d.ghost.as_slice())
+        .or_else(|| app.viewport.occurrence_turn.as_ref().and_then(crate::occurrence_rotate::ghost))
+}
+
 /// Begin a drag on the part under `p` when nothing holds it in place. True when the press is on
 /// such a part. Parts move loosely only in Assemble mode (#28099): outside it the press starts no
 /// drag, and the part stays where it is (Move, Align and Joints still place it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, face, at)) = grabbed(app, proj, p) else { return false };
-    let Some(path) = placement_of(app, &body) else { return false };
-    let s = &app.session;
-    let Ok(group) = s.drag_group(&path) else { return false };
-    let Some(local) = s.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
+    if !app.session.assembling() {
+        return placement_of(app, &body).is_some_and(|path| app.session.drag_group(&path).is_ok());
+    }
+    // A part that can't move is left to `joint_drag` (held by joints) and then to `refuse`.
+    let Ok((path, group)) = assemble_placement_of(app, &body) else { return false };
+    let Some(local) = app.session.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
-    if !s.assembling() {
-        return true;
-    }
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
-    let snap = app.session.assembling().then(|| Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
+    let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
+    let ghost = Arc::new(moving_bodies(app, &path, &group));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
-    app.viewport.occurrence_drag = Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None });
+    app.viewport.occurrence_drag =
+        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
+    true
+}
+
+/// In Assemble mode, a press on a part that neither drag took: the status line says why it stays,
+/// and the press draws no selection box (`Viewport::refused_press`). False outside the mode or
+/// off the parts.
+pub fn refuse(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if !app.session.assembling() {
+        return false;
+    }
+    let Some((body, ..)) = grabbed(app, proj, p) else { return false };
+    let text = match assemble_placement_of(app, &body) {
+        Ok(_) => return false,
+        Err(Stuck::PlainBody) => tr!(app, "ui.assemble_drag_plain_body", name = &body),
+        Err(Stuck::Grounded(name)) => tr!(app, "ui.assemble_drag_grounded", name = &name),
+        Err(Stuck::Held(why)) => tr!(app, "ui.assemble_drag_held", why = &crate::i18n::tr_diagnostic(&why)),
+    };
+    app.set_localized_status(text, false);
+    app.viewport.refused_press = true;
     true
 }
 
@@ -136,8 +222,15 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     if let Some(snapped) = snapped {
         target = at + snapped.delta;
     }
+    // A flat face that comes near a flat face it faces goes on until the two are flush.
+    let flush =
+        d.snap.as_ref().and_then(|points| crate::assemble_snap::flush(points, app.viewport.assemble_snap, proj, dir, &placement.world, target - at));
+    if let Some(flush) = &flush {
+        target = at + flush.delta;
+    }
     if let Some(d) = app.viewport.occurrence_drag.as_mut() {
         d.snapped = snapped;
+        d.flush = flush;
     }
     if !target.is_finite() || !at.is_finite() || target.dist(at) < 1e-9 {
         return;

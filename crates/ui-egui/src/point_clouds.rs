@@ -232,6 +232,12 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
     CloudStyle { mode, range, filters, point_size: c.point_size as f32 }
 }
 
+/// Let go of every cloud's records and extents: the design they are of is not shown any more.
+pub(crate) fn forget() {
+    EXTENTS.with_borrow_mut(HashMap::clear);
+    RECORDS.with_borrow_mut(HashMap::clear);
+}
+
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;

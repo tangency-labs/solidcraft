@@ -15,6 +15,7 @@ surface_stitch = { master = "stitch", accent = "surface" }
 surface_unstitch = { master = "unstitch", accent = "surface" }
 surface_thicken = { master = "thicken", accent = "surface" }
 surface_extend = { master = "extend", accent = "surface" }
+surface_extend_law = { master = "extend_law", accent = "surface" }
 surface_trim = { master = "trim", accent = "surface" }
 surface_untrim = { master = "untrim", accent = "surface" }
 surface_offset = { master = "offset_surface", accent = "surface" }
@@ -22,6 +23,7 @@ surface_ruled = { master = "ruled", accent = "surface" }
 surface_boundary = { master = "boundary", accent = "surface" }
 surface_blend = { master = "blend_surface", accent = "surface" }
 surface_reverse_normal = { master = "reverse_normal", accent = "surface" }
+surface_midsurface = { master = "midsurface", accent = "surface" }
 continuity = { master = "edge_continuity", accent = "surface" }
 error = { master = "status_error", accent = "surface" }
 warning = { master = "status_warning", accent = "mesh" }
@@ -54,6 +56,9 @@ sketch_chamfer_equal = { master = "sketch_chamfer", accent = "sketch" }
 sketch_chamfer_two = { master = "sketch_chamfer_two_distances", accent = "sketch" }
 offset_one_side = { master = "offset", accent = "sketch" }
 bom = "list"
+# Detail View's region shape: the circle and rectangle drawings, in Solid colours, not the sketch accent.
+drawing_detail_circle = "circle"
+drawing_detail_rect = "rect"
 
 # Render workspace drafts: shared meanings; owner review remains Open.
 # Removing a look override returns the body to its material look.

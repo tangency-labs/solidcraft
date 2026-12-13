@@ -106,7 +106,7 @@ fn an_image_draws_under_the_views_on_its_rectangle() {
     let built = crate::drawing_scene::build(&s, &d, sheet).unwrap();
     assert_eq!(kinds(&built.scene), [ObjectKind::DrawingBorder, ObjectKind::SheetImage, ObjectKind::View]);
     let group = built.scene.groups.iter().find(|group| group.kind == ObjectKind::SheetImage).unwrap();
-    let picture = Picture { source: id, rect: Aabb2 { min: Vec2::new(10.0, 20.0), max: Vec2::new(35.4, 32.7) }, opacity: 1.0 };
+    let picture = Picture { source: id, rect: Aabb2 { min: Vec2::new(10.0, 20.0), max: Vec2::new(35.4, 32.7) }, opacity: 1.0, clip: None };
     assert_eq!((group.object, &group.items), (id, &vec![Item::Picture(picture)]));
     let empty = crate::drawing_scene::build(&s, &d, elsewhere).unwrap();
     assert!(!empty.scene.groups.iter().any(|group| group.kind == ObjectKind::SheetImage));
@@ -424,7 +424,8 @@ fn probe_image_pixel_times() {
             let image = sheet_image::SheetImage::decode(&bytes).unwrap();
             let decoded = started.elapsed();
             for mm in [100.0, 250.0] {
-                let picture = Picture { source: 1, rect: Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.0 + mm, 10.0 + mm) }, opacity: 1.0 };
+                let picture =
+                    Picture { source: 1, rect: Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.0 + mm, 10.0 + mm) }, opacity: 1.0, clip: None };
                 let grid = picture.grid(300.0).unwrap();
                 let window = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
                 let started = std::time::Instant::now();

@@ -52,6 +52,27 @@ new copy without a warning.
 Update now needs write access to the installed file: an AppImage in a folder you can't write to
 fails with a message, and **Download** is the way to update it.
 
+### Windows: the installer fails with error 1603
+
+Error 1603 is Windows Installer's general failure code, so it has several possible causes. One of
+them is an AI app that uses SolidCraft over [MCP](https://github.com/tangency-labs/solidcraft/blob/main/docs/mcp.md):
+it keeps `solidcraft-cli.exe mcp` running, one for each open session. Windows Installer can't
+overwrite a program that is running, so the update fails and the old version stays installed
+([#30745](https://github.com/tangency-labs/solidcraft/issues/30745)).
+
+1. Save your designs, including any an AI app is working on without a SolidCraft window: ask it
+   to save them. A headless MCP session loses its design when its process ends.
+2. Quit every AI app that has SolidCraft's MCP server open.
+3. Open Task Manager's **Details** tab and end any `solidcraft-cli.exe` that is still there. To
+   find the `solidcraft.exe` processes it started, right-click a column heading, choose
+   **Select columns**, turn on **Command line**, and end those whose command line has `--cli`.
+4. Install the update: run **Update now** again from SolidCraft, or run the downloaded `.msi`.
+5. Open the AI app again.
+
+If it still fails, run the downloaded `.msi` from a terminal with a log, for example
+`msiexec /i solidcraft-windows-x64.msi /l*v install.log`, and attach `install.log` to a bug
+report.
+
 ## Updating from 0.11 to 0.14
 
 SolidCraft 0.11.0 to 0.14.0 only accept packages from the project's old GitHub address. Since
@@ -87,6 +108,10 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- Update checks and downloads use environment proxies such as `HTTPS_PROXY` and `NO_PROXY` first.
+  Windows also reads the HKCU system proxy, and macOS reads the system HTTP/HTTPS proxy; the proxy
+  address is never logged. Linux users, and anyone using SOCKS or a PAC/WPAD script, should set
+  the proxy in the environment.
 - An administrator can set the hours between checks while SolidCraft stays open with the policy
   `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
   start stays. SolidCraft 0.54 or later.
@@ -137,6 +162,7 @@ and SolidCraft picks the one matching how it was installed:
 | Flatpak | `FLATPAK_ID` is set | doesn't check (see below) | `flatpak update io.tangencylabs.solidcraft` |
 | Snap from the Snap Store | `SNAP` is set | release page | `sudo snap refresh solidcraft` (snapd also refreshes by itself) |
 | Snap from a downloaded file | `SNAP_REVISION` starts with `x` | `solidcraft-linux-<arch>.snap` | `sudo snap install --dangerous ./solidcraft-linux-<arch>.snap` |
+| `.deb` from the [apt repository](getting-started.md#linux-apt-repository) | under `/usr`, dpkg knows `solidcraft`, and `/etc/apt/sources.list.d/solidcraft.list` (or `solidcraft.sources`) exists | release page | `sudo apt update && sudo apt upgrade` |
 | `.deb` | under `/usr`, dpkg knows `solidcraft` | `solidcraft-linux-<arch>.deb` | `sudo apt install ./solidcraft-linux-<arch>.deb` |
 | `.rpm` | under `/usr`, an rpm database exists | `solidcraft-linux-<arch>.rpm` | `sudo dnf install ./solidcraft-linux-<arch>.rpm` |
 | `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | Unpack over the old copy |
@@ -154,7 +180,9 @@ standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its D
 opens the release page: download the `.msi` or the portable zip once by hand, and later versions
 update themselves.
 
-The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
+The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button.
+With SolidCraft's [apt repository](getting-started.md#linux-apt-repository) added, a `.deb`
+installation also updates with `sudo apt update && sudo apt upgrade`. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its
 updates, so it never checks. Release builds compare versions as [semver](https://semver.org): a nightly build counts
 as the release it was built after, so it's offered only a newer stable release, and release
