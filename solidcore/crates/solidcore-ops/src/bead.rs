@@ -17,8 +17,8 @@ use solidcore::blend::foot_blend::{foot_end, FootBlend};
 pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
     angle_at_share, bead_body_with, bead_body_within, bead_stretches, beads_among_within,
-    built_middle_angle, joint_stretches, joints_found_between, span_lengths as span_lengths_on,
-    BeadEnd, BeadJoint,
+    built_middle_angle, joint_stretches, joints_found_between, longest_middle,
+    span_lengths as span_lengths_on, BeadEnd, BeadJoint,
 };
 /// Where a bead builds along its edge and how it stops ([`run_stretches`]): the kernel's.
 pub use solidcore::blend::weld_bead::{BeadStop, BeadStretch, StopCause};
@@ -1537,14 +1537,6 @@ fn run_legs(
             })
         }
     }
-}
-
-/// The middle, as a share of the joint, of the longest of `stretches` (shares of it).
-fn longest_middle(stretches: &[[f64; 2]]) -> Option<f64> {
-    stretches
-        .iter()
-        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map(|&[from, to]| 0.5 * (from + to))
 }
 
 /// Where along edge `e` of `b` between `pair` a bead stopping past `max_angle` (radians) has a
