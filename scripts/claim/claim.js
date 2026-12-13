@@ -169,14 +169,17 @@ async function release(github, context, issue, assignees) {
       assignees,
     });
   }
-  try {
-    await github.rest.issues.removeLabel({
-      ...repoArgs(context),
-      issue_number: issue.number,
-      name: LABEL,
-    });
-  } catch (e) {
-    if (e.status !== 404) throw e;
+  // A pin is gone with the claim it held: otherwise a released issue could never be claimed again.
+  for (const name of isPinned(issue) ? [LABEL, PINNED] : [LABEL]) {
+    try {
+      await github.rest.issues.removeLabel({
+        ...repoArgs(context),
+        issue_number: issue.number,
+        name,
+      });
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
   }
 }
 
@@ -256,7 +259,7 @@ async function unclaim(github, context) {
   const issue = context.payload.issue;
   const user = context.payload.comment.user.login;
   const assignees = (issue.assignees || []).map((a) => a.login);
-  if (!hasLabel(issue) && assignees.length === 0) {
+  if (!hasLabel(issue) && !isPinned(issue) && assignees.length === 0) {
     await react(github, context, '+1'); // nothing to release
     return;
   }
