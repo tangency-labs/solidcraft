@@ -1689,6 +1689,50 @@ mod tests {
         assert!(!points.iter().any(|&(_, y)| y < 15.0), "the first text stays dark: {points:?}");
     }
 
+    /// Extrude's Profiles list holds the letter I alone (picked with Shift), then Shift is released
+    /// and the pointer is on the I in the view. Returns the harness, the sketch, the I's profile, and
+    /// the x of the I and of the other letter, read before the dialog opens.
+    fn extrude_with_one_letter() -> (Harness, u64, usize, f64, f64) {
+        let (mut h, sid, i, ring, _) = letters();
+        let profiles = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.clone();
+        let (i_at, ring_at) = (profiles[i].centroid, profiles[ring].centroid);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[i_at.x, i_at.y, 0.0]},"shift":true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: sid, index: i }]);
+        h.step(&json!({"move":{"world":[i_at.x, i_at.y, 0.0]}})).unwrap();
+        h.frames(2);
+        (h, sid, i, i_at.x, ring_at.x)
+    }
+
+    /// A dialog row under the pointer lights exactly its item: the row of the one letter picked
+    /// does not light the other letter of its text.
+    #[test]
+    fn hovering_a_list_row_lights_only_that_letter() {
+        let (mut h, sketch, i, i_x, ring_x) = extrude_with_one_letter();
+        h.app.dialog.as_mut().unwrap().list_hover = Some((0, Sel::Profile { sketch, index: i }));
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x), "the row's letter is lit: {points:?}");
+        assert!(!near(ring_x), "the other letter of its text stays dark: {points:?}");
+    }
+
+    /// The pointer on a letter in the view, with the dialog open and nothing in its list, still
+    /// lights the whole text.
+    #[test]
+    fn hovering_a_letter_in_the_view_still_lights_the_whole_text_with_a_dialog_open() {
+        let (mut h, _, _, i_x, ring_x) = extrude_with_one_letter();
+        // The list is empty: a letter in it would be drawn as picked, not hovered.
+        h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x) && near(ring_x), "the whole text is lit: {points:?}");
+    }
+
     /// The style of text `link` in the active sketch.
     fn style_of(h: &Harness, link: &str) -> TextStyle {
         let sid = h.app.session.active_sketch.unwrap();
