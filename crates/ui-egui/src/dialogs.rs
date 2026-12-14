@@ -1026,6 +1026,9 @@ pub struct Dialog {
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
     /// method's, and picks go to the tool, which chooses the method again (dialogs_auto).
     pub(crate) auto: Option<auto::Auto>,
+    /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164): sent as
+    /// `reverse` with the method's command, whichever method the Type row or the picks choose.
+    pub(crate) reverse: bool,
     /// Where the face that reopened this fillet or chamfer was clicked (Press Pull): its arrow
     /// sits on the edge nearest it. UI state only, never saved.
     pub(crate) anchor_hint: Option<Vec3>,
@@ -1449,6 +1452,7 @@ impl Dialog {
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
+            reverse: false,
             auto_targets: AutoTargets::default(),
             new_sketch: false,
             legacy_closed_sheet: false,
@@ -10154,10 +10158,23 @@ fn path_sels(
     }
 }
 
+/// Whether `command` makes a construction plane or axis, which Reverse normal or Reverse
+/// direction turns the other way (#30164).
+pub(crate) fn reversible(command: &str) -> bool {
+    command.starts_with("construct.plane.") || command.starts_with("construct.axis.")
+}
+
 /// The commands (id, parameters) a dialog's OK runs. A window with Target Bodies sends what the
 /// box holds with each command that takes an operation ([`targets::put`]).
 fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     let mut cmds = feature_commands(app, d)?;
+    if d.reverse {
+        for (command, p) in &mut cmds {
+            if let Some(p) = p.as_object_mut().filter(|_| reversible(command)) {
+                p.insert("reverse".into(), json!(true));
+            }
+        }
+    }
     if targets::input(d).is_some() {
         for (_, p) in &mut cmds {
             if p.get("operation").and_then(Value::as_str).is_some_and(|o| OPS.contains(&o)) {
@@ -12824,8 +12841,9 @@ fn sketch_point_at(app: &SolveApp, sketch: u64, at: Vec3) -> Option<String> {
 /// own `edge_only` form, #20233.) Only a new plane, or one saved from one sketch line: a plane
 /// saved from a plane and an axis whose plane is gone never turns into this kind of plane.
 pub(crate) fn one_line_angle_plane(s: &Session, d: &Dialog) -> bool {
-    let saved_from_one_line =
-        |id: u64| s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.one_line().is_some()));
+    let saved_from_one_line = |id: u64| {
+        s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.unreversed().0.one_line().is_some()))
+    };
     matches!(d.kind, Kind::AnglePlane { .. })
         && sels(d, 0).is_empty()
         && match (sels(d, 1).first(), d.editing) {
@@ -13313,6 +13331,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
     pattern_to_world(s, &mut f);
+    // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
+    let reverse = match &mut f.kind {
+        FeatureKind::ConstructionPlane { plane } => {
+            let defined = match plane.unreversed() {
+                (defined, Some(_)) => Some(defined.clone()),
+                (_, None) => None,
+            };
+            defined.map(|defined| *plane = defined).is_some()
+        }
+        FeatureKind::ConstructionAxis { reverse, .. } => std::mem::take(reverse),
+        _ => false,
+    };
     // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
     // is in the design's unit. In a design whose unit has changed since the feature was made, every
     // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
@@ -14683,7 +14713,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         FeatureKind::ConstructionAxis { .. } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
-            let FeatureKind::ConstructionAxis { def } = &world else { return None };
+            let FeatureKind::ConstructionAxis { def, .. } = &world else { return None };
             let (command, refs) = solidcraft_engine::cmd::picked_axis_refs(def);
             let mut d = start(command)?;
             // An edit starts from the saved axis, including when the new dialog uses preselection.
@@ -15145,6 +15175,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
+    d.reverse = reverse;
     // A construction plane, axis or point: its tool's Type row (#30164).
     auto::for_edit(&mut d);
     Some(d)

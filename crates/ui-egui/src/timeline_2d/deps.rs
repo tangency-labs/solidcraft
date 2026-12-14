@@ -158,7 +158,7 @@ impl DependencyGraph {
                 FeatureKind::ConstructionPlane { plane } => {
                     collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
                 }
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     collect_axis_prereqs(def, &mut prereqs, &name_to_id, &body_producers);
                 }
                 FeatureKind::ConstructionPoint { def } => {

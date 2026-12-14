@@ -2180,6 +2180,11 @@ pub enum FeatureKind {
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {
         def: AxisDef,
+        /// The axis points the other way from the way its definition gives it (#30164): what
+        /// turns or runs along it (a revolve, a circular pattern, a plane at an angle) goes the
+        /// other way. Absent in older designs.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
     },
     /// A construction point (CONSTRUCT points).
     ConstructionPoint {

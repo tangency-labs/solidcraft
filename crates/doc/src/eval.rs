@@ -9299,7 +9299,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             None if plane_reads_geometry(plane) => reads.all = true,
             None => {}
         },
-        FeatureKind::ConstructionAxis { def } => {
+        FeatureKind::ConstructionAxis { def, .. } => {
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
@@ -32260,10 +32260,12 @@ fn eval_feature_kind(
             });
             Ok(())
         }
-        FeatureKind::ConstructionAxis { def } => {
+        FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
+            // Reverse direction (#30164): what reads the axis reads it pointing the other way.
+            let dir = if *reverse { -dir } else { dir };
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
