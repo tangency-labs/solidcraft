@@ -132,14 +132,8 @@ pub struct RepairOptions {
     /// before the heal.
     pub heal_first: bool,
 }
-/// The inner loops Untrim takes away.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum UntrimHoles<'a> {
-    /// Every inner loop of the face.
-    All,
-    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
-    At(&'a [Vec3]),
-}
+/// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
+pub use crate::modelling::UntrimHoles;
 
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
@@ -1046,26 +1040,4 @@ pub struct BoundaryCurve<'a, B> {
     pub source: CurveSource<'a, B>,
     pub continuity: crate::Continuity,
     pub strength: f64,
-}
-
-/// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) run on into another
-/// piece of one edge: where a pick or a vertex marker finds no vertex, though two pieces of one
-/// edge end there. A display edge is the record's edge of its index, its polyline from start to
-/// end. A kernel makes it (`running_on`); this is only the answer.
-#[derive(Clone, Debug, Default)]
-pub struct RunningOn(Vec<[bool; 2]>);
-
-impl RunningOn {
-    /// The answer for edges whose ends run on as `ends` says, in record edge order.
-    #[must_use]
-    pub fn new(ends: Vec<[bool; 2]>) -> Self {
-        Self(ends)
-    }
-
-    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
-    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
-    #[must_use]
-    pub fn at(&self, edge: usize, end: usize) -> bool {
-        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
-    }
 }

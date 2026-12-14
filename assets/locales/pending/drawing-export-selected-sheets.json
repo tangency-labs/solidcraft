@@ -13,8 +13,8 @@
   },
   "de": {
     "drawing_export.batch_cancelled": "Export abgebrochen. {done} von {total} Dateien wurden geschrieben.",
-    "drawing_export.batch_changed": "Die Zeichnung oder ihre Blattauswahl hat sich geändert. Öffne den Exportdialog erneut.",
-    "drawing_export.batch_exists": "Die Zieldatei existiert bereits. Wähle einen anderen Ordner oder verschiebe die Datei.",
+    "drawing_export.batch_changed": "Die Zeichnung oder ihre Blattauswahl hat sich geändert. Öffnen Sie den Exportdialog erneut.",
+    "drawing_export.batch_exists": "Die Zieldatei existiert bereits. Wählen Sie einen anderen Ordner oder verschieben Sie die Datei.",
     "drawing_export.batch_failed": "{done} von {total} Dateien wurden geschrieben. {path} konnte nicht geschrieben werden. {reason}",
     "drawing_export.batch_outside": "{status} Objekte außerhalb des Blatts: {count}.",
     "drawing_export.batch_preparing": "Blattexport wird vorbereitet",

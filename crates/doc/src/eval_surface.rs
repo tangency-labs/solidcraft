@@ -342,6 +342,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if let Some(other) = with {
                 return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
             }
+            // A tool face, a cutting sheet and curves are read where they are shown from this
+            // feature's component, so the sheet is cut there too (with its points to keep), and
+            // its piece goes back to the frame it is kept in. A cutting plane is already in the
+            // sheet's own frame.
+            let placed = if tool_body.is_some() || tool.is_some() || curves.is_some() {
+                let frame = doc.component_transform(f.component);
+                let inv =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let m = crate::eval::body_frame_in(doc, f.component, &frame, &inv, &[], &mb);
+                (!crate::is_identity(&m)).then_some(m)
+            } else {
+                None
+            };
+            let shown_picks: Vec<Vec3> = match placed {
+                Some(m) => picks.iter().map(|p| crate::apply_point(&m, *p)).collect(),
+                None => picks.clone(),
+            };
+            let keeps = match (placed, keeps) {
+                (Some(_), _) if keep_more.is_empty() => kernel::TrimKeep::Side(shown_picks.first().copied().unwrap_or(keep.0)),
+                (Some(_), _) => kernel::TrimKeep::Regions(&shown_picks),
+                (None, keeps) => keeps,
+            };
+            let shown_sheet;
+            let sheet: &kernel::Body = match placed {
+                Some(m) => {
+                    shown_sheet = kernel::transform_matrix(&mb.body, m)?;
+                    &shown_sheet
+                }
+                None => &mb.body,
+            };
             // A cutting body or tool face is used where it is shown: the model as seen from this
             // feature's component, as Revolve's To does (a body is kept in its own component's frame).
             let tst = if tool_body.is_some() || tool.is_some() {
@@ -355,7 +385,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid("the cutting sheet must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-                    kernel::trim_sheet_keep(&mb.body, &tb.body, keeps)?
+                    kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
                 }
                 (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
@@ -365,7 +395,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .nearest_face(t.point.0)
                         .filter(|(distance, _)| *distance <= crate::appearance::pick_tolerance(tb))
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
-                    kernel::trim_keep(&mb.body, &kernel::SplitTool::Face { body: &tb.body, face }, keeps)?
+                    kernel::trim_keep(sheet, &kernel::SplitTool::Face { body: &tb.body, face }, keeps)?
                 }
                 (None, None, Some(c)) => {
                     let ss = super::require_sketch(doc, st, c.sketch.0, "sketch")?;
@@ -380,20 +410,29 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid(format!("sketch `{}` has no curves to trim with", ss.name)));
                     }
                     if c.face_normal {
-                        kernel::trim_dropped_keep(&mb.body, &ss.plane, &chains, keeps)?
+                        kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
                     } else {
                         kernel::trim_keep(
-                            &mb.body,
+                            sheet,
                             &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0) },
                             keeps,
                         )?
                     }
                 }
                 (None, None, None) => {
-                    kernel::trim_keep(&mb.body, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
+                    kernel::trim_keep(sheet, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
                 }
             };
             let made = Traced::step(trimmed, &[&mb.traced()]);
+            // The move back is a step of its own: it records the faces against the trim's, not
+            // against the sheet's.
+            let made = match placed {
+                Some(m) => {
+                    let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{body}`'s placement cannot be inverted")))?;
+                    Traced::step(kernel::transform_matrix(&made.body, back)?, &[&made])
+                }
+                None => made,
+            };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(made);
             }
@@ -488,8 +527,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceBlend { from, to, continuity, bulge, align, seam, stitch } => {
-            let a = st.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
-            let b = st.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+            // Each rim is found where its body is shown, as Trim's cutting body is: the model as
+            // seen from this feature's component (a body is kept in its own frame).
+            let (a, b) = {
+                let tst = crate::eval::state_in_frame(doc, st, f.component)?;
+                let a = tst.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
+                let b = tst.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+                (a, b)
+            };
             if from.edges.is_empty() || to.edges.is_empty() {
                 return Err(DocError::Invalid("a blend needs a chain of edges at each end".into()));
             }
