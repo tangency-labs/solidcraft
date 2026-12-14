@@ -275,6 +275,70 @@ pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
     best.map(|(_, foot)| foot)
 }
 
+/// Runs of a polyline outside a rectangle given by its corners in order, with
+/// `gap` extra space on all sides. The boundary itself can be drawn. An empty
+/// rectangle or one with a side too short to give a direction cuts nothing.
+#[must_use]
+pub fn polyline_outside_rect(
+    points: &[Vec2],
+    [origin, right, _, top]: [Vec2; 4],
+    gap: f64,
+) -> Vec<Vec<Vec2>> {
+    let (width, height) = (right - origin, top - origin);
+    let (Some(u), Some(v)) = (width.normalized(), height.normalized()) else {
+        return vec![points.to_vec()];
+    };
+    let axes = [(u, width.len() + gap), (v, height.len() + gap)];
+    // Liang–Barsky in the rectangle's own axes. Both ends can be outside
+    // while the middle of a single segment crosses the entire rectangle.
+    let inside = |a: Vec2, b: Vec2| {
+        let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+        for (axis, high) in axes {
+            let from = (a - origin).dot(axis);
+            let delta = (b - a).dot(axis);
+            if delta == 0.0 {
+                if from <= -gap || from >= high {
+                    return None;
+                }
+                continue;
+            }
+            let t0 = (-gap - from) / delta;
+            let t1 = (high - from) / delta;
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter >= exit {
+                return None;
+            }
+        }
+        Some((enter, exit))
+    };
+    let mut runs: Vec<Vec<Vec2>> = Vec::new();
+    let mut keep = |a, b| {
+        if a != b {
+            if let Some(run) = runs.last_mut()
+                && run.last() == Some(&a)
+            {
+                run.push(b);
+            } else {
+                runs.push(vec![a, b]);
+            }
+        }
+    };
+    for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
+        if let Some((enter, exit)) = inside(a, b) {
+            if enter > 0.0 {
+                keep(a, a.lerp(b, enter));
+            }
+            if exit < 1.0 {
+                keep(a.lerp(b, exit), b);
+            }
+        } else {
+            keep(a, b);
+        }
+    }
+    runs
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -327,6 +391,31 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
+        let p = Vec2::new;
+        let rect = [p(-2., -1.), p(2., -1.), p(2., 1.), p(-2., 1.)];
+        let outside = |line: &[Vec2]| polyline_outside_rect(line, rect, 1.);
+        assert_eq!(
+            outside(&[p(-6., 0.), p(-5., 0.), p(5., 0.), p(6., 0.)]),
+            vec![
+                vec![p(-6., 0.), p(-5., 0.), p(-3., 0.)],
+                vec![p(3., 0.), p(5., 0.), p(6., 0.)]
+            ]
+        );
+        let along = [p(-4., 2.), p(4., 2.)];
+        assert_eq!(outside(&along), vec![along.to_vec()]);
+        assert!(outside(&[p(0., 0.), p(2., 1.)]).is_empty());
+        // Rotate the sides into a 3-4-5 frame. Each end lies within the
+        // axis-aligned bounds of the padded rectangle, but clear of its sides.
+        let u = p(0.6, 0.8);
+        let v = u.perp();
+        let tilted = rect.map(|q| u * q.x + v * q.y);
+        let runs = polyline_outside_rect(&[v * 3., Vec2::ZERO, -v * 3.], tilted, 1.);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0][1].dist(v * 2.) < 1e-12 && runs[1][0].dist(-v * 2.) < 1e-12);
+    }
 
     /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
     /// no length leaves the start as the foot.
