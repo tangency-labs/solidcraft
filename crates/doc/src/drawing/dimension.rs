@@ -805,8 +805,9 @@ impl Drawing {
         require(d.text_gap_mm.is_none_or(|gap| super::TEXT_GAP_MM.contains(&gap)), || {
             format!("its text gap is {} to {} mm", super::TEXT_GAP_MM.start(), super::TEXT_GAP_MM.end())
         })?;
-        let ordinate = matches!(d.kind, DimensionKind::Ordinate { .. });
-        require(!ordinate || d.text_gap_mm.is_none(), || "an ordinate set's numbers stand at their leaders' ends, never a text gap".into())?;
+        require(d.kind.takes_text_gap() || d.text_gap_mm.is_none(), || {
+            "an ordinate set's numbers stand at their leaders' ends, never a text gap".into()
+        })?;
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
@@ -859,6 +860,12 @@ impl DimensionKind {
     /// chain's or a set's, which show each member's number.
     pub fn takes_text(&self) -> bool {
         !matches!(self, DimensionKind::Chain { .. }) && self.set().is_none()
+    }
+
+    /// Whether its text keeps a gap of its own from its line ([`Dimension::text_gap_mm`]): not an
+    /// ordinate set's, whose numbers stand at their leaders' ends.
+    pub fn takes_text_gap(&self) -> bool {
+        !matches!(self, DimensionKind::Ordinate { .. })
     }
 }
 

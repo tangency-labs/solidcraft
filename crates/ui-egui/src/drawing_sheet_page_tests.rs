@@ -6785,3 +6785,89 @@ fn escape_closes_the_dimension_windows_list_before_the_window() {
     assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "the next Esc closes the window");
     assert_eq!(h.app.session.undo.len(), undo, "sending nothing");
 }
+
+/// The plate's sheet with two Ø6 holes through it at x = 30 and x = 60 (z = 10), and on its front
+/// view one dimension of `kind` from the plate's bottom front corner through the holes' centres: a
+/// `chain`, a `baseline` set or an `ordinate` set. Its id, and its first member's text centre on
+/// screen (#32090).
+fn member_set_sheet(kind: &str) -> (Harness, u64, [f32; 2]) {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    for x in [30, 60] {
+        let cut = json!({"radius": 3, "height": 100, "base": [x, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {x}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    // A point on each hole's rim at 45°, away from where its edges meet.
+    let rim = |x: f64| {
+        let off = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+        json!({"centre": [x + off, 0.0, 10.0 + off]})
+    };
+    let (corner, targets) = (json!([0, 0, 0]), json!([rim(30.0), rim(60.0)]));
+    let kind = match kind {
+        "chain" => json!({"chain": {"points": [corner, rim(30.0), rim(60.0)], "direction": "horizontal"}}),
+        "baseline" => json!({"baseline": {"origin": corner, "targets": targets, "direction": "horizontal"}}),
+        _ => json!({"ordinate": {"origin": corner, "targets": targets, "direction": "horizontal"}}),
+    };
+    let added = h.app.run("drawing.dimension.add", json!({"view": front, "kind": kind})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let (centre, _) = text_of(&mut h, id);
+    (h, id, on_screen(centre.x, centre.y))
+}
+
+/// A right-click on a member of a chain, a baseline set or an ordinate set offers Edit Dimension…
+/// too, and it opens the window of the whole chain or set (#32090). There is no text to edit, as each
+/// member shows its own number, and the window says so; an ordinate set has no Gap to line. The
+/// precision and the gap it applies reach every member through one `drawing.dimension.edit`, one
+/// undo step, which one Undo takes back.
+#[test]
+fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() {
+    for kind in ["chain", "baseline", "ordinate"] {
+        let (mut h, id, at) = member_set_sheet(kind);
+        let members = h.app.tr("ui.drawing_dimension_window.members").to_owned();
+        h.step(&json!({"click": at, "button": "right"})).unwrap();
+        h.frames(3);
+        let rows = menu_labels(&h);
+        assert!(rows.iter().any(|row| row == "Edit Dimension…"), "{kind}: {rows:?}");
+        crate::context_menu::pick(&mut h.app, "Edit Dimension…").unwrap();
+        h.frames(4);
+        assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: the menu opens the window");
+        assert!(h.widget(&members).is_some(), "{kind}: the window says why it has no text");
+        for field in ["above", "line", "below", "gdt:position"] {
+            assert_eq!(crate::scenario::rect_of(&format!("dimension_window:{field}")), None, "{kind}: no {field}");
+        }
+        let gap = kind != "ordinate";
+        assert_eq!(crate::scenario::rect_of("dimension_window:gap:arrow").is_some(), gap, "{kind}: Gap to line");
+        assert!(matches!(crate::drawing_workspace::dimension_window::preview(&h.app), Some(Ok(_))), "{kind}: the preview draws it");
+
+        let (before, undo) = (dimension_record(&mut h, id), h.app.session.undo.len());
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:arrow"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:preset:3"}})).unwrap();
+        h.frames(3);
+        if gap {
+            h.step(&json!({"click": {"handle": "dimension_window:gap:arrow"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": "dimension_window:gap:preset:3"}})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+        h.frames(3);
+        let read = h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap();
+        assert_eq!(read["record"]["decimals"], json!(3), "{kind}: {read}");
+        assert_eq!(read["record"].get("text_gap_mm"), gap.then_some(&json!(2.0)), "{kind}: {read}");
+        assert_eq!(read["record"].get("override_text"), None, "{kind}: still no text of its own");
+        let texts: Vec<&str> = read["members"].as_array().into_iter().flatten().filter_map(|member| member["text"].as_str()).collect();
+        assert!(texts.len() >= 2 && texts.iter().all(|text| text.ends_with(".000")), "{kind}: every member shows 3 decimals: {texts:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: in one undo step");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(dimension_record(&mut h, id), before, "{kind}: one Undo takes it all back");
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: Cancel closes the window");
+    }
+}

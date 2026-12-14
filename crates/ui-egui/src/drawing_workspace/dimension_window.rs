@@ -9,7 +9,8 @@
 //! The fields' layout is one function in [`layout`], which reads and writes the draft alone.
 //!
 //! Notes above and below stay in the dimension's own text, as lines round the line that holds
-//! `{value}`: the text is the one place they are kept, and the sheet draws it as it is.
+//! `{value}`: the text is the one place they are kept, and the sheet draws it as it is. A chain or
+//! a set has no text: each of its members shows its own number, and the window edits what they share.
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::dimension::{self as dim, MAX_DECIMALS, MAX_TEXT_BYTES, VALUE_TOKEN};
 use solidcraft_engine::doc::ids;
@@ -105,16 +106,21 @@ struct Read {
     saved: Draft,
     /// The decimals its ± or limits tolerance is written with, if it has one.
     tolerance_decimals: Option<u8>,
+    /// Whether it has a text of its own: a chain's or a set's members each show their own number.
+    own_text: bool,
+    /// Whether its text keeps a gap of its own from its line: an ordinate set's numbers don't.
+    text_gap: bool,
 }
 
-/// Dimension `dimension` of the open drawing as the window reads it. None when there is no such
-/// dimension, or it is one that has no text of its own (a chain, a set).
+/// Dimension `dimension` of the open drawing as the window reads it, a chain or a set as a whole
+/// (its members share its text height, gap and decimals). None when there is no such dimension.
 fn read(app: &SolveApp, dimension: u64) -> Option<Read> {
     let drawing = app.session.drawing("drawing.inspect").ok()?;
-    let d = drawing.dimension(dimension).filter(|d| d.kind.takes_text())?;
+    let d = drawing.dimension(dimension)?;
     let height = paper::text_height_mm(drawing, d);
     let saved = Draft::of(d.override_text.as_deref().unwrap_or(VALUE_TOKEN), height, d.decimals).with_gap(paper::text_gap_mm(d));
-    Some(Read { saved, tolerance_decimals: dim::tolerance_decimals(d, app.session.doc.drawing_units(drawing)) })
+    let tolerance_decimals = dim::tolerance_decimals(d, app.session.doc.drawing_units(drawing));
+    Some(Read { saved, tolerance_decimals, own_text: d.kind.takes_text(), text_gap: d.kind.takes_text_gap() })
 }
 
 /// Whether dimension `dimension`'s own text has several lines: a double-click can't edit it where it
@@ -153,7 +159,8 @@ pub(super) struct DimensionWindow {
 }
 
 /// Open dimension `dimension`'s window, finishing an open sketch first as every editor does. A
-/// dimension with no text of its own (a chain, a set) opens nothing.
+/// member of a chain or a set opens the window of the whole chain or set, without the text it doesn't
+/// have.
 pub(crate) fn open(app: &mut SolveApp, dimension: u64) {
     let Some(read) = read(app, dimension) else { return };
     let Some(drawing) = app.session.open_drawing else { return };
@@ -213,6 +220,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         id: egui::Id::new(("sc_drawing_dimension_window", open.dimension)),
         changed: open.draft != open.read.saved,
         tolerance_decimals: open.read.tolerance_decimals,
+        own_text: open.read.own_text,
+        text_gap: open.read.text_gap,
         preview,
         refused,
         symbols: &open.symbols,

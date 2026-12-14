@@ -16,6 +16,10 @@ pub(super) struct Context<'a> {
     /// Whether the draft differs from the dimension as it is.
     pub(super) changed: bool,
     pub(super) tolerance_decimals: Option<u8>,
+    /// Whether it has a text of its own; a chain or a set doesn't, as each member shows its number.
+    pub(super) own_text: bool,
+    /// Whether its text keeps a gap of its own from its line; an ordinate set's doesn't.
+    pub(super) text_gap: bool,
     /// The dimension as the draft would draw it, or why its edit is refused; none before the first.
     pub(super) preview: Option<Result<&'a Marks, &'a str>>,
     /// Why the last Apply or OK was refused, while the draft is the one refused.
@@ -71,6 +75,55 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
         ui_kit::text(ui, why, ui_kit::Text::Error("drawing_dimension_window_refused"));
     }
 
+    if context.own_text {
+        text_fields(ui, draft, context);
+    } else {
+        // A chain's or a set's members each show their own number: what follows is what they share.
+        ui_kit::text(ui, tr("ui.drawing_dimension_window.members"), ui_kit::Text::Note("drawing_dimension_window_members"));
+    }
+
+    let width = t.form_card_width * 0.5;
+    ui_kit::row(ui, tr("ui.drawing_dimension_window.text_height"), |ui| {
+        let heights = solidcraft_engine::doc::drawing::TEXT_HEIGHT_MM;
+        ui_kit::ValueCombo::new("dimension_window:text_height", &TEXT_HEIGHTS)
+            .range(heights)
+            .speed(0.1)
+            .suffix(" mm")
+            .decimals(1)
+            .width(width)
+            .show(ui, &mut draft.text_height);
+    });
+    if context.text_gap {
+        ui_kit::row(ui, tr("ui.drawing_dimension_window.gap"), |ui| {
+            ui_kit::ValueCombo::new("dimension_window:gap", &GAPS)
+                .range(solidcraft_engine::doc::drawing::TEXT_GAP_MM)
+                .speed(0.05)
+                .suffix(" mm")
+                .decimals(1)
+                .width(width)
+                .hover(tr("ui.drawing_dimension_window.gap_hint"))
+                .show(ui, &mut draft.gap);
+        });
+    }
+    ui_kit::row(ui, tr("ui.drawing_dimension_window.precision"), |ui| {
+        ui_kit::ValueCombo::new("dimension_window:decimals", &DECIMALS)
+            .range(0.0..=f64::from(MAX_DECIMALS))
+            .speed(0.05)
+            .decimals(0)
+            .width(width)
+            .show(ui, &mut draft.decimals);
+    });
+    if let Some(decimals) = context.tolerance_decimals {
+        ui_kit::row(ui, tr("ui.drawing_dimension_window.tolerance_precision"), |ui| {
+            ui_kit::text(ui, &decimals.to_string(), ui_kit::Text::Inline);
+        });
+    }
+    ui_kit::button(ui, tr("ui.revert"), ui_kit::Button::Enabled(context.changed)).clicked().then_some(Action::Revert)
+}
+
+/// The Text section: the three parts of the dimension's own text and the symbols put in at the value
+/// line's caret.
+fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
     ui_kit::section_heading(ui, tr("ui.drawing_dimension_window.text_tab"));
     // Each text field, under its label, with a handle for tests and scenarios: `dimension_window:<salt>`.
     let field = |ui: &mut egui::Ui, key: &str, salt: &str, text: &mut ui_kit::TokenText, rows: usize| {
@@ -111,42 +164,6 @@ pub(super) fn layout(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) ->
         }
     });
     field(ui, "ui.drawing_dimension_window.notes_below", "below", &mut draft.below, 2);
-
-    let width = t.form_card_width * 0.5;
-    ui_kit::row(ui, tr("ui.drawing_dimension_window.text_height"), |ui| {
-        let heights = solidcraft_engine::doc::drawing::TEXT_HEIGHT_MM;
-        ui_kit::ValueCombo::new("dimension_window:text_height", &TEXT_HEIGHTS)
-            .range(heights)
-            .speed(0.1)
-            .suffix(" mm")
-            .decimals(1)
-            .width(width)
-            .show(ui, &mut draft.text_height);
-    });
-    ui_kit::row(ui, tr("ui.drawing_dimension_window.gap"), |ui| {
-        ui_kit::ValueCombo::new("dimension_window:gap", &GAPS)
-            .range(solidcraft_engine::doc::drawing::TEXT_GAP_MM)
-            .speed(0.05)
-            .suffix(" mm")
-            .decimals(1)
-            .width(width)
-            .hover(tr("ui.drawing_dimension_window.gap_hint"))
-            .show(ui, &mut draft.gap);
-    });
-    ui_kit::row(ui, tr("ui.drawing_dimension_window.precision"), |ui| {
-        ui_kit::ValueCombo::new("dimension_window:decimals", &DECIMALS)
-            .range(0.0..=f64::from(MAX_DECIMALS))
-            .speed(0.05)
-            .decimals(0)
-            .width(width)
-            .show(ui, &mut draft.decimals);
-    });
-    if let Some(decimals) = context.tolerance_decimals {
-        ui_kit::row(ui, tr("ui.drawing_dimension_window.tolerance_precision"), |ui| {
-            ui_kit::text(ui, &decimals.to_string(), ui_kit::Text::Inline);
-        });
-    }
-    ui_kit::button(ui, tr("ui.revert"), ui_kit::Button::Enabled(context.changed)).clicked().then_some(Action::Revert)
 }
 
 /// The preview: the dimension on a piece of paper, fitted whole inside it.
