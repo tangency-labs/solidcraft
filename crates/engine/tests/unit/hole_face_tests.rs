@@ -3710,3 +3710,39 @@ fn a_tapped_holes_bare_drill_is_checked_in_the_designs_unit() {
     let removed = before - volume(&mut s);
     assert!(removed > std::f64::consts::PI * 2.45 * 2.45 * 20.32, "removed {removed} mm³");
 }
+
+/// A pick on the display facets of an inside curved face (a bore) lies slightly in the air on the
+/// open side of the exact surface; within the 0.025 mm curved-face band it is accepted without an
+/// explicit `direction`, moves onto the exact bore face, and reports how far it moved, while a
+/// point further into the air (or in the air beside a flat or convex face) is still refused.
+#[test]
+fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Base", "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"height": 60, "diameter": 40, "base": [50, 0, 40], "axis": "Y", "operation": "cut", "targets": ["Base"]}));
+    let before = volume(&mut s);
+    // 0.02 mm off the Ø40 bore on the open side (issue #32415 repro): accepted and drilled.
+    let bore_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.99, 30, 22.696812], "tip_angle": "118 deg", "name": "BoreHole",
+    });
+    let reply = run(&mut s, "solid.hole", bore_hole);
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{reply}");
+    assert_eq!(said(&s, "BoreHole"), "");
+    assert!(before - volume(&mut s) > 250.0, "expected Ø6 x 12 mm drilled hole to remove material");
+    // 0.5 mm into the air inside the same bore is past CURVED_FACE_BAND and remains refused.
+    let far_hole = json!({
+        "type": "drilled", "diameter": "6 mm", "depth": "12 mm",
+        "position": [59.75, 30, 23.1125], "tip_angle": "118 deg",
+    });
+    let far = s.execute("solid.hole", &far_hole).unwrap_err().to_string();
+    assert!(far.contains("is not on a face of a body"), "{far}");
+    // 0.02 mm in the air outside a convex cylinder (whose chords lie inside the material) remains refused.
+    let mut convex = crate::session();
+    run(&mut convex, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
+    let out = convex
+        .execute("solid.hole", &json!({"type": "drilled", "diameter": "6 mm", "depth": "8 mm", "position": [20.02, 0, 20]}))
+        .unwrap_err()
+        .to_string();
+    assert!(out.contains("is not on a face of a body"), "{out}");
+}

@@ -89,7 +89,7 @@ fn half_tooth_angle(g: &GearSpec, r: f64) -> Option<f64> {
 /// backlash widening the space.
 pub fn outline(g: &GearSpec) -> Result<Vec<[f64; 2]>, String> {
     if !g.backlash.is_finite() || g.backlash < 0.0 || g.backlash >= g.module * PI / 2.0 {
-        return Err("the backlash must be from 0 up to a quarter of the circular pitch".into());
+        return Err("the backlash must be at least 0 and less than half of the circular pitch".into());
     }
     if !g.clearance.is_finite() || !(0.0..=0.6).contains(&g.clearance) {
         return Err("the clearance must be from 0 to 0.6 of the module".into());
@@ -299,6 +299,19 @@ mod tests {
         g.internal = true;
         g.shift = 0.5;
         assert!(outline(&g).is_err());
+    }
+
+    #[test]
+    fn a_refused_backlash_is_told_the_limit_that_is_checked() {
+        // Module 2: the circular pitch is 2 pi mm, so the limit is half of it, pi mm.
+        let mut g = GearSpec::new(2.0, 20, 20.0);
+        g.backlash = PI;
+        assert_eq!(outline(&g).unwrap_err(), "the backlash must be at least 0 and less than half of the circular pitch");
+        // Over a quarter of the pitch (pi / 2 mm) and under half is taken; a ring gear, whose
+        // space widens, shows it (an external tooth this thin comes to a point first).
+        g.internal = true;
+        g.backlash = 1.7;
+        assert!(outline(&g).is_ok(), "{:?}", outline(&g));
     }
 
     #[test]

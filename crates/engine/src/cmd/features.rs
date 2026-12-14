@@ -9101,9 +9101,17 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     if s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })) {
         return Err(bad("solid.bounding_solid", "the component already has an envelope"));
     }
+    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), margin, contents: true, margins };
+    // A component a link keeps is its linked design's. `Session::execute` refuses a feature put
+    // into one after the command, which made and evaluated the envelope first, then evaluated the
+    // design again without it: refused here before anything is made, in the same words (#32461).
+    let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| s.doc.unique_name(kind.base_name()), str::to_string);
+    if let Some(why) = super::component_link::kept_feature_refusal(s, &name, component) {
+        return Err(bad(UNKNOWN_COMMAND, why));
+    }
     let active = (s.active_component, s.active_occurrence_path.take());
     s.active_component = component;
-    let out = add_feature(s, p, FeatureKind::BoundingSolid { bodies: Vec::new(), margin, contents: true, margins });
+    let out = add_feature(s, p, kind);
     (s.active_component, s.active_occurrence_path) = active;
     out
 }
