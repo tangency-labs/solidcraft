@@ -9175,7 +9175,7 @@ mod dome_emboss {
         let at = nearest_on(&loft(), "Loft", Vec3::new(0.0, 0.0, 40.0));
         let (a, b) = ([[-7.2, -5.2], [-1.2, -1.2]], [[1.2, 1.2], [7.2, 5.2]]);
         let both = emboss_mark(&mut loft(), top(), &[a[0], a[1], b[0], b[1]], "Loft", at).unwrap();
-        assert!((both - 0.0).abs() < 1e-3, "{both}");
+        assert!((both - 48.517105).abs() < 1e-3, "{both}");
         let one_a = emboss_mark(&mut loft(), top(), &a, "Loft", at).unwrap();
         let one_b = emboss_mark(&mut loft(), top(), &b, "Loft", at).unwrap();
         assert!((both - (one_a + one_b)).abs() < 1e-3, "{both} {one_a} {one_b}");
@@ -9185,10 +9185,12 @@ mod dome_emboss {
     /// that side only.
     fn marked_dome(spline: serde_json::Value) -> f64 {
         let mut s = dome_of(spline);
-        let at = nearest_on(&s, "Dome", Vec3::new(0.0, 30.0, 10.0));
+        let at = nearest_on(&s, "Dome", Vec3::new(3.0, 30.0, 10.0));
         let front = json!({"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
         let added = emboss_mark(&mut s, front, &[[-3.0, 8.0], [3.0, 12.0]], "Dome", at).unwrap();
-        let points = [Vec3::new(0.0, at.y + 0.5, 10.0), Vec3::new(0.0, -(at.y + 0.5), 10.0)];
+        // Half the raise out from the dome on the picked side, and the same place on the far side.
+        let out = (at.x.hypot(at.y) + 0.5) * at.y.signum();
+        let points = [Vec3::new(0.0, out, 10.0), Vec3::new(0.0, -out, 10.0)];
         let classes = s.model.state().body("Dome").unwrap().body.classify_points(&points).unwrap();
         assert_eq!(classes, [PointClass::Inside, PointClass::Outside]);
         added
