@@ -119,7 +119,7 @@ impl Sketch {
                     return Err(bad(format!("`{line}` is already tangent to the arc `{arc}` at that end: there is no corner to round")));
                 }
                 WireConstraintKind::TangentCurve { curve, end, .. }
-                    if (curve == a && end.is_none_or(|e| e == ia)) || (curve == b && end.is_none_or(|e| e == ib)) =>
+                    if (curve == a && end.is_some_and(|e| e == ia)) || (curve == b && end.is_some_and(|e| e == ib)) =>
                 {
                     return Err(bad(format!("`{curve}` is already tangent at that end: there is no corner to round")));
                 }

@@ -1400,7 +1400,12 @@ impl Sketch {
             }
             None
         };
-        try_order((&pa, ea), &pb).or_else(|| try_order((&pb, eb), &pa))
+        match (ea, eb) {
+            (Some(_), Some(_)) => None,
+            (Some(_), None) => try_order((&pa, ea), &pb),
+            (None, Some(_)) => try_order((&pb, eb), &pa),
+            (None, None) => try_order((&pa, None), &pb).or_else(|| try_order((&pb, None), &pa)),
+        }
     }
 
     /// A 3D Tangent between a drawn 3D curve (line, arc, or control-point spline) and a plane.
@@ -1424,8 +1429,8 @@ impl Sketch {
             let end = explicit_end.or_else(|| closer_to_plane([0, last]))?;
             return Some(WireConstraintKind::TangentToPlane { curve, plane, end: Some(end), curve_is_arc: false });
         }
-        if w.fit.len() == 2 && w.arc.is_none() && explicit_end.is_none() {
-            return Some(WireConstraintKind::TangentToPlane { curve, plane, end: None, curve_is_arc: false });
+        if w.fit.len() == 2 && w.arc.is_none() {
+            return Some(WireConstraintKind::TangentToPlane { curve, plane, end: explicit_end, curve_is_arc: false });
         }
         None
     }
@@ -2336,10 +2341,10 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
                 return bad(format!("`{target}` cannot be made tangent to `{curve}`"));
             }
         }
-        WireConstraintKind::TangentToPlane { curve, end, curve_is_arc, .. } => {
-            if drawn(curve).is_none_or(|w| tangent_curve_indices(w, *curve_is_arc, *end).is_none()) {
-                return bad(format!("`{curve}` is not a drawn 3D line, arc or control-point spline for that end"));
-            }
+        WireConstraintKind::TangentToPlane { curve, end, curve_is_arc, .. }
+            if drawn(curve).is_none_or(|w| tangent_curve_indices(w, *curve_is_arc, *end).is_none()) =>
+        {
+            return bad(format!("`{curve}` is not a drawn 3D line, arc or control-point spline for that end"));
         }
         _ => {}
     }

@@ -731,39 +731,6 @@ pub mod values {
     pub fn plane_abs_distance(p: Vec3, origin: Vec3, normal: Vec3) -> f64 {
         super::plane_distance(of::<f64>(p), of(origin), of(normal)).abs()
     }
-
-    /// Orthonormal circle frame `(origin, x_axis, y_axis)` with `x_axis` from `center` toward
-    /// `start` and `y_axis = axis × x_axis`. Returns `None` if `start` coincides with `center` or
-    /// any component is non-finite.
-    pub fn circle_frame(
-        center: Vec3,
-        axis: Vec3,
-        start: Vec3,
-    ) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        let r = of::<f64>(start) - of(center);
-        let n = r.len();
-        if !(n > 1e-12 && n.is_finite()) {
-            return None;
-        }
-        let x = r.scale(1.0 / n);
-        let y = of::<f64>(axis).cross(x);
-        let yn = y.len();
-        if !(yn > 1e-12 && yn.is_finite()) {
-            return None;
-        }
-        let y = y.scale(1.0 / yn);
-        let c = [center.x, center.y, center.z];
-        let (xa, ya) = (x.xyz(), y.xyz());
-        if !(c
-            .iter()
-            .chain(xa.iter())
-            .chain(ya.iter())
-            .all(|v| v.is_finite()))
-        {
-            return None;
-        }
-        Some((c, xa, ya))
-    }
 }
 
 #[cfg(test)]

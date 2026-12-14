@@ -1606,3 +1606,51 @@ fn operand_classification_for_2d_curves_works_without_resolved_frame() {
     assert!(sk.is_curve_operand(&c2));
     assert!(sk.is_curve_operand(&a2));
 }
+
+#[test]
+fn tangent_endpoint_order_and_plane_line_endpoint_are_preserved() {
+    let mut sk = Sketch::new();
+    // Line starting touching arc.start (1,0,0) while explicit target requests arc.end (-1,0,0).
+    let l = line(&mut sk, v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0));
+    let arc = sk.add_drawn_arc_in(&[v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    // Both explicit endpoints are rejected instead of dropping either.
+    assert!(sk.tangent_relation(&format!("{arc}.start"), &format!("{l}.end")).is_none());
+    // Explicit endpoint on the second operand is preserved as the constrained source curve.
+    let k = sk.tangent_relation(&l, &format!("{arc}.end")).unwrap();
+    match &k {
+        WireConstraintKind::TangentCurve { curve, target, end, curve_is_arc } => {
+            assert_eq!(curve, &arc);
+            assert_eq!(target, &l);
+            assert_eq!(*end, Some(2));
+            assert!(*curve_is_arc);
+        }
+        other => panic!("expected TangentCurve on arc.end, got {other:?}"),
+    }
+
+    // Explicit line endpoint tangent to a plane puts that endpoint on the plane and lies along it.
+    let lp = line(&mut sk, v(0.0, 0.0, 4.0), v(10.0, 0.0, 9.0));
+    let kp = sk.tangent_to_plane(&format!("{lp}.start"), OriginPlane::Xy.into()).unwrap();
+    assert!(matches!(&kp, WireConstraintKind::TangentToPlane { end: Some(0), curve_is_arc: false, .. }));
+    sk.add_wire_constraint(kp).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert!(at(&sk, &format!("{lp}.start")).z.abs() < 1e-6);
+    assert!(at(&sk, &format!("{lp}.end")).z.abs() < 1e-6);
+}
+
+#[test]
+fn fillet_allows_corner_when_line_has_unpinned_infinite_tangent() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let c = sk.add_circle(Vec2::new(0.0, 0.0), 1.0, None, None).unwrap();
+    let c = sk.curves[c].id.clone();
+    let a = line(&mut sk, v(-10.0, 1.0, 0.0), v(10.0, 1.0, 0.0));
+    let b = line(&mut sk, v(10.0, 1.0, 0.0), v(10.0, 11.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: WirePoint { wire: a.clone(), index: 1 }, b: WirePoint { wire: b.clone(), index: 0 } })
+        .unwrap();
+    let k = sk.tangent_relation(&a, &c).unwrap();
+    assert!(matches!(&k, WireConstraintKind::TangentCurve { end: None, .. }));
+    sk.add_wire_constraint(k).unwrap();
+    sk.fillet_drawn_lines(&a, &b, 1.0).unwrap();
+}

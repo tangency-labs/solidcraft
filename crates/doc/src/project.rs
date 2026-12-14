@@ -1448,22 +1448,22 @@ fn edge_geom(
 /// record; none for a mesh body or an intersection curve the record holds no curve for.
 fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
     let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Vec::new() };
-    if let Some(circle) = solidcraft_kernel::edge_circle(&body.body, e)
-        && let Some((origin, x_axis, y_axis)) = cad_geom::constraint::values::circle_frame(circle.center, *circle.axis, circle.start)
-    {
-        let frame = solidcraft_kernel::api::record::brep::Frame { origin, x_axis, y_axis };
-        return vec![WireCurve {
-            curve: solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius: circle.radius },
-            interval: [0.0, circle.angle],
-        }];
-    }
     let Ok(record) = crate::kernel::brep_record(&body.body) else { return Vec::new() };
-    record
-        .edges
-        .get(e)
-        .filter(|edge| !matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }))
-        .map(|edge| vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }])
-        .unwrap_or_default()
+    let Some(edge) = record.edges.get(e) else { return Vec::new() };
+    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }) {
+        return Vec::new();
+    }
+    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. }) {
+        let interval = if edge.vertices[0] == edge.vertices[1] {
+            Some([0.0, std::f64::consts::TAU])
+        } else {
+            solidcraft_kernel::curves::edge_curve_interval(edge)
+        };
+        if let Some(interval) = interval {
+            return vec![WireCurve { curve: edge.curve.clone(), interval }];
+        }
+    }
+    vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }]
 }
 
 /// Where a body edge meets a sketch plane.

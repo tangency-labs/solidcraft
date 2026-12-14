@@ -1082,20 +1082,28 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     let sk_with_frame;
     let sk = if sk.frame.0.is_some() {
         sk
-    } else if let Some(sketch_plane) = s
-        .world_state()
-        .ok()
-        .and_then(|st| st.sketch(id).map(|ss| ss.plane))
-        .or_else(|| super::sketch_project::wire_context(s, id, &[]).map(|(_, _, pl, _)| pl))
-    {
-        sk_with_frame = {
-            let mut copy = sk.clone();
-            copy.frame = solidcraft_sketch::SketchFrame(Some(sketch_plane));
-            copy
-        };
-        &sk_with_frame
     } else {
-        sk
+        let world_wires = sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World);
+        let sketch_plane = if world_wires {
+            s.world_state()
+                .ok()
+                .and_then(|st| st.sketch(id).map(|ss| ss.plane))
+                .or_else(|| super::sketch_project::wire_context(s, id, &[]).map(|(_, _, pl, _)| pl))
+        } else {
+            super::sketch_project::wire_context(s, id, &[])
+                .map(|(_, _, pl, _)| pl)
+                .or_else(|| s.world_state().ok().and_then(|st| st.sketch(id).map(|ss| ss.plane)))
+        };
+        if let Some(sketch_plane) = sketch_plane {
+            sk_with_frame = {
+                let mut copy = sk.clone();
+                copy.frame = solidcraft_sketch::SketchFrame(Some(sketch_plane));
+                copy
+            };
+            &sk_with_frame
+        } else {
+            sk
+        }
     };
     let line_of = text(line_key).unwrap_or_default();
     let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
@@ -1134,7 +1142,7 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         ("sketch.constraint.tangent", None) => sk.tangent_relation(&a, &b).ok_or_else(|| {
             bad(
                 cmd,
-                "Tangent takes a drawn 3D line, arc or control-point spline with a curve it can be tangent to (a drawn 3D line and a drawn 3D arc must meet at an end), or a plane or planar face",
+                "Tangent takes a drawn 3D line, arc or control-point spline (at most one naming `.start`/`.end`; constrain two ends Coincident first to join them there) with a curve it can be tangent to (a drawn 3D line and a drawn 3D arc must meet at an end), or a plane or planar face",
             )
         })?,
         _ => {

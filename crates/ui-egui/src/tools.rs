@@ -1200,7 +1200,8 @@ pub(crate) fn takes_drawn_3d_curve(cmd: &str, sketch: Option<&solidcraft_engine:
     if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
         return takes_drawn_3d_line(cmd);
     }
-    cmd == "sketch.constraint.tangent" && sketch.is_some_and(|sk| sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id))
+    cmd == "sketch.constraint.tangent"
+        && sketch.is_some_and(|sk| sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id) || (sk.wire_index(id).is_some() && sk.is_curve_operand(id)))
 }
 
 /// Whether `cmd` accepts a plane or planar face as one of its picks in a 3D sketch.
