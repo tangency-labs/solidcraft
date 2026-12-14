@@ -440,6 +440,9 @@ pub struct ViewportState {
             (std::sync::Weak<solidcraft_engine::geom::Mesh>, std::sync::Arc<solidcraft_engine::render::PreparedSilhouettes>),
         >,
     >,
+    /// Whether the highlight last built drew a silhouette (`emit_edgeless_outline`), which follows
+    /// the view: its key then holds the camera's direction, whatever selection or hover asked for it.
+    appearance_silhouette_drawn: std::sync::atomic::AtomicBool,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
     /// the world the last whole model scene was built from (where such a drag begins), and the
     /// dragged bodies' scene.
@@ -9598,22 +9601,15 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     image_target_outlines(app).hash(&mut h);
     let appearance_only = appearance_outlines(app);
     appearance_only.hash(&mut h);
-    if appearance_only {
+    // A silhouette follows the view. Whatever drew it (a selection, a hovered face, body, feature,
+    // Browser row or list entry), the last highlight built says whether one is drawn: the camera's
+    // direction is then part of the key. Drawn for the first time, the next frame builds it once
+    // more with this key.
+    if appearance_only && app.viewport.appearance_silhouette_drawn.load(std::sync::atomic::Ordering::Relaxed) {
         let cam = drawn_camera(app);
-        let st = interaction_state(app);
-        let mut by_name = BodiesByName::new(&st);
-        let edgeless = |body: &str, by_name: &mut BodiesByName<'_>| by_name.get(body).is_some_and(|b| !has_pickable_outline(&drawn_mesh(app, b)));
-        let needs_silhouette = selected.iter().any(|s| match s {
-            Sel::Body { name } | Sel::Face { body: name, .. } => edgeless(name, &mut by_name),
-            Sel::Occurrence { .. } | Sel::Feature { .. } => true,
-            _ => false,
-        }) || matches!(&app.viewport.hover, Some(Hit::Face { body, .. }) if edgeless(body, &mut by_name))
-            || app.viewport.hover_bodies.iter().any(|name| edgeless(name, &mut by_name));
-        if needs_silhouette {
-            (cam.fov > 0.0).hash(&mut h);
-            let dir = if cam.fov > 0.0 { cam.eye() } else { cam.back() };
-            [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()].hash(&mut h);
-        }
+        (cam.fov > 0.0).hash(&mut h);
+        let dir = if cam.fov > 0.0 { cam.eye() } else { cam.back() };
+        [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()].hash(&mut h);
     }
     h.finish()
 }
@@ -9653,13 +9649,21 @@ fn prepared_silhouettes(
     }
     let prepared = std::sync::Arc::new(builder.finish()?);
     if let Ok(mut cache) = app.viewport.appearance_silhouettes.lock() {
-        if cache.len() >= 32 {
-            cache.clear();
+        // Full, it lets go of the meshes no longer shown; still full, it keeps the ones it holds
+        // instead of this one. Cleared for each new mesh, it prepared again on every rebuild all
+        // the meshes of a selection larger than it (#25482). Emptied when the dialog closes.
+        if cache.len() >= APPEARANCE_SILHOUETTES_HELD {
+            cache.retain(|_, (held, _)| held.strong_count() > 0);
         }
-        cache.insert(key, (std::sync::Arc::downgrade(m), prepared.clone()));
+        if cache.len() < APPEARANCE_SILHOUETTES_HELD {
+            cache.insert(key, (std::sync::Arc::downgrade(m), prepared.clone()));
+        }
     }
     Some(prepared)
 }
+
+/// How many edgeless meshes' prepared silhouettes the Appearance dialog keeps.
+const APPEARANCE_SILHOUETTES_HELD: usize = 32;
 
 fn emit_edgeless_outline(
     sc: &mut GpuScene,
@@ -9677,6 +9681,8 @@ fn emit_edgeless_outline(
         }
     }
     if let Some(prepared) = prepared_silhouettes(app, m) {
+        // It follows the view: the highlight's key takes in the camera (`highlight_geometry_key_with`).
+        app.viewport.appearance_silhouette_drawn.store(true, std::sync::atomic::Ordering::Relaxed);
         let view = if cam.fov > 0.0 {
             solidcraft_engine::render::SilhouetteView::Perspective { eye: cam.eye() }
         } else {
@@ -10265,6 +10271,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Faces lit over the model use the triangles the model shows them with.
     let product = crate::render_workspace::active(app);
     let appearance_only = appearance_outlines(app);
+    if !appearance_only && let Ok(mut held) = app.viewport.appearance_silhouettes.lock() {
+        held.clear();
+    }
     let outlines = appearance_only || image_target_outlines(app);
     // Bodies a Move dialog moves are lit where they stand (as they are picked). While its triad
     // is dragged they aren't lit at all, so the highlight is built again once, when it lets go,
@@ -10642,6 +10651,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         return sc;
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
+    // Set again by each silhouette this feedback draws.
+    app.viewport.appearance_silhouette_drawn.store(false, std::sync::atomic::Ordering::Relaxed);
     let (hover_edge, selected_edge) =
         (EdgeColours::new(&mut feedback, t.hover_edge, t.hover_edge_halo), EdgeColours::new(&mut feedback, t.sel_edge, t.sel_edge_rim));
     let mut hover_instances = HighlightInstances::default();
@@ -10816,8 +10827,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if appearance_only {
                         let m = shown(b);
                         if has_pickable_outline(&m) {
+                            // Its hidden edges, dimmed, only when the user asks for them, as without
+                            // the dialog.
+                            let hidden = app.preferences.show_selected_hidden_edges;
                             for (_, e) in m.edges.iter().enumerate().filter(|(ei, _)| m.edge_pickable(*ei)) {
-                                edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
+                                seen_edge_lines(&mut feedback, e, selected_edge, 2.0, &[]);
+                                if hidden {
+                                    hidden_edge_lines(&mut feedback, e, selected_edge, 2.0);
+                                }
                             }
                         } else {
                             emit_edgeless_outline(&mut feedback, app, &m, &proj.cam, selected_edge, 2.0);

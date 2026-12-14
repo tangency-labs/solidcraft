@@ -1558,6 +1558,79 @@ fn appearance_dialog_outlines_edgeless_sphere_without_fill() {
     }
 }
 
+/// A harness showing one edgeless sphere, `Body1`, with nothing selected.
+fn sphere_harness() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.sphere", json!({"radius": 10})).unwrap();
+    h.app.fit_view();
+    h.app.session.selection.clear();
+    h
+}
+
+/// The silhouette drawn for a hovered History row follows the view as a selected body's does:
+/// with nothing selected, orbiting changes the highlight's key, in perspective and orthographic.
+#[test]
+fn appearance_dialog_silhouette_of_a_hovered_feature_follows_the_camera() {
+    let mut h = sphere_harness();
+    let feature = h.app.session.doc.features.last().map(|f| f.id).expect("the sphere's feature");
+    h.app.start("appearance.assign");
+    h.frame();
+    h.app.viewport.hover_feature = Some(feature);
+    h.app.ui.auto_ortho_faces = false;
+    for perspective in [true, false] {
+        h.app.ui.perspective = perspective;
+        assert!(!super::build_highlight(&h.app).merged().lines.is_empty(), "the hovered sphere draws its silhouette");
+        let before = super::highlight_key(&h.app);
+        h.app.cam.yaw += 0.4;
+        assert_ne!(super::highlight_key(&h.app), before, "orbiting changes the key (perspective: {perspective})");
+    }
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// With more edgeless meshes than the Appearance dialog keeps silhouettes for, the ones it holds
+/// are reused: a new mesh no longer clears them all.
+#[test]
+fn appearance_silhouettes_held_are_reused_past_the_limit() {
+    let h = sphere_harness();
+    let mesh = crate::open_meshing::session_world(&h.app.session).bodies[0].mesh();
+    let meshes: Vec<std::sync::Arc<solidcraft_engine::geom::Mesh>> =
+        (0..=super::APPEARANCE_SILHOUETTES_HELD).map(|_| std::sync::Arc::new(solidcraft_engine::geom::Mesh::clone(&mesh))).collect();
+    let prepare = |m: &std::sync::Arc<solidcraft_engine::geom::Mesh>| super::prepared_silhouettes(&h.app, m).expect("a sphere's silhouettes");
+    let first: Vec<_> = meshes.iter().map(prepare).collect();
+    let again: Vec<_> = meshes.iter().map(prepare).collect();
+    let reused = first.iter().zip(&again).filter(|&(a, b)| std::sync::Arc::ptr_eq(a, b)).count();
+    assert_eq!(reused, super::APPEARANCE_SILHOUETTES_HELD, "the held silhouettes are reused");
+}
+
+/// A body selected whole with the Appearance dialog open shows its hidden edges, dimmed, only
+/// when Preferences ask for them, as without the dialog.
+#[test]
+fn appearance_dialog_draws_a_selected_body_s_hidden_edges_only_when_asked() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("appearance.assign");
+    h.frame();
+    h.app.preferences.show_selected_hidden_edges = false;
+    let off = super::build_highlight(&h.app).merged();
+    assert!(!off.lines.is_empty(), "the selected body is outlined");
+    assert!(off.hidden.is_empty(), "off: no hidden edges");
+    h.app.preferences.show_selected_hidden_edges = true;
+    assert!(!super::build_highlight(&h.app).merged().hidden.is_empty(), "on: the hidden edges are drawn");
+    h.app.preferences.show_selected_hidden_edges = false;
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// Editing one sketch keeps the other sketch's line types recognisable, but faint, including
 /// construction lines, centre lines and standalone points in the same component (#26221).
 #[test]
