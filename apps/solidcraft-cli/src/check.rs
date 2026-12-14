@@ -12,6 +12,7 @@ fn usage() -> String {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     crate::known_args("check", args, &["--drawing", "--sheet", "--json-out"], &[], true)?;
+    crate::given_once("check", args, &["--drawing", "--sheet", "--json-out"])?;
     let json_out = crate::json_out(args)?;
     let path = crate::positional(args).ok_or_else(usage)?;
     let mut s = crate::load(path)?;
