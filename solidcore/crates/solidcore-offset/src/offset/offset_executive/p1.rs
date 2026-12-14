@@ -2742,14 +2742,15 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
-            return self.stitch_assembled_offset(kernel, notifications);
+            return self.stitch_assembled_offset(kernel, notifications, self.create_offset_solid);
         }
 
         // Surfaces are face-owned concrete values. Face ids identify the two sides
         // of each surface pair; no geometry is copied to build this heuristic.
         let result = self.required_offset_brep()?;
         let mut no_ssi: Relation<FaceId, FaceId> = Relation::default();
-        for faceuse in self.faceuse_to_faces.all_firsts() {
+        let faceuses = self.faceuse_to_faces.all_firsts();
+        for &faceuse in &faceuses {
             let face = input_faceuse_face(original, faceuse)?;
             for offset_face in self.faceuse_to_faces.seconds(faceuse) {
                 for edge_id in face_edges(original, face)? {
@@ -2870,6 +2871,24 @@ impl OffsetExecutive {
         for &(wall, strip) in &self.wall_extensions {
             relate_surface_pair(result, &mut no_ssi, wall, strip)?;
         }
+        // A short edge can put distinct corners within the merge's coincidence reach.
+        // Where every pair of planes is mated or disjoint, the inset needs only stitching.
+        if self.inset()
+            && self.extend_convex_edges()
+            && self.create_offset_solid()
+            && self.shell_faces().is_empty()
+            && self.unmated_edgeuses.is_empty()
+            && faceuses.len() == original.face_list().len()
+            && result.face_list().len() == faceuses.len()
+            && faceuses
+                .iter()
+                .all(|&faceuse| self.faceuse_to_faces.seconds(faceuse).len() == 1)
+            && crate::topology::brep::p2::is_manifold_solid(original)?
+            && has_edge_within_vertex_pair_tolerance(kernel, result)?
+            && planar_patches_need_no_cuts(kernel, result, &no_ssi)?
+        {
+            return self.stitch_assembled_offset(kernel, notifications, false);
+        }
         self.clear_relations();
         // Shrink the geometry - this helps some for self intersections
         shrink_geometry(kernel, present(self.offset_brep.as_mut(), NO_OFFSET)?)?;
@@ -2893,6 +2912,7 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         mut notifications: Option<&mut OffsetNotifications<'_>>,
+        create_offset_solid: bool,
     ) -> Result<Brep> {
         self.clear_relations();
         let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -2900,7 +2920,6 @@ impl OffsetExecutive {
         // objects (its glue merges and splits carry their attributes, as upstream's
         // objects' own do) through the caller's stores under the result identities;
         // without them, on call-local records.
-        let create_offset_solid = self.create_offset_solid;
         let run = |kernel: &mut Kernel,
                    result: &mut Brep,
                    edits: Option<&mut dyn StitchEditContext>|
@@ -2960,11 +2979,7 @@ impl OffsetExecutive {
             r?;
         }
         if let Some(n) = notifications {
-            super::attributes::write_back_attributes(
-                &mut result,
-                n.result_key_of,
-                n.attributes,
-            )?;
+            super::attributes::write_back_attributes(&mut result, n.result_key_of, n.attributes)?;
         }
         Ok(result)
     }
@@ -4031,6 +4046,93 @@ fn relates_mated_offsets(
         return Ok(true);
     }
     tangent_sector()
+}
+
+/// A constructed edge whose ends the merge could take for one within their summed zones.
+fn has_edge_within_vertex_pair_tolerance(kernel: &Kernel, body: &Brep) -> Result<bool> {
+    use crate::nurbs::math::gamma;
+
+    for &edge in body.edge_list() {
+        kernel.check_cancelled(OP)?;
+        let (Some(a), Some(z)) = edge::start_end_vertices(body, edge)? else {
+            continue;
+        };
+        if a == z {
+            continue;
+        }
+        let (a, z) = (body.vertex(a)?, body.vertex(z)?);
+        let rounding = gamma(8) * (a.point.length() + z.point.length());
+        let separation = a.point.distance(z.point) - rounding;
+        if separation > body.tolerance() && separation <= a.tolerance + z.tolerance {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Planar faces with straight boundaries lie inside the convex hulls of their edge ends.
+/// For each pair, the planes meet only along an already mated edge, or one hull is proved
+/// to lie off the other's support plane. Stitching these sheets needs no new cuts.
+fn planar_patches_need_no_cuts(
+    kernel: &Kernel,
+    body: &Brep,
+    mated: &Relation<FaceId, FaceId>,
+) -> Result<bool> {
+    use crate::query::distance_bound::plane_side_distance_lower_bound;
+    use crate::surface::plane::Plane;
+
+    let mut patches = Vec::new();
+    for &face in body.face_list() {
+        kernel.check_cancelled(OP)?;
+        let Some(SurfaceKind::Plane(plane)) = body.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(false);
+        };
+        let mut hull = Vec::new();
+        for edge in face_edges(body, face)? {
+            let edge = body.edge(edge)?;
+            let Some(curve) = edge.curve.as_ref() else {
+                return Ok(false);
+            };
+            if !matches!(curve.kind(), CurveKind::Line(_)) {
+                return Ok(false);
+            }
+            let Some(ends) = curve.piece_hull_points(&edge.interval) else {
+                return Ok(false);
+            };
+            hull.extend(ends);
+        }
+        if hull.is_empty() {
+            return Ok(false);
+        }
+        patches.push((face, plane, hull));
+    }
+    let clear = |plane: &Plane, (point, error), reverse| {
+        plane_side_distance_lower_bound(plane, point, reverse)
+            .is_some_and(|depth| depth > body.tolerance() + 2.0 * error)
+    };
+    let apart = |plane: &Plane, hull: &[(Vec3, f64)]| {
+        [false, true]
+            .into_iter()
+            .any(|reverse| hull.iter().all(|&end| clear(plane, end, reverse)))
+    };
+    let distinct = |plane: &Plane, hull: &[(Vec3, f64)]| {
+        hull.iter()
+            .any(|&end| clear(plane, end, false) || clear(plane, end, true))
+    };
+    for (i, (face, plane, hull)) in patches.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
+        let adjacent = mated.seconds(*face);
+        for (other, other_plane, other_hull) in patches.iter().skip(i + 1) {
+            // A mated pair of coplanar patches can still overlap off the mated edge.
+            let mated_along_line = adjacent.contains(other)
+                && (distinct(plane, other_hull) || distinct(other_plane, hull));
+            if !mated_along_line && !apart(plane, other_hull) && !apart(other_plane, hull) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// (not upstream, solidcore#3454) Whether face `f` of the offset body `offset` passes
