@@ -593,6 +593,70 @@ fn interval_end_position(ivl: &CurveInterval<impl ClassObject>, end: IntervalPos
     }
 }
 
+/// Deferred boundary update produced by [`plan_boundary_split`] and applied only after the
+/// midpoint conflict check accepts the split insertion.
+#[derive(Clone, Copy)]
+struct PendingBoundaryEdit<O: ClassObject> {
+    position: IntervalPosition,
+    boundary_param: f64,
+    replace_boundary: Option<PointClassification<O>>,
+}
+
+/// Orders the existing boundary `(found_pc, found_param)` and incoming `(new_pc, new_param)`
+/// in monotone parameter order without mutating the classification yet, returning the deferred
+/// boundary update and the inner `(split_pc, split_param)` to insert.
+fn plan_boundary_split<O: ClassObject>(
+    position: IntervalPosition,
+    found_pc: PointClassification<O>,
+    found_param: f64,
+    new_pc: PointClassification<O>,
+    new_param: f64,
+) -> (PendingBoundaryEdit<O>, PointClassification<O>, f64) {
+    if position == IntervalPosition::Start {
+        if new_param < found_param {
+            (
+                PendingBoundaryEdit {
+                    position,
+                    boundary_param: new_param,
+                    replace_boundary: Some(new_pc),
+                },
+                found_pc,
+                found_param,
+            )
+        } else {
+            (
+                PendingBoundaryEdit {
+                    position,
+                    boundary_param: found_param,
+                    replace_boundary: None,
+                },
+                new_pc,
+                new_param,
+            )
+        }
+    } else if new_param > found_param {
+        (
+            PendingBoundaryEdit {
+                position,
+                boundary_param: new_param,
+                replace_boundary: Some(new_pc),
+            },
+            found_pc,
+            found_param,
+        )
+    } else {
+        (
+            PendingBoundaryEdit {
+                position,
+                boundary_param: found_param,
+                replace_boundary: None,
+            },
+            new_pc,
+            new_param,
+        )
+    }
+}
+
 impl<O: ClassObject> CurveClassification<O> {
     /// The classification an upstream pointer from `GetPointClassByIndex` addresses.
     pub(super) fn pc_at(&self, loc: PointClassLoc) -> Result<&PointClassification<O>> {
@@ -779,8 +843,16 @@ impl<O: ClassObject> CurveClassification<O> {
             }
 
             // done - when parameter is effectively equal to interval max - SM_IP_END
-            // (unless it is strictly inside and a distinct point in 3D: see below)
-            if param > ivl.max() - eff_zero_param
+            // (unless it is strictly inside and a distinct point in 3D: see below).
+            // On an interval shorter than `eff_zero_param`, a parameter near both ends
+            // belongs to the closer end first (e.g. `param == ivl.min()` matches `Start`).
+            let near_end = param > ivl.max() - eff_zero_param;
+            let near_start =
+                param >= ivl.min() - eff_zero_param && param < ivl.min() + eff_zero_param;
+            let prefer_start =
+                near_start && near_end && (param - ivl.min()).abs() < (ivl.max() - param).abs();
+            if near_end
+                && !prefer_start
                 && !self.distinct_from_end(
                     k,
                     geometry,
@@ -796,8 +868,7 @@ impl<O: ClassObject> CurveClassification<O> {
             }
 
             // done - when parameter is effectively equal to interval min - SM_IP_START
-            if param >= ivl.min() - eff_zero_param
-                && param < ivl.min() + eff_zero_param
+            if near_start
                 && !self.distinct_from_end(
                     k,
                     geometry,
@@ -1168,6 +1239,57 @@ impl<O: ClassObject> CurveClassification<O> {
         )
     }
 
+    /// Applies a deferred boundary update chosen by [`plan_boundary_split`] once the split
+    /// insertion has passed its midpoint conflict check.
+    fn apply_boundary_split(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edit: PendingBoundaryEdit<O>,
+    ) -> Result<()> {
+        if edit.position == IntervalPosition::Start {
+            ignore_status(edit_interval_min(
+                k,
+                geometry,
+                self,
+                index,
+                edit.boundary_param,
+                false,
+            ))?;
+            if let Some(new_pc) = edit.replace_boundary {
+                if let Some(slot) = slot_mut(self, index) {
+                    slot.start = new_pc;
+                }
+                if index > 0 {
+                    if let Some(prev) = slot_mut(self, index - 1) {
+                        prev.end = new_pc;
+                    }
+                }
+            }
+        } else {
+            ignore_status(edit_interval_max(
+                k,
+                geometry,
+                self,
+                index,
+                edit.boundary_param,
+                false,
+            ))?;
+            if let Some(new_pc) = edit.replace_boundary {
+                if let Some(slot) = slot_mut(self, index) {
+                    slot.end = new_pc;
+                }
+                if index + 1 < self.size() {
+                    if let Some(next) = slot_mut(self, index + 1) {
+                        next.start = new_pc;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `InsertPointClass` over either kind of adapter.
     pub(super) fn insert_point_class_in(
         &mut self,
@@ -1184,6 +1306,8 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // locals
         let mut do_insertion = force_insertion;
+        let mut insert_pc = *point_class;
+        let mut pending_boundary_edit: Option<PendingBoundaryEdit<O>> = None;
         let pt_class_type = point_class.point_class();
         let pt_class_deviation = point_class.deviation();
         let pt_class_zone_tol_3d = point_class.obj_zone_tol_3d(k, geometry)?;
@@ -1346,33 +1470,20 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // When both PtClass Deviations are effectively zero
                 if pt_class_zero_deviation && ivl_end_pt_zero_deviation {
-                    // when the preSnap parameters are distinct - make a short interval
+                    // when the preSnap parameters are distinct - make a short interval,
+                    // keeping the boundary and interior point in monotone parameter order
+                    // so the split does not invert or overlap the interval.
                     if pre_snap_param_count == 2 {
-                        // make sure current interval ends on foundPreSnapParam. Since we
-                        // are making a short (sub tolerance) interval, send FALSE so we
-                        // don't call CollapseInterval
-                        if position == IntervalPosition::Start {
-                            ignore_status(edit_interval_min(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        } else {
-                            ignore_status(edit_interval_max(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        }
-
-                        // schedule insertion of new point at InputPreSnapParam
-                        curve_param = pt_class_pre_snap_param;
+                        let (edit, split_pc, split_param) = plan_boundary_split(
+                            position,
+                            *boundary,
+                            ivl_end_pt_pre_snap_param,
+                            *point_class,
+                            pt_class_pre_snap_param,
+                        );
+                        pending_boundary_edit = Some(edit);
+                        insert_pc = split_pc;
+                        curve_param = split_param;
                         do_insertion = true;
                     } else {
                         // the preSnap parameters are the same (upstream: SE_MSG only).
@@ -1456,30 +1567,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 // tolerance
                 else if !pt_class_zero_deviation && !ivl_end_pt_zero_deviation {
                     // treat this just like intersecting two vertices tightly: if they have
-                    // distinct preSnapParameters - insert a short segment, else SE_MSG only
+                    // distinct preSnapParameters - insert a short segment in monotone
+                    // parameter order, else SE_MSG only
                     if pre_snap_param_count == 2 {
-                        if position == IntervalPosition::Start {
-                            ignore_status(edit_interval_min(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        } else {
-                            ignore_status(edit_interval_max(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        }
-
-                        // schedule insertion of new point at InputPreSnapParam
-                        curve_param = pt_class_pre_snap_param;
+                        let (edit, split_pc, split_param) = plan_boundary_split(
+                            position,
+                            *boundary,
+                            ivl_end_pt_pre_snap_param,
+                            *point_class,
+                            pt_class_pre_snap_param,
+                        );
+                        pending_boundary_edit = Some(edit);
+                        insert_pc = split_pc;
+                        curve_param = split_param;
                         do_insertion = true;
                     }
                 }
@@ -1555,14 +1655,21 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // when inserting a PointClassification
         if position == IntervalPosition::Inside || do_insertion {
-            // error case - conflicting classification objects
+            // error case - conflicting classification objects (checked before applying any
+            // deferred boundary update so a rejected insertion leaves the interval untouched)
             if ivl.mid.point_class() != PointClassType::Unknown
-                && ivl.mid.object() != point_class.object()
+                && (ivl.mid.object() != point_class.object()
+                    || ivl.mid.object() != insert_pc.object())
             {
                 // Sorry we can't insert anything here because it already has a
                 // classification (upstream only warns, SM_DBG_WARN)
                 return Ok(false);
             }
+
+            if let Some(edit) = pending_boundary_edit {
+                self.apply_boundary_split(k, geometry, index, edit)?;
+            }
+            let ivl = *self.at(index)?;
 
             // execute the insertion
             insertion_made = true;
@@ -1573,13 +1680,13 @@ impl<O: ClassObject> CurveClassification<O> {
             // Set the PointClass between the two intervals to be the given PointClass.
             {
                 let ivl1 = self.at_mut(index)?;
-                ivl1.end = *point_class;
+                ivl1.end = insert_pc;
                 ivl1.interval = Extent1d::from_min_max(ivl1.interval.min(), curve_param);
                 ivl1.mid.unset_parameters();
             }
             {
                 let ivl2 = self.at_mut(index + 1)?;
-                ivl2.start = *point_class;
+                ivl2.start = insert_pc;
                 ivl2.interval = Extent1d::from_min_max(curve_param, ivl2.interval.max());
                 ivl2.mid.unset_parameters();
             }
@@ -2025,23 +2132,42 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
         .object()
         .ok_or_else(|| missing_defect(OP_NEAR_VERTEX, PC_NO_OBJECT))?;
     let (edge_vertex1, edge_vertex2) = edge_vertices(geometry, edge)?;
-    let dist1 = vertex_point(geometry, edge_vertex1)?.distance(classify_point);
-    let dist2 = vertex_point(geometry, edge_vertex2)?.distance(classify_point);
+    let p1 = vertex_point(geometry, edge_vertex1)?;
+    let p2 = vertex_point(geometry, edge_vertex2)?;
+    let dist1 = p1.distance(classify_point);
+    let dist2 = p2.distance(classify_point);
 
     // We should not snap to vertices that are not within tolerances.
     let edge_zone_tol_3d = pc.obj_zone_tol_3d(k, geometry)?;
     let src_zone_tol_3d = pc.src_zone_tol_3d();
 
-    let xsect_tol_3d1 = xsect_tol_3d_from_zones(
+    let summed1 = xsect_tol_3d_from_zones(
         k,
         src_zone_tol_3d,
         object_zone_tol_3d(k, geometry, Some(edge_vertex1))?,
     );
-    let xsect_tol_3d2 = xsect_tol_3d_from_zones(
+    let summed2 = xsect_tol_3d_from_zones(
         k,
         src_zone_tol_3d,
         object_zone_tol_3d(k, geometry, Some(edge_vertex2))?,
     );
+    // A pole vertex bounds no material: its tolerance adds nothing, so snap to it only
+    // within the curve's own local reach there (docs/booleans.md, "Seams and poles").
+    let vertex_tol = |vertex: O, vpt: Point3, dist: f64, summed: f64| -> Result<f64> {
+        if dist >= summed || cc.face_known_seam_free() {
+            return Ok(summed);
+        }
+        if !super::p5::pole_of_face(geometry, vertex, cc.face())? {
+            return Ok(summed);
+        }
+        let Some(source) = cc.curve().and_then(|c| geometry.curve(c)) else {
+            return Ok(summed);
+        };
+        let reach = cc.source_reach_at_point(k, geometry, source, vpt)?;
+        Ok(reach.contact_tolerance(crate::geom::tol::xsect_tol3d(k, src_zone_tol_3d), summed))
+    };
+    let xsect_tol_3d1 = vertex_tol(edge_vertex1, p1, dist1, summed1)?;
+    let xsect_tol_3d2 = vertex_tol(edge_vertex2, p2, dist2, summed2)?;
 
     let accepts_native_vertex = |vertex| -> Result<bool> {
         if !cc.native_material_contacts() {
@@ -4896,6 +5022,158 @@ mod tests {
             .find_interval(&k, &geo, near, BIG_DOUBLE, tol)
             .expect("near");
         assert_eq!((r.index, r.position), (0, IntervalPosition::End));
+    }
+
+    /// #31831: on an interval shorter than `EFF_ZERO_PARAM` (e.g. a 1e-4 seam stub on an
+    /// `R = 10_000` sphere), `param == ivl.min()` lies within `EFF_ZERO_PARAM` of `ivl.max()`
+    /// too, and must match `Start` rather than `End`.
+    #[test]
+    fn find_interval_prefers_nearer_end_on_short_interval() {
+        let k = Kernel::default();
+        let line = Line::from_points(
+            Point3::new(0.0, 0.0, -10_000.0),
+            Point3::new(0.0, 0.0, 10_000.0),
+            3,
+        );
+        let geo = Geo(vec![Curve::from(line)]);
+        let mut cc = CurveClassification::<H>::new(&k);
+        cc.set_curve(Some(H(0, ClassObjectKind::Curve)), false);
+        cc.set_size(&k, 2).expect("size");
+        let stub = 3.5e-9;
+        assert!(stub < crate::math::EFF_ZERO_PARAM);
+        cc.at_mut(0).expect("stub").interval = Extent1d::from_min_max(0.0, stub);
+        cc.at_mut(1).expect("rest").interval = Extent1d::from_min_max(stub, 1.0);
+        let tol = 1e-5;
+        let r0 = cc
+            .find_interval(&k, &geo, 0.0, BIG_DOUBLE, tol)
+            .expect("start");
+        assert_eq!((r0.index, r0.position), (0, IntervalPosition::Start));
+        let r1 = cc
+            .find_interval(&k, &geo, stub, BIG_DOUBLE, tol)
+            .expect("end");
+        assert_eq!((r1.index, r1.position), (0, IntervalPosition::End));
+    }
+
+    /// #31831: inserting a sub-`EFF_ZERO_PARAM` interior vertex before the endpoint vertex
+    /// must split the short interval in monotone parameter order without inverting endpoints
+    /// or overlapping intervals.
+    #[test]
+    fn insert_point_class_keeps_monotone_intervals_for_reversed_presnap_vertices() {
+        let k = Kernel::default();
+        let mut brep = crate::topology::Brep::new();
+        let mut add_v = |x: f64| {
+            brep.add_vertex_record(crate::topology::Vertex {
+                point: Point3::new(x, 0.0, 0.0),
+                tolerance: 1e-5,
+                ..Default::default()
+            })
+            .expect("vertex")
+        };
+        let v_start = add_v(0.0);
+        let v_near_start = add_v(2e-5);
+        let v_near_end = add_v(10_000.0 - 2e-5);
+        let v_end = add_v(10_000.0);
+        let line = Line::from_points(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10_000.0, 0.0, 0.0),
+            3,
+        );
+        let geo = EditedBox {
+            brep,
+            curve: Curve::from(line),
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_size(&k, 1).expect("size");
+        cc.at_mut(0).expect("ivl").interval = Extent1d::from_min_max(0.0, 1.0);
+        let make_pc = |v: VertexId, t: f64| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(
+                PointClassType::Vertex,
+                Some(T::Entity(EntityRef::Vertex(v))),
+            );
+            pc.set_pre_snap_param(t);
+            pc
+        };
+        let dt = 2e-9;
+        assert!(dt < crate::math::EFF_ZERO_PARAM);
+        // Insert inner vertices first (snapping to 0.0 and 1.0), then endpoint vertices.
+        cc.insert_point_class(&k, &geo, &make_pc(v_near_start, dt), dt, BIG_DOUBLE, false)
+            .expect("near start");
+        cc.insert_point_class(
+            &k,
+            &geo,
+            &make_pc(v_near_end, 1.0 - dt),
+            1.0 - dt,
+            BIG_DOUBLE,
+            false,
+        )
+        .expect("near end");
+        cc.insert_point_class(&k, &geo, &make_pc(v_start, 0.0), 0.0, BIG_DOUBLE, false)
+            .expect("start");
+        cc.insert_point_class(&k, &geo, &make_pc(v_end, 1.0), 1.0, BIG_DOUBLE, false)
+            .expect("end");
+
+        assert_eq!(cc.size(), 3);
+        let ivls: Vec<_> = (0..cc.size()).map(|i| *cc.at(i).expect("ivl")).collect();
+        assert_eq!(ivls[0].interval.min(), 0.0);
+        assert_eq!(ivls[0].interval.max(), dt);
+        assert_eq!(
+            ivls[0].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_start)))
+        );
+        assert_eq!(
+            ivls[0].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
+        assert_eq!(ivls[1].interval.min(), dt);
+        assert_eq!(ivls[1].interval.max(), 1.0 - dt);
+        assert_eq!(
+            ivls[1].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
+        assert_eq!(
+            ivls[1].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_end)))
+        );
+        assert_eq!(ivls[2].interval.min(), 1.0 - dt);
+        assert_eq!(ivls[2].interval.max(), 1.0);
+        assert_eq!(
+            ivls[2].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_end)))
+        );
+        assert_eq!(
+            ivls[2].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_end)))
+        );
+
+        // A rejected reversed boundary split (mid already classified to another object)
+        // must leave the interval bounds and existing boundary classification unchanged.
+        let mut rejected = CurveClassification::<T>::new(&k);
+        rejected.set_curve(Some(T::Curve), false);
+        rejected.set_size(&k, 1).expect("size");
+        {
+            let slot = rejected.at_mut(0).expect("ivl");
+            slot.interval = Extent1d::from_min_max(dt, 1.0);
+            slot.start = make_pc(v_near_start, dt);
+            slot.mid.set_class_object(
+                PointClassType::Vertex,
+                Some(T::Entity(EntityRef::Vertex(v_end))),
+            );
+        }
+        let inserted = rejected
+            .insert_point_class(&k, &geo, &make_pc(v_start, 0.0), 0.0, BIG_DOUBLE, false)
+            .expect("rejected start");
+        assert!(!inserted);
+        assert_eq!(rejected.size(), 1);
+        let unchanged = *rejected.at(0).expect("ivl");
+        assert_eq!(unchanged.interval.min(), dt);
+        assert_eq!(
+            unchanged.start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
     }
 
     #[test]

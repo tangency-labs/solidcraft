@@ -441,6 +441,14 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
+edges, two opposite arcs on the corner's cylinder and on the bottom, two ends on the strips
+beside it. Its section is the band's, so it closes at the strips' distance; `rails` decides it on
+the meridian lines (`closed_section`) and it is mated and its ends squeezed out as a strip's are
+(`a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity`). From a wall of
+the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
+sides meet in a sharp corner and the bottom's arc is squeezed into it.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -587,9 +595,27 @@ radii, the centre on the axis line, the axis of unit length exactly) meet, once 
 moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
 the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
 cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
-plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused.
+Two cylinders on parallel axes tangent along a ruling (two rounds meeting across an S-bend), one
+of them moved so that they cross, meet on two rulings, where their radical plane cuts the
+section. Where the old pair is proved to touch within tolerance of the edge's middle and the new
+rulings are proved one on each side of the old one by more than the larger of the edge's and
+the body's tolerance (`reach::cylinders_cross_apart`, both axes of unit length exactly, as a
+cardinal axis is), the cut is on the kept face's side: the kept round is not continued past
+its old edge, and the moved one runs on to meet it. Any other pair of curved faces, or a step
+of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
+quadric can meet tangentially along an edge. The spline's UV trim identifies the
+isoparametric boundary row and its interval on the kept surface. A Bernstein identity
+places that row on the quadric to rounding. Opposite signed plane heights enclose a
+crossing inside the trim. The control hull of the bracket bounds the distance from
+the old vertex (`kept_rail_corner` in `reach.rs`).
+For a round that carries an [exact definition](definitions-and-certificates.md#33-exact-rounds),
+the reach check verifies that its rational form represents the definition with bound zero.
+This lets the check use the round's surface while its definition is still attached.
 
 **Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
 touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
@@ -778,8 +804,10 @@ N1's inset and of their drops along that inset onto P is proved past N2's inset 
 its implicit equation in rounded interval arithmetic (`reach::beyond_surface`). For a wall
 x = 25 beside a cylinder of radius 3.75 about (x, z) = (27.5, −2.5) over an opening at z = 0
 that is from a wall of 1/8, where (2.5 + d)² + 2.5² passes (3.75 − d)². The source of the
-inner offset is then cut at P and each side inset as a body of its own, open on P. Each side
-lies on one side of its opening, so an inset face that passes P is cut there by the merge
+inner offset is then cut at P and each side inset as a body of its own, open on P, its seams
+first turned clear of the features on its rims and its seam splits joined (`side_cavity`, as
+the retry below turns the whole body's): the cut gives a side rims on P the whole body does not
+have. Each side lies on one side of its opening, so an inset face that passes P is cut there by the merge
 (§5.2) and its part beyond bounds no region. The two cavities are united, their faces on P
 meeting and going, and the difference takes the input as it is
 (`crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face`,

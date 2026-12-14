@@ -101,6 +101,7 @@ pub use cmd::annotation_plane_now;
 pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
+pub use cmd::dimension_operands;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
@@ -517,8 +518,10 @@ impl BodyNameChange {
 pub struct CopiedFeatureResult {
     pub skipped: bool,
     pub has_error: bool,
-    /// Body names created by this feature in the source design.
+    /// Body names created by this feature in the source design, apart from `kept_bodies`.
     pub created_bodies: Vec<String>,
+    /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
+    pub kept_bodies: Vec<String>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -691,7 +694,10 @@ impl CopiedModel {
         for f in &session.doc.features {
             if let Some(r) = session.model.result(f.id) {
                 if owned_all.contains(&f.id) {
-                    let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+                    let made = |kept: bool| -> Vec<String> {
+                        r.state.bodies.iter().filter(|b| b.feature == f.id && b.kept_removed == kept).map(|b| b.name.clone()).collect()
+                    };
+                    let (created_bodies, kept_bodies) = (made(false), made(true));
                     let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
                     let external_after = Self::filter_bodies(&r.state, &external_body_names);
                     let external_before = if external_body_names.is_empty() {
@@ -705,6 +711,7 @@ impl CopiedModel {
                             skipped: r.skipped,
                             has_error: r.error.is_some(),
                             created_bodies,
+                            kept_bodies,
                             edited_body,
                             external_after,
                             external_before,
@@ -726,6 +733,7 @@ impl CopiedModel {
                             skipped: false,
                             has_error: false,
                             created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
                             edited_body: None,
                             external_after,
                             external_before,
@@ -759,6 +767,7 @@ impl CopiedModel {
                             skipped: r.skipped,
                             has_error: r.error.is_some(),
                             created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
                             edited_body: None,
                             external_after: None,
                             external_before,
@@ -1440,8 +1449,8 @@ pub struct Session {
     /// Scratch-only owner provenance, independent of the bounded undo vector.
     /// Ordinary sessions keep None; adoption never installs a child's watch map.
     redo_watch: Option<RedoWatch>,
-    /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
-    pattern_edit: Option<u64>,
+    /// The feature whose constructor is running in a timeline.redefine trial.
+    redefining: Option<u64>,
     /// A blend constructor running inside timeline.redefine only makes its feature: the trial
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
@@ -1687,9 +1696,16 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// The provenance stamp a STEP export of this copy carries instead of its own: the design's,
+    /// made before the copy was edited (#24613, a file with its threads modelled). `None`: the
+    /// session's own stamp.
+    pub(crate) stamp_as: Option<solidcraft_io::export_stamp::ExportStamp>,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
+    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
+    answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
     /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
     defer_edit_refresh: bool,
@@ -2340,7 +2356,7 @@ fn collect_doc_import_payloads(
             if let Some(records) = records
                 && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
             {
-                let bytes = records.digest().map_or(0, |d| d.bytes);
+                let bytes = solidcraft_kernel::records_digest(records).map_or(0, |d| d.bytes);
                 added = added.saturating_add(bytes);
             }
         }
@@ -2574,7 +2590,9 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            stamp_as: None,
             background_checks: false,
+            answers_import_checks: true,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -2585,7 +2603,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: None,
             sketching_view: None,
@@ -3831,6 +3849,21 @@ impl Session {
     /// Whether refreshes leave their last features' checks running ([`Session::set_background_checks`]).
     pub fn background_checks(&self) -> bool {
         self.background_checks
+    }
+
+    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
+    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    pub fn set_answers_import_checks(&mut self, on: bool) {
+        self.answers_import_checks = on;
+    }
+
+    /// Whether an insert answers with what SMLib's check of its parts found
+    /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
+    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    pub fn answers_import_checks(&self) -> bool {
+        self.answers_import_checks && !self.background_checks
     }
 
     /// Settle the SMLib checks of features the last refresh left running, once they have ended
@@ -6184,8 +6217,10 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -6194,7 +6229,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -6428,8 +6463,10 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: None,
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -6438,7 +6475,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: None,
             sketching_view: None,
