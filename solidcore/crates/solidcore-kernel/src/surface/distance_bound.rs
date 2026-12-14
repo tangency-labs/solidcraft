@@ -25,7 +25,7 @@ use std::collections::BinaryHeap;
 
 use cad_geom::interval::norm3_upper;
 
-use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
+use crate::blend::fillet_section::interval::{round_down, Ivl};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
