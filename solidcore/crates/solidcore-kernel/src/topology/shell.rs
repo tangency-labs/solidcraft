@@ -1785,6 +1785,7 @@ pub use crate::error::SM_UNSURE;
 struct RayGeometry<'a> {
     b: &'a Brep,
     line: &'a crate::curve::curve::Curve,
+    max_face_tol: Option<f64>,
 }
 
 impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::CacheObject>
@@ -1839,7 +1840,10 @@ impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::C
         match object {
             CacheObject::Vertex(v) => Some(self.b.vertex(v).ok()?.tolerance),
             CacheObject::Edge(e) => Some(self.b.edge(e).ok()?.tolerance),
-            CacheObject::Face(f) => Some(self.b.face(f).ok()?.tolerance),
+            CacheObject::Face(f) => {
+                let t = self.b.face(f).ok()?.tolerance;
+                Some(self.max_face_tol.map_or(t, |cap| t.min(cap)))
+            }
             _ => None,
         }
     }
@@ -1944,6 +1948,78 @@ fn limit_crossing<O>(
         .iter()
         .skip(usize::from(start_kept))
         .any(|s| s.limit_root)
+}
+
+/// (Not upstream) When a ray crosses two faces of disjoint shells separated along the ray by
+/// more than `4 * tol` (well beyond the ray solver's own tolerance) yet within the sum of
+/// their face tolerances (such as a valid `0.00002`-thick spherical shell whose faces each
+/// have tolerance `1e-5`), returns a quarter of the smallest such gap so `CurveClassification`
+/// keeps both shell crossings distinct rather than merging them into one and losing the outer
+/// crossing. Returns `None` for coincident shells (`<= 4 * tol`) and normal separations above
+/// the combined face tolerances, leaving upstream tolerances unchanged.
+fn thin_shell_face_tol_cap(
+    b: &Brep,
+    solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
+    tol: f64,
+) -> Result<Option<f64>> {
+    use crate::topology::brep_cache::CacheObject;
+    struct RayFaceHit {
+        t: f64,
+        face: crate::FaceId,
+        up_shell: Option<ShellId>,
+        down_shell: Option<ShellId>,
+        tolerance: f64,
+    }
+    let mut hits: Vec<RayFaceHit> = Vec::new();
+    for sol in solutions {
+        let Some(CacheObject::Face(face) | CacheObject::Surface(face)) =
+            sol.objects.get(1).copied().flatten()
+        else {
+            continue;
+        };
+        let face_rec = b.face(face)?;
+        let Some(up) = face_rec.faceuse else {
+            continue;
+        };
+        let up_rec = b.faceuse(up)?;
+        let Some(down) = up_rec.mate else {
+            continue;
+        };
+        let up_shell = up_rec.shell;
+        let down_shell = b.faceuse(down)?.shell;
+        if up_shell == down_shell {
+            continue;
+        }
+        let t = sol.start.param(0)?;
+        hits.push(RayFaceHit {
+            t,
+            face,
+            up_shell,
+            down_shell,
+            tolerance: face_rec.tolerance,
+        });
+    }
+    let disjoint = |a: &RayFaceHit, b: &RayFaceHit| {
+        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
+        !(shares(a.up_shell, b.up_shell)
+            || shares(a.up_shell, b.down_shell)
+            || shares(a.down_shell, b.up_shell)
+            || shares(a.down_shell, b.down_shell))
+    };
+    let min_resolved = 4.0 * tol;
+    let mut min_gap: Option<f64> = None;
+    for (i, a) in hits.iter().enumerate() {
+        for b in hits.get(i + 1..).unwrap_or(&[]) {
+            if a.face == b.face || !disjoint(a, b) {
+                continue;
+            }
+            let gap = (b.t - a.t).abs();
+            if gap > min_resolved && gap <= (a.tolerance + b.tolerance) * (1.0 + 1e-6) {
+                min_gap = Some(min_gap.map_or(gap, |g| g.min(gap)));
+            }
+        }
+    }
+    Ok(min_gap.map(|g| 0.25 * g))
 }
 
 /// The outcome of a call whose status upstream ignores (see [`checked`]).
@@ -2274,7 +2350,12 @@ pub fn is_inner_shell_of(
                 },
             )?;
             {
-                let geometry = RayGeometry { b, line: &line };
+                let max_face_tol = thin_shell_face_tol_cap(b, solutions.as_slice(), tol)?;
+                let geometry = RayGeometry {
+                    b,
+                    line: &line,
+                    max_face_tol,
+                };
                 let r = curve_class.insert_topology_intersections(
                     k,
                     &geometry,
@@ -2444,6 +2525,83 @@ mod tests {
             &sols(&[(plain, Contact::Crossing), (plain, Contact::Undecided)]),
             !kept
         ));
+    }
+
+    #[test]
+    fn thin_shell_face_tol_cap_separates_disjoint_shells_only() {
+        use crate::geom::solution_array::{Solution, SolutionEnd};
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::Face;
+
+        let mut brep = Brep::new();
+        let make_shell = |b: &mut Brep| {
+            b.add_shell_record(Shell {
+                shell_type: ShellType::Faceuse,
+                ..Shell::default()
+            })
+            .unwrap()
+        };
+        let (s_in, s_void, s_out, s_inf) = (
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+        );
+        let make_face = |b: &mut Brep, s1: ShellId, s2: ShellId, tolerance: f64| {
+            let mut face_rec = Face::new(s1);
+            face_rec.tolerance = tolerance;
+            let f = b.add_face_record(face_rec).unwrap();
+            let fu1 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            let fu2 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s2),
+                    mate: Some(fu1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            b.faceuse_mut(fu1).unwrap().mate = Some(fu2);
+            b.face_mut(f).unwrap().faceuse = Some(fu1);
+            f
+        };
+        let f_in = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_in2 = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_out = make_face(&mut brep, s_out, s_inf, 1e-5);
+        let sol = |t: f64, f: crate::FaceId| {
+            let mut s = Solution::<CacheObject>::default();
+            s.objects[1] = Some(CacheObject::Face(f));
+            let mut pt = SolutionEnd::default();
+            pt.parameters[0] = t;
+            s.start = pt;
+            s
+        };
+        let ray_tol = 1.4e-7;
+        // Distinct shells separated by 2e-5 (the exact sum of face tolerances): capped at 5e-6.
+        assert_eq!(
+            thin_shell_face_tol_cap(&brep, &[sol(0.0, f_in), sol(2e-5, f_out)], ray_tol).unwrap(),
+            Some(5e-6)
+        );
+        // Same shell (two faces sharing s_in/s_void): untouched.
+        assert_eq!(
+            thin_shell_face_tol_cap(&brep, &[sol(0.0, f_in), sol(2e-5, f_in2)], ray_tol).unwrap(),
+            None
+        );
+        // Coincident shells (<= 4 * ray_tol): untouched.
+        assert_eq!(
+            thin_shell_face_tol_cap(&brep, &[sol(0.0, f_in), sol(2e-7, f_out)], ray_tol).unwrap(),
+            None
+        );
+        // Well-separated shells (> sum of face tolerances): untouched.
+        assert_eq!(
+            thin_shell_face_tol_cap(&brep, &[sol(0.0, f_in), sol(1e-3, f_out)], ray_tol).unwrap(),
+            None
+        );
     }
 
     #[test]
