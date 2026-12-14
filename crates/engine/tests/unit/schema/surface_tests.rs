@@ -782,6 +782,37 @@ fn solid_loft_keeps_the_handlers_errors() {
 }
 
 #[test]
+fn solid_loft_checks_each_profile_id_and_rail_piece() {
+    let schema = input_schema_for::<SolidLoftParams>();
+    let schema = schema.as_value();
+    let mut off = circles_for_loft(ParamCheck::Off);
+    let mut warn = circles_for_loft(ParamCheck::Warn);
+    let mut strict = circles_for_loft(ParamCheck::Strict);
+    for (good, bad, key) in [
+        (
+            solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [["c"]]}, {"sketch": "Top"}]})),
+            solid_loft(json!({"sections": [{"sketch": "Base", "profiles": [["c", 123]]}, {"sketch": "Top"}]})),
+            "profiles[0]",
+        ),
+        (
+            solid_loft(json!({"rails": [{"sketch": "Rail", "curves": [{"sketch": "Rail", "curve": "arc"}]}]})),
+            solid_loft(json!({"rails": [{"sketch": "Rail", "curves": [{"sketch": "Rail", "curve": "arc", "extra": 1}]}]})),
+            "extra",
+        ),
+    ] {
+        assert!(conforms(schema, schema, &good), "{good}");
+        assert!(!conforms(schema, schema, &bad), "{bad}");
+        strict.execute("solid.loft", &good).unwrap();
+        assert!(warn.execute("solid.loft", &good).unwrap().get("param_warnings").is_none());
+        assert!(off.execute("solid.loft", &bad).unwrap().get("param_warnings").is_none());
+        let reply = warn.execute("solid.loft", &bad).unwrap();
+        assert!(reply["param_warnings"].to_string().contains(key), "{reply}");
+        let error = strict.execute("solid.loft", &bad).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+    }
+}
+
+#[test]
 fn solid_loft_warns_or_refuses_unknown_keys() {
     let mut warn = circles_for_loft(ParamCheck::Warn);
     let mut strict = circles_for_loft(ParamCheck::Strict);

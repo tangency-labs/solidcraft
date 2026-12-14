@@ -997,6 +997,19 @@ pub struct SurfaceLoftParams {
     pub common: FeatureCommon,
 }
 
+/// The handler drops non-text ids from a raw list and only reads the outer loop.
+/// Check every listed curve id, including a curve pick in a mixed selection.
+fn loft_profile_ids_valid(pick: &Value) -> bool {
+    let ids = |v: &Value| v.is_string() || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
+    if pick.is_array() {
+        return ids(pick);
+    }
+    if let Some(curves) = pick.get("curves") {
+        return ids(curves);
+    }
+    pick.get("loops").and_then(Value::as_array).is_none_or(|loops| loops.iter().all(|l| l.get("curves").is_some_and(ids)))
+}
+
 /// The three ways to give a solid section. The handler still looks up the sketch, profiles,
 /// point or body, and checks whether those sections can make a loft together.
 fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
@@ -1025,6 +1038,9 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
             }
             if let Some(profiles) = section.get("profiles") {
                 ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
+                if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
+                    return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));
+                }
             }
             &["sketch", "profiles", "face", "point", "tip"]
         }
