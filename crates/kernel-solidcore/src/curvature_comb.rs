@@ -246,13 +246,16 @@ const RADIUS_STEPS: usize = 400;
 /// Curvatures this small (1/mm) are a face with no bend: no radius.
 const FLAT: f64 = 1e-6;
 
-/// The smallest radius of curvature of face `face` of `body` and where it is: the largest
-/// principal curvature (either sign) of the face's exact surface, from its own partial
-/// derivatives (never from the display mesh): a blend's definition, not its net. A first look samples a grid of points inside the
-/// face's trims ([`RADIUS_GRID`] rows each way); a compass search then closes in on the
-/// sharpest of them, staying inside the face, until its step is a billionth of the face's
-/// parameter extent. `None` for a face that does not bend (a plane, or every curvature under
-/// [`FLAT`]) or whose surface has no point inside its trims to sample.
+/// The smallest radius of curvature the search finds on face `face` of `body`, and where: the
+/// largest principal curvature (either sign) it meets on the face's exact surface, from the
+/// surface's own partial derivatives (never from the display mesh). A blend is read on its
+/// definition, not its net; a sweep on its net, the face's geometry in the kernel (the sweep's
+/// definition gives no second derivatives). A first look samples a grid of points inside the
+/// face's trims ([`RADIUS_GRID`] rows each way); a compass search then climbs from the sharpest
+/// of them, staying inside the face, until its step is a billionth of the face's parameter
+/// extent. It is a sampled search, not a proved maximum: a bend sharper than the grid sees, away
+/// from the point it climbs from, can be missed. `None` for a face that does not bend (a plane,
+/// or every curvature under [`FLAT`]) or whose surface has no point inside its trims to sample.
 ///
 /// # Errors
 /// A face the body does not have, a mesh body, or a surface the kernel cannot read.

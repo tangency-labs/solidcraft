@@ -12,7 +12,7 @@ use serde_json::json;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use super::{TRIANGLES_READ, face_min_radius};
+use super::{TRIANGLES_READ, exact_or_mesh, face_min_radius};
 use crate::Session;
 
 thread_local! {
@@ -309,6 +309,29 @@ fn a_rounds_radius_is_its_definitions() {
     s.execute("solid.fillet", &json!({"edges": [[70, -8, 20]], "radius": 1})).unwrap();
     let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
+}
+
+/// A face whose exact reading is refused keeps its mesh reading, and the listing goes on: one
+/// face never fails the reply. A reading the exact search gives is kept, and the mesh not read.
+#[test]
+fn a_refused_exact_reading_falls_back_to_the_mesh() {
+    let mesh = Some((2.5, Vec3::new(1.0, 2.0, 3.0)));
+    let refused: Result<Option<(f64, Vec3)>, &str> = Err("a surface the kernel cannot read");
+    assert_eq!(exact_or_mesh(refused, || mesh), mesh);
+    let exact: Result<Option<(f64, Vec3)>, &str> = Ok(Some((2.0, Vec3::ZERO)));
+    assert_eq!(exact_or_mesh(exact, || panic!("the mesh is read only for a refused face")), Some((2.0, Vec3::ZERO)));
+    let flat: Result<Option<(f64, Vec3)>, &str> = Ok(None);
+    assert_eq!(exact_or_mesh(flat, || mesh), None, "a face found flat stays flat");
+}
+
+/// A pick 0.8 mm off a small cylinder's side still finds the side, as the mesh pick did (within
+/// 1 mm), though the body's own pick tolerance (5 % of its size) is smaller.
+#[test]
+fn a_pick_reaches_a_millimetre_off_a_small_face() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": 2, "height": 4})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[2.8, 0, 2]]})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-9), "{r}");
 }
 
 /// Triangles read and time taken before and after on a mesh, after checking the results agree.
