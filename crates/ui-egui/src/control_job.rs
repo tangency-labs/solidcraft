@@ -1590,6 +1590,43 @@ impl SolveApp {
             requeue_held(held, req);
             return None;
         }
+        // A model render (`ui.render`): drawn beside the window from a copy, preference or not, as
+        // a reading is. Building its scene and drawing it took the window seconds on a large design.
+        if cfg!(not(target_arch = "wasm32"))
+            && answering_len < MAX_ANSWERING
+            && let Some(render) = crate::control::ui_render_beside(self, &req)
+        {
+            let writes_file = render.writes_file();
+            #[cfg(test)]
+            let gate = self.apply_gate.clone();
+            let Some(done) = draw_beside(
+                render,
+                &req.ticket,
+                #[cfg(test)]
+                gate,
+            ) else {
+                return Some(req);
+            };
+            let job = ControlJob {
+                label: label(self, "ui.render"),
+                req,
+                work: Work::Answer { inspection: None },
+                done,
+                started: crate::now_ms(),
+                steps: None,
+            };
+            match within_wait(self, &job.done) {
+                Some(reply) => self.answered(job, reply),
+                None => {
+                    job.req.ticket.computing(writes_file);
+                    match target {
+                        JobTarget::App => self.control_answering.push(job),
+                        JobTarget::Chat => self.chat_jobs.answering.push(job),
+                    }
+                }
+            }
+            return None;
+        }
         if !self.preferences.agent_off_thread {
             return Some(req);
         }
@@ -2626,6 +2663,22 @@ fn answer_on_a_copy_for(
     None
 }
 
+/// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
+/// channel its reply comes on, or `None` when no worker starts (it is drawn here then).
+fn draw_beside(
+    mut render: crate::control::RenderBeside,
+    ticket: &Ticket,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<Receiver<Option<Value>>> {
+    spawn(render.take_scope(), progress_of(ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        render.draw()
+    })
+}
+
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
 /// agent chat onto worker threads; returns `Some(req)` when it should run inline now.
 fn offload_background_chat_control(
@@ -2728,6 +2781,31 @@ fn offload_background_chat_control(
             );
         }
         requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
+    }
+    // A model render: drawn beside the window from a copy, as on the active design.
+    if cfg!(not(target_arch = "wasm32"))
+        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req)
+    {
+        let writes_file = render.writes_file();
+        let Some(done) = draw_beside(
+            render,
+            &req.ticket,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let label = label_for(&bg.preferences.language, "ui.render");
+        let job = ControlJob { label, req, work: Work::Answer { inspection: None }, done, started: crate::now_ms(), steps: None };
+        match within_wait_duration(apply_off_thread, &job.done) {
+            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+            None => {
+                job.req.ticket.computing(writes_file);
+                slot.jobs.chat_jobs.answering.push(job);
+            }
+        }
         return None;
     }
     if !bg.preferences.agent_off_thread {
