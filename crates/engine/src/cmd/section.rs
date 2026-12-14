@@ -608,10 +608,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = saved_index(s, p, cmd)?;
     let gone = s.doc_mut().saved_sections.remove(i);
     // Its planes leave the section on show with it (#32599): left there, the cut stayed on the
-    // model with no saved section to name it. Saved planes are copies of the planes shown, so a
-    // plane of the section is the saved one when its stored values are the same.
+    // model with no saved section to name it. A plane of the section is the saved one as the
+    // browser tells it: the same cut to a rounding (`same_cut`), and the same slice.
     let is_saved = |s: &Session, c: &SectionPlane| {
-        gone.planes.iter().any(|p| !p.hidden && p.origin == c.origin && p.normal == c.normal && p.slice == s.section_slices.get(&c.id).copied())
+        gone.planes.iter().any(|p| {
+            !p.hidden && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal)) && p.slice == s.section_slices.get(&c.id).copied()
+        })
     };
     let off: Vec<u64> = s.section.iter().chain(&s.section_hidden).filter(|c| is_saved(s, c)).map(|c| c.id).collect();
     if !off.is_empty() {
