@@ -11,6 +11,7 @@
 //!   tool is extruded from.
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::turned_quarters;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -199,7 +200,7 @@ impl CuttingLine {
         };
         let mut points = self.points.clone();
         if let (SectionKind::Half, [_, turn, end]) = (self.kind, points.as_mut_slice()) {
-            *end = turn.lerp(*end, -1.0);
+            *end = turned_quarters(*end, *turn, 2);
         }
         CuttingLine::new(self.kind, points, arrows)
     }
@@ -213,10 +214,11 @@ impl CuttingLine {
             (from, to, _) if from == to => return Ok(self.clone()),
             (SectionKind::Full, SectionKind::Half, [a, b]) => {
                 let turn = a.lerp(*b, 0.5);
-                let (_, arrows) = self.first_way();
-                vec![*a, turn, turn - arrows * turn.dist(*b)]
+                // Away from its arrows: left (anticlockwise) for arrows on its right.
+                let quarters = if self.arrows == ArrowSide::Right { 1 } else { 3 };
+                vec![*a, turn, turned_quarters(*b, turn, quarters)]
             }
-            (SectionKind::Half, SectionKind::Full, [a, turn, _]) => vec![*a, a.lerp(*turn, 2.0)],
+            (SectionKind::Half, SectionKind::Full, [a, turn, _]) => vec![*a, turned_quarters(*a, *turn, 2)],
             _ => return Err(DocError::Invalid("only a full or a half section's cutting line switches between the two".into())),
         };
         CuttingLine::new(kind, points, self.arrows)
