@@ -658,6 +658,63 @@ fn replies_match_their_output_schemas() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #24613: `file.export` with `model_threads` adds `modelled_threads` to a URDF, MJCF, SDF or
+/// exporter plugin's reply as to the others, so each of their output schemas declares it (the schemas accept undeclared
+/// keys, so a reply's conforming alone would not show it), and a reply that carries it conforms.
+#[test]
+fn robot_export_replies_declare_the_modelled_thread_count() {
+    use crate::schema::file::{MjcfExportResult, SdfExportResult, UrdfExportResult};
+    use crate::schema::output_schema_for;
+    use crate::schema::tests::conforms;
+    for (name, schema, reply) in [
+        (
+            "URDF",
+            output_schema_for::<UrdfExportResult>(),
+            json!({"path": "a.urdf", "format": "Urdf", "files": ["a.urdf"], "links": 2, "joints": 1, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "MJCF",
+            output_schema_for::<MjcfExportResult>(),
+            json!({"path": "a.xml", "format": "Mjcf", "files": ["a.xml"], "bodies": 2, "joints": 1, "equalities": 0, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "SDF",
+            output_schema_for::<SdfExportResult>(),
+            json!({"path": "M", "format": "Sdf", "name": "M", "files": ["M/model.sdf"], "bodies": 2, "decals": 0, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "plugin",
+            output_schema_for::<crate::schema::plugin::ExportedFile>(),
+            json!({"path": "a.smp", "files": ["a.smp"], "bytes": 10, "format": "smp.json", "plugin": "Sample", "modelled_threads": 1}),
+        ),
+    ] {
+        let declared = schema.as_value()["properties"].get("modelled_threads").is_some();
+        assert!(declared, "{name}'s reply declares modelled_threads: {}", schema.as_value());
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{name}: {reply}");
+    }
+}
+
+/// #30145 review: `model_threads` exports a scratch copy of the design, which has no file of its
+/// own. The linked designs are read only from the folders beside the design's file, so the copy
+/// takes the design's file as its host: a saved design that links others writes the same URDF,
+/// with the same expanded joints, with `model_threads` as without it. Before, the copy had no host
+/// file and the expansion did not find the linked designs.
+#[test]
+fn model_threads_keeps_the_expansion_of_linked_designs() {
+    let mut d = designs("expand-model-threads");
+    run(&mut d.top, "file.save", json!({"path": d.dir.join("top.sc")}));
+    let (a, b) = twin_folders(&d.dir);
+    let plain = run(&mut d.top, "file.export", json!({"path": a.join("robot.urdf"), "expand_linked": true, "mimic": true}));
+    let threaded =
+        run(&mut d.top, "file.export", json!({"path": b.join("robot.urdf"), "expand_linked": true, "mimic": true, "model_threads": "all"}));
+    assert_eq!(threaded["modelled_threads"], json!(0), "{threaded}");
+    assert_eq!(plain["report"]["expanded"].as_array().map(Vec::len), Some(3), "{plain}");
+    assert_eq!(plain["report"], threaded["report"], "the same joints expanded");
+    let read = |p: PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    assert_eq!(read(a.join("robot.urdf")), read(b.join("robot.urdf")), "the same file");
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
+
 /// A link that keeps its design's components (a linked subassembly, #5526) has them in this design
 /// already: expanding linked designs takes them as they are, and does not read the design again.
 #[test]
