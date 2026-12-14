@@ -1095,6 +1095,14 @@ fn an_intermittent_fillet_on_both_sides_of_a_web_builds_chain_or_staggered() {
         matches!(notices.as_slice(), [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { joint: 2, built: 2, saved: 2, .. })]),
         "{notices:?}"
     );
+    // a pitch of 100 on the 40 foot: the staggered side's half pitch, 50, is past the joint's end;
+    // refused, never welded whole
+    let far = saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 100.0 }));
+        (s.both_sides, s.staggered) = (true, true);
+    });
+    let got = build_weld(&far, &[("web", &web), ("base", &base)]).map(|b| b.bodies.len());
+    assert!(got.as_ref().is_err_and(|e| e.to_string().contains("past the joint's end")), "{got:?}");
 }
 
 /// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of

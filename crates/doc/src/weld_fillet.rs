@@ -473,7 +473,7 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
         return Err(FilletRefusal::Invalid("intermittent lengths need a count, a length and a pitch, finite and positive"));
     }
     if !row.offset.is_finite() || row.offset < 0.0 {
-        return Err(FilletRefusal::Invalid("intermittent lengths moved on from the start by a distance that is not finite and positive"));
+        return Err(FilletRefusal::Invalid("intermittent lengths moved on from the start by a distance that is not finite or is negative"));
     }
     if row.pitch <= row.length {
         return Err(FilletRefusal::Invalid("intermittent lengths whose pitch is no longer than they are leave no gap: weld the joint whole"));
@@ -491,6 +491,13 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
         let to = from + row.length;
         cut |= to > length + slack;
         spans.push([from / length, to.min(length) / length]);
+    }
+    // none at all (a staggered side's half pitch past the joint's end): the bead builder would
+    // take no spans for the whole joint, so it is refused, never welded whole
+    if spans.is_empty() {
+        return Err(FilletRefusal::Invalid(
+            "the intermittent lengths start past the joint's end (a staggered side half a pitch on): give a shorter pitch or weld this side whole",
+        ));
     }
     if cut {
         notices.push(FilletNotice::RowPastJoint { joint, length, built: spans.len(), saved: row.count as usize });
