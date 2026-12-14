@@ -1434,23 +1434,43 @@ mod wr446_tests {
     /// half disc).
     #[test]
     fn the_pointer_check_makes_no_uv_trims() {
+        // the cases that build no body (the malformed scripts the unit refuses on purpose,
+        // and deferred ones), exact: a new refusal or a fixed one fails the test
+        const UNBUILT: [&str; 10] = [
+            // a generated script the constructor refuses
+            "gen0002",
+            // the unit's malformed scripts (`malformed()`), refused on purpose
+            "empty",
+            "end_brep_without_start",
+            "calls_without_brep",
+            "start_vertex_without_brep",
+            "start_vertex_of_loop_without_brep",
+            "set_face_surface_without_face",
+            "square_no_curve_on_edge",
+            "square_null_3d_curve",
+            "square_curve_set_twice",
+        ];
+        // the built bodies the pointer check refuses (malformed scripts), exact
+        const CHECK_FAILED: [&str; 1] = [
+            // a malformed script whose square has no end loop: a missing topology link
+            "square_without_end_loop: InvalidInput",
+        ];
         let ctx = CaseContext {
             root: crate::case::repo_root(),
             seeds: 16,
         };
         let moved = ["fan_four_shared_stitched", "fan_three_shared_stitched", "gen0011"];
         let (mut bodies, mut seen) = (0, 0);
+        let mut unbuilt = Vec::new();
+        let mut check_failed: Vec<String> = Vec::new();
         for case in Runner.cases(&ctx).unwrap() {
             let name = case.name.as_str();
-            let Ok(i) = case.parse::<Inputs>() else {
-                continue;
-            };
-            let Ok(s) = script::decode(&i.script) else {
-                continue;
-            };
+            let i: Inputs = case.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let s = script::decode(&i.script).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let (k, b, deferred) = constructor::build_brep(&s);
             let (Some(mut b), None) = (b, deferred) else {
-                assert!(!moved.contains(&name), "{name}: no body");
+                // a case that builds no body is not judged: it must be on `UNBUILT`
+                unbuilt.push(name.to_string());
                 continue;
             };
             bodies += 1;
@@ -1459,11 +1479,17 @@ mod wr446_tests {
                 seen += 1;
                 assert!(missing > 0, "{name}: every neighbour has its trim: the check made them");
             }
-            let _ = validation::validate_pointers(&k, &mut b, None, 0, false, &notify_ref);
+            // a check that fails still must not have stored a trim; which cases fail it is
+            // pinned by name below
+            if let Err(e) = validation::validate_pointers(&k, &mut b, None, 0, false, &notify_ref) {
+                check_failed.push(format!("{name}: {:?}", e.kind()));
+            }
             let (after, _) = trims(&b);
             assert_eq!(before, after, "{name}: the pointer check stored UV trims");
         }
         assert_eq!(seen, moved.len(), "the moved rows ran");
+        assert_eq!(unbuilt, UNBUILT, "the cases that build no body are exactly the expected ones");
+        assert_eq!(check_failed, CHECK_FAILED, "the bodies the pointer check refuses are exactly the expected ones");
         assert!(bodies > 100, "{bodies} bodies");
     }
 }
