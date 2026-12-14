@@ -885,6 +885,23 @@ pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<
     Some((toward < 0.0) != (click < 0.0))
 }
 
+/// The line from `a` to `b` moved `distance` to its left (negative: to its right), as an offset
+/// copies it; `None` where the two points have no direction between them.
+pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
+    let shift = perp(unit2(b - a)?) * distance;
+    Some((a + shift, b + shift))
+}
+
+/// Whether a piece cut to run from `start` to `end` on the line from `a` to `b` still runs the
+/// way the line does, by more than `tol`: a copy its neighbours have run over comes out with
+/// its ends reversed, or meeting.
+pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
+    unit2(b - a).is_some_and(|dir| {
+        let along = end - start;
+        along.x * dir.x + along.y * dir.y > tol
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1324,5 +1341,42 @@ mod tests {
         );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
+    }
+
+    /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut
+    /// from x = 1 to 3 runs along it, one cut from 3 to 1 (run over) or to a point does not.
+    #[test]
+    fn a_line_copy_lies_to_the_left_and_a_run_over_copy_runs_back() {
+        let v = Vec2::new;
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), 2.0),
+            Some((v(0.0, 2.0), v(4.0, 2.0)))
+        );
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), -2.0),
+            Some((v(0.0, -2.0), v(4.0, -2.0)))
+        );
+        assert_eq!(line_copy(v(1.0, 1.0), v(1.0, 1.0), 2.0), None);
+        assert!(runs_along(
+            v(1.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(1.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
     }
 }

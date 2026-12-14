@@ -5220,7 +5220,37 @@ fn offset_leaves_out_a_short_line_its_neighbours_run_over() {
     let mut moved = sketch(&s).clone();
     assert!(moved.refresh_offsets().is_ok(), "{:?}", moved.refresh_offsets());
 
-    // Near enough, the cut keeps its copy.
+    // The line left out stays out only while it is run over. At 0.3 mm its copy has room, and
+    // the copies of the sides beside it would meet at (61.7, 47.7), outside the outline (past the
+    // cut, x + y = 109.2): the change is refused and the offset stays as it was.
+    let param = o["param"].as_str().unwrap().to_string();
+    let e = s.execute("parameters.change", &json!({"name": param, "expression": "0.3 mm"})).unwrap_err().to_string();
+    assert!(e.contains("left out has room for a copy now"), "{e}");
+    let corner = |s: &Session| {
+        let sk = sketch(s);
+        made.iter().any(|id| {
+            let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+            [a, b].iter().any(|p| sk.point(*p).unwrap().dist(Vec2::new(57.5, 43.5)) < 1e-9)
+        })
+    };
+    assert!(corner(&s), "the offset is still the one made at 4.5 mm");
+    // 4 mm still runs the cut over: its copy would be 1.131 - 2 · 4 · tan 22.5° = -2.18 mm long.
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "4 mm"}));
+    assert!(!corner(&s));
+    // The same for a cut made long enough to keep a copy at 4.5 mm: with 10 mm legs, from
+    // (62, 38) to (52, 48), its copy is 14.142 - 2 · 4.5 · tan 22.5° = 10.41 mm long.
+    let mut s = new_sketch();
+    outline(&mut s);
+    run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let mut longer = sketch(&s).clone();
+    let CurveKind::Line { a, b } = longer.curves[longer.curve_index("l3").unwrap()].kind else { panic!("l3 is the cut") };
+    assert!(longer.point(a).unwrap().dist(Vec2::new(62.0, 47.2)) < 1e-9 && longer.point(b).unwrap().dist(Vec2::new(61.2, 48.0)) < 1e-9);
+    longer.points[a].pos = Vec2::new(62.0, 38.0);
+    longer.points[b].pos = Vec2::new(52.0, 48.0);
+    let e = longer.refresh_offsets().unwrap_err().to_string();
+    assert!(e.contains("left out has room for a copy now"), "{e}");
+
+    // Near enough from the start, the cut keeps its copy.
     let mut s = new_sketch();
     outline(&mut s);
     let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.3, "side": [47, 6], "chain": true}));
