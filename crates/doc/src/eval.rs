@@ -37283,8 +37283,8 @@ mod kept_refused_tests {
     /// changed beside it.
     #[test]
     fn a_refusal_names_only_the_results_own_inputs_that_failed_the_check() {
-        let text = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE;
-        let bad = kernel::step_import(text).unwrap().bodies.remove(0).body;
+        let text = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap();
+        let bad = kernel::step_import(&text).unwrap().bodies.remove(0).body;
         assert!(kernel::failing_check(&bad).unwrap().failure().is_some(), "the block fails the check");
         let good = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         assert!(kernel::failing_check(&good).unwrap().passed(), "the box passes it");
