@@ -177,6 +177,81 @@ fn unsupported_modified_face_offers_explicit_fixed_plane_without_live_links() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
+/// Offset Plane on the same face is refused the same way, and its panel offers the same way out:
+/// "Use fixed plane" under the refusal, then a plane offset from the face's plane as it is now,
+/// with no attachment that could claim the wrong face (#29494).
+#[test]
+fn offset_plane_on_unsupported_modified_face_offers_explicit_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Modified"})).unwrap();
+    h.app.run("solid.box", json!({"length":6,"width":4,"height":5,"corner":[4,3,5],"operation":"cut","targets":["Modified"]})).unwrap();
+    h.app.run("solid.split_face", json!({"body":"Modified","faces":[[2,5,10]],"plane":{"origin":[7,0,0],"normal":[1,0,0]}})).unwrap();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"construct.plane.offset"})).unwrap();
+    h.step(&json!({"click":{"world":[8.5,1.5,10]}})).unwrap();
+    h.frames(2);
+    let picked = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.first()).and_then(|i| i.items.first()).cloned();
+    assert!(matches!(picked(&h), Some(solidcraft_engine::Sel::Face { .. })), "the split piece of the top is the Plane pick");
+    if let Some(crate::dialogs::Kind::OffsetPlane { offset }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *offset = "5 mm".into();
+    }
+    assert!(h.widget("Use fixed plane").is_none(), "nothing refused yet");
+    // Offset Plane has no live preview: OK is refused, and the dialog stays open on the refusal.
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(4);
+    let refusal = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
+    let refused = refusal(&h).expect("the face can't keep an attachment");
+    assert!(refused.contains("can't keep an attachment"), "{refused}");
+    assert!(h.widget("Use fixed plane").is_some(), "the refusal offers its way out");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    h.step(&json!({"widget":"Use fixed plane"})).unwrap();
+    h.frames(4);
+    assert_eq!(refusal(&h), None, "chosen: the refusal is answered");
+    assert!(h.widget("Use fixed plane").is_none(), "chosen: the button goes, its explanation stays");
+    assert!(matches!(picked(&h), Some(solidcraft_engine::Sel::Face { .. })), "the face stays picked");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK makes the plane");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let made = h.app.session.doc.features.last().unwrap();
+    let FeatureKind::ConstructionPlane { plane } = &made.kind else { panic!("Offset Plane makes a construction plane") };
+    let PlaneRef::Offset { base, .. } = plane else { panic!("an offset from the face's plane: {plane:?}") };
+    let PlaneRef::Custom { plane: fixed } = &**base else {
+        panic!("fixed choice must never create a durable-looking Face reference: {plane:?}");
+    };
+    assert!((fixed.origin.z - 10.0).abs() < 1e-7, "the face's plane as it is now");
+    assert!(h.app.session.model.result(made.id).unwrap().error.is_none());
+}
+
+/// Another refusal with a face picked (no attachment problem) offers no fixed plane: the button
+/// answers only the refusal that names it.
+#[test]
+fn offset_plane_on_a_good_face_offers_no_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plain"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"construct.plane.offset"})).unwrap();
+    h.step(&json!({"click":{"world":[5,5,10]}})).unwrap();
+    h.frames(4);
+    let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).and_then(|i| i.items.first()).cloned();
+    assert!(matches!(picked, Some(solidcraft_engine::Sel::Face { .. })), "a face is the Plane pick");
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.error = Some("the distance is out of range".into());
+    }
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_some()), "the refusal is shown");
+    assert!(h.widget("Use fixed plane").is_none());
+}
+
 fn occurrence_click(h: &mut Harness, path: &[u64], control: &str) {
     h.step(&json!({"click":{"occurrence":path,"control":control}})).unwrap();
 }
@@ -531,7 +606,7 @@ fn redefine_panel_flip_turns_a_sketch_moved_onto_xz_upright() {
     let draft = h.app.tree.redefine_draft.as_mut().unwrap();
     draft.candidate = Some(json!({"face":[20,0,15],"body":"Body1","index":0,"path":[]}));
     draft.flip = Flip::Vertical;
-    assert!(draft.commands().unwrap()[0].1.get("flip").is_none());
+    assert!(draft.commands(&h.app.session.doc).unwrap()[0].1.get("flip").is_none());
 }
 
 /// #25157: every Flip choice shows whole in the dropdown at 1280x720, in each language the panel
@@ -689,12 +764,12 @@ fn redefine_panel_takes_a_plane_or_face_picked_in_the_view() {
     h.call("ui.view", json!({"view":"fit"}));
     h.settle();
     assert!(crate::viewport::origin_planes(&h.app).is_empty());
-    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
     crate::browser::redefine_sketch(&mut h.app, sketch);
     h.frames(3);
     assert!(crate::sketch_attachment_ui::commands(&h.app).is_none(), "a selection from before the panel opened is not a pick");
 
-    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "Front30".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "Front30".into(), feature: None }];
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"Front30"}))]);
 
@@ -705,10 +780,10 @@ fn redefine_panel_takes_a_plane_or_face_picked_in_the_view() {
     let at = (quad[2].x * 0.5).min(5.0);
     h.step(&json!({"click":{"world":[at,at,0]}})).unwrap();
     h.frames(2);
-    assert!(matches!(h.app.session.selection.first(), Some(solidcraft_engine::Sel::Plane { name }) if name == "XY"));
+    assert!(matches!(h.app.session.selection.first(), Some(solidcraft_engine::Sel::Plane { name, .. }) if name == "XY"));
     let draft = h.app.tree.redefine_draft.as_ref().unwrap();
     assert_eq!(draft.label, "Top");
-    assert_eq!(draft.commands().unwrap()[0].1["plane"], "XY");
+    assert_eq!(draft.commands(&h.app.session.doc).unwrap()[0].1["plane"], "XY");
 
     h.app.session.selection.clear();
     h.frames(2);
@@ -719,7 +794,7 @@ fn redefine_panel_takes_a_plane_or_face_picked_in_the_view() {
     assert_eq!(commands[0].1["plane"]["body"], "Block", "{commands:?}");
     // A plane selected ahead of the face does not take the field from the face.
     let face = h.app.session.selection.first().cloned().unwrap();
-    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "Front30".into() }, face];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "Front30".into(), feature: None }, face];
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"]["body"], "Block");
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -740,14 +815,246 @@ fn redefine_panel_takes_repeated_explicit_plane_picks() {
     assert!(crate::sketch_attachment_ui::commands(&h.app).is_none(), "opening the panel does not consume its preselection");
 
     // Viewport clicks use select.set even when the selected plane has not changed.
-    crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into() }), false, false);
+    crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }), false, false);
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"], "YZ");
 
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"], "XZ");
-    crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into() }), false, false);
+    crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }), false, false);
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"], "YZ", "a repeated pick replaces the panel button's candidate");
+}
+
+#[test]
+fn plane_redefinition_takes_an_offset_from_the_chosen_plane() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(5);
+    assert!(scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = " 10 mm ".into();
+    h.frames(3);
+    assert_eq!(
+        crate::sketch_attachment_ui::commands(&h.app).unwrap(),
+        vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"XZ","offset":"10 mm"}))]
+    );
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.tree.redefine.is_none());
+    let on = h.app.session.doc.feature(sketch).map(|feature| format!("{:?}", feature.kind)).unwrap();
+    assert!(on.contains("Offset"), "{on}");
+
+    // In an inch design a bare number is inches.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    h.step(&json!({"widget":"Use XY plane"})).unwrap();
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = "2".into();
+    let sent = crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["offset"].as_str().unwrap().to_string();
+    let mm = h.app.session.doc.eval(&sent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((mm - 50.8).abs() < 1e-9, "{sent} is {mm} mm");
+}
+
+#[test]
+fn plane_redefinition_offset_hints_zero_in_the_designs_unit_and_stays_empty() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    let hint = |h: &Harness| crate::sketch_attachment_ui::offset_hint(&h.app.session.doc);
+
+    // The field stays empty, which is no offset: only its hint shows zero with the unit.
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
+    assert_eq!(h.app.tree.redefine_draft.as_ref().unwrap().offset, "");
+    assert_eq!(hint(&h), "0 mm");
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"XZ"}))]);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+
+    // In an inch design the hint is in inches.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    assert_eq!(hint(&h), "0 in");
+}
+
+/// Plane at Angle on a face whose history can't name it is refused as Create Sketch is, and its
+/// panel offers the same way out: "Use fixed plane" under the refusal, then a plane turned from
+/// the face's plane as it is now, with no attachment that could claim the wrong face (#29494).
+#[test]
+fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Modified"})).unwrap();
+    h.app.run("solid.box", json!({"length":6,"width":4,"height":5,"corner":[4,3,5],"operation":"cut","targets":["Modified"]})).unwrap();
+    h.app.run("solid.split_face", json!({"body":"Modified","faces":[[2,5,10]],"plane":{"origin":[7,0,0],"normal":[1,0,0]}})).unwrap();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"construct.plane.at_angle"})).unwrap();
+    h.step(&json!({"click":{"world":[8.5,1.5,10]}})).unwrap();
+    h.frames(2);
+    let picked = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.first()).and_then(|i| i.items.first()).cloned();
+    assert!(matches!(picked(&h), Some(solidcraft_engine::Sel::Face { .. })), "the split piece of the top is the Plane pick");
+    assert!(h.widget("Use fixed plane").is_none(), "nothing refused yet");
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
+        if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut d.kind {
+            *angle = "30 deg".into();
+        }
+    }
+    // Plane at Angle previews as it goes: the preview is refused, and the panel offers the way out.
+    h.frames_after_preview(4);
+    let refusal = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
+    let refused = refusal(&h).expect("the face can't keep an attachment");
+    assert!(refused.contains("can't keep an attachment"), "{refused}");
+    assert!(h.widget("Use fixed plane").is_some(), "the refusal offers its way out");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    h.step(&json!({"widget":"Use fixed plane"})).unwrap();
+    h.frames_after_preview(4);
+    assert_eq!(refusal(&h), None, "chosen: the refusal is answered");
+    assert_eq!(h.app.preview.answer(), Some(Ok(())), "the fixed plane previews");
+    assert!(h.widget("Use fixed plane").is_none(), "chosen: the button goes, its explanation stays");
+    let picked_face = picked(&h);
+    assert!(matches!(picked_face, Some(solidcraft_engine::Sel::Face { .. })), "the face stays picked");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK makes the plane");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let made = h.app.session.doc.features.last().unwrap();
+    let FeatureKind::ConstructionPlane { plane } = &made.kind else { panic!("Plane at Angle makes a construction plane") };
+    let PlaneRef::AtAngle { base, .. } = plane else { panic!("a plane at an angle to the face's plane: {plane:?}") };
+    let PlaneRef::Custom { plane: fixed } = &**base else {
+        panic!("fixed choice must never create a durable-looking Face reference: {plane:?}");
+    };
+    assert!((fixed.origin.z - 10.0).abs() < 1e-7, "the face's plane as it is now");
+    assert!(h.app.session.model.result(made.id).unwrap().error.is_none());
+    let (_, _, turned) =
+        solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(id, _, _)| *id == made.id).expect("the plane is shown");
+    // Turned 30 degrees from the face's plane: the normals meet at cos 30 = 0.8660254...
+    let cos = turned.normal().dot(cad_values::Vec3::Z).abs();
+    assert!((cos - 0.866_025_403_784_438_6).abs() < 1e-6, "turned 30 degrees from the face's plane: cos {cos}");
+
+    // Edit Feature keeps the fixed plane it was made from, not the face lying at its origin
+    // (which can't keep an attachment): only the angle changes.
+    // The face is still selected when Edit Feature opens: it doesn't stand in for the fixed plane.
+    let id = made.id;
+    if let Some(face) = picked_face.clone() {
+        h.app.session.selection = vec![face];
+    }
+    let mut edit = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
+    assert!(edit.inputs[0].items.is_empty(), "no face stands in for the fixed plane: {:?}", edit.inputs[0].items);
+    if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut edit.kind {
+        *angle = "45 deg".into();
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, &edit).expect("the edit builds");
+    let base = commands
+        .iter()
+        .find_map(|(_, p)| p.get("base").or_else(|| p.get("params").and_then(|q| q.get("base"))))
+        .expect("the base goes with the edit");
+    assert!(base.get("face").is_none() && base.get("x_dir").is_some(), "the saved fixed plane: {base}");
+}
+
+/// Another refusal with a face picked (no attachment problem) offers no fixed plane on Plane at
+/// Angle: the button answers only the refusal that names it.
+#[test]
+fn plane_at_angle_on_a_good_face_offers_no_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plain"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"start":"construct.plane.at_angle"})).unwrap();
+    h.step(&json!({"click":{"world":[5,5,10]}})).unwrap();
+    h.frames(4);
+    let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).and_then(|i| i.items.first()).cloned();
+    assert!(matches!(picked, Some(solidcraft_engine::Sel::Face { .. })), "a face is the Plane pick");
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.error = Some("the angle is out of range".into());
+    }
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_some()), "the refusal is shown");
+    assert!(h.widget("Use fixed plane").is_none());
+}
+
+/// #30297: a sketch on a face says where it is in words ("A face of Block, offset by 10 mm",
+/// not "Attached to Block / Root"), and the view lights that face until a new plane is chosen.
+#[test]
+fn redefine_panel_names_and_lights_the_face_a_sketch_is_on() {
+    use crate::sketch_attachment_ui::{highlighted, plane_description};
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Block"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[2,3,10]},"offset":"10"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]})).unwrap();
+    h.app.finish_sketch();
+    let FeatureKind::Sketch { plane: on, .. } = h.app.session.doc.feature(sketch).unwrap().kind.clone() else { panic!("a sketch") };
+    assert!(matches!(&on, PlaneRef::Offset { base, .. } if matches!(**base, PlaneRef::Face { anchor: Some(_), .. })), "{on:?}");
+    assert_eq!(plane_description(&h.app.session.doc, &on), "A face of Block, offset by 10 mm", "a bare stored offset is millimetres");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(highlighted(&h.app).is_empty(), "nothing is lit while the panel is closed");
+    let drawn = |h: &Harness| crate::viewport::build_highlight(&h.app).merged().tris.len();
+    assert_eq!(drawn(&h), 0, "nothing selected, nothing drawn lit");
+
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    assert!(drawn(&h) > 0, "the view draws the face lit");
+    assert!(crate::scenario::rect_of("dialog:row:Current plane").is_some(), "the panel names the current plane");
+    assert!(crate::scenario::rect_of("dialog:row:Attachment").is_none(), "no body and placement path in its place");
+    assert!(crate::scenario::rect_of("dialog:hint:offset_from_new").is_some(), "the Offset field says it is the new offset");
+    let lit = highlighted(&h.app);
+    let [Sel::Face { body, index, .. }] = lit.as_slice() else { panic!("one face is lit: {lit:?}") };
+    assert_eq!(body, "Block");
+    let index = *index;
+    assert!(h.app.highlighted().iter().any(|item| matches!(item, Sel::Face { index: i, .. } if *i == index)), "the view lights it");
+
+    // The lit face is the one the sketch is on: picking it in the view picks the same face, and
+    // with a new plane chosen nothing is lit any more.
+    h.step(&json!({"click":{"world":[-7,-6,10]}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.session.selection.first(), Some(Sel::Face { body, index: i, .. }) if body == "Block" && *i == index));
+    assert!(crate::sketch_attachment_ui::commands(&h.app).is_some());
+    assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
+}
+
+/// #30297: a sketch on an origin plane or a construction plane lights that plane, through the
+/// offset it is built with.
+#[test]
+fn redefine_panel_lights_the_plane_a_sketch_is_built_on() {
+    use crate::sketch_attachment_ui::highlighted;
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    // Made on the XY plane by its other name, which the sketch keeps.
+    let on_xy = h.app.run("sketch.create", json!({"plane":"top","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":10,"name":"Shelf"})).unwrap();
+    let shelf = h.app.session.doc.features.iter().find(|f| f.name == "Shelf").map(|f| f.id).unwrap();
+    let on_shelf = h.app.run("sketch.create", json!({"plane":"Shelf"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+
+    crate::browser::redefine_sketch(&mut h.app, on_xy);
+    h.frames(3);
+    assert_eq!(highlighted(&h.app), vec![Sel::Plane { name: "XY".into(), feature: None }]);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    assert!(highlighted(&h.app).is_empty(), "closing the panel ends the light");
+
+    crate::browser::redefine_sketch(&mut h.app, on_shelf);
+    h.frames(3);
+    assert_eq!(highlighted(&h.app), vec![Sel::Plane { name: "Shelf".into(), feature: Some(shelf) }]);
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
 }

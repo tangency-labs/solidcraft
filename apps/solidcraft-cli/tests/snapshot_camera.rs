@@ -12,7 +12,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
 use solidcraft_mcp::{Headless, Server};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -114,7 +113,7 @@ impl Scratch {
 
     /// The PNG the MCP `screenshot` tool writes for the same design.
     fn mcp(&self, script: &Path, out: &str, arguments: Value) -> Vec<u8> {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.run_script(&serde_json::from_slice(&std::fs::read(script).unwrap()).unwrap()).unwrap();
         let mut server = Server::new(Box::new(Headless::new(session)));
         let mut arguments = arguments;
@@ -172,7 +171,7 @@ fn a_saved_view_is_its_camera_and_a_standard_view_is_unchanged() {
     assert_same(&saved, &dir.mcp(&script, "mcp-saved.png", json!({"view": "Detail"})), "the MCP saved view");
     // A standard view frames the model from its direction, as before: the home camera turned.
     let top = dir.snapshot(&script, "top.png", &["--view", "top"]);
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
@@ -285,7 +284,7 @@ fn a_snapshot_shows_the_part_where_the_camera_puts_it() {
         }
         assert!(lo[0] <= hi[0], "{cam}: the part is not in the picture");
         // Where the camera puts the corners.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("view.apply", &json!({"camera": cam})).unwrap();
         let c = s.camera.unwrap();
         let vp = c.view_proj(f64::from(SIZE.0) / f64::from(SIZE.1), 1000.0);
@@ -336,13 +335,62 @@ fn a_forced_cpu_snapshot_is_the_cpu_rasterizers_and_says_so() {
     assert_eq!(reply["renderer"], "cpu", "{reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("not drawn")), "{reply}");
     assert!(stderr.contains("CPU rasterizer"), "{stderr}");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
     let scene = solidcraft_engine::view::scene(&s, &cam).unwrap();
     let cpu = solidcraft_viewport::render_png(&scene, &cam, SIZE.0 as usize, SIZE.1 as usize).unwrap();
     assert_eq!(std::fs::read(dir.0.join("cpu.png")).unwrap(), cpu);
+}
+
+#[test]
+fn body_labels_point_into_the_picture_and_report_the_bodies_out_of_view() {
+    let dir = Scratch::new();
+    let script = dir.0.join("labels.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"body_name": "Cover", "length": 40, "width": 10, "height": 30, "center": [0, 0, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Behind cover", "length": 10, "width": 6, "height": 10, "center": [0, 15, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Far away", "length": 10, "width": 6, "height": 10, "center": [200, 0, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Pin", "length": 1, "width": 1, "height": 1, "center": [30, 0, 0]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = |name: &str, flags: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .env("SOLIDCRAFT_GPU", "cpu")
+            .arg("snapshot")
+            .arg(&script)
+            .arg("--out")
+            .arg(dir.0.join(name))
+            .args(["--width", "160", "--height", "100", "--no-grid", "--no-axes", "--transparent"])
+            .args(["--camera", r#"{"target":[0,0,0],"yaw":0,"pitch":0,"distance":100}"#])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let png = std::fs::read(dir.0.join(name)).unwrap();
+        (reply, png)
+    };
+    let (plain, plain_png) = run("plain.png", &[]);
+    let (labelled, labelled_png) = run("labelled.png", &["--labels", "bodies"]);
+    assert!(plain.get("labels").is_none());
+    assert_eq!(labelled["labels"], "bodies");
+    assert_eq!(labelled["unlabelled"], json!([{"body": "Pin"}]));
+    assert_eq!(labelled["hidden"], json!([{"body": "Behind cover"}, {"body": "Far away"}]));
+    assert_eq!(labelled["labelled"].as_array().unwrap().len(), 1);
+    let cover = &labelled["labelled"][0];
+    assert_eq!(cover["body"], "Cover");
+    assert_eq!(cover["label"], "Cover");
+    let (x, y) = (cover["pixel"][0].as_u64().unwrap() as usize, cover["pixel"][1].as_u64().unwrap() as usize);
+    let (_, _, pixels) = decode(&plain_png);
+    assert_eq!(pixels[(y * 160 + x) * 4 + 3], 255, "the leader points into the opaque cover");
+    assert_eq!(decode(&labelled_png).2[3], 0, "a corner keeps its transparent background");
+    assert_differs(&plain_png, &labelled_png, "the label is drawn into the image");
 }
 
 /// The box from the side, centred in a view ±64 mm high and ±102 mm across, so it covers the centre and no corner.
@@ -388,7 +436,7 @@ fn a_transparent_snapshot_clears_the_background_and_keeps_the_model_opaque() {
         assert!(model[3] >= 255 - slack, "{policy}: the model is opaque: {model:?}");
         assert!(model.iter().zip(&plain).all(|(a, b)| a.abs_diff(*b) <= 2), "{policy}: {model:?} against {plain:?}");
     }
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     s.execute("view.apply", &json!({"camera": side_camera()})).unwrap();
     let cam = s.camera.unwrap();

@@ -212,7 +212,19 @@ impl Solid<'_> {
                 .iter()
                 .map(|l| l.iter().filter_map(|u| formed.edges.get(u.edge as usize).map(|e| (&e.label, e.label_interval, u.forward))).collect())
                 .collect();
-            let extent = form::extent(&f.surface, &boundary).ok_or_else(|| invalid(format!("face {i}: its boundary is not on its surface")))?;
+            // The face's tolerance: its edges' and their vertices', and the assembly's.
+            let reach = loops
+                .iter()
+                .flatten()
+                .filter_map(|u| self.edges.get(u.edge as usize))
+                .flat_map(|e| {
+                    let ends = e.vertices.iter().filter_map(|v| self.vertices.get(*v as usize)).map(|v| v.tolerance);
+                    std::iter::once(e.tolerance).chain(ends)
+                })
+                .fold(self.tolerance, f64::max);
+            let extent = solidcore_ops::eval_surface::extent(&f.surface, &boundary, reach)
+                .map_err(|e| invalid(format!("face {i}: {e}")))?
+                .ok_or_else(|| invalid(format!("face {i}: its boundary is not on its surface")))?;
             let (n, d) = form::surface(&f.surface, extent).ok_or_else(|| invalid(format!("face {i}: more than one turn")))?;
             (Some(n), Some(d))
         } else {
@@ -329,12 +341,4 @@ pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, f
         .collect();
     let body = Body::from_record(finished.record)?;
     Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges))
-}
-
-/// Whether the face `face` of `b` has its natural normal out of the material.
-pub(crate) fn natural_out(b: &Brep, face: usize) -> Option<bool> {
-    b.shells.iter().find_map(|s| match s {
-        Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
-        _ => None,
-    })
 }

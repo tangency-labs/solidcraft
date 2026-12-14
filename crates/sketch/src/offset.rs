@@ -187,10 +187,12 @@ impl Sketch {
     pub(crate) fn driven_offset(&self, index: usize) -> Option<DrivenOffset> {
         let offset = self.offsets.get(index).filter(|o| o.topology.is_none())?;
         let n = offset.sources.len();
+        // Each curve's first index, as `curve_index` finds it, from one pass for every piece.
+        let curve_at = crate::pattern::first_index(self.curves.iter().map(|c| c.id.as_str()));
         let mut pieces = Vec::with_capacity(n);
         for ((id, forward), output) in offset.sources.iter().zip(&offset.outputs) {
-            let source = self.curve_index(id)?;
-            let output = self.curve_index(output)?;
+            let source = *curve_at.get(id.as_str())?;
+            let output = *curve_at.get(output.as_str())?;
             let order = |a: usize, b: usize| if *forward { (a, b) } else { (b, a) };
             let (along, (from, to), (start, end)) = match (&self.curves.get(source)?.kind, &self.curves.get(output)?.kind) {
                 (CurveKind::Line { a, b }, CurveKind::Line { a: s, b: e }) => (Along::Line, order(*a, *b), (*s, *e)),
@@ -431,6 +433,27 @@ impl Sketch {
         self.freeform_chain_offsets.retain(|offset| {
             !offset.outputs.iter().any(|id| removed.contains(id)) && !offset.sources.iter().any(|(source, _)| removed.contains(source))
         });
+        self.release_offset_outputs(&released);
+    }
+
+    /// A user deletes curves that offsets follow: each such offset is released, and its curves
+    /// stay as ordinary geometry, as when one of its own curves is deleted. Call it before the
+    /// curves go; a rebuild of a link, which is not a deletion, must not.
+    pub fn release_offsets_following(&mut self, removed: &std::collections::BTreeSet<String>) {
+        let follows = |offset: &OffsetChain| offset.sources.iter().any(|(source, _)| removed.contains(source));
+        let released = self
+            .offsets
+            .iter()
+            .filter(|offset| follows(offset))
+            .flat_map(|offset| offset.outputs.iter().cloned().chain(offset.topology.iter().flat_map(|t| t.roles.iter().map(|r| r.output.clone()))))
+            .collect::<std::collections::BTreeSet<_>>();
+        self.offsets.retain(|offset| !follows(offset));
+        self.release_offset_outputs(&released);
+    }
+
+    /// Curves that no offset drives any more: their distance dimension goes and the points only
+    /// they use are free to move.
+    fn release_offset_outputs(&mut self, released: &std::collections::BTreeSet<String>) {
         self.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if released.contains(output)));
         let points = self
             .curves
@@ -573,10 +596,14 @@ impl Sketch {
     }
 
     fn refresh_analytic_offsets(&mut self) -> Result<(), SketchError> {
+        // Each curve's first index, as `curve_index` finds it. Built when an offset first needs
+        // it, and again after a convex offset, the only step here that adds or removes curves.
+        let mut curve_at: Option<std::collections::HashMap<String, usize>> = None;
         for index in 0..self.offsets.len() {
             // A driven offset's points are unknowns of the solve, which keeps them one offset.
             let pinned = !self.offset_is_driven(index);
             if pinned && self.refresh_convex_offset(index)? {
+                curve_at = None;
                 continue;
             }
             let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?;
@@ -585,12 +612,20 @@ impl Sketch {
                 return Err(SketchError::Invalid("damaged offset chain".into()));
             }
             let bad = || SketchError::Invalid("an offset source vanished or changed shape".into());
+            let at = &*curve_at.get_or_insert_with(|| {
+                let mut map = std::collections::HashMap::new();
+                for (i, curve) in self.curves.iter().enumerate() {
+                    map.entry(curve.id.clone()).or_insert(i);
+                }
+                map
+            });
+            let find = |id: &str| at.get(id).copied();
             let mut pieces = Vec::new();
             let mut outline = Vec::new();
             // The point each source ends at, the way the chain runs.
             let mut ends_at = Vec::new();
             for (id, forward) in &offset.sources {
-                let i = self.curve_index(id).ok_or_else(bad)?;
+                let i = find(id).ok_or_else(bad)?;
                 let kind = &self.curves.get(i).ok_or_else(bad)?.kind;
                 if let CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } = *kind {
                     ends_at.push(if *forward { b } else { a });
@@ -623,7 +658,7 @@ impl Sketch {
                         if r <= 1e-9 {
                             return Err(SketchError::Invalid("the offset collapses a circle".into()));
                         }
-                        let out = offset.outputs.first().and_then(|id| self.curve_index(id)).ok_or_else(bad)?;
+                        let out = offset.outputs.first().and_then(|id| find(id.as_str())).ok_or_else(bad)?;
                         if let Some(crate::Curve { kind: CurveKind::Circle { r: target, .. }, .. }) = self.curves.get_mut(out) {
                             *target = r;
                         } else {
@@ -654,7 +689,7 @@ impl Sketch {
             // before it.
             let mut rounds = std::collections::BTreeMap::new();
             for id in offset.outputs.iter().skip(count) {
-                let curve = self.curves.get(self.curve_index(id).ok_or_else(bad)?).ok_or_else(bad)?;
+                let curve = self.curves.get(find(id).ok_or_else(bad)?).ok_or_else(bad)?;
                 let CurveKind::Arc { c, a, b } = curve.kind else { return Err(bad()) };
                 let i = ends_at.iter().position(|end| *end == c).filter(|i| offset.closed || i + 1 < n).ok_or_else(bad)?;
                 let touch = (outline.get(i).ok_or_else(bad)?.2, outline.get((i + 1) % n).ok_or_else(bad)?.1);
@@ -730,7 +765,7 @@ impl Sketch {
                 {
                     return Err(SketchError::Invalid("the offset curves would cross".into()));
                 }
-                let ci = self.curve_index(id).ok_or_else(bad)?;
+                let ci = find(id).ok_or_else(bad)?;
                 let kind = self.curves.get(ci).ok_or_else(bad)?.kind.clone();
                 let (pa, pb) = match kind {
                     CurveKind::Line { a, b } => (a, b),

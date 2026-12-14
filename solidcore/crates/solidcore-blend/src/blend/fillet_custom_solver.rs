@@ -1392,7 +1392,14 @@ impl EiffelTowerCrossSectionFsg {
             let domain =
                 Extent2d::from_points(Point2::new(ivl.min(), 0.0), Point2::new(ivl.max(), 1.0));
             fillet_surface.reparameterize(&domain)?;
-            return Ok(fillet_surface);
+            if crate::blend::fillet_standard_solver::p1::rails_match_surface_iso_v(
+                &fillet_surface,
+                rail1,
+                rail2,
+                approx_tol_3d,
+            )? {
+                return Ok(fillet_surface);
+            }
         }
 
         // See if we can create a surface of revolution
@@ -1421,7 +1428,14 @@ impl EiffelTowerCrossSectionFsg {
                 let domain =
                     Extent2d::from_points(Point2::new(ivl.min(), 0.0), Point2::new(ivl.max(), 1.0));
                 fillet_surface.reparameterize(&domain)?;
-                return Ok(fillet_surface);
+                if crate::blend::fillet_standard_solver::p1::rails_match_surface_iso_v(
+                    &fillet_surface,
+                    rail1,
+                    rail2,
+                    approx_tol_3d,
+                )? {
+                    return Ok(fillet_surface);
+                }
             }
         }
 

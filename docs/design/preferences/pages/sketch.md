@@ -41,7 +41,7 @@ Two columns of checkboxes.
 |---|---|---|---|---|---|---|
 | Sketching on a part's face makes that part active | Checkbox | `Prefs.sketch_face_activates_part` | `false` | Existing `prefs.sketch_face_activates_part_note`: activate the other component before creating the sketch; it stays active. Off keeps the active component. | none | Retained newer control; first row, immediately before turn-to-face. |
 | Turn to face a sketch when it opens | Checkbox | `Prefs.sketch_open_look_at` | `true` | none | none | |
-| Double Esc finishes the sketch | Checkbox | `Prefs.escape_twice_finishes_sketch` | `true` | `prefs.sketch.escape_twice_finishes_note`: two quick presses of Esc end the sketch; off, Esc only cancels the tool or the selection. | none | #12069; immediately after turn-to-face. |
+| Double Esc finishes the sketch | Checkbox | `Prefs.escape_twice_finishes_sketch` | `false` | `prefs.sketch.escape_twice_finishes_note`: two quick presses of Esc end the sketch; off, Esc only cancels the tool or the selection. | none | #12069; immediately after turn-to-face. |
 | When a sketch ends: Return to the view before / Keep (default) / Unless turned (return if not rotated) | Three picture cards (196 x 152.5), a before / sketch / after trio each | `Prefs.sketch_exit_view` (`SketchExitView`: Previous, Keep, UnlessRotated) | Keep | none | `sketch-exit-previous`, `sketch-exit-keep`, `sketch-exit-unless-turned` | Card labels: "Return to the view before" / "Keep" with sub-label "default" / "Unless turned" with sub-label "return if not rotated". The 30x30 panels are nested SVGs inside the figure. |
 
 ## Marks in the sketch
@@ -51,6 +51,7 @@ Three toggle tiles (208.8 x 140).
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
 | State icons | Toggle tile | `Prefs.sketch_state_icons` | `true` | none | `sketch-state-icons` | |
+| (-) and (+) before sketch names | Checkbox | `Prefs.sketch_state_marks` | `false` | none | none | Under constrained `(-)`, conflicting `(+)`; the name alone otherwise |
 | Conflict colour | Toggle tile | `Prefs.sketch_conflict_colour` | `true` | none | `sketch-conflict` | |
 | Hide glyphs zoomed out | Toggle tile | `Prefs.hide_constraint_glyphs_zoomed_out` | `true` | none | `sketch-hide-glyphs` | |
 | Constraint glyph size | Slider, 100% to 300% in 25% steps | `Prefs.constraint_glyph_scale` | `1.0` | "How large constraint glyphs and their letters or icons are drawn in a sketch." | none | Not on the board yet (#10794); today a slider row under the toggles. |

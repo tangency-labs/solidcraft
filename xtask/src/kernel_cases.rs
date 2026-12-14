@@ -49,6 +49,10 @@ pub(crate) struct Options {
     /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
     /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
+    /// `--versions-only` (with `--base-results`): compare only the features' results with main's
+    /// (the result-number check), no times and no repeated runs. Pull requests and merge groups run
+    /// this; the speed comparison runs nightly and locally (`cargo xtask perf`).
+    pub(crate) versions_only: bool,
     /// The run is the ladder's (`--ladder`), for the gate's report.
     pub(crate) ladder: bool,
     /// This tree's list of accepted slowdowns (`tests/kernel-cases/SLOWDOWNS_ACCEPTED`).
@@ -116,7 +120,11 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     if base_cli.is_some() && base_results.is_some() {
         return Err("--base-cli and --base-results are two ways to give the base: give one".into());
     }
-    if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+    let versions_only = rest.contains(&"--versions-only");
+    if versions_only && base_results.is_none() {
+        return Err("--versions-only compares the features' results with main's recorded run: give --base-results FILE".into());
+    }
+    if base_results.is_some() && !versions_only && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
         return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
@@ -145,6 +153,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         base_cli,
         base_results,
         accepted_base,
+        versions_only,
         ladder: rest.contains(&"--ladder"),
         accepted: root().join(crate::kernel_perf::ACCEPTED),
         strict: rest.contains(&"--strict"),
