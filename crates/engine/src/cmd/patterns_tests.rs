@@ -11124,3 +11124,183 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
         check(&mut reopened, "reopened");
     }
 }
+
+/// A 120 x 120 x 10 plate (144000 mm³, 6 faces), the start of the face pattern tests (#32080).
+fn a_face_pattern_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    s
+}
+
+/// The plate with a 20 x 10 pocket 4 deep at (40, 0): 143200 mm³, 11 faces.
+fn a_plate_with_a_pocket() -> Session {
+    let mut s = a_face_pattern_plate();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [40, 0], "corner": [50, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4, "direction": "reverse", "operation": "cut", "name": "Pocket"}));
+    s
+}
+
+/// The plate with a 10 x 10 x 5 boss at (40, 0): 144500 mm³, 11 faces.
+fn a_plate_with_a_boss() -> Session {
+    let mut s = a_face_pattern_plate();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [35, -5, 10], "operation": "join", "name": "Boss"}));
+    s
+}
+
+/// The pocket's floor, then its four walls.
+fn pocket_faces() -> Value {
+    json!([[40, 0, 6], [30, 0, 8], [50, 0, 8], [40, -5, 8], [40, 5, 8]])
+}
+
+/// The boss's top, then its four sides.
+fn boss_faces() -> Value {
+    json!([[40, 0, 15], [35, 0, 12.5], [45, 0, 12.5], [40, -5, 12.5], [40, 5, 12.5]])
+}
+
+/// The bodies, faces and volume of the design.
+fn assert_solid(s: &mut Session, faces: Option<u64>, expected: f64) {
+    let m = run(s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    if let Some(faces) = faces {
+        assert_eq!(m["total"]["faces"].as_u64(), Some(faces), "{m}");
+    }
+    assert!(rel(volume(s), expected) < 1e-6, "{} != {expected}", volume(s));
+}
+
+#[test]
+fn circular_pattern_of_a_pockets_faces_cuts_it_at_every_copy() {
+    let mut s = a_plate_with_a_pocket();
+    let r = run(&mut s, "solid.pattern.circular", json!({"faces": pocket_faces(), "axis": "Z", "count": 6}));
+    assert!(r["warning"].is_null(), "{r}");
+    assert_solid(&mut s, Some(36), 144000.0 - 6.0 * 800.0);
+}
+
+#[test]
+fn rectangular_pattern_of_a_pockets_faces_cuts_it_at_every_copy() {
+    let mut s = a_plate_with_a_pocket();
+    let p = json!({"faces": pocket_faces(), "dir1": [-1, 0, 0], "count1": 3, "spacing1": 30});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    assert!(r["warning"].is_null(), "{r}");
+    assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
+}
+
+#[test]
+fn a_pattern_of_a_pocket_floor_alone_takes_the_walls_and_says_so() {
+    let mut s = a_plate_with_a_pocket();
+    let r = run(&mut s, "solid.pattern.circular", json!({"faces": [[40, 0, 6]], "axis": "Z", "count": 6}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("also copied 4 more faces"), "{r}");
+    assert_solid(&mut s, Some(36), 144000.0 - 6.0 * 800.0);
+}
+
+#[test]
+fn circular_pattern_of_a_boss_faces_joins_it_at_every_copy() {
+    let mut s = a_plate_with_a_boss();
+    let r = run(&mut s, "solid.pattern.circular", json!({"faces": boss_faces(), "axis": "Z", "count": 4}));
+    assert!(r["warning"].is_null(), "{r}");
+    assert_solid(&mut s, Some(26), 144000.0 + 4.0 * 500.0);
+}
+
+#[test]
+fn a_pattern_of_a_round_boss_wall_copies_the_whole_boss() {
+    let mut s = a_face_pattern_plate();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 5, "base": [40, 0, 10], "operation": "join"}));
+    run(&mut s, "solid.pattern.circular", json!({"faces": [[45, 0, 12.5]], "axis": "Z", "count": 6}));
+    assert_solid(&mut s, None, 144000.0 + 6.0 * 125.0 * PI);
+}
+
+#[test]
+fn a_pattern_of_a_blind_hole_wall_copies_the_hole() {
+    let mut s = a_face_pattern_plate();
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 4, "base": [40, 0, 6], "operation": "cut"}));
+    run(&mut s, "solid.pattern.circular", json!({"faces": [[43, 0, 8]], "axis": "Z", "count": 6}));
+    assert_solid(&mut s, None, 144000.0 - 6.0 * 36.0 * PI);
+}
+
+#[test]
+fn a_face_pattern_follows_its_pocket_when_the_depth_changes() {
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.pattern.circular", json!({"faces": pocket_faces(), "axis": "Z", "count": 6}));
+    run(&mut s, "timeline.edit", json!({"feature": "Pocket", "set": {"extent.distance": 6}}));
+    assert_solid(&mut s, Some(36), 144000.0 - 6.0 * 1200.0);
+}
+
+#[test]
+fn a_face_pattern_saves_reopens_and_rebuilds_the_same() {
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.pattern.circular", json!({"faces": pocket_faces(), "axis": "Z", "count": 6}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("faces_body"), "{saved}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_eq!(reopened.doc.to_json(), saved);
+    assert_solid(&mut reopened, Some(36), 144000.0 - 6.0 * 800.0);
+}
+
+/// Each refusal says what to do and leaves the design as it was.
+#[test]
+fn a_face_pattern_refuses_what_it_cannot_copy_atomically() {
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "operation": "new_body", "body_name": "Other"}));
+    let circular = |extra: Value| {
+        let mut p = json!({"faces": pocket_faces(), "axis": "Z", "count": 6});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        p
+    };
+    for (command, p, expected) in [
+        ("solid.pattern.circular", circular(json!({"faces": [[0, 0, 10]]})), "the picked faces do not close into a pocket or a boss ("),
+        ("solid.pattern.circular", circular(json!({"features": ["Pocket"]})), "give `faces`, or `features`, `bodies` or `components`, not both"),
+        ("solid.pattern.circular", circular(json!({"faces": [[40, 0, 6], [105, 5, 10]]})), "pick faces of one body, or make one pattern per body"),
+        ("solid.pattern.circular", circular(json!({"join": true})), "`join` is for copied bodies"),
+        ("solid.pattern.circular", circular(json!({"skip": [2]})), "skipping instances is available for features and bodies"),
+        (
+            "solid.pattern.path",
+            json!({"faces": pocket_faces(), "path_sketch": "Path", "path": ["l1"], "count": 3, "spacing": 20}),
+            "for faces use Rectangular or Circular Pattern",
+        ),
+    ] {
+        let before = s.doc.to_json();
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{command} {p}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {p}");
+    }
+}
+
+#[test]
+fn a_boss_copy_that_misses_the_body_is_refused() {
+    let mut s = a_plate_with_a_boss();
+    let before = s.doc.to_json();
+    let p = json!({"faces": boss_faces(), "dir1": [1, 0, 0], "count1": 2, "spacing1": 40});
+    let error = s.execute("solid.pattern.rectangular", &p).unwrap_err().to_string();
+    assert!(error.contains("copy 1 of the picked shape does not touch Plate"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_solid(&mut s, Some(11), 144500.0);
+}
+
+#[test]
+fn a_pocket_copy_that_misses_the_body_warns() {
+    let mut s = a_plate_with_a_pocket();
+    let p = json!({"faces": pocket_faces(), "dir1": [1, 0, 0], "count1": 2, "spacing1": 40});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("1 of 1 copies fall outside Plate and change nothing"), "{r}");
+    assert_solid(&mut s, Some(11), 143200.0);
+}
+
+#[test]
+fn a_pattern_cannot_copy_a_pattern_of_faces() {
+    let mut s = a_plate_with_a_pocket();
+    run(&mut s, "solid.pattern.circular", json!({"faces": pocket_faces(), "axis": "Z", "count": 6, "name": "Pockets"}));
+    for (command, p) in [
+        ("solid.pattern.rectangular", json!({"features": ["Pockets"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20})),
+        ("solid.mirror", json!({"features": ["Pockets"], "plane": "XZ"})),
+    ] {
+        let before = s.doc.to_json();
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("Pockets is a pattern of faces, which cannot be copied again yet"), "{command}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+}
