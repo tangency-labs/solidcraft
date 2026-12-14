@@ -149,26 +149,26 @@ pub struct Choice {
 
 /// The kept result's key: the app's version and commit, the drivers' fingerprint, and what picks
 /// the API and adapter (the launch's API choice and wgpu's own environment variables).
-pub fn key(build: &str, drivers: &str, backend: Option<&str>, environment: &[(&str, Option<String>)]) -> String {
+pub fn key(build: &str, drivers: &str, backend: Option<&str>, environment: &[(impl AsRef<str>, Option<String>)]) -> String {
     let mut key = format!("{build}|{drivers}|api={}", backend.unwrap_or("auto"));
     for (name, value) in environment {
         if let Some(value) = value {
-            key.push_str(&format!("|{name}={value}"));
+            key.push_str(&format!("|{}={value}", name.as_ref()));
         }
     }
     key
 }
 
 /// The environment variables that change what wgpu starts or picks, or which driver the system
-/// loads for it (PRIME offload, the Vulkan and GL vendor libraries, Mesa's device choice).
-pub fn wgpu_environment() -> Vec<(&'static str, Option<String>)> {
-    [
-        "WGPU_BACKEND",
-        "WGPU_ADAPTER_NAME",
-        "WGPU_POWER_PREF",
-        "WGPU_DX12_COMPILER",
-        "WGPU_GLES_MINOR_VERSION",
-        "WGPU_GL_FENCE_BEHAVIOR",
+/// loads for it: every `WGPU_` one (egui-wgpu reads a long, growing list, #30736), and those of
+/// PRIME offload, the Vulkan and GL vendor libraries and Mesa's device choice.
+pub fn wgpu_environment() -> Vec<(String, Option<String>)> {
+    environment_from(std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())))
+}
+
+/// [`wgpu_environment`] out of `vars`, sorted by name; blank values are left out.
+fn environment_from(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, Option<String>)> {
+    const OTHERS: [&str; 8] = [
         "DRI_PRIME",
         "__NV_PRIME_RENDER_OFFLOAD",
         "__GLX_VENDOR_LIBRARY_NAME",
@@ -177,10 +177,13 @@ pub fn wgpu_environment() -> Vec<(&'static str, Option<String>)> {
         "VK_DRIVER_FILES",
         "MESA_VK_DEVICE_SELECT",
         "LIBGL_ALWAYS_SOFTWARE",
-    ]
-    .into_iter()
-    .map(|name| (name, std::env::var(name).ok().filter(|v| !v.trim().is_empty())))
-    .collect()
+    ];
+    let mut kept: Vec<_> = vars
+        .filter(|(name, value)| (name.starts_with("WGPU_") || OTHERS.contains(&name.as_str())) && !value.trim().is_empty())
+        .map(|(name, value)| (name, Some(value)))
+        .collect();
+    kept.sort();
+    kept
 }
 
 /// Decide from the kept result, or by running the test (`run`), and what to keep after
@@ -288,7 +291,7 @@ pub fn run_for_launch(settings: Option<&Path>, backend: Option<&str>, adapter: O
     let path = settings.map(|dir| dir.join(RECORD));
     let kept = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| Record::parse(&t));
     let mut environment = wgpu_environment();
-    environment.push(("adapter", adapter.map(str::to_string).filter(|a| !a.trim().is_empty())));
+    environment.push(("adapter".to_string(), adapter.map(str::to_string).filter(|a| !a.trim().is_empty())));
     let key = key(build, &drivers_fingerprint(), backend, &environment);
     let timeout = timeout(std::env::var(TIMEOUT_ENV).ok().as_deref());
     let (mut choice, keep) = decide(mode, kept.as_ref(), &key, previous_failed, || match std::env::current_exe() {
@@ -1070,6 +1073,18 @@ mod tests {
     }
 
     #[test]
+    fn turning_indirect_call_validation_off_changes_the_key() {
+        let of = |vars: &[(&str, &str)]| {
+            let environment = environment_from(vars.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+            key("0.52 abc", "f", None, &environment)
+        };
+        for name in ["WGPU_VALIDATION_INDIRECT_CALL", "WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "DRI_PRIME"] {
+            assert_ne!(of(&[(name, "0")]), of(&[]), "{name}");
+        }
+        assert_eq!(of(&[("HOME", "/h")]), of(&[]), "other variables do not count");
+    }
+
+    #[test]
     fn modes_keys_records_and_timeouts_read_back() {
         assert_eq!(Mode::read(None), Mode::Auto);
         assert_eq!(Mode::read(Some(" OFF ")), Mode::Off);
@@ -1191,7 +1206,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-gpu-probe-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(RECORD);
-        let key = key("v", "f", None, &[]);
+        let key = key("v", "f", None, &[] as &[(&str, Option<String>)]);
         let (choice, keep) = decide(Mode::Auto, None, &key, false, || run_child(fake("crash"), Duration::from_secs(30)));
         assert!(choice.software);
         if let Some(Some(record)) = keep {

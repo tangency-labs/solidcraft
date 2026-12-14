@@ -29,6 +29,9 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
+/// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
+/// without solidcore has them.
+pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 /// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
 /// with no kernel crate has them.
 pub use cad_mesh::{Mesh, MeshTolerance};
@@ -112,8 +115,8 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw,
-    RunOnColumn, StoredBody, Validity,
+    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported,
+    RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
