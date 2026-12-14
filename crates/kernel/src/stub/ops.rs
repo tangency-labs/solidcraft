@@ -577,7 +577,7 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
+pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     refused("fillet max each")
 }
 
@@ -1247,14 +1247,13 @@ pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
     refused("patch region")
 }
 
-/// The three faces of a surface body rounded between two surfaces, each as its own surface body:
-/// the face at `a`, the face at `b` and the round (the face the body's history says the fillet
-/// made from an edge), in that order. Their histories are over `[body]`. A point nearer the round
-/// than to its own face, or two points on one face, are refused.
+/// The faces of a surface body rounded between two surfaces along one seam or more, as surface
+/// bodies: the face at `a`, then the rounds, rounds that share an edge together as one body, in
+/// the order of the seam edges they were made from. Their histories are over `[body]`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<[Body; 3]> {
+pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
     refused("rounded parts")
 }
 
