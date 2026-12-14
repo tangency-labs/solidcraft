@@ -651,6 +651,132 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A held body's kernel that answers a batch of points with one class too few is not
+    /// trusted: callers pair classes with points by position, so the record answers instead.
+    #[test]
+    fn a_short_batch_of_point_classes_falls_back_to_the_record() {
+        #[derive(Debug)]
+        struct Short(Brep);
+        impl HeldBody for Short {
+            fn backend(&self) -> BackendId {
+                BackendId("short")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn point_classes(&self, points: &[[f64; 3]]) -> Option<Result<Vec<crate::PointClass>, BackendError>> {
+                Some(Ok(vec![crate::PointClass::Inside; points.len().saturating_sub(1)]))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Short(solid.record().clone())));
+        let points = [Vec3::new(5.0, 5.0, 5.0), Vec3::new(50.0, 5.0, 5.0), Vec3::new(5.0, 5.0, 30.0)];
+        let classes = held.classify_points(&points).unwrap();
+        assert_eq!(classes.len(), points.len(), "one class per point, never the short answer");
+        assert_eq!(classes, solid.classify_points(&points).unwrap());
+    }
+
+    /// A body another kernel holds (no solidcore form behind it) is picked from its kernel's own
+    /// answers: the face nearest a point from its face distances and rays from its rays, each
+    /// solidcore's on the same shape, with no record made. A kernel that refuses the distances
+    /// has the record answer, the same face.
+    #[test]
+    fn a_held_bodys_face_at_and_rays_are_its_kernels_and_a_refusal_reads_the_record() {
+        #[derive(Debug)]
+        struct Picked {
+            solid: Body,
+            refuses: bool,
+        }
+        impl HeldBody for Picked {
+            fn backend(&self) -> BackendId {
+                BackendId("picked")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.solid.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.solid.record())))
+            }
+            fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+                if self.refuses {
+                    return Some(Err(BackendError::Failed("no distances here".into())));
+                }
+                let near = self.solid.face_distances_near(Vec3::from(point), reach);
+                Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+            }
+            fn fire_rays(&self, rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<solidcraft_kernel_api::HeldRayPick>, BackendError>>> {
+                let rays: Vec<(Vec3, Vec3)> = rays.iter().map(|&(o, d)| (Vec3::from(o), Vec3::from(d))).collect();
+                let id = |i: usize| i as u64;
+                Some(
+                    self.solid
+                        .fire_rays(&rays)
+                        .into_iter()
+                        .map(|hit| {
+                            hit.map(|hit| {
+                                hit.map(|h| solidcraft_kernel_api::HeldRayPick {
+                                    face: id(h.face),
+                                    edge: h.edge.map(id),
+                                    vertex: h.vertex.map(id),
+                                    point: [h.point.x, h.point.y, h.point.z],
+                                    normal: [h.normal.x, h.normal.y, h.normal.z],
+                                    depth: h.depth,
+                                })
+                            })
+                            .map_err(BackendError::from)
+                        })
+                        .collect(),
+                )
+            }
+        }
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = Body::held(Arc::new(Picked { solid: drilled.clone(), refuses: false }));
+        let refusing = Body::held(Arc::new(Picked { solid: drilled.clone(), refuses: true }));
+        let points = [
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(5.0, 15.0, 30.01),
+            Vec3::new(50.0, 50.0, 50.0),
+        ];
+        let mut found = 0;
+        for p in points {
+            for tol in [1e-3, 0.05] {
+                let want = drilled.face_and_dist_at(p, tol).map(|(d, f)| (d.to_bits(), f));
+                found += usize::from(want.is_some());
+                assert_eq!(held.face_and_dist_at(p, tol).map(|(d, f)| (d.to_bits(), f)), want, "{p:?} within {tol}");
+            }
+        }
+        assert!(found > 0, "some faces found");
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let rays = [
+            (Vec3::new(1.0, 15.0, 40.0), down),
+            (Vec3::new(5.0, 5.0, 40.0), down),
+            (Vec3::new(10.0, 20.0, 40.0), down),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
+        ];
+        for (i, (got, want)) in held.fire_rays(&rays).iter().zip(&drilled.fire_rays(&rays)).enumerate() {
+            match (got, want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "ray {i}"),
+                (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string(), "ray {i}"),
+                _ => panic!("ray {i}: held {got:?}, solidcore {want:?}"),
+            }
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", record_reads().sites);
+        for p in points {
+            let want = drilled.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f));
+            assert_eq!(refusing.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f)), want, "{p:?}: the record answers");
+        }
+        assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
+    }
+
     /// A body another kernel holds is shown and picked from that kernel's own answers: its
     /// triangles, its box and size, a ray's faces and a point's side. Its record is
     /// never made, so nothing of solidcore runs on it.
@@ -824,6 +950,34 @@ mod tests {
         let m = crate::measure_mass(&body).unwrap();
         assert_eq!((m.volume, m.area, m.measured_by), (6000.0, 2200.0, "probe"));
         assert_eq!(m.centroid, Vec3::new(5.0, 10.0, 15.0));
+        let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+    }
+    /// A body a kernel outside the tree holds gives the straight line of each of its edges
+    /// ([`Body::edge_line`], what Select Parallel Edges reads) from the exact curves that kernel
+    /// gives: the same ends and directions as solidcore's box of the same corners, and the probe
+    /// is never asked for a record.
+    #[test]
+    fn a_probe_box_gives_its_edge_lines_with_no_record() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([1.0, 2.0, 3.0], [11.0, 22.0, 33.0]);
+        let body = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        let lines = |b: &Body| {
+            let mut all: Vec<[[i64; 3]; 3]> = (0..12)
+                .map(|e| {
+                    let line = b.edge_line(e).unwrap_or_else(|| panic!("edge {e} is a straight line"));
+                    let r = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * 1e6).round() as i64);
+                    let (mut ends, axis) = ([r(line.start), r(line.end)], r(line.direction).map(i64::abs));
+                    ends.sort_unstable();
+                    [ends[0], ends[1], axis]
+                })
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(lines(&body), lines(&solid));
+        assert!(body.edge_line(12).is_none(), "no edge past the body's");
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }

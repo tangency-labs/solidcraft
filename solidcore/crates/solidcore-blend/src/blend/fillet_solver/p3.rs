@@ -604,37 +604,42 @@ impl FilletSolver {
                         // evaluations; also leaves sPlaneOrig not offset).
                         ops.solver_mut().set_surfaces_to_zero_offset()?;
 
-                        // the iso curve points at the (now zero-offset) surface
-                        let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
-                        let plane_orig = iso_curve.evaluate_point(k, t_found);
-                        ops.solver_mut()
-                            .keep_extension_of_iso_copy(si, &iso_curve)?;
-                        let plane_orig = plane_orig?;
+                        let refinement = (|| {
+                            // the iso curve points at the (now zero-offset) surface
+                            let iso_curve =
+                                iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
+                            let plane_orig = iso_curve.evaluate_point(k, t_found);
+                            ops.solver_mut()
+                                .keep_extension_of_iso_copy(si, &iso_curve)?;
+                            let plane_orig = plane_orig?;
 
-                        // get railcurve point surface normals
-                        let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
-                        let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
-                        let plane_normal = normal1.cross(normal2).unitize()?;
+                            // get railcurve point surface normals
+                            let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
+                            let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
+                            let plane_normal = normal1.cross(normal2).unitize()?;
 
-                        // find two railcurve points on plane at radius distance from
-                        // plane's origin
-                        // (virtual: the solver's override, the base's in unit
-                        // blend.fillet_solver_p2)
-                        let found_solution = ops.point_on_plane_solve(
-                            k,
-                            brep.as_deref_mut(),
-                            plane_orig,
-                            plane_normal,
-                            &uv_domains[0],
-                            &uv_domains[1],
-                            uv[0],
-                            uv[1],
-                            next,
-                        )?;
+                            // find two railcurve points on plane at radius distance from
+                            // plane's origin
+                            // (virtual: the solver's override, the base's in unit
+                            // blend.fillet_solver_p2)
+                            let found_solution = ops.point_on_plane_solve(
+                                k,
+                                brep.as_deref_mut(),
+                                plane_orig,
+                                plane_normal,
+                                &uv_domains[0],
+                                &uv_domains[1],
+                                uv[0],
+                                uv[1],
+                                next,
+                            )?;
+                            Ok((plane_orig, found_solution))
+                        })();
 
-                        // restore the surface offsets
+                        // Not upstream: restore offsets before propagating a failed refinement.
                         ops.solver_mut().reload_surface_offsets()?;
 
+                        let (plane_orig, found_solution) = refinement?;
                         if !found_solution {
                             return Err(SolidError::blend_solver(
                                 OP_S,
@@ -1964,6 +1969,9 @@ mod tests {
         ty: FilletSolverType,
         /// `SetupOffsetValues` fails (a law that cannot be evaluated), before it sets anything.
         setup_fails: bool,
+        /// `PointOnPlaneSolve` fails after the assisted path clears the surface offsets.
+        plane_solve_fails: bool,
+        plane_solve_called: bool,
     }
 
     impl TestSolver {
@@ -1987,6 +1995,8 @@ mod tests {
                 base,
                 ty,
                 setup_fails: false,
+                plane_solve_fails: false,
+                plane_solve_called: false,
             }
         }
     }
@@ -2076,6 +2086,37 @@ mod tests {
             *ne += 3;
             *np += 2;
             Ok(d.length() < 1e-12)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn point_on_plane_solve(
+            &mut self,
+            k: &Kernel,
+            brep: Option<&mut Brep>,
+            plane_origin: Point3,
+            plane_normal: Vec3,
+            uv_domain1: &Extent2d,
+            uv_domain2: &Extent2d,
+            uv1: Point2,
+            uv2: Point2,
+            point: &mut TsectPnt,
+        ) -> Result<bool> {
+            self.plane_solve_called = true;
+            if self.plane_solve_fails {
+                return Err(SolidError::sm_err("test: plane solve failed"));
+            }
+            FilletSolver::point_on_plane_solve(
+                self,
+                k,
+                brep,
+                plane_origin,
+                plane_normal,
+                uv_domain1,
+                uv_domain2,
+                uv1,
+                uv2,
+                point,
+            )
         }
     }
 
@@ -2195,6 +2236,34 @@ mod tests {
             out.found_good_point && out.clipped && !out.boundary_hit,
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn step_solve_restores_assisted_offsets_when_plane_solve_fails() {
+        let mut fs = TestSolver::new(FilletSolverType::ConstRadiusAssisted);
+        fs.plane_solve_fails = true;
+        let k = Kernel::default();
+        let mut next = TsectPnt::new();
+        let mut out = StepSolveOutcome::default();
+        let mut step = 0.5;
+
+        let result = FilletSolver::step_solve(
+            &mut fs,
+            &k,
+            None,
+            &centre_point(1.8),
+            &mut step,
+            &unit_domain(),
+            &unit_domain(),
+            &mut next,
+            &mut out,
+        );
+
+        assert!(result.is_err());
+        assert!(fs.plane_solve_called);
+        for surface in fs.base.surfaces.iter().flatten() {
+            assert_eq!(surface.surface.surface.offset_distance(), R);
+        }
     }
 
     /// UB-252: a radius that `SetupOffsetValues` could not set is not stepped on. Upstream ignores

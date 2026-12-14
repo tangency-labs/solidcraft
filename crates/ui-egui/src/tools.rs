@@ -823,6 +823,13 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
             let hit = hit.or_else(|| {
                 let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
+                // The side of another sketch's circle that was clicked counts as one of this sketch.
+                if curve
+                    && fresh(&tool, &id)
+                    && let Some(at) = crate::sketch_tools::foreign_curve_place(app, &hits)
+                {
+                    crate::dim_view::note_pick(&id, at);
+                }
                 let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
                 let line = sketch
                     .and_then(|sk| sk.curve_index(&id).and_then(|l| sk.shape(l)))
@@ -838,7 +845,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         match crate::dim_view::begin_live(app, picks.clone(), Some(pos), tool.dimension_orientation) {
                             Ok(live) => {
                                 if !live {
-                                    crate::dim_view::cancel();
+                                    crate::dim_view::close_live();
                                 }
                                 tool.picks = picks;
                                 if let Some(midpoint) = midpoint {
@@ -1157,9 +1164,10 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 }
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+/// to another line (`relation_3d`) for Parallel and Perpendicular, and holds a 3D point on one
+/// (`coincident_3d`) for Coincident (#30208).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
 }
 
 /// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
@@ -1398,7 +1406,7 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
             if tool.picks.len() == 2 {
                 match crate::dim_view::begin_live(app, tool.picks.clone(), None, tool.dimension_orientation) {
                     Ok(true) => {}
-                    Ok(false) => crate::dim_view::cancel(),
+                    Ok(false) => crate::dim_view::close_live(),
                     Err(error) => app.set_status(error, true),
                 }
             }
@@ -1618,6 +1626,41 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
         _ => return hits,
     };
     hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
+}
+
+/// The Dimension tool measures a body's full circle wherever on it the click is: the point where
+/// the circle starts and ends is no corner of the body, so there the circle is picked, not a
+/// vertex. A vertex another edge ends at stays one.
+pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<Hit>) -> Vec<Hit> {
+    if tool.is_none_or(|t| t.cmd != "sketch.dimension") || !hits.iter().any(|h| matches!(h, Hit::Vertex { .. })) {
+        return hits;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    // Where the cursor is on each edge under it: the side of the circle that was clicked.
+    let on_edges: Vec<(String, usize, cad_values::Vec3)> = hits
+        .iter()
+        .filter_map(|h| match h {
+            Hit::Edge { body, index, point, .. } => Some((body.clone(), *index, *point)),
+            _ => None,
+        })
+        .collect();
+    for h in &mut hits {
+        let Hit::Vertex { body, point } = h else { continue };
+        let Some(b) = st.body(body) else { continue };
+        let mesh = b.mesh();
+        let mut ending = mesh
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| mesh.edge_pickable(*i) && [e.first(), e.last()].into_iter().flatten().any(|p| p.dist(*point) < 1e-6));
+        let (Some((index, e)), None) = (ending.next(), ending.next()) else { continue };
+        let whole = solidcraft_engine::kernel::edge_circle(&b.body, index).is_some_and(|c| c.angle >= std::f64::consts::TAU - 1e-9);
+        if whole {
+            let at = on_edges.iter().find(|(b, i, _)| b == body && *i == index).map_or(*point, |(_, _, at)| *at);
+            *h = Hit::Edge { body: body.clone(), index, mid: crate::viewport::polyline_mid(e), point: at };
+        }
+    }
+    hits
 }
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
@@ -2052,7 +2095,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         return crate::sketch_tools::preview(app, t, painter, proj);
     }
     let Some(sid) = app.session.active_sketch else { return };
-    let st = crate::open_meshing::session_world(&app.session);
+    // While a dimension's value is typed, the picks are lit where that value puts them, as the
+    // sketch is drawn (#31937).
+    let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
     let Some(ss) = st.sketch(sid) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     // Drawn straight onto the view: its side's colours (#4146).
@@ -2103,7 +2148,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                         let span = app.cam.half_height() * 2.0;
                         paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
                     }
-                } else if let Some(sp) = external_pick_screen_pos(app, &v, proj) {
+                // A body's round edge is marked on the side that was clicked: it is measured to.
+                } else if let Some(sp) = crate::dim_view::picked_at(id)
+                    .filter(|_| t.kind == Kind::Dimension)
+                    .and_then(to)
+                    .or_else(|| external_pick_screen_pos(app, &v, proj))
+                {
                     highlight_point(painter, sp);
                 }
             }
