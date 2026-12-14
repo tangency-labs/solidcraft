@@ -23,13 +23,16 @@ fn shaded(positions: &[f64], triangles: &[u32], normals: &[f64]) -> Vec<u8> {
 }
 
 fn manifest(entries: &[(usize, usize, Option<[f32; 3]>)]) -> Vec<u8> {
-    manifest_of("solidcraft-preview/2", entries)
-}
-
-fn manifest_of(format: &str, entries: &[(usize, usize, Option<[f32; 3]>)]) -> Vec<u8> {
     let meshes: Vec<_> =
         entries.iter().map(|(offset, length, color)| serde_json::json!({"name":"Body","offset":offset,"length":length,"color":color})).collect();
-    serde_json::to_vec(&serde_json::json!({"format":format,"build":"0.1.0","document":"x","payload":"y","meshes":meshes})).unwrap()
+    serde_json::to_vec(&serde_json::json!({"format":"solidcraft-preview/1","build":"0.1.0","document":"x","payload":"y","meshes":meshes})).unwrap()
+}
+
+/// [`manifest`] with the cache's tag given: `solidcraft-preview/2` has placed copies.
+fn manifest_of(format: &str, entries: &[(usize, usize, Option<[f32; 3]>)]) -> Vec<u8> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest(entries)).unwrap();
+    manifest["format"] = format.into();
+    serde_json::to_vec(&manifest).unwrap()
 }
 
 /// An `SCCOPY01` blob: slice `of` placed again by `placement` (a point is a row vector on its left).
