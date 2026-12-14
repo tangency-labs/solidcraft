@@ -3060,3 +3060,52 @@ fn first_3d_to_2d_constraints_work_without_intermediate_edits_or_after_reopen() 
     assert!(d2.x.abs() < 1e-6, "perpendicular to X-aligned 2D line: {d2:?}");
     assert!(d3.y.abs() < 1e-6 && d3.z.abs() < 1e-6, "parallel to X-aligned 2D line: {d3:?}");
 }
+
+/// A mixed-space component sketch (containing both `WireSpace::Component` and `WireSpace::World`
+/// wires) reopened at a moved occurrence must resolve transient `sk.frame` in component-local
+/// coordinates when computing closer endpoints for a `WireSpace::Component` curve.
+#[test]
+fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
+    let (mut s, component, _first, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    let l2 = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    // Start (0, 1, 0) is distance 1 from local l2 (y = 0, z = 0), whereas end (15, 35, 0) would
+    // be closer to world-transformed l2 (x = 20, y = 30..50, z = 40).
+    let sp = s
+        .doc_mut()
+        .sketch_mut(sketch)
+        .unwrap()
+        .add_drawn_control_in(
+            &[Vec3::new(0.0, 1.0, 0.0), Vec3::new(5.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0), Vec3::new(15.0, 35.0, 0.0)],
+            3,
+            WireSpace::Component,
+        )
+        .unwrap();
+    // Unrelated world-space wire in the same sketch.
+    let _world_arc = s
+        .doc_mut()
+        .sketch_mut(sketch)
+        .unwrap()
+        .add_drawn_arc_in(&[Vec3::new(20.0, 40.0, 45.0), Vec3::new(10.0, 30.0, 45.0), Vec3::new(20.0, 20.0, 45.0)], WireSpace::World)
+        .unwrap();
+    s.refresh();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
+    run(&mut reopened, "sketch.edit", json!({"sketch": sketch}));
+    assert!(reopened.doc.sketch(sketch).unwrap().frame.0.is_none());
+
+    run(&mut reopened, "sketch.constraint.tangent", json!({"a": sp, "b": l2}));
+    let sk = reopened.doc.sketch(sketch).unwrap();
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            solidcraft_sketch::WireConstraintKind::TangentCurve { curve, target, end: Some(0), .. } if curve == &sp && target == &l2
+        )),
+        "expected TangentCurve on start end (index 0): {:?}",
+        sk.wire_constraints
+    );
+    let (sp0, sp1) = (fit(&reopened, &sp, 0), fit(&reopened, &sp, 1));
+    assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+}

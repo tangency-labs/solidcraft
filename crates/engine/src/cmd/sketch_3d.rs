@@ -1077,14 +1077,34 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     };
     let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let sk = sketch_store::read(&s.doc, id)?;
+    let line_of = text(line_key).unwrap_or_default();
+    let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
+    let (Some(a), Some(b)) =
+        (text("a").or_else(|| (line_key == "b").then(|| other.clone())), text("b").or_else(|| (line_key == "a").then(|| other.clone())))
+    else {
+        return Ok(None);
+    };
     // `tangent_relation` and `tangent_to_plane` read 2D curve coordinates and plane frames to pick
-    // the closer end; resolve `sk.frame` transiently when the stored sketch has none yet.
+    // the closer end; resolve `sk.frame` transiently in the operand's own coordinate space when the
+    // stored sketch has none yet.
     let sk_with_frame;
     let sk = if sk.frame.0.is_some() {
         sk
     } else {
-        let world_wires = sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World);
-        let sketch_plane = if world_wires {
+        let wire_of = |r: &str| {
+            let wid = sk.wire_point(r).map(|wp| wp.wire);
+            let id = wid.as_deref().unwrap_or(r);
+            sk.wire_index(id).and_then(|i| sk.wires.get(i))
+        };
+        let operand_is_world = if plane.is_some() {
+            wire_of(&line_of).is_some_and(|w| w.space == solidcraft_sketch::WireSpace::World)
+        } else {
+            wire_of(&a)
+                .filter(|w| !w.fit.is_empty())
+                .or_else(|| wire_of(&b).filter(|w| !w.fit.is_empty()))
+                .is_some_and(|w| w.space == solidcraft_sketch::WireSpace::World)
+        };
+        let sketch_plane = if operand_is_world {
             s.world_state()
                 .ok()
                 .and_then(|st| st.sketch(id).map(|ss| ss.plane))
@@ -1104,13 +1124,6 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         } else {
             sk
         }
-    };
-    let line_of = text(line_key).unwrap_or_default();
-    let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
-    let (Some(a), Some(b)) =
-        (text("a").or_else(|| (line_key == "b").then(|| other.clone())), text("b").or_else(|| (line_key == "a").then(|| other.clone())))
-    else {
-        return Ok(None);
     };
     let kind = match (cmd, plane) {
         ("sketch.constraint.parallel", Some(plane)) if sk.is_drawn_line(&line_of) => WireConstraintKind::ParallelToPlane { line: line_of, plane },
