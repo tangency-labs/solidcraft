@@ -1163,6 +1163,8 @@ struct RowLayout {
 const ISO_14373_END_AND_EDGE_D: f64 = 1.25;
 const ISO_14373_SPACING_T: f64 = 16.0;
 const ISO_14373: &str = "ISO 14373, clauses 7 and 11";
+/// How far (mm) a row's line may stray from the exact offset of its edge.
+const OFFSET_TOLERANCE: f64 = 1e-4;
 
 /// The spots of a row (#24180 W48): along the edge of the top sheet `body` picked in `line`, `o`
 /// mm in from it on the face clicked beside it in `point`, square to the edge. With `n` the edge
@@ -1188,10 +1190,12 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         .filter(|l| l.is_finite() && *l > 0.0)
         .ok_or(WeldBuildRefusal::Picks("the row's edge has no length"))?;
     let inset = size(s, "o")?;
-    let (start, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.0)?;
-    let (end, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 1.0)?;
-    let (dx, dy, dz) = (end.x - start.x, end.y - start.y, end.z - start.z);
-    let closed = (dx * dx + dy * dy + dz * dz).sqrt() <= TOUCH;
+    // closed (a hole's rim) where the edge ends where it starts
+    let mut ends = solidcraft_geom::Aabb3::EMPTY;
+    for fraction in [0.0, 1.0] {
+        ends.add(solidcraft_kernel::datum::point_along_edge(body, edge.index, fraction)?.0);
+    }
+    let closed = ends.diagonal() <= TOUCH;
     let too_many = WeldBuildRefusal::Picks("a row of spots by pitch would lay more than 10000 spots: give a larger pitch");
     let (fractions, end_gap, spacing): (Vec<f64>, Option<f64>, f64) = match (s.size.get("n"), s.size.get("e")) {
         (Some(&n), _) => {
@@ -1220,24 +1224,24 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         (None, None) => return Err(WeldBuildRefusal::NoSize("e")),
     };
     let layout = RowLayout { end_gap, spacing: (fractions.len() > 1).then_some(spacing), inset };
+    // the row's line: the edge offset `o` into the clicked face along it, by the kernel (into the
+    // face on each side of the edge's own, a hole's rim included); cut short, it would bunch the
+    // spots, so it is refused
+    let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
+    let line =
+        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
+            .ok()
+            .filter(|o| !o.clipped && !o.curves.is_empty())
+            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?;
     let places = fractions
         .into_iter()
         .map(|fraction| {
-            let (on, along) = solidcraft_kernel::datum::point_along_edge(body, edge.index, fraction)?;
-            let (p, t) = ([on.x, on.y, on.z], [along.x, along.y, along.z]);
-            // towards the click, square to the edge
-            let to: [f64; 3] = std::array::from_fn(|i| beside[i] - p[i]);
-            let along_to: f64 = (0..3).map(|i| to[i] * t[i]).sum();
-            let across: [f64; 3] = std::array::from_fn(|i| to[i] - along_to * t[i]);
-            let size = (0..3).map(|i| across[i] * across[i]).sum::<f64>().sqrt();
-            if size.is_nan() || size <= TOUCH {
-                return Err(WeldBuildRefusal::Picks("the click beside a row's edge is on the edge's line: click the face away from it"));
-            }
-            let onto = |sign: f64| {
-                let q: [f64; 3] = std::array::from_fn(|i| p[i] + sign * across[i] / size * inset);
-                body.point_lies_on_face(face.index, q.into(), TOUCH).ok().flatten()
-            };
-            let onto = onto(1.0).or_else(|| onto(-1.0)).ok_or(WeldBuildRefusal::Picks("a spot of the row falls off the face beside its edge"))?;
+            let (p, _) = solidcraft_kernel::datum::point_along_curves(&line.curves, fraction)?;
+            let onto = body
+                .point_lies_on_face(face.index, p, TOUCH)
+                .ok()
+                .flatten()
+                .ok_or(WeldBuildRefusal::Picks("a spot of the row falls off the face beside its edge"))?;
             Ok((face.index, [onto.x, onto.y, onto.z]))
         })
         .collect::<Result<Vec<_>>>()?;

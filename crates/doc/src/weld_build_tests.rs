@@ -704,8 +704,13 @@ fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
     let (xy, told) = middles(&row(&[("d", 5.0), ("o", 5.0), ("e", 15.0)], [3.0, -10.0, 2.5]));
     assert_eq!(xy, at(&[-15, 0, 15]));
     assert!(near(&told, &[(Rule::EndGap, 5.0, 6.25), (Rule::Inset, 5.0, 6.25), (Rule::Spacing, 15.0, 16.0)]), "{told:?}");
-    let on_the_line = build_weld(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -20.0, 2.5]), &parts);
-    assert!(on_the_line.as_ref().is_err_and(|e| e.to_string().contains("on the edge's line")), "{:?}", on_the_line.map(|b| b.bodies.len()));
+    // the click only names the face: the kernel offsets the edge into it, so a click on the
+    // edge's own line lays the same row
+    let (xy, _) = middles(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -20.0, 2.5]));
+    assert_eq!(xy, at(&[-15, -5, 5, 15]));
+    // an inset wider than the flange is off the face: refused
+    let wide = build_weld(&row(&[("d", 5.0), ("o", 500.0), ("n", 4.0)], [3.0, -10.0, 2.5]), &parts);
+    assert!(wide.as_ref().is_err_and(|e| e.to_string().contains("give a smaller `o`")), "{:?}", wide.map(|b| b.bodies.len()));
     let mut no_inset = row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5]);
     no_inset.size.remove("o");
     assert!(no_inset.validate().is_err(), "a count needs its inset");
