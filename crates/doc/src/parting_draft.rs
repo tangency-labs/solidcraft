@@ -282,7 +282,6 @@ fn later_than_body(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize,
 /// later features Parting Draft could move before, in History order, when every face in it was
 /// made by one of them; no other group does.
 fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64, mb_facts: &[FaceFacts]) -> DocError {
-    let message = refusal_message(doc, mb, refused, angle, this, mb_facts);
     let names = crate::naming::face_names(mb);
     let mut groups = Vec::new();
     for why in WHYS {
@@ -307,6 +306,7 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
             groups.push(crate::RefusedGroup { why: refused_why(why), faces, move_before });
         }
     }
+    let message = refusal_message(doc, mb, refused, angle, this, mb_facts, &groups);
     let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Draft { degrees: angle.to_degrees() }, groups };
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
 }
@@ -325,8 +325,18 @@ fn refused_why(why: Why) -> crate::RefusedWhy {
 }
 
 /// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
-/// why and by the feature that made them, with a few short names and what to do.
-fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64, mb_facts: &[FaceFacts]) -> String {
+/// why and by the feature that made them, with a few short names and what to do. It names the
+/// features to draft before as `groups` (the dialog's list) does: only where every face of the
+/// group was made after the body's own feature, so the words and the list give the same advice.
+fn refusal_message(
+    doc: &Document,
+    mb: &ModelBody,
+    refused: &[(usize, Why)],
+    angle: f64,
+    this: u64,
+    mb_facts: &[FaceFacts],
+    groups: &[crate::RefusedGroup],
+) -> String {
     let names = crate::naming::face_names(mb);
     let feature_of = |name: &str| made_face(doc, mb, name);
     let deg = degrees(angle);
@@ -349,9 +359,11 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
         let from = by_feature.iter().map(|(f, c, _)| format!("{c} from {f}")).collect::<Vec<_>>().join(", ");
         let shown = faces.iter().take(3).map(|f| short_name(f)).collect::<Vec<_>>().join(", ");
         let more = if faces.len() > 3 { ", …" } else { "" };
-        // The features a draft could go before, and the one that made the body (if it made any).
-        let later = by_feature.iter().filter(|(.., made)| !made).map(|(f, ..)| f.as_str()).collect::<Vec<_>>().join(", ");
+        // The features a draft could go before, as the list names them (none unless every face
+        // was made after the body's own feature), and the one that made the body (if it made any).
+        let later = groups.iter().find(|g| g.why == refused_why(why)).map(|g| g.move_before.join(", ")).unwrap_or_default();
         let maker = by_feature.iter().find(|(.., made)| *made).map(|(f, ..)| f.as_str());
+        let only_maker = by_feature.iter().all(|(.., made)| *made);
         let before = if later.is_empty() { String::new() } else { format!(" (draft before {later}, or suppress, draft, then add them)") };
         let one = faces.len() == 1;
         // the full-round tip only where a face is shaped as one
@@ -369,11 +381,11 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
                 if one { "is a hole or inside round across the pull" } else { "are holes or inside rounds across the pull" },
                 match maker {
                     None => format!("keep them undrafted, or drill the holes and add the inside rounds after the draft{before}"),
-                    Some(m) if later.is_empty() => {
+                    Some(m) if only_maker => {
                         format!("keep them undrafted, or drill them after the draft: {m} made the body, so take them out of it and add them after")
                     }
                     Some(m) => format!(
-                        "keep them undrafted, or drill the holes and add the inside rounds after the draft{before}; those from {m}, which made the body, come out of it and go after"
+                        "keep them undrafted, or drill the holes and add the inside rounds after the draft; those from {m}, which made the body, come out of it and go after"
                     ),
                 },
             ),
@@ -395,11 +407,11 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
                 },
                 match maker {
                     None => format!("rounds go after the draft{before}{tip}"),
-                    Some(m) if later.is_empty() => {
+                    Some(m) if only_maker => {
                         format!("{m} made the body, so draw those corners square there and round them with a fillet after the draft")
                     }
                     Some(m) => format!(
-                        "rounds go after the draft{before}; those from {m}, which made the body, can be drawn square there and rounded with a fillet after the draft"
+                        "rounds go after the draft; those from {m}, which made the body, can be drawn square there and rounded with a fillet after the draft"
                     ),
                 },
             ),

@@ -579,10 +579,10 @@ fn a_group_mixing_the_body_s_own_hole_and_a_later_one_names_no_feature_to_move_b
     let makers: std::collections::BTreeSet<_> = group.faces.iter().filter_map(|f| f.feature.clone()).collect();
     assert_eq!(makers.len(), 2, "both holes are listed: {refused:?}");
     assert!(group.move_before.is_empty(), "{:?}", group.move_before);
-    // the error's words keep their fuller advice: the later cut to draft before, and the body's
+    // the error's words give the list's advice (no feature to draft before), and add the body's
     // own hole to take out of the feature that made the body
     let words = e.to_string();
-    assert!(words.contains("draft before") && words.contains("which made the body"), "{words}");
+    assert!(!words.contains("draft before") && words.contains("which made the body"), "{words}");
 }
 
 /// A boss standing on a plate away from the parting plane, its axis across the pull: the half of
@@ -1145,4 +1145,99 @@ fn redefining_a_placed_split_of_a_named_body_finds_the_body_before_it() {
     // the two sides are the whole block, drafted at 5 degrees
     let (volume, _, _, count) = measure(&mut s);
     assert!(count == 2 && (volume - 4000.0).abs() < 400.0, "{count} bodies, {volume} mm³");
+}
+
+/// Each listed face of `e`'s refusal of `body` is the face of that index in the body before the
+/// feature, by name: the list's face numbers are the body's own.
+fn listed_faces_are_the_body_s(s: &Session, e: &crate::EngineError, body: &str) {
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, body);
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body(body).expect("the body"));
+    for f in refused.groups.iter().flat_map(|g| &g.faces) {
+        assert_eq!(names.get(f.face), Some(&f.name), "the face index is the body's: {f:?}");
+    }
+}
+
+/// A hole cut before Split Body, then Parting Draft on the piece the split made: the cut comes
+/// before the feature that made the piece, so Parting Draft can't move before it. Neither the
+/// list nor the error's words name it to draft before; both say to keep the hole undrafted or
+/// drill it after.
+#[test]
+fn a_hole_cut_before_a_split_is_never_named_to_draft_before() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(-10.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "CrossHole"}),
+    );
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    // the split's new piece (the first keeps the body's name and its feature)
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Part").expect("the split's piece");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "body": piece})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, &piece);
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    let words = e.to_string();
+    assert!(words.contains("keep them undrafted, or drill") && !words.contains("draft before"), "{words}");
+}
+
+/// A flat back (the plane on the block's bottom) refuses a hole across the pull through its own
+/// path: the list names the hole's walls by the body's face numbers, as hole walls of the cut,
+/// with the cut to move before.
+#[test]
+fn a_flat_back_refusal_lists_the_body_s_own_faces() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = block(0.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "CrossHole"}),
+    );
+    assert!(s.parting_draft_flat_back(&json!("XY"), Some("Part"), None), "the plane lies on the bottom face");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((group.why, group.move_before.clone()), (RefusedWhy::HoleAcross, vec!["CrossHole".to_string()]));
+    assert!(
+        !group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("CrossHole") && f.kind == RefusedKind::HoleWall),
+        "{group:?}"
+    );
+}
+
+/// A round added by Fillet along a top edge, through the list: rounds that can't follow, each
+/// a round made by the fillet, with the fillet to move before, as the words say.
+#[test]
+fn a_later_fillet_is_listed_as_rounds_to_move_the_draft_before() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = block(0.0, 10.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((group.why, group.move_before.clone()), (RefusedWhy::TooLittle, vec!["TopRound".to_string()]));
+    assert!(
+        !group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound") && f.kind == RefusedKind::Round),
+        "{group:?}"
+    );
+    assert!(e.to_string().contains("draft before TopRound"), "{e}");
+}
+
+/// The boss off the parting plane, through the list: undercuts, with no feature to move before
+/// (moving the draft doesn't free an undercut), its faces the body's own.
+#[test]
+fn a_boss_off_the_parting_plane_is_listed_as_undercuts() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(0.0, 6.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 4, "base": [12, 0, 6], "axis": "Z", "operation": "join", "targets": ["Part"]}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let undercuts = refused.groups.iter().find(|g| g.why == RefusedWhy::Undercut).unwrap_or_else(|| panic!("{refused:?}"));
+    assert!(!undercuts.faces.is_empty() && undercuts.move_before.is_empty(), "{undercuts:?}");
 }
