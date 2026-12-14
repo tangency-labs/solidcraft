@@ -23019,10 +23019,6 @@ fn grown_cut_tools(
         .collect()
 }
 
-/// The tools Combine `f` combines with its target, as it finds them in `st` (the model before it
-/// ran: a Combine that does not keep its tools removes them), for the copies a pattern or mirror
-/// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
-/// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
 /// The sheet Surface Loft or new-body Boundary Surface `f` builds in `st` (the model before it ran),
 /// for the copies a pattern or mirror makes of it: the feature built again, as it builds itself,
 /// on a copy of `st`, and the bodies it adds taken. It is built from its definition, not found by
@@ -23043,6 +23039,10 @@ fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         .collect())
 }
 
+/// The tools Combine `f` combines with its target, as it finds them in `st` (the model before it
+/// ran: a Combine that does not keep its tools removes them), for the copies a pattern or mirror
+/// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
+/// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
 fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     let FeatureKind::Combine { target, tools, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
