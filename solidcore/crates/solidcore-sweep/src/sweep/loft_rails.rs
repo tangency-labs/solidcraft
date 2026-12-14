@@ -2136,6 +2136,52 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn rail_stations_keep_equal_sections_equal_before_a_taper() {
+        let root = square_lines();
+        let middle: Vec<_> = root
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                for p in &mut c.points {
+                    p[2] = 100.0;
+                }
+                c
+            })
+            .collect();
+        let tip: Vec<_> = middle
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                for p in &mut c.points {
+                    p[0] = 20.0 + 0.8 * p[0];
+                    p[1] *= 0.8;
+                    p[2] = 120.0;
+                }
+                c
+            })
+            .collect();
+        for step in 0..=8 {
+            let f = f64::from(step) / 8.0;
+            let straight = interpolate_rail_station(&root, &middle, f).unwrap();
+            let taper = interpolate_rail_station(&middle, &tip, f).unwrap();
+            for ((r, s), t) in root.iter().zip(&straight).zip(&taper) {
+                for ((r, s), t) in r.points.iter().zip(&s.points).zip(&t.points) {
+                    // The first span is a translation. Only the following span
+                    // shrinks, with side length 20 * (1 - 0.2 f).
+                    assert_eq!(s[0], r[0]);
+                    assert_eq!(s[1], r[1]);
+                    assert_eq!(s[2], 100.0 * f);
+                    assert!((t[0] - (20.0 * f + (1.0 - 0.2 * f) * r[0])).abs() < 1e-12);
+                    assert!((t[1] - (1.0 - 0.2 * f) * r[1]).abs() < 1e-12);
+                    assert_eq!(t[2], 100.0 + 20.0 * f);
+                    assert_eq!(s[3], 1.0);
+                    assert_eq!(t[3], 1.0);
+                }
+            }
+        }
+    }
+
     fn wire_at(curves: &[SectionCurve], g: f64) -> Point3 {
         let curves: Vec<(Plain, NurbCurve)> = curves
             .iter()
