@@ -790,6 +790,15 @@ impl Body {
         refused("face normal angles")
     }
 
+    /// The angles face `face_index`'s normals make with `direction`, rounds that run a whole
+    /// turn included.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normal_angle_interval_on_rounds(&self, _face_index: usize, _direction: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face normal angles")
+    }
+
     /// Flat face `face`'s outward unit normal.
     ///
     /// # Errors
@@ -852,26 +861,38 @@ impl Body {
     }
 }
 
+/// Equal shared values, as the solidcore build compares them: the same allocation (a clone of
+/// the body), else equal contents.
+fn same_shared<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The stub build's answers to the body queries the application asks by identity, topology and
 /// display, and its refusals of the ones that read geometry, under the solidcore build's names.
 impl Body {
-    /// Whether `other` is this very body: the same body its kernel holds.
+    /// Whether `other` is this very body, as the solidcore build's `same`: the same held body
+    /// with the same colour, paint and split lines.
     #[must_use]
     pub fn same(&self, other: &Body) -> bool {
-        Arc::ptr_eq(&self.held, &other.held)
+        self.same_shape(other) && self.color == other.color && same_shared(&self.paint, &other.paint) && same_shared(&self.splits, &other.splits)
     }
 
-    /// Whether `other` is the very same shape, whatever its colour: the same held body.
+    /// Whether `other` is the very same shape, whatever its colour, paint or split lines: the
+    /// same held body.
     #[must_use]
     pub fn same_shape(&self, other: &Body) -> bool {
-        self.same(other)
+        Arc::ptr_eq(&self.held, &other.held)
     }
 
     /// Whether `other` has the same content: in the stub build, the same held body (its kernel
     /// compares no geometry here).
     #[must_use]
     pub fn same_content(&self, other: &Body) -> bool {
-        self.same(other)
+        self.same_shape(other)
     }
 
     /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
@@ -977,6 +998,15 @@ impl Body {
     /// The first point [`Body::classify_point`] refuses.
     pub fn classify_points(&self, points: &[Vec3]) -> Result<Vec<PointClass>> {
         points.iter().map(|p| self.classify_point(*p)).collect()
+    }
+
+    /// Points strictly inside its material, one under each of up to `max` faces: refused, the
+    /// stub has no kernel to step under a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
+        refused("Body::material_points")
     }
 
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
@@ -2004,6 +2034,37 @@ mod tests {
         #[allow(clippy::panic)]
         let caught = guard::<()>("lip", || panic!("boom"));
         assert_eq!(caught, Err(KernelError::Internal("lip: boom".into())));
+    }
+
+    /// The queries the app makes of a body in this build: those that need geometry refuse in the
+    /// stub's words (never a made-up answer), Split Face lines are kept as given (none when
+    /// empty), and two bodies share a shape key only when they share the held body. Face ids are
+    /// offset past 1000 so no answer can lean on a first face.
+    #[test]
+    fn body_queries_refuse_keep_split_lines_and_key_the_held_body() {
+        let body = Body::held(Arc::new(Held));
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let words = |e: KernelError| e.to_string();
+        let failed = |what: &str| format!("the operation failed: {what}: this build has no geometry kernel");
+        assert_eq!(body.fire_ray(o, z).map(|_| ()).map_err(words), Err(failed("a ray's first hit")));
+        assert_eq!(body.region_contacts().map(|_| ()).map_err(words), Err(failed("how a body's lumps meet")));
+        assert_eq!(body.parts(&[]).map(|_| ()).map_err(words), Err(failed("a body's parts")));
+        assert_eq!(body.face_principal_curvatures_at(1001, o).map_err(words), Err(failed("face curvature")));
+        assert_eq!(body.face_straying(1002, [0.0, 0.0, 1.0]).map_err(words), Err(failed("face straying")));
+        let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+        assert_eq!(body.outline_cuts(&[1003, 1004], &line, [0.0, 1.0], o, z).map_err(words), Err(failed("outline cuts")));
+
+        assert!(body.clone().with_split_lines(Some(Arc::new(vec![]))).split_lines().is_none());
+        let one = vec![vec![o, Vec3::new(1.0, 0.0, 0.0)]];
+        let split = body.clone().with_split_lines(Some(Arc::new(one.clone())));
+        assert_eq!(split.split_lines().map(|l| l.as_ref().clone()), Some(one));
+        assert!(!body.same(&split) && !split.same(&body), "a split copy is another body");
+        assert!(body.same_shape(&split) && body.same_content(&split), "a split copy keeps the shape");
+        assert!(split.same(&split.clone()), "a clone of a split body is the same body");
+
+        assert_eq!(body.shape_keys(), body.clone().shape_keys());
+        let other = Body::held(Arc::new(Held));
+        assert_ne!(body.shape_keys().0, other.shape_keys().0);
     }
 
     /// A triangle another kernel holds, in its own ids listed out of order.
