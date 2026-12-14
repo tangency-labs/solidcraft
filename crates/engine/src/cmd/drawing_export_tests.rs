@@ -384,6 +384,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///

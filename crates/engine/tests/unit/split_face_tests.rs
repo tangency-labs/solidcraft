@@ -597,6 +597,7 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
     assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
 /// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
 /// meets the face through a copy of the face's cache tree, and each copy used to compute again the
