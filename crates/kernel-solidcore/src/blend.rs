@@ -1350,28 +1350,51 @@ fn flipped_first_faces(
 
 /// For a two-sided chamfer of `seams` (each its edges, by a point on each) of a surface body
 /// sewn from two (by [`crate::stitch`], whose history it carries), all chamfered together with
-/// `flip` as [`chamfer_sides`] builds them: the first seam whose first distance would run along
-/// one body at some of its edges and along the other at the rest, by its index in `seams`;
-/// `None` when each seam keeps one. A seam between one face of each body is never this one: it
-/// keeps the side each of its edges takes, as before surfaces of several faces were taken. The
-/// face each edge takes its first distance along is the one
+/// `flip` as [`chamfer_sides`] builds them: the first seam across more than one face of either
+/// body whose first distance would run along one body at some of its edges and along the other
+/// at the rest, by its index in `seams`; `None` when each such seam keeps one. A seam between one
+/// face of each body is never asked: it keeps the side each of its edges takes, as before
+/// surfaces of several faces were taken, so a body of two faces (one surface each) is `None`
+/// before anything else is read. The face each edge takes its first distance along is the one
 /// the chamfer takes ([`solidcore_ops::chamfer_first_faces_ordered`], [`flipped_first_faces`]),
-/// and its body the stitch operand the history gives it. Refused where the kernel cannot tell the
-/// faces, a point does not take its own edge, or the history does not say which body a face was
-/// sewn from.
+/// and its body the stitch operand the history gives it. Refused, only where a seam crosses more
+/// than two faces, when its points do not each take their own edge, the kernel cannot tell the
+/// faces or the history does not say which body a face was sewn from.
 pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: bool) -> Result<Option<usize>> {
     sewn.require_brep("chamfer sides")?;
-    let untold = || KernelError::Invalid("the chamfer's reference surface could not be told along each seam".into());
-    let history = sewn.history().ok_or_else(untold)?;
+    // One face of each surface, as before #32028: nothing to ask, the old result kept.
+    if sewn.face_count() <= 2 {
+        return Ok(None);
+    }
+    let untold = || KernelError::Invalid("the chamfer's reference surface could not be told along a seam across several faces".into());
     let picks: Vec<Vec3> = seams.concat();
-    let (picked, _) = crate::blend_smlib::picked_edges(sewn, &picks)?;
+    let (picked, _) = crate::blend_smlib::picked_edges(sewn, &picks).map_err(|_| untold())?;
     if picked.len() != picks.len() {
         return Err(untold());
     }
+    // The seams across more than one face of either body, each with its edges; the rest keep
+    // each edge's own side.
+    let topology = sewn.topology();
+    let mut asked: Vec<(usize, &[usize])> = Vec::new();
+    let mut at = 0;
+    for (k, seam) in seams.iter().enumerate() {
+        let these = picked.get(at..at + seam.len()).ok_or_else(untold)?;
+        at += seam.len();
+        let faces: BTreeSet<usize> = these.iter().flat_map(|&e| topology.edge_faces(e)).collect();
+        if faces.len() > 2 {
+            asked.push((k, these));
+        }
+    }
+    if asked.is_empty() {
+        return Ok(None);
+    }
+    let history = sewn.history().ok_or_else(untold)?;
     let mut once: Vec<usize> = Vec::with_capacity(picked.len());
-    for &e in &picked {
-        if !once.contains(&e) {
-            once.push(e);
+    for (_, these) in &asked {
+        for &e in *these {
+            if !once.contains(&e) {
+                once.push(e);
+            }
         }
     }
     let form = sewn.ops_body().ok_or_else(untold)?;
@@ -1387,16 +1410,7 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], flip: b
         })
     };
     let side = |e: &usize| once.iter().position(|g| g == e).and_then(|i| chosen.get(i)).and_then(|&(face, _)| operand(face));
-    let record = sewn.record();
-    let faces_of = |e: usize| record.edges.get(e).map(|edge| edge.uses.iter().map(|u| u.face).collect::<BTreeSet<u32>>()).unwrap_or_default();
-    let mut edges = picked.iter();
-    for (k, seam) in seams.iter().enumerate() {
-        let these: Vec<usize> = edges.by_ref().take(seam.len()).copied().collect();
-        // Between one face of each body, the seam keeps the old result: each edge its own side.
-        let faces: BTreeSet<u32> = these.iter().flat_map(|&e| faces_of(e)).collect();
-        if faces.len() <= 2 {
-            continue;
-        }
+    for (k, these) in asked {
         let sides = these.iter().map(|e| side(e).ok_or_else(untold)).collect::<Result<Vec<usize>>>()?;
         if sides.iter().any(|s| Some(s) != sides.first()) {
             return Ok(Some(k));

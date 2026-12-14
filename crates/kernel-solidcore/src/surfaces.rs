@@ -4861,6 +4861,34 @@ mod tests {
         assert!(err.contains("does not say which surface each face was sewn from"), "{err}");
     }
 
+    /// A two-sided chamfer between one face of each surface keeps the result it had before
+    /// #32028, whatever the stitch kept: the one-reference check asks nothing of a body of two
+    /// faces, so a sewn body without the stitch's history (which the stitch keeps only when it
+    /// can) still builds. The box's top and right faces sewn, history dropped, chamfered 2 along
+    /// one and 1 along the other: 200 less a 2 and a 1 mm strip of 10, and a bevel sqrt 5 wide,
+    /// 170 + 10 sqrt 5 whichever face is first (as 0.64.0's Surface Chamfer of two crossing
+    /// sheets gives, 340 + 20 sqrt 5 for 20 mm, with `flip` too). A seam across several faces
+    /// without that history is refused: which surface is which can't be told.
+    #[test]
+    fn a_two_sided_chamfer_between_one_face_each_needs_no_stitch_history() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let bare = stitch(&[&sewn_box_faces(&b, &[top]), &sewn_box_faces(&b, &[right])], 0.0).unwrap().without_history();
+        assert!(bare.history().is_none());
+        let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0)]];
+        let want = 170.0 + 10.0 * 5f64.sqrt();
+        for flip in [false, true] {
+            assert_eq!(crate::sewn_seam_changing_chamfer_side(&bare, &seam, flip).unwrap(), None, "flip {flip}");
+            let bevelled = crate::chamfer_sides(&bare, &seam[0], 2.0, crate::ChamferSide::Distance(1.0), flip).unwrap();
+            let got = crate::measure(&bevelled).unwrap().area;
+            assert!((got - want).abs() < 1e-6 * want, "flip {flip}: {got} vs {want}");
+        }
+        let l = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap().without_history();
+        let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
+        let err = crate::sewn_seam_changing_chamfer_side(&l, &seam, false).unwrap_err().to_string();
+        assert!(err.contains("could not be told along a seam across several faces"), "{err}");
+    }
+
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's
     /// top and front (one surface) and its right face (the other), rounded along both seam edges.
     /// The rounds meet at the corner in a mitre, carrying the unrounded crease between the top
