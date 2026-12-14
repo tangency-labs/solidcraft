@@ -96,7 +96,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.len() <= 128 => n.to_string(),
         Some(_) => return Err(bad(cmd, "`name` is too long")),
-        None => (n + 1..).map(|k| format!("Display State{k}")).find(|x| s.doc.find_display_state(x).is_none()).unwrap_or_default(),
+        None => (n + 1..).map(|k| format!("Display State{k}")).find(|x| !s.doc.display_state_name_taken(x)).unwrap_or_default(),
     };
     // A state of that name keeps its scope; a new one is every configuration's unless asked.
     let existing = s.doc.find_display_state(&name).map(|(scope, _)| scope);
@@ -200,7 +200,11 @@ fn keep_column_looks(s: &mut Session, before: &solidcraft_doc::appearance::Appea
                     looks.components.remove(id);
                 }
             },
-            Column::FaceAppearance(_) => looks.faces = before.faces.clone(),
+            Column::FaceAppearance(target) => {
+                // Only the faces this column sets: the state's looks of other faces stay.
+                looks.faces.retain(|face| !target.matches(face));
+                looks.faces.extend(before.faces.iter().filter(|face| target.matches(face)).cloned());
+            }
             _ => {}
         }
     }

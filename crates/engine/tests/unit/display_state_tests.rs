@@ -461,3 +461,17 @@ fn a_state_keeps_the_opacity_of_a_renamed_body() {
     s.execute("display.apply", &json!({"state": "Faded"})).unwrap();
     assert_eq!(s.visibility.opacity.bodies().get("Faded body"), Some(&25));
 }
+
+/// An unnamed state gets a name no other configuration's state has.
+#[test]
+fn an_unnamed_state_gets_a_name_no_other_configuration_has() {
+    let (mut s, _) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    let a = s.execute("display.save", &json!({"scope": "configuration"})).unwrap();
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    let b = s.execute("display.save", &json!({"scope": "configuration"})).unwrap();
+    assert_ne!(a["state"], b["state"]);
+    let c = s.execute("display.save", &json!({})).unwrap();
+    assert_ne!(c["state"], a["state"]);
+    assert_ne!(c["state"], b["state"]);
+}
