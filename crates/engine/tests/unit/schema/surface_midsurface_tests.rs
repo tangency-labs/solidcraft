@@ -822,8 +822,8 @@ fn a_freeform_sheets_reported_deviation_covers_its_distance_from_the_true_mid_su
     let state = s.model.state();
     let (part, mid) = (state.body("Body1").unwrap(), state.body("Mid").unwrap());
     let faces: Vec<usize> = p["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap() as usize).collect();
-    let (a, b) = (FaceSurface::of_body(&part.body, faces[0]).unwrap(), FaceSurface::of_body(&mid.body, 0).unwrap());
-    let c = FaceSurface::of_body(&part.body, faces[1]).unwrap();
+    let (a, b) = (FaceSurface::of(part.body.record(), faces[0]).unwrap(), FaceSurface::of(mid.body.record(), 0).unwrap());
+    let c = FaceSurface::of(part.body.record(), faces[1]).unwrap();
     let mid_uv = |f: &FaceSurface| {
         let [[u0, u1], [v0, v1]] = f.domain();
         [0.5 * (u0 + u1), 0.5 * (v0 + v1)]
