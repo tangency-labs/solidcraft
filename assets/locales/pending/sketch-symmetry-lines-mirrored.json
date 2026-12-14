@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "sketch.symmetry_lines_mirrored": "لا يمكن عكس طرفَي الخطين، لذا عُكس الخطان نفساهما وبقيت أطرافهما حرة الانزلاق على امتدادهما"
+  },
+  "de": {
+    "sketch.symmetry_lines_mirrored": "Die Enden der beiden Linien können nicht gespiegelt werden, daher werden die Linien gespiegelt und ihre Enden bleiben entlang der Linien frei verschiebbar"
+  },
+  "he": {
+    "sketch.symmetry_lines_mirrored": "לא ניתן לשקף את קצות שני הקווים, לכן הקווים עצמם שוקפו וקצותיהם נשארים חופשיים להחליק לאורכם"
+  },
+  "ja": {
+    "sketch.symmetry_lines_mirrored": "2 本の線の端点は対称にできないため、線そのものを対称にしました。端点は線に沿って自由に動けます"
+  },
+  "ko": {
+    "sketch.symmetry_lines_mirrored": "두 선의 끝점을 대칭으로 만들 수 없어 선 자체를 대칭으로 만들었습니다. 끝점은 선을 따라 자유롭게 움직일 수 있습니다"
+  },
+  "pl": {
+    "sketch.symmetry_lines_mirrored": "Końce obu linii nie mogą być symetryczne, więc symetryczne są same linie, a ich końce mogą swobodnie przesuwać się wzdłuż nich"
+  },
+  "vi": {
+    "sketch.symmetry_lines_mirrored": "Không thể đối xứng các đầu mút của hai đường, nên chính hai đường được đối xứng và các đầu mút vẫn trượt tự do dọc theo chúng"
+  },
+  "zh": {
+    "sketch.symmetry_lines_mirrored": "两条直线的端点无法对称，因此改为使两条直线对称，其端点仍可沿直线自由滑动"
+  }
+}

@@ -3991,6 +3991,35 @@ fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() 
     assert!(s.execute("bend_note.delete", &json!({"id": id})).is_err());
 }
 
+/// A sheet in a part moved and turned in an assembly gets its bend notes on its bends: each bend's
+/// inner face is found where the part is shown, and the note reads its bend with its anchor
+/// there, the same note the part has where it was made, placed with the part.
+#[test]
+fn bend_notes_on_a_moved_and_turned_part_are_on_its_bends() {
+    let mut home = shop_bend(90.0, None);
+    run(&mut home, "sheet.bend_notes.add", json!({}));
+    let unmoved = run(&mut home, "bend_note.list", json!({}))["notes"][0].clone();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+    let frame = s.active_component_frame();
+    let added = run(&mut s, "sheet.bend_notes.add", json!({}));
+    assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert_eq!((note["status"].as_str(), note["text"].as_str()), (Some("ok"), Some("B1 UP 90° R1")), "{list}");
+    assert!(note["face"].as_str().is_some_and(|face| face.contains("bend.inner")), "the bend's inner face: {list}");
+    let point = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>()).unwrap_or_default();
+    let (home_anchor, anchor) = (point(&unmoved["anchor"]), point(&note["anchor"]));
+    assert_eq!((home_anchor.len(), anchor.len()), (3, 3), "{unmoved} {note}");
+    let shown = solidcraft_doc::apply_point(&frame, cad_values::Vec3::new(home_anchor[0], home_anchor[1], home_anchor[2]));
+    assert!(shown.dist(cad_values::Vec3::new(anchor[0], anchor[1], anchor[2])) < 1e-6, "{note}: the bend is at {shown:?}");
+}
+
 #[test]
 fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
     // 180° less the bend angle whatever the rule shows: a 58° bend leaves 122°, a 90° one 90°.
@@ -8724,6 +8753,37 @@ fn a_return_alone_on_a_leaning_wall_keeps_out_of_the_walls_beside_it() {
     assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{f}");
     let (outline, vol) = (outline_points(&f), volume(&mut s));
     assert!(rel(vol, polygon_area(&outline) * 2.0) < 1e-3, "{vol} vs {}", polygon_area(&outline) * 2.0);
+}
+
+/// A return turned outward on a wall's far edge ends with the wall, the rule's gap off the wall
+/// beside, as one turned inward does (#31196). 100 x 80 base, 2 mm sheet, walls 25 high, the
+/// return on the front wall turned outward and the one on the back wall inward: at a gap of 3 mm
+/// the wall and the inward return start after x = 4, the outward one used to start at 2.
+#[test]
+fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "3 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "height": 25, "angle": "90 deg", "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]]}),
+    );
+    run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 0, 25]]}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 78, 25]]}));
+    // 0.2 mm past the neighbouring wall's inner face (x = 2): in the front wall, the outward
+    // return and the inward return; then in the inward return past its start.
+    let points = json!([[2.2, 1, 12], [2.2, -5, 24], [2.2, 75, 24], [4.5, 75, 24]]);
+    let got = s.execute("inspect.classify_points", &json!({"body": "Body1", "points": points})).unwrap_or_default();
+    let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+    assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
 }
 
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
@@ -14001,4 +14061,43 @@ fn redefining_a_rolled_back_unfold_does_not_move_its_fixed_point_to_another_shee
     let second = s.doc.features.len() - 2;
     run(&mut s, "timeline.roll_to", json!({"position": second}));
     run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
+}
+
+/// A rule's bare lengths are in the design's unit, as the Sheet Metal Rules dialog saves them: in
+/// an inch design a thickness of 0.05 makes a 0.05 in (1.27 mm) sheet, not a 0.05 mm one. The
+/// K-factor has no unit and stays as typed.
+#[test]
+fn a_rules_bare_lengths_are_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let reply = run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 0.05, "bend_radius": "0.06", "k_factor": 0.4, "active": true}));
+    assert_eq!(
+        (&reply["rule"]["thickness"], &reply["rule"]["bend_radius"], &reply["rule"]["k_factor"]),
+        (&json!("0.05 in"), &json!("0.06 in"), &json!("0.4"))
+    );
+    assert!((reply["values"]["thickness"].as_f64().unwrap_or(f64::NAN) - 1.27).abs() < 1e-9, "{reply}");
+    assert!((reply["values"]["bend_radius"].as_f64().unwrap_or(f64::NAN) - 1.524).abs() < 1e-9, "{reply}");
+    base(&mut s, 100.0, 60.0);
+    let v = volume(&mut s);
+    assert!((v - 100.0 * 60.0 * 1.27).abs() < 1e-3, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
+}
+
+/// #31196: a design 0.62.0 saved with an outward return reaching the wall beside opens as it was
+/// saved and says it came out differently; Undo shows the rebuilt one, the gap off that wall.
+#[test]
+fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outward-return.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-outward-return-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    // 0.2 mm past the neighbouring wall's inner face (x = 2), in the outward return.
+    let in_return = |s: &mut Session| {
+        let got = run(s, "inspect.classify_points", json!({"body": "Body1", "points": [[2.2, -5, 24]]}));
+        got["results"][0]["class"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
 }

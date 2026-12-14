@@ -1,4 +1,15 @@
-//! Why a dome is refused (solidcore's `error::dome`, re-exported there), and its words.
+//! A dome's shape and why a dome is refused (solidcore's `error::dome`, re-exported there), and
+//! the refusals' words.
+
+/// The shape of a dome on a circular or outlined face: the input an application names with its
+/// refusals, so a build without a kernel has it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomeShape {
+    /// The quarter-ellipse meridian: on a circle, the half ellipsoid of revolution.
+    Elliptical,
+    /// The sphere through the rim and the apex, on a circle: a spherical cap.
+    Spherical,
+}
 
 /// Why a dome is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

@@ -42,10 +42,15 @@ pub(crate) fn formats(cmd: &str, p: &Value, s: &Session) -> Result<Vec<&'static 
 }
 
 /// The file `format` goes to beside the design file `design`: the same folder and base name,
-/// with the format's extension (`part.sc` → `part.stl`).
+/// with the format's extension (`part.sc` → `part.stl`). Only a design's own extension is
+/// replaced: the `.2` of a design saved as `rev 1.2` is part of its name (`rev 1.2.stl`).
 pub fn sibling_path(design: &str, format: &str) -> String {
     let extension = FORMATS.iter().find(|(f, _)| *f == format).map_or(format, |(_, e)| *e);
-    std::path::Path::new(design).with_extension(extension).to_string_lossy().into_owned()
+    if solidcraft_io::is_design_path(design) {
+        std::path::Path::new(design).with_extension(extension).to_string_lossy().into_owned()
+    } else {
+        format!("{design}.{extension}")
+    }
 }
 
 /// Export the design in `s` beside its saved file `design`, once for each of `formats` (as

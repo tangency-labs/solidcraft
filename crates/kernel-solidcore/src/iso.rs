@@ -156,7 +156,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The face's own extent in (u, v), including the trims' interior turns.
-    fn extent(&self) -> [[f64; 2]; 2] {
+    pub(crate) fn extent(&self) -> [[f64; 2]; 2] {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
         for span in &self.spans {
             for q in [span.start.1, span.end.1] {
@@ -237,7 +237,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.
-    fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
+    pub(crate) fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
         let held = usize::from(along_u);
         let [lo, hi] = self.domain[1 - held];
         let along = 1 - held;
