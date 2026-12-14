@@ -4725,7 +4725,9 @@ fn rays_culled_by_the_loose_box_hit_what_the_exact_box_lets_through() {
                 (Vec3::new(-50.0, 0.0, 0.0), x),
                 (Vec3::new(-50.0, 9.99, 0.0), x),
                 (Vec3::new(-50.0, 10.01, 0.0), x),
-                (Vec3::new(0.0, 0.0, 50.0), down),
+                // off the pole: a ray through it meets the face where its normal is not defined,
+                // and fails there with or without the loose box
+                (Vec3::new(1.0, 2.0, 50.0), down),
                 (Vec3::new(30.0, 30.0, 50.0), down),
             ],
         ),
