@@ -45,8 +45,8 @@ use std::collections::{HashMap, HashSet};
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
 use solidcore::blend::blend_corner::rollover::{
-    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
-    RollOverKind,
+    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain,
+    notch_chain_rolls_over, RollOver, RollOverKind,
 };
 use solidcore::blend::blend_corner::separate_ends::{
     plan as separate_end_plan, SectionKind, SeparateEndPlan,
@@ -2643,8 +2643,10 @@ fn roll_over(
         }
     }
     let (mut remnants, mut size_of, mut remnant_turns) = (Vec::new(), Vec::new(), Vec::new());
+    let mut remnants_of: Vec<(usize, Vec<EdgeId>)> = Vec::new();
     for i in rest {
         let mut left = false;
+        let mut pieces = Vec::new();
         for e in fresh.edge_list().to_vec() {
             // a piece the first pass left smooth or convex has nothing to round: at a cusp
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
@@ -2653,6 +2655,7 @@ fn roll_over(
                 && is_concave_edge(k, &mut fresh, e)?
             {
                 remnants.push(e);
+                pieces.push(e);
                 size_of.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
                     remnant_turns.push((e, et));
@@ -2660,22 +2663,43 @@ fn roll_over(
                 left = true;
             }
         }
-        if !left {
-            if let Some(flag) = dropped.get_mut(i) {
-                *flag = true;
-            }
+        if left {
+            remnants_of.push((i, pieces));
+        } else if let Some(flag) = dropped.get_mut(i) {
+            *flag = true;
         }
     }
     if !remnants.is_empty() {
         let chain = concave_chain(k, &mut fresh, &remnants, &first, &input)?;
+        // A non-collinear notch corner (`RollOverKind::Notch`, B1 and B2 sharp at V) must grow
+        // onto B1's end arc on E and terminate at a smooth seam of B1's face (where F1 survived):
+        // without an end arc, B1 ended on F3 and Pass 2 would cap B2 against an extended F3 wall;
+        // without a smooth seam, B1 consumed F1 and Pass 2's end-face fallback can slice F3
+        // through the overhang. End-to-end collinear notches (`EndToEndNotch`) meet on F3 directly.
+        for r in roll_overs.iter().filter(|r| r.kind == RollOverKind::Notch) {
+            let Some(pick) = edges.iter().position(|&e| e == r.concave) else {
+                continue;
+            };
+            let Some((_, pieces)) = remnants_of.iter().find(|&&(i, _)| i == pick) else {
+                continue;
+            };
+            if !notch_chain_rolls_over(k, b, r, &mut fresh, pieces, &remnants, &chain)? {
+                return Ok(Err(Error::Unsupported(
+                    "a notch roll-over whose convex pass did not leave a smooth roll-over end arc",
+                )));
+            }
+        }
         // the chain's V, where it meets the cliff: none, and it is not the ledge's. The cusp's
         // (#22151) has no cliff: its ball rolls off the common face onto B1's surface and down
         // to the tangent seam, a plain pass of the chain, handed the first pass's faces. The
         // notch's (#23148) has none either: its ball rolls over B1 down to the notch's seam.
         let ends = concave_chain_ends(k, &mut fresh, &chain)?;
-        let no_cliff = roll_overs
-            .iter()
-            .all(|r| matches!(r.kind, RollOverKind::Cusp | RollOverKind::Notch));
+        let no_cliff = roll_overs.iter().all(|r| {
+            matches!(
+                r.kind,
+                RollOverKind::Cusp | RollOverKind::Notch | RollOverKind::EndToEndNotch
+            )
+        });
         if ends.is_empty() && !no_cliff {
             return Ok(Err(Error::Unsupported(
                 "a roll-over's concave chain that does not meet the cliff",

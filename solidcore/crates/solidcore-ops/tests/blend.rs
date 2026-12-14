@@ -7589,6 +7589,284 @@ fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
     }
 }
 
+/// The sloped rib (#23148, width 2) just under full width (`r = 1.999`) rounds in all four
+/// orientations to its derived volume (the corner integral scales as `r^3` from `r = 0.3`),
+/// while at full width (`r = 2.0`, and `r = 2.0001` just past it) B1 consumes the sloped face
+/// F1 and leaves its end arc on z = 0 ending sharply on the far rib wall instead of on a
+/// tangent seam with F1: before the fix the reflected orientations (`sx * sy < 0`) built a
+/// wrong 13-face solid (`2222.325 mm^3`) with x = 0 extending up through the overhang while
+/// the unreflected orientations refused. Every orientation must refuse and keep the 2216 mm^3
+/// body untouched.
+#[test]
+fn a_sloped_rib_at_full_width_refuses_in_every_orientation() {
+    rig_fixes();
+    let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
+    let corner_coeff = (fill_hi + fill_lo) / 0.3_f64.powi(3);
+    let r_ok = 1.999;
+    let area = (1.0 - PI / 4.0) * r_ok * r_ok;
+    let x0 = (1.0 - 2.0_f64.sqrt()) * r_ok;
+    let want_ok =
+        2216.0 - 6.0 * 2.0_f64.sqrt() * area + (15.0 + x0) * area + corner_coeff * r_ok.powi(3);
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b = sloped_rib(sx);
+        assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        blend(&b, Blend::Round, &[b1, b2], &[r_ok], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want_ok).abs() < 2e-4, "{sx} {sy}: {v} {want_ok}");
+
+        for r_full in [2.0, 2.0001] {
+            let b = sloped_rib(sx);
+            let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+            let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+            let got = blend(&b, Blend::Round, &[b1, b2], &[r_full], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "r={r_full} ({sx}, {sy}): expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        }
+    }
+}
+
+/// A vertical rib (width 2) over a 15-degree forward-sloped block front: the seam is sharp and
+/// concave (195 degrees), so it enters the notch Roll-over. At full rib width (`r = 2.0`), B1
+/// consumes the rib's front face and leaves no tangent seam at the far end of its end arc on
+/// z = 0; every orientation must refuse and keep the exact volume `2180 + 250 tan(15 deg)`.
+#[test]
+fn a_vertical_rib_on_a_sloped_front_refuses_at_full_width() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let dx = 5.0 * det::tan(15.0_f64.to_radians());
+    let want = 20.0 * (20.0 * 5.0 + 0.5 * 5.0 * dx) + 2.0 * 15.0 * 6.0;
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b_corners = [
+            [-20.0 * sx, -10.0, -5.0],
+            [dx * sx, -10.0, -5.0],
+            [0.0, -10.0, 0.0],
+            [-20.0 * sx, -10.0, 0.0],
+        ];
+        let b_prof: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: b_corners[i],
+                end: b_corners[(i + 1) % 4],
+            })
+            .collect();
+        let block = extrude(
+            &b_prof,
+            [0.0, 1.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let rib = make_box(
+            [if sx > 0.0 { -15.0 } else { 0.0 }, -1.0, 0.0],
+            [15.0, 2.0, 6.0],
+        )
+        .unwrap();
+        let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), want) < 1e-12);
+        let b1 = nearest_edge(&b, [0.0, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        let got = blend(&b, Blend::Round, &[b1, b2], &[2.0], &[], Corners::Filled);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+            "({sx}, {sy}): expected refusal, got {got:?}"
+        );
+        assert!(rel(b.volume(1e-12).unwrap(), want) < 1e-12);
+    }
+}
+
+/// A rib whose front slope is a convex circular arc `(0, 0) -> (4, 2) -> (6, 6)` (centre
+/// `(-1, 7)`, radius `5 sqrt(2)`, central angle `asin(24/25)`), rising at `atan(1/7) = 8.13`
+/// degrees from `z = 0`. At `V = (0, 1, 0)` B1 and B2 meet at a sharp 8.13-degree corner (not
+/// G1 within `ang_tol_deg`), yet because 8.13 degrees falls under the solver's 10-degree chain
+/// tangency, the first pass trims B1 on the block's front plane `x = 0` and leaves no end arc
+/// on `z = 0`. Before the fix, the second pass rounded B2 alone against that extended `x = 0`
+/// wall (`13` faces, zero roll-over face, `2233.692 mm^3` at `r = 1.0`). Every orientation
+/// must refuse and keep the closed-form volume
+/// `2000 + 2 * (15 * 6 + 6 * 6 / 2 + 25 * (asin(24/25) - 24/25))`.
+/// The same fault also occurred on a flat 9-degree planar slope (`run = 6 / tan(9 deg)`),
+/// whose closed-form volume `2000 + 2 * (15 * 6 + 3 * run)` must also be kept untouched.
+#[test]
+fn a_shallow_arc_or_planar_rib_without_an_end_arc_refuses_in_every_orientation() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let radius = 50.0_f64.sqrt();
+    let sweep = det::asin(24.0 / 25.0);
+    let want_arc = 2000.0 + 2.0 * (15.0 * 6.0 + 18.0 + 25.0 * (sweep - 24.0 / 25.0));
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        for r in [1.0, 2.0] {
+            let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+            let profile = [
+                Curve::Arc {
+                    center: [-sx, -1.0, 7.0],
+                    axis: [0.0, -sx, 0.0],
+                    reference: [sx / radius, 0.0, -7.0 / radius],
+                    radius,
+                    start: 0.0,
+                    end: sweep,
+                },
+                Curve::Line {
+                    start: [6.0 * sx, -1.0, 6.0],
+                    end: [-15.0 * sx, -1.0, 6.0],
+                },
+                Curve::Line {
+                    start: [-15.0 * sx, -1.0, 6.0],
+                    end: [-15.0 * sx, -1.0, 0.0],
+                },
+                Curve::Line {
+                    start: [-15.0 * sx, -1.0, 0.0],
+                    end: [0.0, -1.0, 0.0],
+                },
+            ];
+            let rib = extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                2.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+            assert!(rel(b.volume(1e-12).unwrap(), want_arc) < 1e-12);
+            let b1 = nearest_edge(&b, [4.0 * sx, sy, 2.0]);
+            let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+            let got = blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "arc r={r} ({sx}, {sy}): expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_arc) < 1e-12);
+        }
+    }
+
+    // Flat 9-degree planar slope (under 10-degree chain tangency, not G1): same fault.
+    let run = 6.0 / det::tan(9.0_f64.to_radians());
+    let want_planar = 2000.0 + 2.0 * (15.0 * 6.0 + 3.0 * run);
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [run * sx, -1.0, 6.0],
+            [-15.0 * sx, -1.0, 6.0],
+            [-15.0 * sx, -1.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), want_planar) < 1e-12);
+        let b1 = nearest_edge(&b, [0.5 * run * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        let got = blend(&b, Blend::Round, &[b1, b2], &[1.0], &[], Corners::Filled);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+            "planar 9deg ({sx}, {sy}): expected refusal, got {got:?}"
+        );
+        assert!(rel(b.volume(1e-12).unwrap(), want_planar) < 1e-12);
+    }
+}
+
+/// A 45-degree tilted cylinder (radius `R = 8`, axis `[1, 0, 1] / sqrt(2)`, base 100 mm down its
+/// axis at `(-100 / sqrt(2), 0, -100 / sqrt(2))`), trimmed to `z in [0, 20]`, convex-rounded at
+/// `r = 0.5` along its top elliptical rim, then offset by `+1 mm` on its top cap. Because the
+/// stored cylinder origin sits far down the axis while the round sits near the origin, the
+/// quadratic `b = -A p`, `c = p . A p - R^2` in `spine_on_offsets` cancels unless its residual
+/// tolerance accounts for the larger terms (`#31194`).
+///
+/// Exact hand-derived volume (Gauss divergence theorem `V_rem = int z n_z dS` in shifted height
+/// `z' = z - 20`, where the plane `z' = 0` contributes 0):
+/// - Bare oblique cylinder slice of height `H`: `V_bare(H) = H * pi * R^2 * sqrt(2)`.
+/// - Oblique cylinder strip from `z'_cyl(t) = -r (1 + cos t / sqrt(2))` to `0` (`dS = sqrt(2) R dz' dt`,
+///   `n_z = -cos t / sqrt(2)`): `I_cyl = (pi / sqrt(2)) * R * r^2`.
+/// - Canal surface `S(t, theta) = C(t) + r (cos theta e_z + sin theta e_2(t))`, `theta in [0, phi(t)]`
+///   with `cos phi(t) = -cos t / sqrt(2)` and `|S_t| = (R - r) sqrt(q) + r sqrt(2) sin theta / q`
+///   (`q = 1 + sin^2 t`), closed form in `theta` and integrated over `t in [0, 2 pi]` by the
+///   periodic trapezoidal rule: `I_canal = 1.260077831966063 mm^3`.
+/// - Rounded (`H = 20`): `5686.890160842617 - 5.702960770124 = 5681.187200072584 mm^3`.
+/// - Top cap offset `+1 mm` (`H = 21`): `+pi * 64 * sqrt(2) = 5965.531708114720 mm^3`.
+#[test]
+fn a_tilted_cylinder_with_a_far_base_rounds_and_offsets_its_top_rim() {
+    use solidcore_ops::{boolean::boolean, make_cylinder, offset_faces, pick, Body, BooleanOp};
+    rig_fixes();
+    let (radius, r, lead_len, height, dz) = (8.0, 0.5, 100.0, 20.0, 1.0);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let cyl = make_cylinder([0.0; 3], radius, 140.0).unwrap();
+    cyl.transform(&[
+        [s, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, s, 0.0],
+        [-lead_len * s, 0.0, -lead_len * s, 1.0],
+    ])
+    .unwrap();
+    let trim = make_box([-20.0, -20.0, 0.0], [60.0, 40.0, height]).unwrap();
+    let b = boolean(cyl, trim, BooleanOp::Intersect).unwrap().unwrap();
+    let slice_per_mm = PI * radius * radius * 2.0_f64.sqrt();
+    assert!(rel(b.volume(1e-12).unwrap(), height * slice_per_mm) < 1e-12);
+
+    // Divergence-theorem removed volume of the exact convex rolling-ball fillet on the 45-deg rim.
+    let i_cyl = (PI / 2.0_f64.sqrt()) * radius * r * r;
+    let steps = 256usize;
+    let mut i_canal = 0.0;
+    for k in 0..steps {
+        let t = 2.0 * PI * (k as f64) / (steps as f64);
+        let c = -det::cos(t) * s;
+        let phi = det::acos(c);
+        let sin_phi = det::sin(phi);
+        let a_theta = sin_phi - 0.5 * phi - 0.5 * sin_phi * c;
+        let b_theta = 0.5 * sin_phi * sin_phi - (1.0 - c * c * c) / 3.0;
+        let sin_t = det::sin(t);
+        let q = 1.0 + sin_t * sin_t;
+        i_canal += (radius - r) * q.sqrt() * a_theta + r * 2.0_f64.sqrt() / q * b_theta;
+    }
+    i_canal *= r * r * (2.0 * PI / (steps as f64));
+    let want_rounded = height * slice_per_mm - (i_cyl + i_canal);
+    let want_offset = (height + dz) * slice_per_mm - (i_cyl + i_canal);
+
+    let rim = nearest_edge(&b, [20.0, radius, height]);
+    blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v_rounded = b.volume(1e-12).unwrap();
+    assert!(
+        rel(v_rounded, want_rounded) < 1e-11,
+        "rounded: {v_rounded} vs {want_rounded}"
+    );
+
+    let order = b.own_order();
+    let top = pick::faces(&b, &[[20.0, 0.0, height]], 1e-3)
+        .unwrap()
+        .unwrap()[0];
+    offset_faces(&b, &order, &[top], dz).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v_offset = b.volume(1e-12).unwrap();
+    assert!(
+        rel(v_offset, want_offset) < 1e-11,
+        "offset: {v_offset} vs {want_offset}"
+    );
+    let (record, _) = b.to_record().unwrap();
+    let (reloaded, _) = Body::from_record(&record, false).unwrap();
+    assert!(reloaded.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(reloaded.volume(1e-12).unwrap(), want_offset) < 1e-11);
+}
+
 /// The four-edge twin's seam runs from its corner V = 0 to B = (0, 10, 0), where the imprint
 /// split the wall's back edge x = 0, y = 10 in two. With E1, E2 and both halves of that back
 /// edge picked, two picks meet at each end of the seam: at B only the seam meets them (a split
