@@ -891,6 +891,25 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
     }
 }
 
+/// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
+/// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
+/// holds only by its edges and so can miss where such a face bulges between interior knots. For
+/// culling rays, where a box that misses part of a face drops its hits (#30729).
+///
+/// # Errors
+///
+/// Those of [`brep_bounding_box`] and of the faces' surface boxes.
+pub fn brep_ray_box(k: &Kernel, brep: &Brep) -> Result<Extent3d> {
+    let mut bb = brep_bounding_box(k, brep, false)?;
+    for &f in brep.face_list() {
+        if let Some(face_box) = crate::query::face::p1::linear_face_surface_box(k, brep, f)? {
+            bb = bb.union(&face_box);
+        }
+    }
+    Ok(bb)
+}
+
 /// Loose or tight face box (`SmApiFaceBoundingBox`); missing queries are `Unported`.
 pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> Result<Extent3d> {
     if tight {

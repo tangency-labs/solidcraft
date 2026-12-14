@@ -3,7 +3,7 @@
     "pattern.components_placed_once": "These placements are placed once and are not kept in the timeline. Only a component's first placement, outside any subassembly, gives a pattern you can edit later."
   },
   "de": {
-    "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht in der Zeitleiste behalten. Nur die erste Platzierung einer Komponente außerhalb jeder Unterbaugruppe ergibt ein Muster, das Sie später bearbeiten können."
+    "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht im Verlauf behalten. Nur die erste Platzierung einer Komponente außerhalb jeder Unterbaugruppe ergibt ein Muster, das Sie später bearbeiten können."
   },
   "ko": {
     "pattern.components_placed_once": "이 배치는 한 번만 배치되며 타임라인에 유지되지 않습니다. 하위 어셈블리 밖에 있는 구성 요소의 첫 번째 배치만 나중에 편집할 수 있는 패턴이 됩니다."

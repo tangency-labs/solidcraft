@@ -6652,6 +6652,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "break the offset association before deleting only part of its curved boundary"));
             }
         }
+        // An offset follows its source curves: deleting one releases the offset, and its curves
+        // stay as ordinary geometry, as when one of its own curves is deleted.
+        let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
+        sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
             let report = solve_current(sk, doc)?;
             if !report.keeps_orientation() {

@@ -51,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<FlangeParams>(),
         &keys(&[
             "angle",
+            "bend_allowance",
             "bend_relief_shape",
             "body",
             "corner_relief",
@@ -64,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "flip",
             "height",
             "height_from",
+            "k_factor",
             "offset",
             "orientation",
             "position",
@@ -677,7 +679,7 @@ fn strict_keeps_todays_errors() {
 fn rule_values_are_refused_with_the_check_off_and_in_strict() {
     for (id, p, key) in [
         ("sheet.flange", json!({"sketch": "Base", "thickness": 2}), "thickness"),
-        ("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "k_factor": 0.4}), "k_factor"),
+        ("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "bend_radius": 2}), "bend_radius"),
         ("sheet.convert", json!({"body": "Plate", "face": [50, 130, 2.5], "bends": [[50, 100, 1.25]], "bend_radius": 2}), "bend_radius"),
     ] {
         let error = |level: ParamCheck| {

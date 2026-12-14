@@ -4068,6 +4068,39 @@ fn a_slot_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// [`RunningOn::whole_edge`], the table hover and picks read (#7961), gives [`whole_edge`]'s own
+/// answer for every edge of bodies where pieces join (a ball's seam ending on a slot's wall arc
+/// or floor arc, a slotted pin's rim, a ball cut level) and where nothing does (a box, a split
+/// face's authored line), and for indices past the edges.
+#[test]
+fn the_running_on_table_gives_whole_edges_own_pieces() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
+    let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
+    let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slotted = boolean(&pin, &box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let ball = sphere(Vec3::new(0.0, 0.0, 12.5), 12.5).unwrap();
+    let topped = boolean(&ball, &box_solid(Vec3::new(-20.0, -20.0, 20.0), Vec3::new(20.0, 20.0, 30.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let mut gathered = 0;
+    for (what, b) in [
+        ("ball, walls along x", slotted_ball(true)),
+        ("ball, walls along y", slotted_ball(false)),
+        ("box", block),
+        ("split box", split),
+        ("slotted pin", slotted),
+        ("ball cut level", topped),
+    ] {
+        let table = RunningOn::of(&b);
+        let n = b.record().edges.len();
+        for e in (0..n).chain([n, n + 1, usize::MAX]) {
+            let want = whole_edge(&b, e);
+            gathered += usize::from(want.len() > 1);
+            assert_eq!(table.whole_edge(e), want, "{what}: edge {e}");
+        }
+    }
+    assert!(gathered >= 6, "the fixtures join pieces ({gathered} edges gathered)");
+}
+
 /// The slot turned a quarter: the seam ends on the +x floor arc, whose two pieces are one edge;
 /// the wall arcs are whole. The -x floor arc comes in two pieces as well, at (-12.2474, 0, 15),
 /// a vertex no other edge reaches: two pieces of one edge, between the same faces, running on
@@ -4121,7 +4154,7 @@ fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
     assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
     assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
 
-    let ends = crate::running_on(&along_y);
+    let ends = RunningOn::of(&along_y);
     let record = along_y.record();
     for y in [7.0407, -7.0407] {
         let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
@@ -4660,6 +4693,97 @@ fn ray_bounds_entry_is_never_beyond_the_hit() {
     for (o, d) in [(Vec3::new(5.0, 5.0, 50.0), Vec3::Z), (Vec3::new(25.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)), down] {
         assert_eq!(solid.ray_bounds_entry(o, d).is_some(), solid.ray_meets_exact_bounds(o, d), "{o} {d}");
     }
+}
+
+/// #7961 review: a body whose exact box is not measured yet culls rays with its loose box (its
+/// vertices', edges' and faces' own boxes, grown by tolerance), and gets the same hits as with the
+/// exact box. Each shape is built twice: one copy is fired at fresh, the other after its exact box
+/// is measured. A sphere, a torus, and a loft through circles of radius 5, 12 and 5 whose side
+/// bulges 7 mm past its end edges; the rays pass through each, graze each bulge just inside and
+/// just outside, and miss. The loose box must hold the exact one, the fresh copy must still have
+/// no exact box after firing (so it was the loose box that culled), and the loft's loose box must
+/// differ from its exact one (so that path is reached).
+#[test]
+fn rays_culled_by_the_loose_box_hit_what_the_exact_box_lets_through() {
+    let loft_of = || {
+        loft(&[
+            (Plane::XY, Loop2::circle(Vec2::ZERO, 5.0)),
+            (Plane::XY.offset(10.0), Loop2::circle(Vec2::ZERO, 12.0)),
+            (Plane::XY.offset(20.0), Loop2::circle(Vec2::ZERO, 5.0)),
+        ])
+        .unwrap()
+    };
+    let x = Vec3::X;
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    // (shape, its two copies, rays as (origin, direction))
+    let cases: Vec<(&str, Body, Body, Vec<(Vec3, Vec3)>)> = vec![
+        (
+            "sphere",
+            sphere(Vec3::ZERO, 10.0).unwrap(),
+            sphere(Vec3::ZERO, 10.0).unwrap(),
+            vec![
+                (Vec3::new(-50.0, 0.0, 0.0), x),
+                (Vec3::new(-50.0, 9.99, 0.0), x),
+                (Vec3::new(-50.0, 10.01, 0.0), x),
+                // off the pole: a ray through it meets the face where its normal is not defined,
+                // and fails there with or without the loose box
+                (Vec3::new(1.0, 2.0, 50.0), down),
+                (Vec3::new(30.0, 30.0, 50.0), down),
+            ],
+        ),
+        (
+            "torus",
+            torus(Vec3::ZERO, 10.0, 3.0).unwrap(),
+            torus(Vec3::ZERO, 10.0, 3.0).unwrap(),
+            vec![
+                (Vec3::new(-50.0, 10.0, 2.99), x),
+                (Vec3::new(-50.0, 10.0, 3.01), x),
+                (Vec3::new(12.99, 0.0, 50.0), down),
+                (Vec3::new(13.01, 0.0, 50.0), down),
+                (Vec3::new(0.0, 0.0, 50.0), down),
+            ],
+        ),
+        (
+            "bulging loft",
+            loft_of(),
+            loft_of(),
+            vec![
+                (Vec3::new(-50.0, 0.0, 10.0), x),
+                (Vec3::new(-50.0, 11.9, 10.0), x),
+                (Vec3::new(-50.0, 12.1, 10.0), x),
+                (Vec3::new(11.0, 0.0, 50.0), down),
+                (Vec3::new(30.0, 0.0, 50.0), down),
+            ],
+        ),
+    ];
+    let mut loose_differs = false;
+    for (name, fresh, measured, rays) in &cases {
+        assert!(!fresh.has_cached_bounds(), "{name}: the fresh copy has no exact box yet");
+        let loose = fresh.ray_box().expect("a loose box");
+        let exact = measured.exact_bounds().unwrap();
+        let holds = |v: f64, lo: f64, hi: f64| v >= lo - 1e-9 && v <= hi + 1e-9;
+        for (e, l, h) in [
+            (exact.min.x, loose.min.x, loose.max.x),
+            (exact.max.x, loose.min.x, loose.max.x),
+            (exact.min.y, loose.min.y, loose.max.y),
+            (exact.max.y, loose.min.y, loose.max.y),
+            (exact.min.z, loose.min.z, loose.max.z),
+            (exact.max.z, loose.min.z, loose.max.z),
+        ] {
+            assert!(holds(e, l, h), "{name}: the loose box {loose:?} holds the exact one {exact:?}");
+        }
+        loose_differs |= loose != exact;
+        let by_loose = crate::ray_pick::fire_rays_at(&[fresh], rays, true);
+        let by_exact = crate::ray_pick::fire_rays_at(&[measured], rays, true);
+        assert!(fresh.cached_bounds().is_none(), "{name}: firing left the fresh copy on its loose box");
+        assert_eq!(by_loose, by_exact, "{name}: the same hits with the loose box as with the exact one");
+        // A failed firing is listed as a hit with its error: equal errors would pass the
+        // comparison above, so every answer must be a real intersection.
+        assert!(by_loose.iter().flatten().all(|h| h.hit.is_ok()), "{name}: every ray answered without an error: {by_loose:?}");
+        let hits = by_loose.iter().filter(|h| h.iter().any(|h| h.hit.is_ok())).count();
+        assert!(hits >= 2 && hits < rays.len(), "{name}: some rays hit and some miss ({hits} of {})", rays.len());
+    }
+    assert!(loose_differs, "at least one loose box is not the exact box, so the loose path is reached");
 }
 
 /// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
@@ -5305,6 +5429,26 @@ fn fillet_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
             assert_eq!((mf.shells, mf.faces), (2, 32), "{name} {ov_name}: shells/faces");
             assert!(rel(mf.volume, expected_vol) < 1e-6, "{name} {ov_name}: volume {} vs expected {expected_vol}", mf.volume);
             assert!(f.validity().is_empty(), "{name} {ov_name}: {:?}", f.validity());
+        }
+    }
+}
+
+/// #7961: the whole-edge table asks whether two faces lie on one surface at every end of every
+/// piece, and for two free-form faces each answer compared their surfaces and recognised a
+/// revolution in each (1.6 s of a ball screw's first hover). Each pair is now compared once: on
+/// a slotted ball (pieces of one sphere joining across seams) the table asks more often than it
+/// compares, and its answers are still [`whole_edge`]'s.
+#[test]
+fn the_running_on_table_compares_each_pair_of_faces_once() {
+    for walls_x in [true, false] {
+        let b = slotted_ball(walls_x);
+        crate::topo::SAME_COUNTS.with(|c| c.set((0, 0)));
+        let table = RunningOn::of(&b);
+        let (asked, compared) = crate::topo::SAME_COUNTS.with(std::cell::Cell::get);
+        assert!(compared > 0, "walls_x {walls_x}: the table compared faces");
+        assert!(asked > compared, "walls_x {walls_x}: {asked} asks, {compared} comparisons");
+        for e in 0..b.record().edges.len() {
+            assert_eq!(table.whole_edge(e), whole_edge(&b, e), "walls_x {walls_x}: edge {e}");
         }
     }
 }

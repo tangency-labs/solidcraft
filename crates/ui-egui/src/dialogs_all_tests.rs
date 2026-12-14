@@ -765,6 +765,9 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             } else {
                 vec![profiles[0].clone()]
             }
+        } else if command == "solid.split_body" && index == 1 {
+            // Its tool takes a surface body too; a plane stands for every tool here.
+            vec![Sel::Plane { name: "XZ".into(), feature: None }]
         } else if input.accept & BODIES != 0 {
             if matches!(command, "joint.as_built" | "joint.rigid_group") {
                 vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }]
