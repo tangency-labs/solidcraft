@@ -1940,6 +1940,8 @@ fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
         assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6);
         assert!(s.model.state().body(name).unwrap().body.validity().is_empty());
     }
+}
+
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
 #[test]
 fn a_negative_face_extrude_cuts_a_filleted_cylinder_cap() {
