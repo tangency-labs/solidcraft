@@ -2273,7 +2273,7 @@ fn dimension_tool_says_why_it_cannot_place_before_the_click() {
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
     let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
-    assert!(why.contains("past one of them") && !why.contains("drawing.dimension.add"), "{why:?}");
+    assert!(why.contains("Place it past an end") && !why.contains("drawing.dimension.add"), "{why:?}");
     // Past the left end it places, and the reason is gone.
     h.step(&json!({"move": [paper.left() + paper.width() * 100.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0]})).unwrap();
     h.frames(2);
@@ -2845,9 +2845,9 @@ fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
     assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert!(status.contains("past one of them"), "{status}");
+    assert!(status.contains("Place it past an end"), "{status}");
     // The message log holds the reason once: `run` reports it, and nothing writes it again.
-    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("past one of them")).map(|m| m.count).sum();
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("Place it past an end")).map(|m| m.count).sum();
     assert_eq!(logged, 1, "the reason is logged once");
 }
 

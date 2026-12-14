@@ -154,6 +154,7 @@ fn joint_words(why: JointRefusal) -> &'static str {
         JointRefusal::NotUnit => "an anchor's direction is not a unit vector",
         JointRefusal::OnePanel => "both anchors are on one panel",
         JointRefusal::BendRange => "a bend turns more than 0 and at most a half turn, round a radius of 0 or more",
+        JointRefusal::BendNeutral => "a bend's own K-factor leaves its neutral arc a radius of more than 0",
         JointRefusal::HalfTurnSharp => "a half turn has no virtual sharp: anchor it at its tangent lines",
         JointRefusal::ZoneEnds => "the zone's ends are not numbers",
         JointRefusal::BendOnRoll => "not supported yet: a bend on the edge of a roll",

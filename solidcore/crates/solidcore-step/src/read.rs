@@ -149,18 +149,22 @@ fn knot_spec(p: Option<&Param>) -> KnotSpec {
 /// Distinct knots and multiplicities, checked against `n_ctrl` points of `degree` before
 /// anything is expanded (a file can claim multiplicities that would need gigabytes).
 fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>, std::ops::Range<usize>)> {
-    let m: Vec<usize> = mults
-        .and_then(Param::as_list)
-        .ok_or("B-spline without knot multiplicities")?
+    let listed = mults.and_then(Param::as_list).ok_or("B-spline without knot multiplicities")?;
+    let values = values.and_then(Param::as_list).ok_or("B-spline without knots")?;
+    // Each multiplicity is at least one, so no valid list is longer than this: refused before
+    // either list is converted (#32001).
+    let most = n_ctrl + degree + 1;
+    if listed.len() > most || values.len() > most {
+        return Err("too many knots for the control points".into());
+    }
+    let m: Vec<usize> = listed
         .iter()
         .map(|x| {
-            x.as_i64()
-                .filter(|v| *v >= 1 && *v as usize <= n_ctrl + degree + 1)
-                .map(|v| v as usize)
-                .ok_or_else(|| "bad knot multiplicity".to_string())
+            // Checked before narrowing: on wasm32 `as usize` would wrap a huge count to a small one.
+            x.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1 && *v <= most).ok_or_else(|| "bad knot multiplicity".to_string())
         })
         .collect::<R<_>>()?;
-    let raw: Vec<f64> = values.and_then(Param::as_list).ok_or("B-spline without knots")?.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
+    let raw: Vec<f64> = values.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
     if m.len() != raw.len() || raw.windows(2).any(|w| w.first() > w.get(1)) {
         return Err("knots must not decrease, one multiplicity each".into());
     }
