@@ -581,6 +581,31 @@ impl ControlJob {
         }
     }
 
+    /// Tests: a `plugin.run` whose worker ended without a result, started under `preferences` as
+    /// they are now, so what the window checks once it is back decides the reply.
+    #[cfg(test)]
+    pub(crate) fn plugin_without_result(req: ControlRequest, preferences: &crate::prefs::Prefs) -> Self {
+        let (_, prepared) = std::sync::mpsc::channel();
+        let (_, done) = std::sync::mpsc::channel();
+        req.ticket.computing(true);
+        ControlJob {
+            label: "plugin.run".into(),
+            req,
+            work: Work::Plugin {
+                prepared,
+                disabled: preferences.disabled_plugins.clone(),
+                grants: preferences.plugin_grants.clone(),
+                limits: crate::plugins::host_limits(preferences),
+                level: None,
+                progress: Arc::default(),
+                names: (String::new(), String::new()),
+            },
+            done,
+            started: crate::now_ms(),
+            steps: None,
+        }
+    }
+
     /// Return this job's request to a held queue if it was not cancelled meanwhile.
     pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
         if let Some(steps) = &self.steps {
@@ -1922,9 +1947,19 @@ impl SolveApp {
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
                 check_idle_release = true;
+                let from_main = shared_chat
+                    .as_ref()
+                    .and_then(|c| c.active_turn())
+                    .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                        continue;
+                    }
+                    // A Dedicated assistant may have locked this tab while the plugin ran: its
+                    // commands are refused here as any other write is.
+                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                        let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
                     let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
@@ -1950,10 +1985,6 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let from_main = shared_chat
-                                    .as_ref()
-                                    .and_then(|c| c.active_turn())
-                                    .is_some_and(|t| chat_turn.is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                                 let chat = if from_main { shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat) } else { &mut slot.agent_chat };
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
                                     session.accept_commands(prepared)
@@ -2028,10 +2059,6 @@ impl SolveApp {
                     need_poll_repaint = true;
                     continue;
                 }
-                let from_main = shared_chat
-                    .as_ref()
-                    .and_then(|c| c.active_turn())
-                    .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                 if !is_read_only_call(&job.req.method, &job.req.params)
                     && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
                 {

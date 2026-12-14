@@ -12466,6 +12466,35 @@ fn dedicated_follow_up_stays_paused_when_its_turn_ends_on_a_linked_tab_out_of_vi
     }
 }
 
+/// A `plugin.run` that Main started on a tab behind ends after a Dedicated assistant took that
+/// tab: its commands are refused, as Main's other writes there are, instead of being applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_plugin_run_ending_on_a_dedicated_tab_behind_is_refused() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+    let mut dedicated_tab = solidcraft_engine::Session::default();
+    dedicated_tab.doc_mut().name = "DedicatedTab".into();
+    crate::documents::open_tab(&mut app, dedicated_tab).unwrap();
+    let dedicated_tab = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.docs.slot_for_tab(dedicated_tab).unwrap().dedicated_chat);
+    send(&mut app, &ctx, "run a plugin".into());
+    let main_turn = app.agent_chat.active_turn().expect("Main turn");
+
+    let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": "plugin.run", "params": {}}));
+    req.chat_turn = Some(main_turn);
+    let job = crate::control_job::ControlJob::plugin_without_result(req, &app.preferences);
+    app.docs.slot_for_tab_mut(dedicated_tab).unwrap().jobs.chat_jobs.job = Some(job);
+    app.poll_control_jobs(&ctx);
+
+    let reply = reply.try_recv().expect("the plugin's end is answered");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{reply}");
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]
