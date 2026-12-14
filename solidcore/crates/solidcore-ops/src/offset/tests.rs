@@ -2877,7 +2877,7 @@ fn a_planar_cut_moves_inward_along_a_thin_ring() {
     let mid = |x: f64| 0.5 * (f64::sqrt(outer * outer - x * x) + f64::sqrt(inner * inner - x * x));
     let ring_segment = |x| disc_segment(outer, x) - disc_segment(inner, x);
     let outward = [1.0, 0.0, 0.0];
-    for (distance, moved) in [(4.0, 11.0), (10.0, 5.0)] {
+    for (distance, moved) in [(3.5, 11.5), (4.0, 11.0), (6.0, 9.0), (10.0, 5.0)] {
         let (body, _) = crate::split::split_body(&ring, &tool).unwrap().unwrap();
         let o = order(&body);
         let end = through(&body, &o, [cut, mid(cut), height / 2.0]);
