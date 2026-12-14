@@ -262,7 +262,7 @@ const STALE_MOTION_MS: f64 = 500.0;
 const PLUGIN_QUIET_MS: f64 = 300.0;
 
 /// Picking and feedback use the same placed geometry as the joint preview. The inverse
-/// placement maps a primary re-pick back to the unchanged document's coordinates.
+/// placement maps a primary re-pick back to where the part shows without the preview.
 pub struct JointInteraction {
     pub source_revision: u64,
     /// The solver's actual fixed roots, including its implicit root for a floating assembly.
