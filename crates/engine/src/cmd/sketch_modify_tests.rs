@@ -7866,6 +7866,24 @@ fn deleting_a_source_of_an_offset_keeps_the_copies_as_ordinary_curves() {
     }
 }
 
+/// A curve and its copy deleted together, as a cut does: the copy's dimension goes with the
+/// released offset, while another offset of the sketch stays driven.
+#[test]
+fn deleting_a_source_and_its_offset_copy_together_leaves_other_offsets_driven() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5, "id": "c"}));
+    let made = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": 2, "param": "gap"}))["curves"]);
+    run(&mut s, "sketch.offset", json!({"curves": ["c"], "distance": 1, "param": "rim"}));
+    let id = s.active_sketch.unwrap();
+    let mut gone = vec!["a".to_string()];
+    gone.extend(made);
+    run(&mut s, "sketch.delete", json!({"entities": gone}));
+    let sk = s.world_state().unwrap().sketch(id).unwrap().sketch.clone();
+    assert_eq!(sk.offsets.len(), 1);
+    assert_eq!(sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. })).count(), 1);
+}
+
 /// #26522: a trim that takes a whole source of an offset mixing lines with arcs, or a whole
 /// curve of a copy that has an offset of its own, failed with "offset source vanished".
 #[test]

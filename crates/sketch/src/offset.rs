@@ -446,7 +446,6 @@ impl Sketch {
             .iter()
             .filter(|offset| follows(offset))
             .flat_map(|offset| offset.outputs.iter().cloned().chain(offset.topology.iter().flat_map(|t| t.roles.iter().map(|r| r.output.clone()))))
-            .filter(|id| !removed.contains(id))
             .collect::<std::collections::BTreeSet<_>>();
         self.offsets.retain(|offset| !follows(offset));
         self.release_offset_outputs(&released);
