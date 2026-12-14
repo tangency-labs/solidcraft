@@ -404,13 +404,14 @@ the edge they would have had without the chamfer
 `solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
 edge, and that event is the walls meeting across the rib.
 
-A four-edge strip has opposite rails. A strip with a clipped end can have more edges. If its
-boundary is straight-edged, one rail pair must pass the same wedge test and its two material
-half-spaces must contain every vertex. Where a surviving planar face ends against one or more
-eliminated strips, its end can still have length. The end run is kept for the merge when its
-endpoints lie apart on the inset of a common surviving rail face and its intermediate vertices lie
-on or outside that plane. The merge clips the run to the line of intersection of the surviving
-faces, leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
+A four-edge strip has opposite rails. A strip with a clipped end can have more edges. For a merged
+inset of a solid, a single pair of straight rail edges must enclose all its trimmed boundary
+segments. An interval bound on the normal component along the ridge proves that the inset wedge
+stays inside the strip's inset over the body's box. Where a surviving planar face ends against
+one or more eliminated strips, its end run can still have length. Its endpoints must lie apart on
+the inset of a common surviving rail face, with the provisional trims and intermediate vertices on
+or outside that plane. The merge clips the run to the intersection line of the surviving faces,
+leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
