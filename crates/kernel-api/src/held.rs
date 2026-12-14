@@ -1182,6 +1182,24 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Face `face` of `body` (an id in its topology) untrimmed: the inner loops `holes` names
+    /// taken away and, with `outer`, its outer boundary restored to its surface's natural bounds
+    /// (an analytic surface's: the face's own span), the restored boundary along the surface's
+    /// parameter lines. A surface body: the untrimmed face on its own, or, with `in_place` and a
+    /// surface `body`, the body with that face untrimmed (a solid's face is always copied out).
+    /// Held by this kernel, with its history over `[body]` (the untrimmed face is the face it
+    /// came from, trimmed differently). `None`: the router runs solidcore's.
+    fn untrim(
+        &self,
+        _body: &dyn HeldBody,
+        _face: u64,
+        _holes: crate::UntrimHoles<'_>,
+        _outer: bool,
+        _in_place: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
     /// onto its surface's offset by `distance` along its outward normal and stitched where the
     /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
