@@ -326,7 +326,7 @@ mod weld_tests {
         s.execute("solid.move", &json!({"bodies":["Stem A"],"translate":[5,0,0]})).unwrap();
         let after = beads(&s);
         assert_eq!(after.len(), 2);
-        assert!(!after[0].body.same_shape(&before[0].body), "the weld on the moved stem is built again");
+        assert!(!after[0].body.same_shape(&before[0].body), "the weld on the moved stem moves with it (its plate goes too: welded)");
         assert!(after[1].body.same_shape(&before[1].body), "the weld 500 mm from it is kept as it was");
     }
     #[test]
@@ -365,6 +365,61 @@ mod weld_tests {
         assert!(both.len() == 1 && both[0].fits(&shift(0.0, 0.0, 50.0)), "both parts moved: the weld moves whole");
         s.set_weld_hidden(s.doc.welds[0].id, true);
         assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
+    }
+    /// Welded parts act as one fixed joint (#24180): moving or aligning one moves the parts welded
+    /// to it in the same feature, and its beads are carried by the move, not built again. A copy
+    /// takes only what it names; a target on a welded part is refused.
+    #[test]
+    fn welded_parts_move_as_one_and_carry_their_beads() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"corner":[200,0,0],"operation":"new","body_name":"Block"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let shown = s.with_weld_beads(world.clone());
+            (world.clone(), shown.bodies[world.bodies.len()..].to_vec())
+        };
+        let min_x = |w: &Arc<solidcraft_doc::ModelState>, name: &str| w.body(name).unwrap().body.exact_bounds().unwrap().min.x;
+        let (was, before) = beads(&s);
+        assert!(!before.is_empty());
+
+        let r = s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[5,0,0]})).unwrap();
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("`Plate` (W1)")), "{r}");
+        let (now, after) = beads(&s);
+        for (name, x) in [("Plate", -45.0), ("Stem", -45.0), ("Block", 200.0)] {
+            assert!((min_x(&now, name) - x).abs() < 1e-9, "{name} at {}", min_x(&now, name));
+        }
+        let m = solidcraft_doc::weld_beads::carried_motion(&s.doc.welds[0].settings, &was, &now).expect("the parts moved as one");
+        assert!(m[3].iter().zip([5.0, 0.0, 0.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{m:?}");
+        assert_eq!(after.len(), before.len());
+        for (a, b) in after.iter().zip(&before) {
+            let (a, b) = (a.body.exact_bounds().unwrap(), b.body.exact_bounds().unwrap());
+            assert!((a.min.x - b.min.x - 5.0).abs() < 1e-9 && (a.max.z - b.max.z).abs() < 1e-9, "{a:?} from {b:?}");
+        }
+
+        // A copy takes only what it names.
+        let r = s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,100],"copy":true})).unwrap();
+        assert!(r["note"].as_str().is_none_or(|n| !n.contains("W1")), "{r}");
+        assert!((min_x(&s.world_state().unwrap(), "Plate") + 45.0).abs() < 1e-9);
+
+        // Aligning the stem onto the block takes the plate along; onto the plate it is refused.
+        let before = s.doc.clone();
+        let err = s.execute("solid.align", &json!({"bodies":["Stem"],"from_face":[5,-4,20],"to_face":[0,-20,0]})).unwrap_err().to_string();
+        assert!(err.contains("`Plate`, which W1 welds"), "{err}");
+        assert_eq!(s.doc, before);
+        let r = s.execute("solid.align", &json!({"bodies":["Stem"],"from_face":[5,-4,20],"to_face":[200,10,10]})).unwrap();
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("`Plate` (W1)")), "{r}");
     }
     #[test]
     fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
