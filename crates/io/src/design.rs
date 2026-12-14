@@ -1265,10 +1265,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
-        match self.cache_before_document()? {
-            (model, CacheStanding::Current) => Some(model),
-            (_, CacheStanding::Stale) => None,
-        }
+        // This caller never displays stale bodies, so stop at their manifest.
+        self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
     }
 
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
@@ -5294,7 +5292,16 @@ mod tests {
             let (stale, standing) = reader.cache_before_document().expect("a stale cache is read for showing");
             assert_eq!(standing, CacheStanding::Stale, "{changed}");
             assert_eq!(stale.bodies[0].face_count(), geometry.bodies[0].face_count());
-            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry_before_document().is_none());
+            // CLI --in accepts only current geometry. It should read just as much as the
+            // manifest check, even though this file has a usable display model.
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let open = || DesignContainerReader::new(CountingReader { source: Cursor::new(bytes.clone()), count: count.clone() }).unwrap();
+            assert!(matches!(open().cache_or_stale_manifest(), Some(Err(_))));
+            let manifest_reads = count.replace(0);
+            let mut reader = open();
+            assert!(reader.geometry_before_document().is_none());
+            assert_eq!(count.get(), manifest_reads, "{changed}");
+            assert_eq!(reader.read_document().unwrap().to_json(), doc.to_json());
         }
         assert_eq!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().map(|(_, s)| s), Some(CacheStanding::Current));
         // Another format, producer, kernel or document is not shown either.
