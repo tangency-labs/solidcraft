@@ -33,7 +33,9 @@
 //! definition): a definition's net alone does not prove its plane, and moving the net
 //! would leave the definition behind. (not upstream, WR-777) A given surface is turned by
 //! its normal where it passes nearest the old face's middle, not at its own domain's
-//! middle, which for a full cylinder given to a round lies across the axis.
+//! middle, which for a full cylinder given to a round lies across the axis. (not
+//! upstream, #32076) Two cylinders compare whether each normal points away from its own
+//! axis instead: a bore moved more than its radius has the old middle across its axis.
 //! (not upstream) The static API contracts a complete cylindrical or conical draft by
 //! subtracting its closed radial sweep (`contract_complete_cone`), intersecting intervening
 //! walls through their interiors. Exact trim predicates, and the two supports' one axis and
@@ -1578,6 +1580,22 @@ fn attempted(
     }
 }
 
+/// Whether a cylinder's normal at `uv` points away from its axis (the placement's z
+/// axis through its origin). On a cylinder this is the same at every point: the
+/// normal is radial, so its product with the radial offset is about the radius.
+fn away_from_axis(
+    k: &Kernel,
+    s: &Surface,
+    placement: &Axis2Placement,
+    uv: crate::geom::vector2d::Point2,
+) -> Result<bool> {
+    let p = s.evaluate_point(k, uv)?;
+    let n = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let z = placement.z_axis();
+    let w = p - placement.origin();
+    Ok(n.dot(w - z * w.dot(z)) > 0.0)
+}
+
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone/cylinder seams clear first and returns `Ok(None)` without running the
 /// executive if no seam was turned.
@@ -1683,8 +1701,23 @@ fn local_operation_on(
                 _ => new.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)?,
             };
             let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
-            // when surface normals oppose - reverse the input surface's orientation
-            if old_normal.dot(new_normal) < 0.0 {
+            // (not upstream, #32076) two cylinders compare sides without a shared
+            // point: whether each normal points away from its own axis. Once a bore
+            // moves more than its radius toward the old face's middle, that middle lies
+            // across the new axis, and the normal at the nearest point opposes the old
+            // one though both cylinders face their axes the same way.
+            let opposed = match (AnalyticSupport::of(old), AnalyticSupport::of(&new)) {
+                (
+                    Some(AnalyticSupport::Cylinder { placement: po, .. }),
+                    Some(AnalyticSupport::Cylinder { placement: pn, .. }),
+                ) => {
+                    away_from_axis(k, old, &po, old_uv)?
+                        != away_from_axis(k, &new, &pn, domain.evaluate(0.5, 0.5))?
+                }
+                // when surface normals oppose - reverse the input surface's orientation
+                _ => old_normal.dot(new_normal) < 0.0,
+            };
+            if opposed {
                 new.reverse(k, SurfParamType::U)?;
             }
             // (not upstream, #21188) a cone moved toward its axis keeps the face's
