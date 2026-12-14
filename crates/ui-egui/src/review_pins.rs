@@ -21,6 +21,7 @@
 //! two seconds. Which face a new pin means is decided by `markup.add` on the exact geometry: the window
 //! sends the body and the point under the pointer, never a mesh triangle's face.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -635,7 +636,7 @@ pub(crate) fn teardrop(tip: Pos2, r: f32) -> Vec<Pos2> {
     let d = r * 1.65;
     let c = tip - vec2(0.0, d);
     // The sides touch the head where the radius makes a right angle with the line from the tip.
-    let half = (r / d).clamp(-1.0, 1.0).acos();
+    let half = (r / d).clamp(-1.0, 1.0).det_acos();
     let down = std::f32::consts::FRAC_PI_2;
     let (from, to) = (down + half, down - half + std::f32::consts::TAU);
     let steps = 28;
@@ -643,7 +644,7 @@ pub(crate) fn teardrop(tip: Pos2, r: f32) -> Vec<Pos2> {
     points.push(tip);
     for i in 0..=steps {
         let a = from + (to - from) * i as f32 / steps as f32;
-        points.push(c + vec2(a.cos(), a.sin()) * r);
+        points.push(c + vec2(a.det_cos(), a.det_sin()) * r);
     }
     points
 }

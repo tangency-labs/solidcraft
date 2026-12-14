@@ -50,6 +50,10 @@ impl Modelling for Solidcore {
         }
     }
 
+    fn mirror_symmetric(&self, parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
+        crate::ops::mirror_symmetric(parts, origin, normal).map(Some)
+    }
+
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         crate::ops::boolean(a, b, op)
     }
@@ -84,6 +88,10 @@ impl Modelling for Solidcore {
 
     fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
         crate::blend::chamfer_sides(body, edges, d1, side, flip)
+    }
+
+    fn chamfer_end(&self, body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+        crate::blend::chamfer_end(body, end)
     }
 
     fn shell(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {

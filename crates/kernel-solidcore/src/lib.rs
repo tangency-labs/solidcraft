@@ -35,7 +35,9 @@ pub mod build;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
-pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+pub use blend::{
+    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback,
+};
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};
@@ -71,6 +73,8 @@ pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
+#[cfg(test)]
+mod closing_groups_tests;
 mod continuity;
 mod continuity_order;
 #[cfg(test)]
@@ -78,7 +82,6 @@ mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
 mod cylinder_clear;
-pub mod datum;
 #[cfg(test)]
 mod datum_tests;
 mod delete_face;
@@ -87,6 +90,7 @@ mod draft_corners;
 pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
+mod face_debug;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
@@ -95,8 +99,11 @@ pub mod failure;
 mod fair;
 mod fill;
 #[cfg(test)]
+mod fillet_hole_corner_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
+pub mod revolve_plane;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
@@ -105,6 +112,8 @@ pub use solidcore_ops::fuel::polar_boxes_built;
 pub mod fuzz;
 mod heal;
 mod held;
+mod held_kernel;
+pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
@@ -126,6 +135,14 @@ mod issue_13455_tests;
 mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
+#[cfg(test)]
+mod issue_29693_tests;
+#[cfg(test)]
+mod issue_29710_tests;
+#[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
+mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
@@ -171,6 +188,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
@@ -184,6 +202,7 @@ pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
+mod kernel_case;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -204,7 +223,6 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
-pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -220,6 +238,7 @@ mod sphere_area_tests;
 mod sphere_lens_tests;
 pub mod splitface;
 mod step;
+mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
@@ -263,6 +282,7 @@ pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
 pub use blend::SETBACK_AT_LEAST;
+pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
 pub use blend::built_fit_note;
@@ -289,6 +309,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
+pub use blend::{FilletOverflow, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -302,10 +323,10 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
-pub use body::EdgeCurveKind;
 pub use body::EdgeInfo;
 pub use body::EdgeLines;
 pub use body::FaceInfo;
@@ -316,6 +337,7 @@ pub use body::MeshSpec;
 pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
+pub use body::PhysicalMaterial;
 pub use body::PlanStats;
 pub use body::PointClass;
 pub use body::RayPick;
@@ -333,7 +355,9 @@ pub use body::open_stretches_among;
 pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
-pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
+pub use body::transformed_plan;
+pub use body::{CurvedFaces, FaceModes, PlanarFaces};
+pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
@@ -355,8 +379,10 @@ pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
+pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
+pub use build::half_planes_about;
 pub use build::level_on_plane;
 pub use build::offset_loop;
 pub use build::path_nearest;
@@ -398,12 +424,14 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
+pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::body_distance;
+pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
@@ -427,6 +455,13 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use face_debug::BlendKind;
+pub use face_debug::CurveKind;
+pub use face_debug::FaceDebug;
+pub use face_debug::FaceKind;
+pub use face_debug::SplineNet;
+pub use face_debug::face_debug;
+pub use face_debug::face_kinds;
 pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
@@ -510,10 +545,15 @@ pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
+pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
+pub use ops::behind_planes_with;
 pub use ops::half_space;
+pub use ops::half_space_body_sized;
+pub use ops::half_space_body_sized_with;
+pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
@@ -567,8 +607,6 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-#[cfg(feature = "backend-loopback")]
-pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -598,7 +636,10 @@ pub use solidcore_tess::GuidedMesh;
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
+pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
+/// What [`fillet_overflow_scope`] holds.
+pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -612,6 +653,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -620,14 +662,18 @@ pub use solidcraft_smlib::profiled;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
+pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_crossing::SolidcoreStepCrossing;
+pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -641,10 +687,12 @@ pub use step_in::LeftOut;
 pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
+pub use step_in::ReadPmi;
 pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
+pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
@@ -660,6 +708,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
@@ -674,6 +723,7 @@ pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
+pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
@@ -692,6 +742,7 @@ pub use step_out::PmiQualifier;
 pub use step_out::PmiSize;
 pub use step_out::PmiTolerance;
 pub use step_out::PmiToleranceKind;
+pub use step_out::PmiVertex;
 pub use step_out::PmiZone;
 pub use step_out::StepExport;
 pub use step_out::StepHeader;
@@ -707,6 +758,7 @@ pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
+pub use surface_extend::extend_surface_growing_target;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -714,7 +766,10 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
+pub use surface_kind::RimCircle;
+pub use surface_kind::RoundFeature;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -724,16 +779,19 @@ pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
 pub use surface_kind::faces_about_axis;
+pub use surface_kind::like_features;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::rim_circle;
 pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
+pub use surface_kind::weld_section_ends;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -742,7 +800,9 @@ pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_with;
+pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
+pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
@@ -788,7 +848,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
@@ -798,6 +858,7 @@ pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
+pub use tolerance_heal::SeamHeal;
 pub use tolerance_heal::ToleranceHeal;
 pub use tolerance_heal::heal_curve_cusps;
 pub use tolerance_heal::heal_preference_for_tests;
@@ -824,8 +885,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
@@ -912,7 +975,7 @@ impl Cause for solidcraft_smlib::CheckReport {}
 impl Cause for solidcraft_smlib::export::ExportError {}
 impl Cause for solidcore_record::brep::history::Failed {}
 impl Cause for solidcore_ops::pcurve::Error {}
-impl Cause for solidcraft_kernel_services::brep::eval::Error {}
+impl Cause for solidcore_ops::eval_surface::EvalError {}
 impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
@@ -1055,108 +1118,10 @@ mod tests;
 #[cfg(test)]
 mod trimmed_face_mesh_tests;
 
-// A second kernel compiled in beside solidcore, for measurement (`backend-occt`): choosing it.
+// Open CASCADE compiled in beside solidcore, for measurement (`backend-occt`): the exchange the
+// router's `foreign` calls when it chooses that kernel.
 #[cfg(feature = "backend-occt")]
-pub use route::foreign;
-
-/// The selected geometry backend for this process, including the opt-in measurement backend and
-/// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
-/// caches it writes are its own, never solidcore's.
-pub fn active_backend() -> &'static str {
-    #[cfg(feature = "backend-occt")]
-    {
-        foreign::kernel().name()
-    }
-    #[cfg(not(feature = "backend-occt"))]
-    {
-        #[cfg(feature = "backend-loopback")]
-        if loopback::on() {
-            return loopback::NAME;
-        }
-        "solidcore"
-    }
-}
-
-/// Which kernels make this process's bodies, as a bug report, a crash report and the
-/// diagnostics record it (`docs/design/kernel-layer.md` §5, "Bug and crash reports record the
-/// kernel too"), the default route included: so triage knows which kernel made a body.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct KernelRoute {
-    /// The route in words: "all solidcore" on the route every build we ship runs, else which
-    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
-    pub route: String,
-    /// Each kernel on the route by name, with its version (the app's, for solidcore and the
-    /// kernels the router builds in; the commit the report gives names their source).
-    pub versions: std::collections::BTreeMap<String, String>,
-}
-
-impl KernelRoute {
-    /// One line of a report's text: `Kernel: all solidcore (solidcore 0.57.0)`.
-    pub fn line(&self) -> String {
-        let versions: Vec<String> = self.versions.iter().map(|(name, version)| format!("{name} {version}")).collect();
-        format!("Kernel: {} ({})", self.route, versions.join(", "))
-    }
-}
-
-/// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
-/// composition root registered, if any.
-pub fn kernel_route() -> KernelRoute {
-    let built_in = env!("CARGO_PKG_VERSION").to_owned();
-    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
-    let backend = active_backend();
-    if backend != "solidcore" {
-        versions.insert(backend.to_owned(), built_in);
-    }
-    let routed = solidcraft_kernel_api::asked::route();
-    let route = match route::held_kernel::registered() {
-        Some((name, version)) => {
-            versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            // The route in words (which operations go where), its rest on this backend.
-            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
-            match words.strip_suffix("solidcore the rest") {
-                Some(head) => format!("{head}{backend} the rest"),
-                None => words,
-            }
-        }
-        None if backend == "solidcore" => "all solidcore".to_owned(),
-        // The loopback holds every body; Open CASCADE takes only the operations it supports.
-        None if backend == "loopback" => backend.to_owned(),
-        None => format!("{backend} first, solidcore the rest"),
-    };
-    KernelRoute { route, versions }
-}
-
-/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
-/// operation not on solidcore by name, `*` for the kernel asked first for the rest
-/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
-/// design built on it records nothing; a backend the router runs itself (the loopback, Open
-/// CASCADE) is `*` then.
-pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
-    let spelling = solidcraft_kernel_api::asked::route().spelling();
-    match active_backend() {
-        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
-        _ => spelling,
-    }
-}
-
-/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
-/// solidcore` for an empty one.
-pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
-    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
-}
-
-/// The backend whose persistent geometry caches can be trusted. An experimental
-/// process that explicitly changes kernels cannot safely label older geometry.
-pub fn persistent_cache_backend() -> Option<&'static str> {
-    #[cfg(feature = "backend-occt")]
-    {
-        foreign::cache_kernel().map(|k| k.name())
-    }
-    #[cfg(not(feature = "backend-occt"))]
-    {
-        Some(active_backend())
-    }
-}
+pub mod occt_exchange;
 
 /// Shared compile-time input: `tests/step-regressions/block_edge_off_its_face.step`.
 pub const STEP_BLOCK_EDGE_OFF_ITS_FACE: &str =

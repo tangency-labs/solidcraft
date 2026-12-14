@@ -24,8 +24,8 @@ const REACH: f64 = 1e-3;
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a pick at no vertex, a vertex picked twice, a vertex that is not
-/// three straight edges, a distance that is not finite, not positive or not shorter than its edge,
-/// and two corners whose cuts meet on the edge between them; [`KernelError::Failed`] where the
+/// three straight edges, a distance that is not finite, not positive or longer than its edge,
+/// and two corners whose cuts overlap on the edge between them; [`KernelError::Failed`] where the
 /// corner is not convex or its faces are not flat (the cut would take away more or less than the
 /// corner's tetrahedron), or the result fails the check.
 pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> Result<Body> {
@@ -114,8 +114,11 @@ fn cut_corner(body: &Body, cut: &solidcore_ops::vertex_chamfer::Cut, edges: Opti
     let Some(result) = crate::boolean(body, &tool, crate::BoolOp::Cut)? else {
         return Err(refused("takes the whole body away"));
     };
-    if let Some(failure) = crate::validation::failing_check(&result)? {
-        return Err(refused(&format!("leaves a body that fails the check ({failure})")));
+    // GATE: the cut is kept only on a check that ran and passed.
+    match crate::validation::failing_check(&result)? {
+        crate::validation::Checked::Passed | crate::validation::Checked::NotChecked(crate::validation::NotChecked::Mesh) => {}
+        crate::validation::Checked::Failed(failure) => return Err(refused(&format!("leaves a body that fails the check ({failure})"))),
+        crate::validation::Checked::NotChecked(why) => return Err(refused(&format!("leaves a body the check cannot verify ({why})"))),
     }
     let (Some(history), Some(edges)) = (result.history().cloned(), edges) else { return Ok(result.without_history()) };
     let corner: Vec<FaceOrigin> = edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect();

@@ -1,0 +1,1 @@
+offset: Move Face and Draft cut walls that meet from one face's crossings through to another's (a bore moved through a side leaves a slot), and a local operation's loop crossings are polished onto the edge curves (#32075)

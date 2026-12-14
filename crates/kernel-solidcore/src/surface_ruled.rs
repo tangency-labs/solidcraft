@@ -20,13 +20,14 @@
 //! edge's own curve as a NURBS where it stands on the body), and the faces are stitched by SMLib
 //! along the side edges they share.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
@@ -245,7 +246,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             *count.entry(*i).or_default() += 1;
         }
     }
-    let surfaces: Vec<Option<SurfaceEval>> = rec.faces.iter().map(|f| SurfaceEval::new(f.parameters()).ok()).collect();
+    let surfaces: Vec<Option<ExactSurface>> = rec.faces.iter().map(|f| ExactSurface::new(f.parameters()).ok()).collect();
     let normal = |face: usize, p: Vec3| normal_at(surfaces.get(face)?.as_ref()?, body.face_forward(face), p);
     // The face each edge takes its directions from: the picked face where it borders the edge,
     // carried on along the chain to the faces meeting it smoothly (a cylinder's halves); with no
@@ -303,7 +304,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
         let forward = body.face_forward(face);
         sides.push((surface, forward, along == forward));
     }
-    fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[(&'a SurfaceEval, bool, bool)], field: &'a Field) -> Vec<Rulings<'a>> {
+    fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[(&'a ExactSurface, bool, bool)], field: &'a Field) -> Vec<Rulings<'a>> {
         bases.iter().zip(sides).map(|(base, &(face, forward, face_left))| Rulings { base, face, forward, face_left, field }).collect()
     }
     let sampled: Vec<Sampled> = rulings_on(&bases, &sides, &field).iter().map(|r| Sampled::of(r, eps)).collect::<Result<_>>()?;
@@ -339,7 +340,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                 && sampled
                     .get(k)
                     .zip(sampled.get(next))
-                    .is_some_and(|(a, b)| a.last.1.dot(b.first.1) > (1e-3f64).cos() && (a.last.3 - b.first.3).len() <= SAME_RULING)
+                    .is_some_and(|(a, b)| a.last.1.dot(b.first.1) > (1e-3f64).det_cos() && (a.last.3 - b.first.3).len() <= SAME_RULING)
         })
         .collect();
     let corner = |r: &Reading| r.0 + r.3 * d;
@@ -436,7 +437,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
 
 /// The unit normal of a face (its surface, used along its natural normal when `forward`) at its
 /// surface's point nearest `p`.
-fn normal_at(surface: &SurfaceEval, forward: bool, p: Vec3) -> Option<Vec3> {
+fn normal_at(surface: &ExactSurface, forward: bool, p: Vec3) -> Option<Vec3> {
     let [u, v] = surface.project(p, None, f64::INFINITY)?;
     let (_, su, sv) = surface.derivs(u, v)?;
     let n = su.cross(sv).normalized()?;
@@ -541,8 +542,8 @@ fn conic(frame: &b::Frame, radii: [f64; 2], [t0, t1]: [f64; 2]) -> CurveN<4> {
     let (o, x, y) = (v(frame.origin), v(frame.x_axis), v(frame.y_axis));
     let m = ((t1 - t0) / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
     let step = (t1 - t0) / m as f64;
-    let w = (step / 2.0).cos();
-    let at = |a: f64, s: f64| o + x * (radii[0] * a.cos() * s) + y * (radii[1] * a.sin() * s);
+    let w = (step / 2.0).det_cos();
+    let at = |a: f64, s: f64| o + x * (radii[0] * a.det_cos() * s) + y * (radii[1] * a.det_sin() * s);
     let h = |p: Vec3, w: f64| [p.x * w, p.y * w, p.z * w, w];
     let (mut ctrl, mut knots) = (vec![h(at(t0, 1.0), 1.0)], vec![t0; 3]);
     for j in 0..m {
@@ -617,7 +618,7 @@ type Reading = (Vec3, Vec3, Vec3, Vec3);
 /// whether it is used along its natural normal, whether it lies left of the edge) and the field.
 struct Rulings<'a> {
     base: &'a CurveN<4>,
-    face: &'a SurfaceEval,
+    face: &'a ExactSurface,
     forward: bool,
     face_left: bool,
     field: &'a Field,
@@ -907,7 +908,7 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
                 let t = a + (z - a) * (q as f64 + 0.5) / FAIR_PER_SPAN as f64;
                 let f = (t - t0) / (t1 - t0);
                 let s = far.speed(f);
-                let w = W_FAIR * length.powi(3) * s * (z - a) / FAIR_PER_SPAN as f64;
+                let w = W_FAIR * length.det_powi(3) * s * (z - a) / FAIR_PER_SPAN as f64;
                 sys.row(&terms(t, 2, 1.0 / (s * s))?, Vec3::ZERO, w);
             }
         }
@@ -938,7 +939,7 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
                 match (fars.get(side).and_then(Option::as_ref), exact.get(side).and_then(Option::as_ref)) {
                     (Some(far), _) => {
                         let f = if at_end { 1.0 } else { 0.0 };
-                        let scale = sign / far.speed(f).powi(order as i32);
+                        let scale = sign / far.speed(f).det_powi(order as i32);
                         let basis =
                             rational_basis(far.rulings.base, far.param(f)).ok_or_else(|| KernelError::Failed("ruled surface: a joint".into()))?;
                         for (i, r) in basis {
@@ -956,7 +957,7 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
                             let h = top.ctrl.get(i).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
                             known += Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) * r[order];
                         }
-                        target -= known * (sign / speed.powi(order as i32));
+                        target -= known * (sign / speed.det_powi(order as i32));
                     }
                     (None, None) => {}
                 }
@@ -1010,7 +1011,7 @@ impl Field {
                 if w.dot(out + n) < 0.0 {
                     w = w * -1.0;
                 }
-                r * angle.cos() + w * angle.sin()
+                r * angle.det_cos() + w * angle.det_sin()
             }
             RuledMode::Direction(v) => v,
         };
@@ -1160,7 +1161,7 @@ impl Strip {
         };
         let angle_to = |p: Vec3| {
             let (a, b) = (flat(bs), flat(p));
-            a.cross(b).dot(axis).atan2(a.dot(b))
+            a.cross(b).dot(axis).det_atan2(a.dot(b))
         };
         // The turn to the end, the way the edge runs (through its middle); a closed arc is a turn.
         let half = angle_to(pm);
@@ -1426,7 +1427,7 @@ impl Joint {
             .or_else(|| ea.ruling.cross(eb.ruling).normalized())
             .ok_or_else(|| refuse("the strips turn back on each other"))?;
         let (pa, pb) = (flat(ea.ruling, axis), flat(eb.ruling, axis));
-        let turn = pa.cross(pb).dot(axis).atan2(pa.dot(pb));
+        let turn = pa.cross(pb).dot(axis).det_atan2(pa.dot(pb));
         let (axis, turn) = if turn < 0.0 { (axis * -1.0, -turn) } else { (axis, turn) };
         if !(turn > 1e-9 && turn < std::f64::consts::PI - 1e-6) {
             return Err(refuse("the strips turn back on each other"));
@@ -1487,6 +1488,7 @@ impl Joint {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::collections::HashMap;
     use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -1524,7 +1526,7 @@ mod tests {
             .edges
             .iter()
             .filter(|e| {
-                let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+                let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
                 on(c.point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
             })
             .count()
@@ -1539,8 +1541,8 @@ mod tests {
     fn a_straight_edge_in_every_mode() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let (edge, top, front) = ([Vec3::new(5.0, 0.0, 10.0)], Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
-        let (s30, c30) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
-        let (s10, c10) = (10f64.to_radians().sin(), 10f64.to_radians().cos());
+        let (s30, c30) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
+        let (s10, c10) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
         let cases: [(Ruled, Vec3, Vec3); 7] = [
             // Up the top's normal.
             (ruled(RuledMode::Normal, 4.0, top), Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 0.0, 14.0)),
@@ -1683,7 +1685,7 @@ mod tests {
         let cup = crate::boolean(&b, &tool, crate::BoolOp::Cut).unwrap().unwrap();
         let z = 50.0 - (1600.0f64 - 0.0).sqrt();
         let (rim, side, cut) = ([Vec3::new(0.0, -14.0, z)], Vec3::new(0.0, -14.0, 5.0), Vec3::new(0.0, 0.0, z));
-        let want = 3.0 * 80.0 * (14.0f64 / 40.0).asin();
+        let want = 3.0 * 80.0 * (14.0f64 / 40.0).det_asin();
         for r in [ruled(RuledMode::Normal, 3.0, side), ruled(RuledMode::Tangent, 3.0, cut)] {
             let s = ruled_surface(&cup, &rim, &r).unwrap();
             assert!(rel(area(&s), want) < 2e-3, "{r:?}: {} vs {want}", area(&s)); // (measured on meshes)
@@ -1753,7 +1755,7 @@ mod tests {
     /// (half axes 120 × 100, 142 × 130, 115 × 90, to the angle 1.2), whose edge lies in no plane.
     #[test]
     fn a_far_curve_is_smooth_where_its_edge_repeats_a_knot() {
-        let at = |x: f64, [ry, rz]: [f64; 2], a: f64| Vec3::new(x, ry * a.sin(), rz * a.cos());
+        let at = |x: f64, [ry, rz]: [f64; 2], a: f64| Vec3::new(x, ry * a.det_sin(), rz * a.det_cos());
         // One-sided tangents of a curve at its parameter `t`: just before and just after.
         let sides = |c: &CurveN<4>, t: f64| -> (Vec3, Vec3) {
             let [t0, t1] = range(c);
