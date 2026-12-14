@@ -3808,8 +3808,8 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
 }
 
 /// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
-/// paint the same meshes moved as far as the drag has gone, which is what stroking its marks there
-/// paints, and nothing of what stays put (#30731).
+/// paint the same meshes moved as far as the drag has gone, as one picture of them (#30733), which
+/// shows what stroking its marks there paints, and nothing of what stays put (#30731).
 #[test]
 fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
@@ -3868,15 +3868,181 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
         marks.paint_some(painter, &moved, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(only), true)
     });
     let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(stroked);
-    let fresh: Vec<[f32; 2]> = primitives
-        .iter()
-        .filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None })
-        .flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]))
-        .collect();
-    assert_eq!(fresh.len(), second.len());
-    assert!(fresh.iter().zip(&second).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "what stroking it there paints");
+    let fresh: Vec<egui::Mesh> =
+        primitives.into_iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = p.primitive { Some(mesh) } else { None }).collect();
+    // The drag paints its marks as a picture (#30733): the moved frame shows what stroking them there
+    // paints when the picture, set at its whole-pixel offset, holds the pixels of those meshes. The
+    // picture as the drag draws it is read back from its upload, drawn again from the kept meshes.
+    if let Some(ink) = marks.dragged.lock().unwrap().as_mut() {
+        ink.picture = None;
+    }
+    let out =
+        ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_dragged(ui.painter(), &moved, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED));
+    let (origin, size) = marks.dragged.lock().unwrap().as_ref().and_then(|ink| ink.picture.as_ref().map(|p| (p.origin, p.size))).unwrap();
+    let uploaded = out.textures_delta.set.values().flatten().find_map(|delta| {
+        let egui::ImageData::Color(image) = &delta.image;
+        (image.size == size).then(|| image.pixels.clone())
+    });
+    let picture = uploaded.expect("the drag's picture is uploaded");
+    // Moved 5 mm, 50 whole pixels.
+    let there = picture_of(&fresh, [origin[0] + 50, origin[1]], size, 1.0);
+    let differ = there.iter().zip(&picture).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "what stroking it there paints: {differ} of {} pixels differ", picture.len());
 }
 
+/// A drag paints what it moves as one picture when the GPU takes a texture that size: every frame
+/// sends four corners, moved as far as the drag has gone, and the picture is drawn once (#30733).
+#[test]
+fn a_dragged_object_is_painted_as_one_picture_when_it_fits() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let drag = |at: &OnScreen| {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        })
+        .shapes;
+        textured(&shapes)
+    };
+    let first = drag(&at);
+    let [(picture, area)] = first.as_slice() else { panic!("one picture: {first:?}") };
+    assert_eq!(picture.vertices.len(), 4, "one rectangle");
+    // The parts list's ring, 40 to 70 mm, half a millimetre wide and feathered a pixel.
+    assert!(area.min.x <= 397.0 && area.max.x >= 703.0, "the picture holds the whole ring: {area:?}");
+    assert!(area.min.x >= 380.0, "and not the view's ring: {area:?}");
+    let moved = drag(&OnScreen { target: Vec2::new(-5.0, 0.0), ..at });
+    let [(same, there)] = moved.as_slice() else { panic!("one picture: {moved:?}") };
+    assert_eq!((same.texture_id, same.vertices.len()), (picture.texture_id, 4), "the same picture, not drawn again");
+    assert!((there.min.x - area.min.x - 50.0).abs() < 1e-3, "moved 5 mm, 50 points: {area:?} to {there:?}");
+}
+
+/// A drag whose picture would be larger than the GPU takes paints its meshes, moved as far as the
+/// drag has gone, as before pictures (#30733).
+#[test]
+fn a_drag_too_large_for_the_gpus_textures_paints_its_meshes() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 120.0, 0.0), Vec2::new(x + 120.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(200.0, 100.0),
+        groups: vec![Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // A GPU whose textures are at most 1024 pixels a side (egui's own least: its font atlas needs that much): the
+    // ring's picture would be about 1205 wide.
+    let drag = |at: &OnScreen| {
+        let input = egui::RawInput { max_texture_side: Some(1024), ..Default::default() };
+        let shapes = frame_on(&ctx, input, |ui| marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)).shapes;
+        assert!(textured(&shapes).is_empty(), "no picture");
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.map(|mesh| (mesh.vertices.len(), mesh.calc_bounds())).collect::<Vec<_>>()
+    };
+    let first = drag(&at);
+    assert!(first.iter().map(|(n, _)| n).sum::<usize>() > 4, "the ring's meshes, not a rectangle: {first:?}");
+    let moved = drag(&OnScreen { target: Vec2::new(-5.0, 0.0), ..at });
+    assert_eq!(moved.len(), first.len());
+    for ((n, a), (m, b)) in first.iter().zip(&moved) {
+        assert_eq!(n, m, "the same meshes");
+        assert!((b.min.x - a.min.x - 50.0).abs() < 1e-3, "moved 5 mm, 50 points: {a:?} to {b:?}");
+    }
+}
+
+/// A drag's picture holds what its meshes paint: a pixel is covered when its centre lies inside a
+/// triangle, a centre on an edge counts for one triangle only (top and left edges), the corners'
+/// colours are interpolated at the centre, and each triangle is blended over the ones before (#30733).
+#[test]
+fn a_drag_picture_holds_the_pixels_its_meshes_paint() {
+    use egui::epaint::Vertex;
+    let mesh = |corners: &[([f32; 2], Color32)], indices: &[u32]| egui::Mesh {
+        vertices: corners.iter().map(|&([x, y], color)| Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color }).collect(),
+        indices: indices.to_vec(),
+        ..Default::default()
+    };
+    // A half-transparent square from 0.5 to 2.5 pixels, two triangles on one diagonal through the
+    // centre of pixel (1, 1): pixels 0 and 1 each way, the diagonal's pixels painted once.
+    let half = Color32::from_rgba_premultiplied(100, 0, 0, 128);
+    let square = mesh(&[([0.5, 0.5], half), ([2.5, 0.5], half), ([2.5, 2.5], half), ([0.5, 2.5], half)], &[0, 1, 2, 0, 2, 3]);
+    let pixels = picture_of([&square], [0, 0], [4, 4], 1.0);
+    for y in 0..4 {
+        for x in 0..4 {
+            let want = if x < 2 && y < 2 { half } else { Color32::TRANSPARENT };
+            assert_eq!(pixels[y * 4 + x], want, "pixel ({x}, {y})");
+        }
+    }
+    // A ramp from clear to white across four pixels: the colour at each centre.
+    let ramp = mesh(
+        &[([0.0, 0.0], Color32::TRANSPARENT), ([4.0, 0.0], Color32::WHITE), ([4.0, 1.0], Color32::WHITE), ([0.0, 1.0], Color32::TRANSPARENT)],
+        &[0, 1, 2, 0, 2, 3],
+    );
+    let pixels = picture_of([&ramp], [0, 0], [4, 1], 1.0);
+    assert_eq!(pixels.iter().map(|p| p.a()).collect::<Vec<_>>(), [32, 96, 159, 223], "the ramp at the pixel centres");
+    // Red, then half-transparent blue over it; points at two pixels a point, the picture's corner
+    // at pixel (2, 2).
+    let red = mesh(&[([1.0, 1.0], Color32::RED), ([3.0, 1.0], Color32::RED), ([1.0, 3.0], Color32::RED)], &[0, 1, 2]);
+    let blue = Color32::from_rgba_premultiplied(0, 0, 128, 128);
+    let over = mesh(&[([1.0, 1.0], blue), ([3.0, 1.0], blue), ([1.0, 3.0], blue)], &[0, 1, 2]);
+    let pixels = picture_of([&red, &over], [2, 2], [2, 2], 2.0);
+    assert_eq!(pixels[0], Color32::from_rgba_premultiplied(127, 0, 128, 255), "blue over red");
+}
+
+/// A drag that brings ink outside the picture on screen draws the picture again where the drag
+/// is now, so what it moves isn't cut off (#30733).
+#[test]
+fn a_drag_past_its_picture_draws_it_again() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // A parts list 1 m long, a square every 10 mm; the canvas shows 100 mm of it.
+    let scene = Scene {
+        size_mm: Vec2::new(1000.0, 100.0),
+        groups: vec![Group { object: 2, kind: ObjectKind::PartsList, items: (0..100).map(|i| square(f64::from(i) * 10.0)).collect() }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let clip = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 1000.0));
+    let visible = Aabb2 { min: Vec2::new(-1e4, -1e4), max: Vec2::new(1e4, 1e4) };
+    let drag = |at: &OnScreen| {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_dragged(&ui.painter().with_clip_rect(clip), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        })
+        .shapes;
+        textured(&shapes)
+    };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let first = drag(&at);
+    let [(picture, area)] = first.as_slice() else { panic!("one picture: {first:?}") };
+    assert!(area.max.x < 5000.0, "the picture holds what the canvas shows and a little more, not the whole list: {area:?}");
+    // Dragged 500 mm left: the list's 500 to 600 mm show on the canvas now.
+    let far = drag(&OnScreen { target: Vec2::new(500.0, 0.0), ..at });
+    let [(again, there)] = far.as_slice() else { panic!("one picture: {far:?}") };
+    assert_ne!(again.texture_id, picture.texture_id, "a new picture");
+    assert!(there.min.x <= 0.0 && there.max.x >= 1000.0, "it covers the canvas: {there:?}");
+}
 /// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
 /// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
 /// half off the canvas isn't sent every frame.

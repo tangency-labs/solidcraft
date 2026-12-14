@@ -1294,7 +1294,20 @@ struct KeptInk {
     runs: Vec<InkRun>,
     /// The meshes of the runs made so far, as [`InkRun::lines`] and [`InkRun::fills`] index them.
     meshes: Vec<egui::Shape>,
+    /// A drag's marks drawn as one picture ([`Marks::paint_picture`]).
+    picture: Option<InkPicture>,
 }
+
+/// Kept marks drawn into a texture: its top-left pixel and its size, in physical pixels on the
+/// screen as at [`KeptInk::made_at`].
+struct InkPicture {
+    origin: [i32; 2],
+    size: [usize; 2],
+    texture: egui::TextureHandle,
+}
+
+/// The most pixels a drag's picture holds (64 MiB): a larger one paints the meshes instead.
+const PICTURE_PIXELS: usize = 1 << 24;
 
 /// Marks next to each other in the sheet's order and on the paper, by group and mark index, and
 /// where they lie on screen at [`KeptInk::made_at`].
@@ -1457,7 +1470,7 @@ impl Marks {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false);
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, false);
     }
 
     /// Paints the marks `only` picks (every mark without it) from `kept`, made anew when it was kept
@@ -1465,6 +1478,7 @@ impl Marks {
     /// meet `visible`, each tessellated the first time it shows, moved as far as the sheet has moved
     /// since. Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints
     /// them in.
+    /// With `as_picture`, the runs are painted as one picture when it fits ([`Self::paint_picture`]).
     #[allow(clippy::too_many_arguments)]
     fn paint_kept(
         &self,
@@ -1476,6 +1490,7 @@ impl Marks {
         ppp: f32,
         only: Option<Only<'_>>,
         skip_callouts: bool,
+        as_picture: bool,
     ) {
         let options = painter.ctx().tessellation_options(|options| *options);
         let key = InkKey {
@@ -1486,18 +1501,47 @@ impl Marks {
             options,
         };
         if kept.as_ref().is_none_or(|ink| ink.key != key) {
-            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new() });
+            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
         // Whole physical pixels, so lines the tessellator put on pixels stay on them.
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
-        let screen = at.rect(&visible);
         let clip = painter.clip_rect().translate(-by);
+        if as_picture {
+            if self.paint_picture(ink, painter, clip, by, colours, ppp, options) {
+                return;
+            }
+            ink.picture = None;
+        }
+        let shown = self.made_runs(ink, at.rect(&visible).translate(-by), clip, colours, ppp, options);
+        let painted = in_order(&ink.meshes, &shown);
+        if by == egui::Vec2::ZERO {
+            painter.extend(painted.cloned());
+        } else {
+            painter.extend(painted.cloned().map(|mut mesh| {
+                mesh.translate(by);
+                mesh
+            }));
+        }
+    }
+
+    /// The runs of `ink` that meet `area`, each tessellated within `clip` the first time it shows, or
+    /// again when its meshes were made within another clip that cut it (both on the screen as at
+    /// [`KeptInk::made_at`]).
+    fn made_runs(
+        &self,
+        ink: &mut KeptInk,
+        area: Rect,
+        clip: Rect,
+        colours: [Color32; 5],
+        ppp: f32,
+        options: egui::epaint::TessellationOptions,
+    ) -> Vec<MadeRun> {
         let hair = 1.0 / ppp.max(0.1);
         let mut shown = Vec::new();
         for run in &mut ink.runs {
-            if !run.area.translate(by).intersects(screen) {
+            if !run.area.intersects(area) {
                 continue;
             }
             let made = match &run.made {
@@ -1517,18 +1561,49 @@ impl Marks {
             };
             shown.push(made);
         }
-        let meshes = &ink.meshes;
-        let lines = shown.iter().map(|made| made.lines.clone());
-        let order = lines.chain(shown.iter().map(|made| made.fills.clone()));
-        let painted = order.flat_map(|range| meshes.get(range).unwrap_or_default());
-        if by == egui::Vec2::ZERO {
-            painter.extend(painted.cloned());
-        } else {
-            painter.extend(painted.cloned().map(|mut mesh| {
-                mesh.translate(by);
-                mesh
-            }));
+        shown
+    }
+
+    /// Paints `ink` as one textured rectangle moved `by`, so each frame of a drag sends four corners
+    /// rather than every mesh (#30733). The picture is drawn from the runs' meshes as the GPU draws
+    /// them ([`picture_of`]), over the ink that `clip` shows grown a quarter of the clip each way, and
+    /// drawn again once the drag shows ink outside it. False, painting nothing, when the GPU or
+    /// [`PICTURE_PIXELS`] takes no picture of even what `clip` shows.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_picture(
+        &self,
+        ink: &mut KeptInk,
+        painter: &egui::Painter,
+        clip: Rect,
+        by: egui::Vec2,
+        colours: [Color32; 5],
+        ppp: f32,
+        options: egui::epaint::TessellationOptions,
+    ) -> bool {
+        let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return true };
+        let need = bounds.intersect(clip);
+        if !need.is_positive() {
+            return true;
         }
+        let max_side = painter.ctx().input(|i| i.max_texture_side);
+        let Some(needed) = pixel_window(need, ppp, max_side) else { return false };
+        if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed)) {
+            let grown = need.expand2(clip.size() * 0.25).intersect(bounds);
+            let (origin, size) = pixel_window(grown, ppp, max_side).unwrap_or(needed);
+            let area = picture_area(origin, size, ppp);
+            let shown = self.made_runs(ink, area, area, colours, ppp, options);
+            let meshes = in_order(&ink.meshes, &shown).filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(&**mesh) } else { None });
+            let image = egui::ColorImage::new(size, picture_of(meshes, origin, size, ppp));
+            let texture = painter.ctx().load_texture("sheet-drag-picture", image, egui::TextureOptions::NEAREST);
+            ink.picture = Some(InkPicture { origin, size, texture });
+        }
+        if let Some(picture) = &ink.picture {
+            let mut mesh = egui::Mesh::with_texture(picture.texture.id());
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            mesh.add_rect_with_uv(picture_area(picture.origin, picture.size, ppp).translate(by), uv, Color32::WHITE);
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        true
     }
 
     /// The marks `only` picks (every mark without it), pictures left out, in runs for [`KeptInk`]:
@@ -1658,7 +1733,7 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, true);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -1825,6 +1900,96 @@ fn round_line(shapes: &mut Vec<egui::Shape>, points: &[Pos2], closed: bool, stro
     if let Some(end) = runs.last().filter(|run| !run.closed && run.points.len() > 1).and_then(|run| run.points.last()) {
         shapes.push(egui::Shape::circle_filled(on_screen(end), r, stroke.color));
     }
+}
+
+/// The kept meshes of `shown` in the order [`Marks::paint_some`] paints them: every run's lines, then
+/// every run's fills.
+fn in_order<'a>(meshes: &'a [egui::Shape], shown: &'a [MadeRun]) -> impl Iterator<Item = &'a egui::Shape> {
+    let lines = shown.iter().map(|made| made.lines.clone());
+    let order = lines.chain(shown.iter().map(|made| made.fills.clone()));
+    order.flat_map(|range| meshes.get(range).unwrap_or_default())
+}
+
+/// The physical pixels `area` (points) touches at `ppp`: the top-left pixel and the size. None when
+/// a side is longer than `max_side` or the whole is over [`PICTURE_PIXELS`].
+fn pixel_window(area: Rect, ppp: f32, max_side: usize) -> Option<([i32; 2], [usize; 2])> {
+    let (min, max) = ((area.min.to_vec2() * ppp).floor(), (area.max.to_vec2() * ppp).ceil());
+    let size = max - min;
+    if !(min.x.is_finite() && min.y.is_finite() && size.x >= 1.0 && size.y >= 1.0) {
+        return None;
+    }
+    let [w, h] = [size.x as usize, size.y as usize];
+    (w <= max_side && h <= max_side && w.saturating_mul(h) <= PICTURE_PIXELS).then_some(([min.x as i32, min.y as i32], [w, h]))
+}
+
+/// Whether the pixels from `origin` of `size` hold the window `inner` (a [`pixel_window`]).
+fn holds(origin: [i32; 2], size: [usize; 2], inner: ([i32; 2], [usize; 2])) -> bool {
+    let (o, s) = inner;
+    (0..2).all(|i| o[i] >= origin[i] && i64::from(o[i]) + s[i] as i64 <= i64::from(origin[i]) + size[i] as i64)
+}
+
+/// The rectangle, in points at `ppp`, of the pixels from `origin` of `size`.
+fn picture_area(origin: [i32; 2], size: [usize; 2], ppp: f32) -> Rect {
+    let min = Pos2::new(origin[0] as f32, origin[1] as f32) / ppp;
+    Rect::from_min_size(min, egui::vec2(size[0] as f32, size[1] as f32) / ppp)
+}
+
+/// The pixels `meshes` paint, in order, into a clear picture `size` pixels wide and high whose
+/// top-left pixel is `origin` (physical pixels at `ppp`), as egui's GPU renderer paints them, so the
+/// picture over the sheet is what the meshes over the sheet are, up to 8-bit rounding:
+/// - a triangle covers each pixel whose centre lies inside it; a centre on an edge counts only for a
+///   top or left edge, so two triangles that share an edge cover each pixel on it once;
+/// - its corners' premultiplied colours are interpolated at the centre;
+/// - it is blended "over" what lies below, and kept as 8-bit values.
+///
+/// The meshes are a sheet's marks: their texture is the atlas's white texel, so it isn't sampled.
+fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32; 2], size: [usize; 2], ppp: f32) -> Vec<Color32> {
+    let [width, height] = size;
+    let mut pixels = vec![Color32::TRANSPARENT; width * height];
+    if width == 0 || height == 0 {
+        return pixels;
+    }
+    let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
+    let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
+    // Positive inside a triangle whose corners run so the area is positive.
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
+    // A centre on the edge from p0 to p1 counts when the triangle lies below it (a top edge) or to
+    // its right (a left edge), screen y pointing down.
+    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
+    for mesh in meshes {
+        for &[i, j, k] in mesh.indices.as_chunks::<3>().0 {
+            let corner = |n: u32| mesh.vertices.get(n as usize);
+            let (Some(a), Some(b), Some(c)) = (corner(i), corner(j), corner(k)) else { continue };
+            let (a, mut b, mut c) = ((place(a), rgba(a.color)), (place(b), rgba(b.color)), (place(c), rgba(c.color)));
+            let mut area = edge(a.0, b.0, c.0);
+            if !area.is_finite() || area == 0.0 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+                area = -area;
+            }
+            // The pixels whose centres lie in the triangle's box.
+            let range = |lo: f32, hi: f32, n: usize| ((lo - 0.5).ceil().max(0.0) as usize, ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
+            let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
+            let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
+                    if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
+                        continue;
+                    }
+                    let src: [f32; 4] = std::array::from_fn(|i| (wa * a.1[i] + wb * b.1[i] + wc * c.1[i]) / area / 255.0);
+                    let Some(pixel) = pixels.get_mut(y * width + x) else { continue };
+                    let dst = rgba(*pixel);
+                    let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    *pixel = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
+                }
+            }
+        }
+    }
+    pixels
 }
 
 /// Lets go of the kept meshes no run uses any more (a run made again within a new clip leaves its old
