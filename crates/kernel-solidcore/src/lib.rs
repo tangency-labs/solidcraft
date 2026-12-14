@@ -664,6 +664,7 @@ pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
