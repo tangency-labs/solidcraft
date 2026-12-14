@@ -24660,6 +24660,9 @@ fn source_pattern_transforms(
             }
             let total: f64 = segs.iter().map(seg_len).sum();
             let step = if *extent { if n > 1 { d / (n - 1) as f64 } else { 0.0 } } else { d };
+            if *straight_spacing && step < 0.0 {
+                return Err(DocError::Invalid("straight spacing runs forward along the path; use Flip to go the other way".into()));
+            }
             // Where the original sits along the path: the start point, a distance or a fraction
             // of the path's length (so it keeps its place as the path changes).
             let mut from = match (start_fraction, start) {
@@ -24723,6 +24726,16 @@ fn source_pattern_transforms(
             let from = station(from);
             let (p0, r0) = place(from);
             if *straight_spacing && step > 0.0 {
+                // Copies that follow the path turn from the first chord to their own about the
+                // plane the path lies in, which for a 3D sketch's path is not the sketch's plane.
+                // A path that leaves every plane has no one axis for them to turn about.
+                let normal = if *orient {
+                    kernel::path_plane_normal(&segs, 1e-6).ok_or_else(|| {
+                        DocError::Invalid("copies spaced by a straight line turn with the path only along a path in one plane".into())
+                    })?
+                } else {
+                    normal
+                };
                 // An open path's copies stay on it, unless they are measured from where the
                 // bodies sit, which carry on past its ends.
                 let end = (!closed && !measured).then_some(total);

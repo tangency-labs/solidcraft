@@ -22,6 +22,11 @@ pub const MAX_REACH_STEPS: usize = 64;
 /// growing as they are found, so a huge count is never one huge allocation.
 const MAX_PREALLOCATED: usize = 4096;
 
+/// Probes per step [`next_station`] takes along the path: a point `step` away is looked for every
+/// `step / PROBES_PER_STEP`, so a bend that brings the path back within `step` between two probes
+/// a whole step apart is not stepped over.
+pub const PROBES_PER_STEP: usize = 8;
+
 /// Halvings of the interval [`next_station`] narrows the station down by.
 pub const BISECTIONS: usize = 64;
 
@@ -56,7 +61,9 @@ fn finite(v: Vec3) -> bool {
 
 /// The first distance past `s` whose point is `step` from `s`'s in a straight line, to
 /// `1 / 2^`[`BISECTIONS`] of a step. Along a path a straight line is never longer than the path,
-/// so it is at least `step` further on. `end` is the furthest an open path's points go.
+/// so it is at least `step` further on; from there the path is probed every
+/// `step / `[`PROBES_PER_STEP`] up to the first probe that far away, then bisected. `end` is the
+/// furthest an open path's points go, and its last probe.
 ///
 /// # Errors
 /// [`ChordStepError::PastEnd`] when the path ends before a point `step` away,
@@ -81,6 +88,7 @@ pub fn next_station(
             .ok_or(ChordStepError::Invalid)?;
         Ok(p.distance(at) - step)
     };
+    let probe = step / PROBES_PER_STEP as f64;
     let (mut lo, mut hi) = (s, s + step);
     let mut tries = 0;
     while gap(hi)? < 0.0 {
@@ -89,9 +97,9 @@ pub fn next_station(
             return Err(ChordStepError::PastEnd);
         }
         lo = hi;
-        hi += step;
+        hi = end.map_or(hi + probe, |end| (hi + probe).min(end));
         tries += 1;
-        if tries > MAX_REACH_STEPS {
+        if tries > MAX_REACH_STEPS * PROBES_PER_STEP {
             return Err(ChordStepError::TooTight);
         }
     }
@@ -276,6 +284,28 @@ mod tests {
             chord_copies(end, x, Z, true, 0.0, 5.0, 3, Some(12.0)).map(|c| c.len()),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn a_point_within_reach_between_two_whole_steps_is_found() {
+        // (0,0) to (8,0) to (8,8) to (4,8), 20 long: the point 14 along, (8,6), is 10 from the
+        // start, though the points 10 and 20 along are both nearer than 10.
+        let corners = [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (4.0, 8.0)];
+        let path = move |d: f64| {
+            let mut left = d.clamp(0.0, 20.0);
+            for w in corners.windows(2) {
+                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                let len: f64 = Vec3::new(x1 - x0, y1 - y0, 0.0).distance(Vec3::new(0.0, 0.0, 0.0));
+                if left <= len {
+                    let t = left / len;
+                    return Some(Vec3::new(x0 + t * (x1 - x0), y0 + t * (y1 - y0), 0.0));
+                }
+                left -= len;
+            }
+            Some(Vec3::new(4.0, 8.0, 0.0))
+        };
+        let s = next_station(&path, 0.0, 10.0, Some(20.0)).unwrap();
+        assert!((s - 14.0).abs() < 1e-9, "{s}");
     }
 
     #[test]

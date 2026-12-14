@@ -2480,6 +2480,50 @@ fn path_pattern_straight_spacing_refuses_copies_past_an_open_path_end() {
     assert!(message.contains("past the end of the path"), "{message}");
 }
 
+/// Straight spacing on a 3D sketch's path. The path runs 10 mm along X and then up Z (a 3D sketch
+/// on XY, so the path's plane is XZ, not the sketch's); a ball 5 mm above its start, two copies
+/// 12 mm apart in a straight line: the copy starts at (10, 0, √44) on the second leg. Being the
+/// last, it lies along the path there (+Z), turned in the XZ plane from the first chord's
+/// direction (10, 0, √44) / 12, and the ball turns with it. Turning about the sketch's normal
+/// did not turn it at all: it sat 5 mm straight above the copy's start. A path that leaves every
+/// plane has no one axis to turn about and is refused, and so is a negative straight spacing,
+/// rather than spacing the copies along the path while the dialog says Straight line.
+#[test]
+fn path_pattern_straight_spacing_turns_in_the_path_plane_and_refuses_what_it_cannot_space() {
+    let refusal = |s: &mut Session, params: &Value| {
+        let refused = s.execute("solid.pattern.path", params).map(|_| s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default());
+        match refused {
+            Ok(error) => error,
+            Err(e) => e.to_string(),
+        }
+    };
+    let ball_on_3d_path = |points: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 1, "center": [0, 0, 5], "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let legs = run(&mut s, "sketch.line3d", json!({"points": points}))["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let params = json!({"bodies": ["Ball"], "path_sketch": "Path", "path": legs, "count": 2, "spacing": 12, "orientation": "path", "spacing_measured": "straight"});
+        (s, params)
+    };
+
+    let (mut s, params) = ball_on_3d_path(json!([[0, 0, 0], [10, 0, 0], [10, 0, 10]]));
+    run(&mut s, "solid.pattern.path", params);
+    let z = 44.0_f64.sqrt();
+    let turn = 0.5 * PI - z.det_atan2(10.0);
+    assert_centres(&copy_centres(&mut s, "Ball"), &[[10.0 - 5.0 * turn.det_sin(), 0.0, z + 5.0 * turn.det_cos()]], "turned in the XZ plane");
+
+    let (mut s, params) = ball_on_3d_path(json!([[0, 0, 0], [10, 0, 0], [10, 10, 0], [10, 10, 10]]));
+    let message = refusal(&mut s, &params);
+    assert!(message.contains("only along a path in one plane"), "{message}");
+
+    let mut s = ball_on_half_circle(0.0);
+    let backward = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": -10, "start": "15 * pi", "spacing_measured": "straight"});
+    let message = refusal(&mut s, &backward);
+    assert!(message.contains("use Flip to go the other way"), "{message}");
+}
+
 /// #6054: on a path that leaves its sketch's plane the copies turn with the path's tangent and
 /// keep the original's relation to it. The path runs 10 mm along X and then 10 mm up Z (a 3D
 /// sketch on XY); a ball 5 mm above its start (square to the path, in the plane of its bend)
