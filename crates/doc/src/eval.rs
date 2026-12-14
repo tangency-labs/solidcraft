@@ -384,7 +384,7 @@ impl ModelBody {
         }))
     }
 
-    /// What an offset section draws of this body. Intersect the exact body with the prism of
+    /// What a half or offset section draws of this body. Intersect the exact body with the prism of
     /// the cutting line's kept region ([`Self::section_line`]), enclosing the body in the parent
     /// plane's depth direction. A step no longer than the body's own tolerance is closed first
     /// ([`Self::section_note`] says so); no valid line is refused for its steps.
@@ -4096,6 +4096,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetContour { .. }
+    ) {
+        // Saved sheets made from surfaces predating a cut keeping the left of two equal halves of a
+        // lone panel rebuild once, with the features after them (the chain includes `prev`).
+        "sheet-equal-halves-31750".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -26261,6 +26273,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // one plane (the cut face both halves of a split keep, #31138): either stands for where the
         // extrude ends, and the point on it for where the revolve turns to.
         let hit = match (hit, k, hole_axis) {
+            (None, ..) if f.kind.thread_face_slot(k) => crate::name_lookup::split_thread_face(input, n, from),
             // A hole's To face named on two bodies at its point, on one plane (#31138): either, as
             // only where the axis meets that plane counts. For a hole at sketch points it is the
             // first slot, as such a hole picks no start face.

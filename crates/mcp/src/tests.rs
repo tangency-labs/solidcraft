@@ -1820,6 +1820,56 @@ fn check_parameters_falls_back_per_name_and_says_when_the_restore_failed() {
     assert_eq!(body["measure"]["total"]["volume_mm3"], 12.5, "{body}");
 }
 
+/// A reply that shows a sketch's lost projection (the app's "… is lost; delete the projection or
+/// project it again", meant for a person at the sketch) gets one more text block naming the
+/// commands that mend it; a reply without one is as it was.
+#[test]
+fn a_lost_projection_in_a_reply_comes_with_the_commands_that_mend_it() {
+    let hint = |r: &Value| -> Option<String> {
+        let content = r["result"]["content"].as_array().unwrap();
+        content.iter().skip(1).find_map(|c| c["text"].as_str().filter(|t| t.contains("sketch.repair_link")).map(str::to_string))
+    };
+    let mut s = server();
+    let run = |s: &mut Server, id: &str, params: Value| tool(s, "call_command", json!({"id": id, "params": params}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "body_name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 30, "name": "Guide"}));
+    run(&mut s, "sketch.create", json!({"plane": "Guide", "name": "Outline"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [20, 0, 5], "body": "Block"}]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let healthy = raw_tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    assert_eq!(healthy["result"]["content"].as_array().unwrap().len(), 1, "{healthy}");
+    assert_eq!(hint(&healthy), None);
+
+    // The block's front side drawn again: its face takes a new name, Outline's projection is lost.
+    run(&mut s, "sketch.edit", json!({"sketch": "Base"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    let finished = raw_tool(&mut s, "call_command", json!({"id": "sketch.finish", "params": {}}));
+    let lost = raw_tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    let text = lost["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("is lost; delete the projection or project it again"), "{text}");
+    let h = hint(&lost).unwrap_or_else(|| panic!("no hint: {lost}"));
+    for command in ["sketch.references", "sketch.edit", "sketch.repair_link", "sketch.remove_link", "sketch.update_references"] {
+        assert!(h.contains(command), "{command}: {h}");
+        assert!(solidcraft_engine::command_specs().iter().any(|c| c.id == command), "the hint names a command that exists: {command}");
+    }
+    assert_eq!(lost["result"]["content"].as_array().unwrap().len(), 2, "one hint: {lost}");
+    assert_eq!(hint(&finished).is_some(), finished.to_string().contains("project it again"), "{finished}");
+
+    // An error that is not a lost projection gets none.
+    let other = raw_tool(&mut s, "call_command", json!({"id": "sketch.edit", "params": {"sketch": "Nowhere"}}));
+    assert_eq!(other["result"]["isError"], json!(true), "{other}");
+    assert_eq!(hint(&other), None, "{other}");
+    assert!(solidcraft_engine::doc::mentions_lost_projection("S: 2 projected references are lost: a, b; delete each projection or project it again"));
+    assert!(!solidcraft_engine::doc::mentions_lost_projection("the reference `edge` no longer exists as it was picked; reselect it"));
+}
+
 /// Design properties (#1015) are set through `execute` and come back in `inspect_design`.
 #[test]
 fn design_properties_show_in_inspect_design() {

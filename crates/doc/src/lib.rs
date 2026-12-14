@@ -609,6 +609,12 @@ const LOST_SEVERAL_END: &str = "; delete each projection or project it again";
 /// The projections a lost-projections message lists by name; the rest are counted.
 const LOST_LISTED: usize = 3;
 
+/// The text holds a lost-projections message ([`DocError::LostProjections`]) wherever it sits in
+/// it: a feature's error in a reply, a list of the features that fail.
+pub fn mentions_lost_projection(text: &str) -> bool {
+    text.contains(LOST_ONE) || text.contains(LOST_SEVERAL_END)
+}
+
 /// What a sketch whose projections are lost says ([`DocError::LostProjections`]).
 fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
     let feature = if feature.is_empty() { "this sketch" } else { feature };
