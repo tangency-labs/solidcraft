@@ -4021,6 +4021,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
     }
+    if (matches!(&f.kind, FeatureKind::SurfaceTrim { with: Some(_), .. })
+        || matches!(f.kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. }))
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved mutual trims, surface fillets and surface chamfers in a design with placed bodies,
+        // which cut a surface of another, moved component where it is modelled rather than
+        // where it is shown, rebuild once.
+        "mutual-trim-shown-frame".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SplitFace { tool: None, sketch: Some(_), .. }) {
         // Saved splits by a sketch predating its plane being read where it is shown, for a body
         // of a moved part or a placed body, rebuild once.
@@ -4168,6 +4177,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
+    // it read millimetres before #31221: in a design in other units, a saved feature holding such
+    // a plane rebuilds once, so a design saved before opens showing its saved model and says what
+    // came out differently.
+    if vals.get(DESIGN_LEN).is_some_and(|v| v.v != 1.0) && cached.as_ref().is_some_and(|entry| plane_length_in_design_unit(&entry.1)) {
+        "plane-length-in-design-unit-31221".hash(&mut h);
+    }
     // A stud's or standoff's length like `1 - w` reads its bare number in the design's unit,
     // where it read millimetres before #30852: in a design in other units, a saved hole for such
     // hardware rebuilds once, so the length its sheet keeps is read again and the open says so.
@@ -4206,6 +4222,38 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         }
     }
     h.finish()
+}
+
+/// Whether the feature written as `json` ([`feature_json`]) holds a plane whose offset or origin
+/// is an expression, not a plain number (`1 - w`): one [`val`] reads in the design's unit, as
+/// [`Document::resolve_plane_in`] does. A placed plane's origin, an offset plane's distance and a
+/// plane at an angle's fixed axis origin (one without a `line`), at any depth.
+pub(crate) fn plane_length_in_design_unit(json: &str) -> bool {
+    use serde_json::Value as Json;
+    fn holds(v: &Json) -> bool {
+        match v {
+            Json::Array(items) => items.iter().any(holds),
+            Json::Object(o) => {
+                let expression = |e: &Json| matches!(e, Json::String(s) if !expr::is_literal(s));
+                let reads = |key: &str| match o.get(key) {
+                    Some(Json::Array(coords)) => coords.iter().any(expression),
+                    Some(e) => expression(e),
+                    None => false,
+                };
+                let here = match o.get("type").and_then(Json::as_str) {
+                    Some("placed") => reads("origin"),
+                    Some("offset") => reads("distance"),
+                    Some("at_angle") => o.get("line").is_none_or(Json::is_null) && reads("axis_origin"),
+                    _ => false,
+                };
+                here || o.values().any(holds)
+            }
+            _ => false,
+        }
+    }
+    // Most features hold no such plane: only those that name one are read.
+    let named = ["\"type\":\"placed\"", "\"type\":\"offset\"", "\"type\":\"at_angle\""].iter().any(|tag| json.contains(tag));
+    named && serde_json::from_str::<Json>(json).is_ok_and(|v| holds(&v))
 }
 
 /// The reads of a model's imports whose SMLib check of their parts runs on after the import
@@ -8686,6 +8734,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     None => reads.placed_body(st, tool),
                 }
             }
+        }
+        // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
+        // shown from the first.
+        FeatureKind::SurfaceTrim { body, with: Some(with), .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, with);
+        }
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, &a.body);
+            reads.placed_body(st, &b.body);
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, form_seam: None, .. } => {

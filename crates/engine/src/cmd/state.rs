@@ -78,6 +78,7 @@ pub fn ribbon_pressed(session: &Session, overlay: &StateOverlay, id: &str, secti
 pub fn command_choice_checked(session: &Session, id: &str, params: &Value, current: &Value) -> Option<bool> {
     let key = match id {
         "document.units" => return Some(params.get("units")?.as_str()? == session.doc.units),
+        "assembly.drag_scope" => "scope",
         "browser.opacity" => "percent",
         "layout.apply" => "name",
         "select.filter" | "select.mode" => "mode",
