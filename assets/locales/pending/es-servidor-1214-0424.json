@@ -20,8 +20,8 @@
     "diagnostic.save_cache_reason.not_evaluated": "el modelo aún no se ha evaluado",
     "diagnostic.save_cache_reason.not_up_to_date": "el modelo no estaba al día con el diseño",
     "diagnostic.save_cache_reason.sketch_being_edited": "se está editando un croquis",
-    "diagnostic.save_limit_on_disk": "Guardado, pero el diseño ocupa {size} MB y supera el límite de {limit} MB de «Archivo más grande que se abre»:{guidance}",
-    "diagnostic.save_limit_raise_desktop": "Sube el límite en Preferencias > General > Archivo más grande que se abre, o inicia SolidCraft con --max-file-size (por ejemplo --max-file-size 2GB).",
+    "diagnostic.save_limit_on_disk": "Guardado, pero el diseño ocupa {size} MB y supera el límite de {limit} MB de «Tamaño máximo de archivo al abrir»:{guidance}",
+    "diagnostic.save_limit_raise_desktop": "Sube el límite en Preferencias > General > Tamaño máximo de archivo al abrir, o inicia SolidCraft con --max-file-size (por ejemplo --max-file-size 2GB).",
     "diagnostic.save_limit_unpacked": "Diseño guardado. Para volver a abrirlo hace falta un límite de tamaño de archivo mayor para su contenido descomprimido.{guidance}",
     "diagnostic.save_limit_web_desktop": "La aplicación web no puede abrir archivos más grandes; la de escritorio permite subir el límite.",
     "diagnostic.save_limit_web_tab": "la aplicación web no puede abrir archivos más grandes: una pestaña del navegador no puede contenerlos"
