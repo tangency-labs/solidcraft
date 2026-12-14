@@ -13,14 +13,15 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_grounded, value};
+use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, occurrence_id, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
-    ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ExplodeCreateParams, ExplodeCreated, ExplodeDeleteParams,
-    ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo, FindLimitsParams,
-    FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo, MotionStudyKeyInfo,
-    MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params, parse_study_segments,
+    ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ContactUnchecked, ExplodeCreateParams, ExplodeCreated,
+    ExplodeDeleteParams, ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo,
+    FindLimitsParams, FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo,
+    MotionStudyKeyInfo, MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params,
+    parse_study_segments,
 };
 use crate::schema::motion_animation::{AnimationExported, ExportAnimationParams};
 use crate::schema::motion_play::{
@@ -175,7 +176,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             trace_doc!(),
             " → points: [[x,y,z]…] world positions, samples (taken), stopped_at (the sample where the motion stopped short; the trace \
-         ends there), stopped_by_loop, stopped_by_contact (the design is not changed)"
+         ends there), stopped_by_loop, stopped_by_contact, unmoved?: [{joint, name, reason}] (when the point never moves: the \
+         driven joints that can move nothing, as motion.play lists them) (the design is not changed)"
         )),
     CommandSpec::new("motion.trace.keep", "Keep Motion Trace", crate::checked!("motion.trace.keep", keep_trace))
         .icon("trace")
@@ -337,52 +339,154 @@ fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result
 
 /// The placed bodies of the design, each with the occurrences it sits in.
 fn placed(s: &Session) -> Vec<(Vec<u64>, Body)> {
+    placed_named(s).into_iter().filter_map(|(path, _, body)| Some((path, body.ok()?))).collect()
+}
+
+/// Every body placed through an occurrence: its occurrence path, its name, and the body in world
+/// place, or why it can't be checked for contact (a mesh body, or a placement the kernel
+/// refused).
+fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body, NotChecked>)> {
     let st = s.model.state();
     let mut out = Vec::new();
     for (comp, path, m) in s.doc.placements() {
         if comp == 0 {
             continue;
         }
-        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp && !b.body.is_mesh()) {
+        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp) {
+            if b.body.is_mesh() {
+                out.push((path.clone(), b.name.clone(), Err(NotChecked::Mesh)));
+                continue;
+            }
             // Moving a body into another component preserves its world placement using an
             // offset from its authoring frame. Contact and explode centres must use that
             // same offset as display and physical properties.
             let frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
-            if let Ok(t) = solidcraft_kernel::transform_matrix(&b.body, frame) {
-                out.push((path.clone(), t));
-            }
+            let placed = solidcraft_kernel::transform_matrix(&b.body, frame).map_err(|_| NotChecked::Placement);
+            out.push((path.clone(), b.name.clone(), placed));
         }
     }
     out
 }
 
-/// Pairs of bodies in one active contact set that pass through each other: (occurrence names).
-pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
+/// Why a body of an active contact set was not checked, or only partly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotChecked {
+    /// A mesh body.
+    Mesh,
+    /// The kernel refused its placement.
+    Placement,
+    /// Its tessellation failed.
+    Unmeshed,
+    /// Its tessellation has more sample points or edges than [`SAMPLE_CAP`], and none of those
+    /// tested found a collision.
+    Partly,
+    /// It is in no component, under Enable All Contact, which checks the bodies of components.
+    NotInComponent,
+}
+
+impl NotChecked {
+    /// The stable code the reply carries, for a translated message.
+    pub fn code(self) -> &'static str {
+        match self {
+            NotChecked::Mesh => "mesh",
+            NotChecked::Placement => "placement",
+            NotChecked::Unmeshed => "tessellation",
+            NotChecked::Partly => "partly",
+            NotChecked::NotInComponent => "not_in_component",
+        }
+    }
+
+    /// The reason in English, for the reply.
+    pub fn reason(self) -> &'static str {
+        match self {
+            NotChecked::Mesh => "a mesh body is not checked for contact",
+            NotChecked::Placement => "its placement could not be applied",
+            NotChecked::Unmeshed => "it could not be tessellated",
+            NotChecked::Partly => {
+                "only part of it was checked: its tessellation has more than 200000 sample points or edges, the most the check tests against another body"
+            }
+            NotChecked::NotInComponent => "it is in no component; Enable All Contact checks the bodies of components",
+        }
+    }
+}
+
+/// A body of an active contact set that was left out of the check, and why (#29845: it used to be
+/// left out with no word, so the check could say "no collision" for a pair it never looked at).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unchecked {
+    /// The member occurrence's name (empty for a body in no component).
+    pub occurrence: String,
+    /// The body's name.
+    pub body: String,
+    /// Why it was not checked.
+    pub why: NotChecked,
+}
+
+/// Pairs of bodies in one active contact set that pass through each other: (occurrence names),
+/// and the bodies of the sets that could not be checked.
+pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
     let a = &s.doc.assembly;
     if !a.contact_enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let sets: Vec<Vec<u64>> = if a.contact_all {
         vec![s.doc.occurrences.iter().map(|o| o.id).collect()]
     } else {
         a.contact_sets.iter().filter(|c| !c.suppressed).map(|c| c.occurrences.clone()).collect()
     };
-    let bodies = placed(s);
+    let bodies = placed_named(s);
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
-    for set in &sets {
-        // The member of the set each body belongs to (its innermost occurrence in the set).
-        let tagged: Vec<(u64, &Body)> = bodies.iter().filter_map(|(path, b)| path.iter().rev().find(|o| set.contains(o)).map(|o| (*o, b))).collect();
-        for (a, b, v) in collide_set(&tagged) {
-            out.push((name(a), name(b), v));
+    let mut unchecked = Vec::new();
+    let mut skip = |occurrence: u64, body: &str, why: NotChecked| {
+        let u = Unchecked { occurrence: name(occurrence), body: body.to_string(), why };
+        if !unchecked.contains(&u) {
+            unchecked.push(u);
+        }
+    };
+    // Enable All Contact checks the bodies of every component against each other. A body in no
+    // component (made in the root) is named rather than left out with no word.
+    if a.contact_all {
+        let st = s.model.state();
+        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == 0) {
+            skip(0, &b.name, NotChecked::NotInComponent);
         }
     }
-    out
+    for set in &sets {
+        // The member of the set each body belongs to (its innermost occurrence in the set).
+        let member = |path: &Vec<u64>| path.iter().rev().find(|o| set.contains(o)).copied();
+        let mut tagged: Vec<(u64, &Body)> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        for (path, body_name, body) in &bodies {
+            let Some(o) = member(path) else { continue };
+            match body {
+                Ok(b) => {
+                    tagged.push((o, b));
+                    names.push(body_name);
+                }
+                Err(why) => skip(o, body_name, *why),
+            }
+        }
+        let (pairs, unchecked_here) = collide_set(&tagged);
+        for (a, b, v) in pairs {
+            out.push((name(a), name(b), v));
+        }
+        for (i, why) in unchecked_here {
+            if let (Some((o, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
+                skip(*o, body_name, why);
+            }
+        }
+    }
+    (out, unchecked)
 }
 
-/// The colliding pairs of one contact set, in pair order. Each body is tessellated at most once,
-/// the first time a pair needs it, instead of once per pair.
-fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
+/// The colliding pairs of one contact set, in pair order, and the bodies (by index into `tagged`,
+/// with why) that a pair went unchecked or only partly checked for: a pair needed a body whose
+/// tessellation failed, or a body had more sample points than [`SAMPLE_CAP`] and no collision
+/// was found among the ones tested. Each body is tessellated at most once, the first time a pair
+/// needs it, and not at all when its exact box keeps it apart from every body it is paired with
+/// (#29794).
+fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>) {
     let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let mesh = |i: usize| {
         meshes[i]
@@ -393,20 +497,72 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
             })
             .as_ref()
     };
+    let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
+    let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
+    let mut unchecked: Vec<(usize, NotChecked)> = Vec::new();
+    let mut note = |k: usize, why: NotChecked| {
+        if !unchecked.contains(&(k, why)) {
+            unchecked.push((k, why));
+        }
+    };
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
             if oa == ob {
                 continue;
             }
-            if let (Some(ma), Some(mb)) = (mesh(i), mesh(j))
-                && let Some(v) = mesh_overlap(ma, mb, 1e-4 * ba.size().max(bb.size()).max(1.0))
-            {
-                out.push((*oa, *ob, v));
+            let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
+            if apart_by_exact_boxes(exact(i), exact(j), tol) {
+                continue;
+            }
+            match (mesh(i), mesh(j)) {
+                (Some(ma), Some(mb)) => match mesh_overlap_sampled(ma, mb, tol) {
+                    (Some(v), _) => out.push((*oa, *ob, v)),
+                    // No collision among the points tested, but not every point was: the pair is
+                    // not known to be clear, so the body cut short is named (#29845).
+                    (None, cut) => {
+                        for (k, short) in [(i, cut[0]), (j, cut[1])] {
+                            if short {
+                                note(k, NotChecked::Partly);
+                            }
+                        }
+                    }
+                },
+                (ma, mb) => {
+                    for (k, m) in [(i, ma), (j, mb)] {
+                        if m.is_none() {
+                            note(k, NotChecked::Unmeshed);
+                        }
+                    }
+                }
             }
         }
     }
-    out
+    unchecked.sort_unstable();
+    (out, unchecked)
+}
+
+/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
+/// vertices lie on its body's faces, so inside its exact box up to rounding: each box is grown by
+/// a quarter of `tol` (far above rounding, and both together still under `tol`, so faces resting
+/// on each other stay apart), and boxes apart here leave the meshes' boxes apart there. A box the
+/// kernel did not give, or not finite, keeps the pair (it is meshed, as before).
+fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool {
+    let finite = |b: &Aabb3| b.min.is_finite() && b.max.is_finite() && !b.is_empty();
+    match (ea.filter(finite), eb.filter(finite)) {
+        (Some(ea), Some(eb)) if tol.is_finite() => boxes_apart(&ea.inflated(tol * 0.25), &eb.inflated(tol * 0.25), tol),
+        _ => false,
+    }
+}
+
+/// [`mesh_overlap`]'s box test: apart or touching, `tol` counting as touching.
+fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
+    ba.max.x < bb.min.x + tol
+        || bb.max.x < ba.min.x + tol
+        || ba.max.y < bb.min.y + tol
+        || bb.max.y < ba.min.y + tol
+        || ba.max.z < bb.min.z + tol
+        || bb.max.z < ba.min.z + tol
 }
 
 /// How deep one body reaches into the other, when more than a touch (`None`: apart or
@@ -415,27 +571,41 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
-    let (ba, bb) = (ma.bounds(), mb.bounds());
-    if ba.max.x < bb.min.x + tol
-        || bb.max.x < ba.min.x + tol
-        || ba.max.y < bb.min.y + tol
-        || bb.max.y < ba.min.y + tol
-        || ba.max.z < bb.min.z + tol
-        || bb.max.z < ba.min.z + tol
-    {
-        return None;
+    mesh_overlap_sampled(ma, mb, tol).0
+}
+
+/// [`mesh_overlap`], and for each mesh whether its sample points or edges ran past
+/// [`SAMPLE_CAP`], so that only the first of them were tested against the other.
+fn mesh_overlap_sampled(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> (Option<f64>, [bool; 2]) {
+    if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {
+        return (None, [false; 2]);
     }
-    let depth = deepest(ma, mb, tol).max(deepest(mb, ma, tol));
-    (depth > tol).then_some(depth)
+    let ((da, cut_a), (db, cut_b)) = (deepest(ma, mb, tol), deepest(mb, ma, tol));
+    let depth = da.max(db);
+    ((depth > tol).then_some(depth), [cut_a, cut_b])
+}
+
+/// The most sample points, and the most edges, of one mesh [`deepest`] tests against another.
+const SAMPLE_CAP: usize = 200_000;
+
+/// [`SAMPLE_CAP`], or a smaller cap a test set ([`SAMPLE_CAP_FOR_TESTS`]).
+fn sample_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = SAMPLE_CAP_FOR_TESTS.with(Cell::get) {
+        return cap;
+    }
+    SAMPLE_CAP
 }
 
 fn tris(m: &solidcraft_geom::Mesh) -> Vec<[Vec3; 3]> {
     m.triangles.iter().filter_map(|t| m.tri(t)).collect()
 }
 
-/// The deepest any sample point of `a` lies inside `b` (0 if none). `b`'s triangles are indexed
-/// once ([`Surface`]), so each point and edge looks only at the triangles near it.
-fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f64 {
+/// The deepest any sample point of `a` lies inside `b` (0 if none), and whether `a` had more
+/// sample points or edges than [`SAMPLE_CAP`], so that only the first of them were tested. `b`'s
+/// triangles are indexed once ([`Surface`]), so each point and edge looks only at the triangles
+/// near it.
+fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> (f64, bool) {
     let sb = Surface::new(tris(b));
     let bx = b.bounds();
     let mut pts: Vec<Vec3> = a.positions.clone();
@@ -444,8 +614,10 @@ fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f6
         pts.extend([(p + q) * 0.5, (q + r) * 0.5, (r + p) * 0.5, (p + q + r) * (1.0 / 3.0)]);
         edges.extend([(p, q), (q, r), (r, p)]);
     }
+    let cap = sample_cap();
+    let cut = pts.len() > cap || edges.len() > cap;
     let mut best = 0.0f64;
-    for p in pts.into_iter().take(200_000) {
+    for p in pts.into_iter().take(cap) {
         if p.x < bx.min.x - tol
             || p.x > bx.max.x + tol
             || p.y < bx.min.y - tol
@@ -460,10 +632,10 @@ fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f6
             best = d;
         }
     }
-    for (p, q) in edges.into_iter().take(200_000) {
+    for (p, q) in edges.into_iter().take(cap) {
         best = best.max(crossing(p, q, &sb, bx, tol));
     }
-    best
+    (best, cut)
 }
 
 /// Where the edge `p`→`q` of one mesh reaches through the surface `sb` of the other: the
@@ -715,12 +887,26 @@ fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * (vb / den) + ac * (vc / den)
 }
 
+/// Whether joint `id` keeps its value when a study or a drive asks for another: it is suppressed,
+/// so it places nothing, and a value stored now would turn its part when it is unsuppressed
+/// (#9742). A suppressed joint in a motion link still carries its value to the joints it drives.
+fn keeps_value(doc: &solidcraft_doc::Document, id: u64) -> bool {
+    doc.assembly.joints.iter().any(|j| j.id == id && j.suppressed) && !doc.assembly.links.iter().any(|l| l.a == id || l.b == id)
+}
+
 /// Set joint values, stopping short where contact sets would collide or a closed loop could no
 /// longer close: the values are moved from where they are toward `want` as far as they go. The
 /// `given` values (joint, index) are driven; in a closed loop the others follow. Returns the
 /// answer and the last solve.
 pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], given: &BTreeSet<(u64, usize)>) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, false)
+    drive_with_contact_within(s, want, given, Drive::Sample)
+}
+
+enum Drive {
+    // A measurement (for example, finding limits) needs the trial values.
+    Sample,
+    // Drive Joints and motion study playback show the pose the design will keep.
+    Apply { stop_at_budget: bool },
 }
 
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
@@ -730,8 +916,10 @@ fn drive_with_contact_within(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
-    stop_at_budget: bool,
+    drive: Drive,
 ) -> Result<(Value, joints::Solution)> {
+    let apply = matches!(drive, Drive::Apply { .. });
+    let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
     let baseline = s.doc.clone();
     // #25873: a solve moves a shown view's shown placement along with the design. The trials below
     // reset the design to `baseline` over and over, so the moves the drive started with go back at
@@ -741,7 +929,7 @@ fn drive_with_contact_within(
     let start: Vec<(u64, Vec<f64>)> =
         want.iter().map(|(id, _)| (*id, s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.values.clone()).unwrap_or_default())).collect();
     // Closed loops follow the driven values from where they start.
-    let held: joints::Held = given
+    let mut held: joints::Held = given
         .iter()
         .filter(|&&(id, i)| want.iter().any(|(w, q)| *w == id && i < q.len()))
         .map(|&(id, i)| {
@@ -750,23 +938,53 @@ fn drive_with_contact_within(
             ((id, i), from.unwrap_or(0.0))
         })
         .collect();
-    let set = |s: &mut Session, t: f64| {
-        // Trial order must not affect free anchors or linked joint placements.
+    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>| {
         s.doc = baseline.clone();
-        s.pending_moves.clone_from(&moves0.0);
-        s.exploded.clone_from(&moves0.1);
-        s.pending_move_records.clone_from(&moves0.2);
+        if blocked.len() == want.len() {
+            return drive_solution(s, held);
+        }
         let doc = s.doc_mut();
         for ((id, a), (_, b)) in start.iter().zip(want) {
+            if blocked.contains(id) {
+                continue;
+            }
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
                 let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
                 joints::clamp(j, &mut q);
+                // A driven coordinate replaces its expression only if the drive takes effect.
+                if apply && !j.exprs.values.is_empty() {
+                    for i in 0..q.len() {
+                        if held.contains_key(&(*id, i)) {
+                            j.exprs.set_value(i, None);
+                        }
+                    }
+                }
                 j.values = q;
             }
         }
-        // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
-        // the group's parts, but the trial keeps them where the design has them.
-        place_grounded(s, &held)
+        drive_solution(s, held)
+    };
+    let mut blocked: BTreeSet<u64> = want.iter().map(|(id, _)| *id).filter(|id| keeps_value(&baseline, *id)).collect();
+    let mut check_connections = apply;
+    let mut set = |s: &mut Session, t: f64| {
+        s.pending_moves.clone_from(&moves0.0);
+        s.exploded.clone_from(&moves0.1);
+        s.pending_move_records.clone_from(&moves0.2);
+        let mut sol = trial(s, t, &held, &blocked);
+        // Leaving out only the placements would let the next rebuild apply the refused
+        // values (#30841). All contact and loop trials use the same joint graph.
+        if std::mem::take(&mut check_connections) && !sol.ungrounded.is_empty() {
+            let suppressed = blocked.len();
+            blocked.extend(start.iter().map(|(id, _)| *id).filter(|&id| matches!(cannot_move(s, &sol, id), Some((_, Some(_))))));
+            if blocked.len() > suppressed {
+                held.retain(|&(id, _), _| !blocked.contains(&id));
+                sol = trial(s, t, &held, &blocked);
+            }
+        }
+        apply_solution(s, &sol, false);
+        // A part kept at the mirror image of a moved one follows it, as a refresh places it.
+        super::component::mirror::follow_in_drive(s);
+        sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
@@ -906,12 +1124,12 @@ fn drive_with_contact_within(
 /// Drive one joint (joint.drive), honouring contact sets.
 pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
-    drive_with_contact_within(s, &[(id, q)], &given, stop_at_budget)
+    drive_with_contact_within(s, &[(id, q)], &given, Drive::Apply { stop_at_budget })
 }
 
 /// Drive exactly one coordinate, letting the other values follow loops and preserving expressions.
 pub fn drive_joint_index(s: &mut Session, id: u64, q: Vec<f64>, index: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), stop_at_budget)
+    drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), Drive::Apply { stop_at_budget })
 }
 
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
@@ -1012,8 +1230,13 @@ fn list_sets(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn check(s: &mut Session, _p: &Value) -> Result<Value> {
-    let collisions = collisions(s).into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
-    typed_reply("contact.check", ContactCheck { collisions, param_warnings: Vec::new() })
+    let (found, unchecked) = collisions(s);
+    let collisions = found.into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
+    let unchecked = unchecked
+        .into_iter()
+        .map(|u| ContactUnchecked { occurrence: u.occurrence, body: u.body, code: u.why.code().to_string(), reason: u.why.reason().to_string() })
+        .collect();
+    typed_reply("contact.check", ContactCheck { collisions, unchecked, param_warnings: Vec::new() })
 }
 
 // ---- Motion studies ----
@@ -1362,7 +1585,7 @@ fn drive_report(cmd: &str, out: Value) -> Result<DriveReport> {
 pub(crate) fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
     let failing_before: BTreeMap<u64, String> = t.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     if let Some(cfg) = study.active_config_at(step) {
-        crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd)?;
+        crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd, crate::cmd::config::Failures::Refuse)?;
     }
     let active_params = study.active_params_at(step);
     if !active_params.is_empty() {
@@ -1531,19 +1754,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;
         let given = keyed(&m);
-        let driven_exprs: Vec<(u64, usize)> =
-            given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
-        if !driven_exprs.is_empty()
-            && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
-        {
-            let doc = s.doc_mut();
-            for (id, idx) in driven_exprs {
-                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
-                    j.exprs.set_value(idx, None);
-                }
-            }
-        }
-        let (out, sol) = drive_with_contact(s, &want, &given)?;
+        let (out, sol) = drive_with_contact_within(s, &want, &given, Drive::Apply { stop_at_budget: false })?;
         Ok((m, out, sol))
     })();
     let (m, out, sol) = match run_play {
@@ -1621,17 +1832,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
-    // As `play` does: a driven value follows the study, not an expression the joint had.
-    let driven: Vec<(u64, usize)> = given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
-    if sc.doc.assembly.joints.iter().any(|j| driven.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some())) {
-        let doc = sc.doc_mut();
-        for (id, idx) in driven {
-            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
-                j.exprs.set_value(idx, None);
-            }
-        }
-    }
-    let (out, sol) = drive_with_contact(&mut sc, &want, &given)?;
+    let (out, sol) = drive_with_contact_within(&mut sc, &want, &given, Drive::Apply { stop_at_budget: false })?;
     // Where each occurrence is shown: its move not captured, else the design's placement. A part an
     // exploded view shows apart keeps the view's shift when the joints move it (the solve carries
     // it in the copy's moves), so the frame shows it where an applied step would.
@@ -1699,6 +1900,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut t = s.scratch();
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
+    let mut unmoved = Vec::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1706,7 +1908,20 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
-        let (r, _) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
+        // `motion.play` names them: their samples stand still, and the reply says why.
+        if k == 0 {
+            let keyed_joints: BTreeSet<u64> = m.keys.iter().map(|key| key.joint).collect();
+            unmoved = keyed_joints
+                .into_iter()
+                .filter_map(|id| {
+                    let (reason, _) = cannot_move(&t, &sol, id)?;
+                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
+                    Some(UnmovedJoint { joint: id, name, reason })
+                })
+                .collect();
+        }
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
             step,
@@ -1752,10 +1967,13 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
         );
     }
-    typed_reply(cmd, StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, param_warnings: Vec::new() })
+    typed_reply(
+        cmd,
+        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+    )
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
@@ -1813,9 +2031,26 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let n = sample_count(p, default.min(MAX_TRACE), MAX_TRACE, cmd)?;
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
+    let mut unmoved = Vec::new();
     for k in 0..n {
+        if s.stop.is_stopped() {
+            return Err(EngineError::Other("the motion trace was stopped".into()));
+        }
         let want = plan(&mut t, k, n)?;
-        let (r, _) = drive_with_contact(&mut t, &want, &given)?;
+        let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+        // The driven joints that can move nothing (a picked face gone, suppressed), as
+        // `motion.play` names them: said below when the point stands still all the way.
+        if k == 0 {
+            let driven: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
+            unmoved = driven
+                .into_iter()
+                .filter_map(|id| {
+                    let (reason, _) = cannot_move(&t, &sol, id)?;
+                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
+                    Some(UnmovedJoint { joint: id, name, reason })
+                })
+                .collect();
+        }
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
             stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
@@ -1825,7 +2060,11 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let name = s.doc.occurrences.iter().find(|o| Some(&o.id) == path.last()).map_or_else(|| "root".to_string(), |o| o.name.clone());
     let stopped_by_loop = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
-    let run = TraceRun { occurrence: name, samples: points.len(), stopped_at: stop.0, stopped_by_loop, stopped_by_contact };
+    // A point that moves was moved by some joint: the trace says nothing of the others.
+    if points.first().is_some_and(|a| points.iter().any(|b| a.dist(*b) >= 1e-6)) {
+        unmoved.clear();
+    }
+    let run = TraceRun { occurrence: name, samples: points.len(), stopped_at: stop.0, stopped_by_loop, stopped_by_contact, unmoved };
     Ok((points, run))
 }
 
@@ -1918,7 +2157,9 @@ fn keep_trace(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut points, run) = sample_trace(s, p, cmd)?;
     finish_trace(&mut points);
     if points.len() < 2 {
-        return Err(bad(cmd, "the point does not move: there is no trace to keep"));
+        // Why, when a driven joint can move nothing, as Motion Trace says it.
+        let why = run.unmoved.first().map(|u| format!(" ({}: {})", u.name.as_deref().unwrap_or("a joint"), u.reason)).unwrap_or_default();
+        return Err(bad(cmd, format!("the point does not move{why}: there is no trace to keep")));
     }
     keep_sampled_trace(s, p, cmd, points, run, source)
 }
@@ -2224,12 +2465,18 @@ pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec
 }
 
 fn explode_moves_with_limit(s: &Session, v: &ExplodedView, limit: f64) -> Vec<(u64, Mat, Vec3)> {
-    let placed: std::collections::BTreeMap<u64, (Mat, u64)> = s.doc.occurrences.iter().map(|o| (o.id, (o.transform, o.parent))).collect();
+    let placed: std::collections::BTreeMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
     v.moves
         .iter()
         .filter(|(_, t)| t.len() < limit)
         .filter_map(|(o, t)| {
-            let (transform, parent) = *placed.get(o)?;
+            let occurrence = *placed.get(o)?;
+            let parent = occurrence.parent;
+            // Where the world shows it: a part of a flexible occurrence of a linked subassembly
+            // stands in that occurrence's pose, not as the design was saved.
+            let mut path = s.doc.first_path(parent);
+            path.push(occurrence.id);
+            let transform = s.doc.posed_local(&path, occurrence);
             let Some(frame) = (parent != 0).then(|| s.doc.occurrence_of(parent)).flatten() else {
                 return Some((*o, transform, *t));
             };
@@ -2278,6 +2525,8 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 thread_local! {
     /// Bodies tessellated by [`collide_set`] (tests).
     static MESHED: Cell<usize> = const { Cell::new(0) };
+    /// A smaller [`SAMPLE_CAP`] for a test.
+    static SAMPLE_CAP_FOR_TESTS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]

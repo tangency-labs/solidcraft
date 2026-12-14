@@ -832,7 +832,10 @@ fn doc_info_answers_for_the_open_designs_file() {
     matches::<DocInfoResult>("doc.info", &untitled, false);
     matches::<DocInfoResult>("doc.info", &run(&mut s, "doc.info", json!({"pth": "a.sc"})), true);
     let id = s.document_id.clone();
-    assert_eq!(untitled, json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id}));
+    assert_eq!(
+        untitled,
+        json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id, "version": env!("CARGO_PKG_VERSION")})
+    );
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], true);
     let dir = std::env::temp_dir().join(format!("solidcraft-doc-info-{}", std::process::id()));
