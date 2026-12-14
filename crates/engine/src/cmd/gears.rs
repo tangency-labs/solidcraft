@@ -419,8 +419,16 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     s.execute("component.activate", &json!({"component": comp}))?;
     build(s, &g, &ext, cmd)?;
     let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
-    let rebuilt = super::parts::same_kinds_map(&old_kinds, &super::parts::feature_kinds(s, &made));
-    s.doc_mut().restore_feature_configuration(held, &rebuilt);
+    let new_kinds = super::parts::feature_kinds(s, &made);
+    s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
+    // Joints on the old faces follow to the new ones. Not across turning the gear inside out, and
+    // not on the sides of the teeth when their number (or their points) changes: the outline's
+    // curves are numbered in order, so a name would land on another tooth.
+    if was.internal == g.internal {
+        let teeth = old_kinds.iter().filter(|(_, k)| *k != "Sketch").nth(usize::from(was.internal)).map(|(id, _)| format!("F{id}:side"));
+        let renumbered = teeth.filter(|_| (was.teeth, was.flank_points) != (g.teeth, g.flank_points));
+        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, renumbered.as_deref());
+    }
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();

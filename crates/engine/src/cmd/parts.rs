@@ -3095,6 +3095,61 @@ pub(super) fn same_kinds_map(old: &[(u64, &'static str)], new: &[(u64, &'static 
     map
 }
 
+/// Joints, named joint origins and coupling radii picked on the faces of features a command
+/// deleted and built again (`old` for `new`, each in timeline order) go to the new faces, whose
+/// names carry the new feature ids. Faces starting with `renumbered` are left as they are (and so
+/// reported as gone): what they were is now another face's name. Nothing moves over when the
+/// features are not built the same way, since the n-th of a kind is then another solid.
+pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)], new: &[(u64, &'static str)], renumbered: Option<&str>) {
+    use solidcraft_doc::joints::{Coupling, JointOrigin, Size};
+    if !old.iter().zip(new).all(|(a, b)| a.1 == b.1) {
+        return;
+    }
+    let rebuilt = same_kinds_map(old, new);
+    let mut features: std::collections::BTreeMap<u64, u64> = s.doc.features.iter().map(|f| (f.id, f.id)).collect();
+    features.extend(rebuilt.iter().map(|(a, b)| (*a, *b)));
+    let none = std::collections::BTreeMap::new();
+    let follow = |o: &mut JointOrigin| {
+        if let Some(sketch) = o.snap.sketch_feature_mut() {
+            *sketch = rebuilt.get(sketch).copied().unwrap_or(*sketch);
+        }
+        if let Some(feature) = o.snap.secondary_axis_feature_mut() {
+            *feature = rebuilt.get(feature).copied().unwrap_or(*feature);
+        }
+        for face in o.snap.face_names_mut() {
+            if renumbered.is_some_and(|r| face.starts_with(r)) {
+                continue;
+            }
+            if let Some(name) = super::component_clone_assembly::face_name(face, &features, &none) {
+                *face = name;
+            }
+        }
+    };
+    let mut assembly = s.doc.assembly.clone();
+    for j in &mut assembly.joints {
+        follow(&mut j.a);
+        follow(&mut j.b);
+    }
+    for o in &mut assembly.origins {
+        follow(&mut o.origin);
+    }
+    for c in assembly.links.iter_mut().filter_map(|l| l.coupling.as_mut()) {
+        for size in c.sizes_mut() {
+            if let Size::Circle(o) = size {
+                follow(o);
+            }
+        }
+        if let Coupling::Cam(c) = c
+            && let Some(tip) = &mut c.tip
+        {
+            follow(tip);
+        }
+    }
+    if assembly != s.doc.assembly {
+        s.doc_mut().assembly = assembly;
+    }
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -3145,8 +3200,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     run(s, "component.activate", json!({"component": comp}))?;
     build(s, &part.family, &sh, mode, body_name.as_deref())?;
     let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
-    let rebuilt = same_kinds_map(&old_kinds, &feature_kinds(s, &made));
-    s.doc_mut().restore_feature_configuration(held, &rebuilt);
+    let new_kinds = feature_kinds(s, &made);
+    s.doc_mut().restore_feature_configuration(held, &same_kinds_map(&old_kinds, &new_kinds));
+    follow_rebuilt_faces(s, &old_kinds, &new_kinds, None);
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
         s.doc_mut().materials.entry(name).or_insert_with(|| "Steel".to_string());
@@ -3213,6 +3269,24 @@ mod tests {
             .filter(|b| s.doc.model_body_component(b) == comp)
             .fold(solidcraft_geom::Aabb3::EMPTY, |a, b| a.union(&b.mesh().bounds()));
         (b.min, b.max)
+    }
+
+    /// A new size builds the part's features again under new ids: a joint picked on one of its
+    /// faces follows to the new face instead of reporting that the face no longer exists.
+    #[test]
+    fn a_joint_on_a_parts_face_stays_on_it_through_a_resize() {
+        let mut s = Session::default();
+        let washer = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6"}));
+        let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].clone();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let (a, b) =
+            (json!({"occurrence": base, "point": [0, 0, 1.6], "z": [0, 0, 1]}), json!({"occurrence": washer["occurrence"], "face": [4, 0, 1.6]}));
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true}));
+        run(&mut s, "parts.resize", json!({"component": washer["component"], "size": "M8"}));
+        let list = run(&mut s, "joint.list", json!({}));
+        assert_eq!(list["errors"], json!([]), "{list}");
+        let turned = run(&mut s, "joint.drive", json!({"joint": list["joints"][0]["id"], "value": 30}));
+        assert_eq!(turned["moved"], json!(true), "{turned}");
     }
 
     #[test]
