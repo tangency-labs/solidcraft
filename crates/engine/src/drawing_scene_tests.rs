@@ -6107,6 +6107,28 @@ fn a_dimension_square_to_a_centre_line_starts_its_extension_line_past_the_line()
     assert!((start - (top + crate::drawing_dimension_paper::GAP_MM)).abs() < 1e-6, "a gap past the line's end at {top}: {extension:?}");
     assert_eq!(bytes(&short.scene), bytes(&built(&s, sheet).scene));
 }
+/// A dimension on a centre annotation is read again when that annotation changes, and only then
+/// (#32487): moving a note on the sheet leaves it as read, while an edit of the centre line it
+/// measures reads it again.
+#[test]
+fn a_dimension_on_a_centre_line_is_read_again_only_when_the_line_changes() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let kind = json!({"centres": {"a": {"line": ids::encode(line)}, "b": {"point": [0, 0, 20]}}});
+    let dimension =
+        ids::decode(run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": kind}))["dimension"].as_str().unwrap()).unwrap();
+    let note = id_in(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 40], "content": "General"})), "note");
+    settled(&mut s, sheet);
+    let serial = |s: &Session| s.drawing_scenes.dimensions[&dimension].serial;
+    let read = serial(&s);
+
+    run(&mut s, "drawing.note.edit", json!({"note": ids::encode(note), "set": {"at": [30, 50]}}));
+    settled(&mut s, sheet);
+    assert_eq!(serial(&s), read, "a note's move reads nothing");
+
+    run(&mut s, "drawing.center_line.edit", json!({"line": ids::encode(line), "overshoot_mm": 2.0}));
+    settled(&mut s, sheet);
+    assert_ne!(serial(&s), read, "the line's edit reads it again");
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]
