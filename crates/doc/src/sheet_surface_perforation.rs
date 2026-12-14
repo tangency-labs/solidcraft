@@ -211,7 +211,8 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
 /// [`SurfaceSheet::scaled`]). Refused: factors that differ, which turn a hole's round wall into
 /// one with no exact area.
 fn scaled(sk: &SurfaceSheet, mut masses: Vec<HoleMass>) -> Result<Vec<HoleMass>> {
-    let Some(m) = &sk.scaled else { return Ok(masses) };
+    // Holes cut into the solid were scaled with it: nothing is left to scale or refuse.
+    let Some(m) = sk.scaled.as_ref().filter(|_| !masses.is_empty()) else { return Ok(masses) };
     let k = m[0][0];
     let uniform = k.is_finite() && k > 0.0 && (0..3).all(|c| (0..3).all(|r| (m[c][r] - if c == r { k } else { 0.0 }).abs() <= 1e-9 * k));
     if !uniform {

@@ -14144,6 +14144,19 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
     }
     // Factors that differ give a hole no exact area: said, never a wrong number.
     run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
+    let why = s.execute("inspect.measure", &json!({})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+    assert!(why.contains("under a scale whose factors differ"), "{why}");
+    // Holes cut into the solid are scaled with it, so no factors are refused for them.
+    let mut s = panel();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square", "cut": "model"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
+    let got = volume(&mut s);
+    assert!(rel(got, plain * 2.0) < 1e-6, "cut into the solid: {got}, not {}", plain * 2.0);
+    // A body named twice is scaled twice, and its holes with it.
+    let mut s = panel();
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel", "Panel"], "factor": 2}));
+    check(&mut s, 4.0, 1.0, "named twice");
     // A sheet feature that builds the body from the sheet again drops the scale, and the holes
     // with it.
     let mut s = panel();
@@ -14154,4 +14167,18 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
     run(&mut s, "timeline.rollback", json!({"position": "end"}));
     let got = volume(&mut s);
     assert!(rel(got, plain) < 1e-9, "built again: {got}, not {plain}");
+}
+
+/// A design 0.62.0 saved with a perforated panel scaled by 2 opens with its holes scaled with it:
+/// the saved sheet has no scale for them.
+#[test]
+fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("perforation-scaled.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-perforation-scaled-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let want = (160.0 - 2.0 * PI * 0.8) * 8.0;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
 }
