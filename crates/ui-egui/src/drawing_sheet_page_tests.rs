@@ -6517,3 +6517,47 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
 }
+
+/// Ideal width is the paper width at 100 % true size, at least one pixel. Above 100 % it stays
+/// there; below 100 % it thins with the zoom, down to one pixel. Real width follows the zoom.
+/// 1 mm stays twice 0.5 mm once both are above the pixel floor.
+#[test]
+fn ideal_line_width_stays_at_true_size_across_zoom() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_ideal_pen(None);
+        }
+    }
+    let _reset = Reset;
+    let hair = 1.0_f32;
+    let true_mm = true_size(1.0, 1.0);
+    set_ideal_pen(Some(true_mm));
+    for zoom in [1.0_f64, 32.0] {
+        let scale = true_mm * zoom;
+        let thin = stroke_width_points(0.25, scale, hair);
+        let wide = stroke_width_points(0.5, scale, hair);
+        let thicker = stroke_width_points(1.0, scale, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "0.25 mm is one pixel at zoom {zoom}: {thin}");
+        assert!((f64::from(wide) - 0.5 * true_mm).abs() < 1e-3, "0.5 mm at zoom {zoom}: {wide}");
+        assert!((thicker - wide * 2.0).abs() < 1e-3, "1 mm is twice 0.5 mm at zoom {zoom}: {thicker} vs {wide}");
+    }
+    // At 75 % the drawing is smaller, so the ideal pen thins with it instead of staying at 100 %.
+    let at_75 = stroke_width_points(0.5, true_mm * 0.75, hair);
+    assert!((f64::from(at_75) - 0.5 * true_mm * 0.75).abs() < 1e-3, "0.5 mm at 75 %: {at_75}");
+    // At 5 % every line is down to the one-pixel floor.
+    for width_mm in [0.25_f64, 0.5, 1.0] {
+        let thin = stroke_width_points(width_mm, true_mm * 0.05, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "{width_mm} mm at 5 %: {thin}");
+    }
+    set_ideal_pen(Some(true_mm * 2.0));
+    let doubled = stroke_width_points(0.5, true_mm * 32.0, hair);
+    assert!((f64::from(doubled) - true_mm).abs() < 1e-3, "200 % of paper width stays put while zoomed: {doubled}");
+    set_ideal_pen(None);
+    for zoom in [0.05_f64, 1.0, 32.0] {
+        let scale = true_mm * zoom;
+        let wide = stroke_width_points(0.5, scale, hair);
+        let expected = ((0.5 * scale) as f32).max(hair);
+        assert!((wide - expected).abs() < 1e-3, "paper width follows zoom {zoom}: {wide} vs {expected}");
+    }
+}
