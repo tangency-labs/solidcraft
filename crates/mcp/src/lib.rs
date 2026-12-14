@@ -5,13 +5,15 @@
 //! Tools map onto the control-channel methods (`engine.execute`, `document.inspect`,
 //! `ui.render`…, see `docs/control-protocol.md`), served either by an in-process headless
 //! [`Headless`] session or by a running app through its loopback control port ([`Remote`]), so a
-//! person can watch the agent model. Every modelling step is an engine command; tools never open
-//! dialogs.
+//! person can watch the agent model. The tools of apps docked in the app join SolidCraft's own as
+//! `<id>_<name>` (`docked_tools`, docs/docking-protocol.md, Agents). Every modelling step is an
+//! engine command; tools never open dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 mod backend;
 mod batch_report;
+mod docked_tools;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;

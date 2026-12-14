@@ -41,6 +41,9 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(not(target_arch = "wasm32"))]
 const FAILED_POLL_BACKOFF: Duration = Duration::from_secs(5);
 
+/// The app's name, as `initialize` gives it and docked tools' descriptions name their host.
+const TITLE: &str = "SolidCraft";
+
 /// Callback receiving server-to-client JSON-RPC 2.0 notifications as they are emitted.
 pub type NotificationSink = Box<dyn FnMut(Value)>;
 
@@ -587,6 +590,11 @@ struct Agent {
     subscriptions: ResourceSubscriptions,
     /// Last observed active design identity, revision, and optional structural inventory.
     last_design: Option<DesignState>,
+    /// Whether the last `tools/list` had tools of apps docked in the app: they go when it does.
+    docked_listed: bool,
+    /// The docked tool whose arguments were just checked ([`Tools::definition`]), with the app and
+    /// name its call goes to, so the call runs as that listing defined it.
+    docked_checked: Option<crate::docked_tools::Route>,
     /// Bridged to the app: the `document_id` of the tab this client last turned to, as the app's
     /// reply named it (#27584): a new design in a new tab, or `document.activate`. A call that names
     /// no `document` acts on it, not on whichever tab another client or the person showed since.
@@ -679,6 +687,15 @@ impl Agent {
         emitted
     }
 
+    /// The tools of the docked apps changed, or the app with them went away (`gone`): tell the
+    /// client to list the tools again.
+    fn docked_tools_changed(&mut self, gone: bool) {
+        if !self.notifications_active() || (gone && !std::mem::take(&mut self.docked_listed)) {
+            return;
+        }
+        self.emit(notification("notifications/tools/list_changed", None));
+    }
+
     /// Query the backend for any design revision change that occurred outside an MCP tool call.
     /// Returns `None` when the backend could not report its design state.
     fn poll_external_changes(&mut self) -> Option<usize> {
@@ -750,7 +767,10 @@ impl Tools for Agent {
 
     fn list(&mut self) -> Vec<Value> {
         self.listed = self.options();
-        let mut tools = tool_definitions_with(self.listed);
+        let host = tool_definitions_with(self.listed);
+        let docked = crate::docked_tools::definitions(self.backend.as_mut(), &host, TITLE);
+        self.docked_listed = !docked.is_empty();
+        let mut tools = host;
         if self.listed.core_tools {
             let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
             tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
@@ -758,16 +778,23 @@ impl Tools for Agent {
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
         tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
+        tools.extend(docked);
         tools
     }
 
     fn definition(&mut self, name: &str) -> Option<Value> {
         self.listed = self.options();
+        self.docked_checked = None;
         if crate::plugin_tools::is_plugin_tool(name) {
-            crate::plugin_tools::definition_for(self.backend.as_mut(), name)
-        } else {
-            tool_definitions_with(self.listed).into_iter().find(|t| t["name"].as_str() == Some(name))
+            return crate::plugin_tools::definition_for(self.backend.as_mut(), name);
         }
+        let host = tool_definitions_with(self.listed);
+        if let Some(t) = host.iter().find(|t| t["name"].as_str() == Some(name)) {
+            return Some(t.clone());
+        }
+        let (definition, route) = crate::docked_tools::find(self.backend.as_mut(), name, &host, TITLE)?;
+        self.docked_checked = Some(route);
+        Some(definition)
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
@@ -775,6 +802,15 @@ impl Tools for Agent {
     }
 
     fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+        if let Some(route) = self.docked_checked.take().filter(|r| r.tool == name) {
+            // Passed through as the docked app answers it: none of SolidCraft's own additions.
+            self.backend.set_progress(progress.cloned());
+            self.backend.set_cancel_flag(self.cancel.clone());
+            let result = crate::docked_tools::call(self.backend.as_mut(), &route, args);
+            self.backend.set_progress(None);
+            self.backend.set_cancel_flag(None);
+            return result;
+        }
         // The open design's folder counts, and goes on counting for the rest of this run when a
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
@@ -928,6 +964,10 @@ impl Tools for Agent {
         true
     }
 
+    fn tool_list_changed(&self) -> bool {
+        true
+    }
+
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
         if !self.is_known_resource(uri) {
             return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
@@ -998,7 +1038,7 @@ pub struct Server {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        let info = Info { name: "solidcraft", title: "SolidCraft", version: env!("CARGO_PKG_VERSION"), max_line: solidcraft_engine::MAX_LINE };
+        let info = Info { name: "solidcraft", title: TITLE, version: env!("CARGO_PKG_VERSION"), max_line: solidcraft_engine::MAX_LINE };
         let agent = Agent {
             backend,
             scope: None,
@@ -1009,6 +1049,8 @@ impl Server {
             initialized: false,
             subscriptions: ResourceSubscriptions::new(MAX_RESOURCE_SUBSCRIPTIONS),
             last_design: None,
+            docked_listed: false,
+            docked_checked: None,
             own_document: None,
             own_tabs: true,
             notification_sink: None,
@@ -1317,8 +1359,14 @@ impl Server {
             SubscribeOutcome::Subscribed { initial, guard } => {
                 if let Some(state) = initial {
                     self.inner.tools().observe_design_state(state);
-                    let _ = self.flush_notifications(out_tx);
                 }
+                // A new app (a reconnect, or the first bridge from headless) may have docked apps
+                // the client has not listed.
+                let agent = self.inner.tools();
+                if agent.backend.supports_docked_tools() {
+                    agent.docked_tools_changed(false);
+                }
+                let _ = self.flush_notifications(out_tx);
                 self.last_failed_poll = None;
                 *watch = WatchMode::Subscribed { target, _guard: guard };
                 false
@@ -1409,10 +1457,20 @@ impl Server {
             ChangeEvent::Resync => {
                 if self.inner.tools().notifications_active() {
                     self.poll_external_in_serve();
+                    // A dropped event may have said the docked apps' tools changed.
+                    self.inner.tools().docked_tools_changed(false);
                     return self.flush_notifications(out_tx);
                 }
             }
+            ChangeEvent::DockedToolsChanged => {
+                self.inner.tools().docked_tools_changed(false);
+                return self.flush_notifications(out_tx);
+            }
             ChangeEvent::Closed => {
+                self.inner.tools().docked_tools_changed(true);
+                if !self.flush_notifications(out_tx) {
+                    return false;
+                }
                 let now = Instant::now();
                 self.last_failed_poll = Some(now);
                 *watch = WatchMode::Backoff { target: self.backend_target(), since: now };

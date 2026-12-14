@@ -7081,6 +7081,7 @@ version = "0.64.0"
 dependencies = [
  "cad-geom",
  "image",
+ "log",
  "serde_json",
  "solidcraft-control",
  "solidcraft-engine",
