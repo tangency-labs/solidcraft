@@ -1345,8 +1345,9 @@ const LIT_INKS: usize = 4;
 
 /// What kept marks were made for: which marks (every one, or the groups of some objects and
 /// labels, as [`Only`] picks them), at what scale, in which colours, at how many pixels a point,
-/// with which tessellation options, and whether they were tessellated at all. Where the sheet is
-/// on screen isn't part of it: a pan or a drag moves the kept meshes.
+/// with which tessellation options, whether they were tessellated at all, and where within a pixel
+/// the sheet lay. Which whole pixel it lay on isn't part of it: a pan or a drag moves the kept
+/// meshes by whole pixels.
 #[derive(Clone, PartialEq)]
 struct InkKey {
     only: Option<(Vec<u64>, Vec<u64>)>,
@@ -1355,7 +1356,15 @@ struct InkKey {
     ppp: u32,
     options: egui::epaint::TessellationOptions,
     tessellated: bool,
+    /// Where the sheet's origin lay within its physical pixel, each way, in [`PHASE_STEPS`]ths of
+    /// a pixel. Kept meshes move only by whole pixels, so ink made at another phase would be shown
+    /// up to half a pixel from its place (#30733).
+    phase: [i32; 2],
 }
+
+/// The steps a physical pixel is cut into for [`InkKey::phase`]: a sheet moved less than one of them
+/// keeps its meshes, which then lie less than a thousandth of a pixel from where it is.
+const PHASE_STEPS: f32 = 1024.0;
 
 impl InkKey {
     /// The key of the marks `only` picks, painted by `painter` at `at`'s scale in `colours`, kept
@@ -1368,15 +1377,27 @@ impl InkKey {
             ppp: ppp.to_bits(),
             options: painter.ctx().tessellation_options(|options| *options),
             tessellated: kept_as != KeptAs::Shapes,
+            phase: phase_of(at.screen(Vec2::ZERO), ppp),
         }
     }
 
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
     /// is named, so a new one has to be placed here or in [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
-        let InkKey { only: _, scale, colours, ppp, options, tessellated } = self;
-        (*scale, *colours, *ppp, *options, *tessellated) == (other.scale, other.colours, other.ppp, other.options, other.tessellated)
+        let InkKey { only: _, scale, colours, ppp, options, tessellated, phase } = self;
+        (*scale, *colours, *ppp, *options, *tessellated, *phase)
+            == (other.scale, other.colours, other.ppp, other.options, other.tessellated, other.phase)
     }
+}
+
+/// Where `origin`, in points, lies within its physical pixel at `ppp` pixels a point, each way: from
+/// minus to plus half a pixel, in [`PHASE_STEPS`]ths of one.
+fn phase_of(origin: Pos2, ppp: f32) -> [i32; 2] {
+    let phase = |v: f32| {
+        let pixels = v * ppp;
+        ((pixels - pixels.round()) * PHASE_STEPS).round() as i32
+    };
+    [phase(origin.x), phase(origin.y)]
 }
 
 /// Puts the ink kept for `key` into `current`, when it is `current` or among `before`, or else

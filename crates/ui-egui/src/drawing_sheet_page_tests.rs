@@ -4868,6 +4868,75 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
 
+/// Kept meshes move only by whole pixels, so a sheet moved part of a pixel is tessellated again
+/// where it now is, and shows what stroking its marks there paints; moved whole pixels after that, the
+/// kept meshes move (#30733). Before, the meshes made where the sheet was stayed up to half a pixel
+/// from its place until a zoom.
+#[test]
+fn a_sheet_moved_part_of_a_pixel_is_painted_where_it_now_is() {
+    let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![stroke] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    // On the test's screen whole, its lines' half widths too, so no clip cuts the meshes the
+    // comparisons below compare and none is made again for a clip: x 100 to 400, y 100 to 300.
+    let at = OnScreen { centre: Pos2::new(100.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // 0.03 mm at 10 points a millimetre: 0.3 points right, 0.3 pixels at 1 pixel a point.
+    let nudged = OnScreen { target: Vec2::new(-0.03, 0.0), ..at };
+    // Then 5 mm further: 50 whole pixels on from the nudged sheet.
+    let further = OnScreen { target: Vec2::new(-5.03, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let kept = |at: &OnScreen| run(&|painter| marks.paint(painter, at, visible, [Color32::BLACK; 5], 1.0, &pictures));
+    let meshes = |shapes: &[egui::epaint::ClippedShape]| -> Vec<std::sync::Arc<egui::Mesh>> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+    };
+    let vertices = |meshes: &[std::sync::Arc<egui::Mesh>]| -> Vec<[f32; 2]> {
+        meshes.iter().flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]).collect::<Vec<_>>()).collect()
+    };
+    let stroked = |at: &OnScreen| -> Vec<[f32; 2]> {
+        let shapes = run(&|painter| marks.paint_some(painter, at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false));
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
+    };
+    let near = |a: &[[f32; 2]], b: &[[f32; 2]], dx: f32| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (b[0] - a[0] - dx).abs() < 1e-3 && (b[1] - a[1]).abs() < 1e-3)
+    };
+    let first = meshes(&kept(&at));
+    assert!(!first.is_empty(), "the marks are painted as meshes");
+    let shown = meshes(&kept(&nudged));
+    let there = stroked(&nudged);
+    assert!(!there.is_empty());
+    assert!(
+        near(&there, &vertices(&shown), 0.0),
+        "moved 0.3 pixels, the sheet shows what stroking it there paints, not the first meshes {} pixels off",
+        vertices(&first).first().zip(there.first()).map_or(f32::NAN, |(a, b)| b[0] - a[0]),
+    );
+    let kept_meshes = || {
+        marks.ink.lock().unwrap().as_ref().map(|ink| {
+            ink.meshes
+                .iter()
+                .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+                .collect::<Vec<_>>()
+        })
+    };
+    let made_nudged = kept_meshes();
+    let moved = meshes(&kept(&further));
+    assert_eq!(made_nudged, kept_meshes(), "50 whole pixels further, the kept meshes move, not new ones");
+    assert!(near(&vertices(&shown), &vertices(&moved), 50.0), "moved 50 pixels right");
+    assert!(near(&stroked(&further), &vertices(&moved), 0.0), "where stroking it there paints");
+}
+
 /// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
 /// paint the same meshes moved as far as the drag has gone, as one picture of them (#30733), which
 /// shows what stroking its marks there paints, and nothing of what stays put (#30731).
