@@ -4244,10 +4244,11 @@ fn patch_contact(
                     boundary_count += 1;
                     boundary = Some((index, segment));
                 }
-                _ => {
+                [first_clear, _] => {
                     if let Some(slot) = incident.get_mut(incident_count) {
-                        let near = usize::from(clear[0]);
-                        *slot = Some((index, segment[near]));
+                        let [start, end] = segment;
+                        let near = if first_clear { end } else { start };
+                        *slot = Some((index, near));
                     }
                     incident_count += 1;
                 }
@@ -4261,7 +4262,11 @@ fn patch_contact(
                 } else {
                     index - 1
                 };
-                let next = (index + 1) % segments.len();
+                let next = if index + 1 == segments.len() {
+                    0
+                } else {
+                    index + 1
+                };
                 if ((i, j) == (prev, next) || (j, i) == (prev, next))
                     && same_planar_trim_edge([a, z], edge, tol)
                 {
