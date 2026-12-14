@@ -4229,12 +4229,8 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
 
     // Whole-number snapped drags omit redundant trailing zeros ("20 mm", not "20.00 mm").
     let mut whole = move_dialog(FREE);
-    let axis_x = crate::gizmo::Drag {
-        handle: crate::gizmo::Handle::Axis(0),
-        change: Change::Translate(Vec3::new(20.0, 0.0, 0.0)),
-        started: true,
-        done: true,
-    };
+    let axis_x =
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Axis(0), change: Change::Translate(Vec3::new(20.0, 0.0, 0.0)), started: true, done: true };
     drag(&app, &mut whole, axis_x);
     let Kind::Move { x, y, z, .. } = &whole.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("20 mm", "0 mm", "0 mm"));
