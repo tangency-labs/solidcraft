@@ -5402,6 +5402,7 @@ fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind
         bodies: Vec::new(),
         placements: Vec::new(),
         components: Vec::new(),
+        seeds: Vec::new(),
         occurrences: Vec::new(),
         join: false,
         blend_copies_together,
