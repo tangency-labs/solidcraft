@@ -1452,7 +1452,6 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     rounded_seam_joined: bool,
 ) -> Result<()> {
-    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1462,16 +1461,13 @@ pub(crate) fn local_operation_for_thread(
             },
         ));
     }
-    // (not upstream) a refusal or a failure leaves `b` as it came in, the caches its
-    // surfaces had included (the operation runs on its copy), and the caller's
-    // notification stores as they were; a panic puts them back too before it goes on, as
-    // `with_rollback_untouched` puts the body back.
-    //
     // Try the input's own cone/cylinder seam parameterisations first, as `shell_brep_simple_reporting`
     // tries `Clearance::Features` only after the unturned attempt is refused: a seam turned clear
     // of a feature can meet another of the offset's limits where the input's seam did not, so
     // every operation that already builds keeps its parameterisation and result unchanged.
-    let retry_surfaces = b
+    // For the same reason trims off their seam are taken last (#27457), and only where a seam
+    // is what the first attempt was refused for.
+    let again = b
         .face_list()
         .iter()
         .any(|&f| {
@@ -1481,6 +1477,79 @@ pub(crate) fn local_operation_for_thread(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
         })
         .then(|| surfaces.clone());
+    let refused = match attempted(
+        k,
+        b,
+        faces,
+        surfaces,
+        notifications,
+        Attempt::AsGiven,
+        rounded_seam_joined,
+    ) {
+        Ok(Some(())) => return Ok(()),
+        Ok(None) => {
+            return Err(broken(
+                "unturned local_operation_on returned None without cone-seam clearing",
+            ));
+        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) => e,
+    };
+    let seam_opened = matches!(
+        refused.failure().map(|f| &f.reason),
+        Some(crate::error::Reason::Offset(
+            OffsetFailure::SeamOpened { .. }
+        ))
+    );
+    let off_the_seam = again.clone().filter(|_| seam_opened);
+    for (surfaces, attempt) in [
+        (again, Attempt::SeamsTurnedClear),
+        (off_the_seam, Attempt::TrimsOffTheirSeam),
+    ] {
+        let Some(surfaces) = surfaces else { continue };
+        match attempted(
+            k,
+            b,
+            faces,
+            surfaces,
+            notifications,
+            attempt,
+            rounded_seam_joined,
+        ) {
+            Ok(Some(())) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Err(refused)
+}
+
+/// How [`local_operation`] tries to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// The faces' surfaces and seams as they came in.
+    AsGiven,
+    /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]).
+    SeamsTurnedClear,
+    /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
+    /// tolerance ([`seams_kept`]).
+    TrimsOffTheirSeam,
+}
+
+/// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
+/// came in, the caches its surfaces had included (the operation runs on its copy), and the
+/// caller's notification stores as they were; a panic puts them back too before it goes on, as
+/// `with_rollback_untouched` puts the body back.
+fn attempted(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    attempt: Attempt,
+    rounded_seam_joined: bool,
+) -> Result<Option<()>> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     let records = notifications.records.clone();
     let attributes = notifications.attributes.clone();
     let done = catch_unwind(AssertUnwindSafe(|| {
@@ -1492,82 +1561,24 @@ pub(crate) fn local_operation_for_thread(
                     faces,
                     surfaces,
                     &mut *notifications,
-                    false,
+                    attempt,
                     rounded_seam_joined,
                 )
             },
             |r| matches!(r, Ok(Some(()))),
         )
     }));
-    let refused = match done {
-        Ok(Ok(Some(()))) => return Ok(()),
-        Ok(Ok(None)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            return Err(broken(
-                "unturned local_operation_on returned None without cone-seam clearing",
-            ));
-        }
-        Ok(Err(e)) if e.is_unported_or_cancelled() => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            return Err(e);
-        }
-        Ok(Err(e)) => {
-            *notifications.records = records.clone();
-            *notifications.attributes = attributes.clone();
-            e
-        }
-        Err(panic) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            resume_unwind(panic)
-        }
-    };
-    let Some(retry_surfaces) = retry_surfaces else {
-        return Err(refused);
-    };
-    let retry = catch_unwind(AssertUnwindSafe(|| {
-        b.with_rollback_untouched(
-            |b| {
-                local_operation_on(
-                    k,
-                    b,
-                    faces,
-                    retry_surfaces,
-                    &mut *notifications,
-                    true,
-                    rounded_seam_joined,
-                )
-            },
-            |r| matches!(r, Ok(Some(()))),
-        )
-    }));
-    match retry {
-        Ok(Ok(Some(()))) => Ok(()),
-        Ok(Ok(None)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            Err(refused)
-        }
-        Ok(Err(e)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            if e.is_unported_or_cancelled() {
-                Err(e)
-            } else {
-                Err(refused)
-            }
-        }
-        Err(panic) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            resume_unwind(panic)
-        }
+    if !matches!(done, Ok(Ok(Some(())))) {
+        *notifications.records = records;
+        *notifications.attributes = attributes;
+    }
+    match done {
+        Ok(done) => done,
+        Err(panic) => resume_unwind(panic),
     }
 }
 
-/// [`local_operation`] on the copy of `b` it edits. When `clear_cones` is `true`, turns
+/// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone/cylinder seams clear first and returns `Ok(None)` without running the
 /// executive if no seam was turned.
 fn local_operation_on(
@@ -1576,7 +1587,7 @@ fn local_operation_on(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    clear_cones: bool,
+    attempt: Attempt,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     // (not upstream) the input's standing, measured once before anything changes: the
@@ -1604,7 +1615,9 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
-    if clear_cones && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)? {
+    if attempt == Attempt::SeamsTurnedClear
+        && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?
+    {
         return Ok(None);
     }
     clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
@@ -1686,7 +1699,12 @@ fn local_operation_on(
             // (not upstream) a face that meets itself across seams keeps its UV loops on
             // the surface it takes (turned as it will be): each seam's two lines must lift
             // to one curve there, or it has no edge: refused before anything is changed
-            if !keeps_seams(k, b, face, &new)? {
+            let kept = if attempt == Attempt::TrimsOffTheirSeam {
+                seams_kept(k, b, face, &new, true)?
+            } else {
+                keeps_seams(k, b, face, &new)?
+            };
+            if !kept {
                 return Err(Failure::new(OP, OffsetFailure::SeamOpened { face }).into_error());
             }
             new
@@ -3302,6 +3320,30 @@ fn seam_end(line: &UvLine, in_u: bool, low: f64, high: f64) -> Option<SeamEnd> {
     }
 }
 
+/// The end of `[low, high]` a `line` that lies on neither ([`seam_end`]) is nearest in the
+/// seam's direction (`in_u`), and its reach: the coordinate of its control point farthest from
+/// that end. `None` unless the line lies inside the domain, all of it nearer that end than the
+/// other.
+fn seam_end_near(line: &UvLine, in_u: bool, low: f64, high: f64) -> Option<(SeamEnd, f64)> {
+    let r = uv_rounding(low.abs().max(high.abs()).max((high - low).abs()));
+    let (least, most) = line
+        .points
+        .iter()
+        .map(|&p| coordinate(p, in_u))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+            (a.min(c), b.max(c))
+        });
+    if !(least >= low - r && most <= high + r) {
+        None
+    } else if most - low < high - most {
+        Some((SeamEnd::Low, most))
+    } else if high - least < least - low {
+        Some((SeamEnd::High, least))
+    } else {
+        None
+    }
+}
+
 /// The interval `line` covers across the seam (`in_u` the seam's direction): its ends'
 /// coordinates, when every control point lies between them to `r` (the hull then holds
 /// the curve's image there, and it reaches both ends, so the image is that interval);
@@ -3328,7 +3370,7 @@ fn line_extent(line: &UvLine, in_u: bool, r: f64) -> Option<(f64, f64)> {
 ///   one positive weight. Then `C_lo(v) - C_hi(v) = sum_j R_j(v) (P_j - Q_j)` with `R_j`
 ///   the one rational basis of both, non-negative and summing to one, so the gap is at
 ///   most `max_j |P_j - Q_j|` (plus twice a blend's bound);
-/// - a cone or cylinder ([`cone_seam_gap`]).
+/// - a cone or cylinder ([`rulings_apart`]).
 ///
 /// A plane is never closed; a curve-bounded, STEP, offset or in-volume surface has no
 /// certificate here. Neither is accepted.
@@ -3351,7 +3393,14 @@ fn seam_gap(
         | SurfaceKind::Step(_)
         | SurfaceKind::OffsetSurface(_)
         | SurfaceKind::SrfInVolume(_) => return Ok(None),
-        SurfaceKind::Cone(c) => return cone_seam_gap(k, surface, c, in_u, domain),
+        SurfaceKind::Cone(c) => {
+            let ends = if in_u {
+                (domain.min.x, domain.max.x)
+            } else {
+                (domain.min.y, domain.max.y)
+            };
+            return rulings_apart(k, surface, c, in_u, domain, ends);
+        }
         SurfaceKind::ProceduralBlend(pb) => pb.def.bound,
         SurfaceKind::BSpline(_)
         | SurfaceKind::BallPatch(_)
@@ -3434,51 +3483,94 @@ fn seam_gap(
     }))
 }
 
-/// [`seam_gap`] of a cone or cylinder, evaluated by its STEP angle and height: the seam
-/// must be its sweep coordinate (`u`, or `v` when its NURB's u is the linear direction).
-/// Its point is `A + r(h) (cos θ X + sin θ Y) + h Z`, the angle `θ` a function of the
-/// sweep parameter alone and the height `h` and radius `r(h)` affine in the other
-/// (`cone_convert_uv_from_nurbs_to_step`), so the two rulings' gap at a height,
-/// `|r(h)| 2 |sin(Δθ / 2)|`, is convex along them: its largest is at one of the domain's
-/// two ends, the larger of the two corner distances. Each corner point is within
-/// `gamma(16)` of its size (the angle's conversion, `cos` and `sin` at two roundings
-/// each, the products and sums), added to the distance's own bound.
+/// The sweep coordinate `t` and the height `h` of a cone or cylinder as a UV point, the sweep
+/// in u when `in_u`.
+fn swept(in_u: bool, t: f64, h: f64) -> crate::geom::vector2d::Point2 {
+    if in_u {
+        crate::geom::vector2d::Point2::new(t, h)
+    } else {
+        crate::geom::vector2d::Point2::new(h, t)
+    }
+}
+
+/// The distance between the points of a cone or cylinder at `a` and `b`, with a bound.
+///
+/// A point is `A + r(h) (cos θ X + sin θ Y) + h Z`, and its evaluation is within `gamma(64)`
+/// of `|A| + r(h) + |h|`, at most `|A| + 2 |P - A|`: the angle of a parameter inside the domain
+/// is its point on the degree-2 rational circle (two levels of de Boor's blends and a quotient,
+/// about 14 roundings), turned into the cone's frame (6), its `atan2` and the conversions to
+/// and from degrees (7), and then, as at the domain's ends, `cos` and `sin` at two roundings
+/// each and the products and sums (10). That is added to the distance's own bound.
 ///
 /// # Errors
 ///
 /// Those of the evaluations.
-fn cone_seam_gap(
+fn cone_points_apart(
+    k: &Kernel,
+    surface: &Surface,
+    cone: &crate::surface::cone::Cone,
+    a: crate::geom::vector2d::Point2,
+    b: crate::geom::vector2d::Point2,
+) -> Result<crate::geom::certified::Bounded> {
+    use crate::geom::certified::{distance, gamma, Bounded};
+    let origin = cone.rev().position().origin();
+    let size = |p: Point3| origin.length() + 2.0 * (p - origin).length();
+    let (p, q) = (surface.evaluate_point(k, a)?, surface.evaluate_point(k, b)?);
+    let d = distance(p, q);
+    Ok(Bounded {
+        value: d.value,
+        bound: d.bound + gamma(64) * (size(p) + size(q)),
+    })
+}
+
+/// A certified bound on the distance between the two rulings of a cone or cylinder at the
+/// sweep parameters `from` and `to` (its seam's two, for [`seam_gap`]), over `domain`: the
+/// seam must be its sweep coordinate (`u`, or `v` when its NURB's u is the linear direction),
+/// else `None`. The angle `θ` is a function of the sweep parameter alone and the height `h` and
+/// radius `r(h)` affine in the other (`cone_convert_uv_from_nurbs_to_step`), so the two
+/// rulings' gap at a height, `|r(h)| 2 |sin(Δθ / 2)|`, is convex along them: its largest is at
+/// one of the domain's two ends, the larger of the two corner distances
+/// ([`cone_points_apart`]). `θ` is monotone in the sweep parameter, so where the two lie less
+/// than half a turn apart no ruling between them is farther from either.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn rulings_apart(
     k: &Kernel,
     surface: &Surface,
     cone: &crate::surface::cone::Cone,
     in_u: bool,
     domain: &crate::geom::extent2d::Extent2d,
+    (from, to): (f64, f64),
 ) -> Result<Option<crate::geom::certified::Bounded>> {
-    use crate::geom::certified::{distance, gamma, Bounded};
-    use crate::geom::vector2d::Point2;
     if in_u == cone.rev().swap_uv() {
         return Ok(None);
     }
-    let (lo, hi) = (domain.min, domain.max);
-    let corners = if in_u {
-        [
-            (Point2::new(lo.x, lo.y), Point2::new(hi.x, lo.y)),
-            (Point2::new(lo.x, hi.y), Point2::new(hi.x, hi.y)),
-        ]
+    let heights = if in_u {
+        [domain.min.y, domain.max.y]
     } else {
-        [
-            (Point2::new(lo.x, lo.y), Point2::new(lo.x, hi.y)),
-            (Point2::new(hi.x, lo.y), Point2::new(hi.x, hi.y)),
-        ]
+        [domain.min.x, domain.max.x]
     };
-    let (mut value, mut bound) = (0.0_f64, 0.0_f64);
-    for (a, b) in corners {
-        let (p, q) = (surface.evaluate_point(k, a)?, surface.evaluate_point(k, b)?);
-        let d = distance(p, q);
-        value = value.max(d.value);
-        bound = bound.max(d.bound + gamma(16) * (p.length() + q.length()));
+    let [a, b] = heights
+        .map(|h| cone_points_apart(k, surface, cone, swept(in_u, from, h), swept(in_u, to, h)));
+    let (a, b) = (a?, b?);
+    Ok(Some(crate::geom::certified::Bounded {
+        value: a.value.max(b.value),
+        bound: a.bound.max(b.bound),
+    }))
+}
+
+/// `a + b`, its one rounding added to their bounds.
+fn sum(
+    a: crate::geom::certified::Bounded,
+    b: crate::geom::certified::Bounded,
+) -> crate::geom::certified::Bounded {
+    let value = a.value + b.value;
+    crate::geom::certified::Bounded {
+        value,
+        bound: a.bound + b.bound + crate::geom::certified::gamma(1) * value.abs(),
     }
-    Ok(Some(Bounded { value, bound }))
 }
 
 /// Bounds the physical gap over all of those intervals on the replacement surface.
@@ -3604,8 +3696,32 @@ fn unequal_seam_extents_within(
 /// Those of the topology queries, of the scratch copy and the UV trim curves, and of the
 /// surface's NURB form and evaluations.
 fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
+    seams_kept(k, b, face, surface, false)
+}
+
+/// [`keeps_seams`], and with `off_the_seam`, on a cone or cylinder, the lines may lie off their
+/// ends and cover uneven intervals by more than rounding (#27457: a cut ends a trim where it
+/// found the intersection, 3.5e-11 off the seam, and the body is valid). How far each lifts off
+/// the boundary iso ([`rulings_apart`]) and past the other ([`cone_points_apart`]) is then
+/// added to the gap of 3: by the triangle inequality the lines lift within the edge's tolerance
+/// of each other.
+///
+/// # Errors
+///
+/// Those of [`keeps_seams`].
+fn seams_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+    off_the_seam: bool,
+) -> Result<bool> {
     use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu1};
     let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let cone = match surface.kind_with_nurb(k)? {
+        SurfaceKind::Cone(c) if off_the_seam => Some(c),
+        _ => None,
+    };
     let mut scratch: Option<Brep> = None;
     for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
         let mut uses = Vec::new();
@@ -3656,14 +3772,28 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             };
             let Some(ends) = lines
                 .iter()
-                .map(|l| seam_end(l, in_u, low, high))
+                .map(|l| match seam_end(l, in_u, low, high) {
+                    Some(SeamEnd::Low) => Some((SeamEnd::Low, low)),
+                    Some(SeamEnd::High) => Some((SeamEnd::High, high)),
+                    None => cone.and_then(|_| seam_end_near(l, in_u, low, high)),
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
             };
-            if !(ends.contains(&SeamEnd::Low) && ends.contains(&SeamEnd::High)) {
+            // (the lines on each end, and the farthest any of them reaches from it)
+            let reach = |end: SeamEnd, farther: fn(f64, f64) -> f64| {
+                ends.iter()
+                    .filter(|(e, _)| *e == end)
+                    .map(|&(_, reach)| reach)
+                    .reduce(farther)
+            };
+            let (Some(from_low), Some(from_high)) = (
+                reach(SeamEnd::Low, f64::max),
+                reach(SeamEnd::High, f64::min),
+            ) else {
                 continue;
-            }
+            };
             let r = uv_rounding(
                 across_lo
                     .abs()
@@ -3680,10 +3810,27 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             let Some(&(lo, hi)) = extents.first() else {
                 return Ok(false);
             };
-            if !extents
+            // (how far the lines' intervals differ, where they do by more than rounding)
+            let uneven = extents
                 .iter()
-                .all(|&(a, c)| (a - lo).abs() <= r && (c - hi).abs() <= r)
-            {
+                .flat_map(|&(a, c)| [(lo, a), (hi, c)])
+                .filter(|&(x, y)| (x - y).abs() > r);
+            let mut apart = Vec::new();
+            if let Some(c) = cone {
+                for (end, reach) in [(low, from_low), (high, from_high)] {
+                    if reach != end {
+                        let Some(off) = rulings_apart(k, surface, c, in_u, &domain, (end, reach))?
+                        else {
+                            return Ok(false);
+                        };
+                        apart.push(off);
+                    }
+                }
+                for (x, y) in uneven {
+                    let (x, y) = (swept(in_u, low, x), swept(in_u, low, y));
+                    apart.push(cone_points_apart(k, surface, c, x, y)?);
+                }
+            } else if uneven.count() > 0 {
                 kept = unequal_seam_extents_within(k, surface, in_u, &domain, &lines, tolerance)?;
                 break;
             }
@@ -3692,7 +3839,7 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
                     offset_seam_within(k, offset, in_u, &domain, tolerance)?
                 }
                 _ => match seam_gap(k, surface, in_u, &domain)? {
-                    Some(gap) => gap.at_most(tolerance).is_yes(),
+                    Some(gap) => apart.into_iter().fold(gap, sum).at_most(tolerance).is_yes(),
                     None => false,
                 },
             };
@@ -6089,6 +6236,38 @@ mod tests {
             assert!(
                 matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
                 "{radius}: {why:?}"
+            );
+        }
+    }
+
+    /// #27457: a seam's lines may lie off the new surface's seam by what the seam edge's
+    /// tolerance t leaves. A cylinder's side of radius 1 given a coaxial one of radius 1 + d
+    /// keeps its line at u = 2 pi, 2 pi d short of the new seam's parameter 2 pi (1 + d). The
+    /// circle is four degree-2 rational quarters, the middle weight cos 45, whose speed at a
+    /// quarter's end is 2 cos 45 |P1 - P0| / (pi / 2) = 2 sqrt 2 / pi, so the line lifts
+    /// 4 sqrt 2 d off the seam to first order in d: kept just below t, refused just above it.
+    #[test]
+    fn a_seam_line_off_the_new_seam_is_kept_to_the_seam_edges_tolerance() {
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let t = crate::topology::face::p4::edges(&b, face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| crate::topology::edge::tolerance(&b, e).unwrap())
+            .fold(0.0, f64::max);
+        assert!(t > 0.0 && t < 1e-3, "{t}");
+        for (share, kept) in [(0.5, true), (0.99, true), (1.01, false), (100.0, false)] {
+            let radius = 1.0 + share * t / (4.0 * std::f64::consts::SQRT_2);
+            let s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
+            );
+            assert!(!keeps_seams(&k, &mut b, face, &s).unwrap(), "{share}");
+            assert_eq!(
+                seams_kept(&k, &mut b, face, &s, true).unwrap(),
+                kept,
+                "{share}"
             );
         }
     }

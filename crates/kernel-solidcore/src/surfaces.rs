@@ -30,13 +30,15 @@ use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, Result, record};
 
 impl Body {
-    /// A surface body: some shell does not close (an edge bounds a face on one side only).
+    /// A surface body: some shell does not close (an edge bounds a face on one side only),
+    /// or the body encloses no material region (a closed all-void shell).
     pub fn is_surface(&self) -> bool {
         if let Some(sheet) = self.held_body().and_then(|h| h.is_sheet()) {
             return sheet;
         }
         // Topology only: a placed copy answers from its part's record without moving its own.
-        !self.is_mesh() && self.record.topology().edges.iter().any(|e| e.uses.len() == 1)
+        let topo = self.record.topology();
+        !self.is_mesh() && (topo.edges.iter().any(|e| e.uses.len() == 1) || topo.material_regions().is_empty())
     }
 
     /// The number of open boundary edges, read from exact topology. A face's periodic seam
@@ -991,6 +993,12 @@ fn carried(h: &History, c: &Canonical, offsets: &Offsets, operands: usize, face:
 /// on another's edge is a vertex of both and the sheets sew there (`Brep::split_edges`); `c`'s
 /// maps carried through.
 fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Canonical> {
+    without_t_junctions_noted(c, offsets, tol).map(|(c, _)| c)
+}
+
+/// [`without_t_junctions`], with each split it made: the edge of `c` it split (its index in `c`
+/// as it came in) and the point of the vertex it split it at.
+fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Result<(Canonical, Vec<(usize, [f64; 3])>)> {
     let r = &c.brep;
     let input_of_edge: Vec<Option<usize>> = c.edges.iter().map(|p| owner(offsets, *p, 1).map(|(k, _)| k)).collect();
     let mut input_of_vertex: Vec<Option<usize>> = vec![None; r.vertices.len()];
@@ -1003,6 +1011,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
     }
     let point = |v: u32| r.vertices.get(v as usize).map(|x| Vec3::new(x.point[0], x.point[1], x.point[2]));
     let mut splits: Vec<(u32, f64)> = Vec::new();
+    let mut noted: Vec<(usize, [f64; 3])> = Vec::new();
     for (e, (edge, ke)) in r.edges.iter().zip(&input_of_edge).enumerate() {
         let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let ends: Vec<Vec3> = edge.vertices.iter().filter_map(|v| point(*v)).collect();
@@ -1025,11 +1034,14 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
             }
             if let Some(t) = nearest_parameter(&curve, edge.interval, p).filter(|(_, d)| *d <= tol).map(|(t, _)| t) {
                 splits.push((index(e)?, t));
+                if let Some(x) = r.vertices.get(v) {
+                    noted.push((e, x.point));
+                }
             }
         }
     }
     if splits.is_empty() {
-        return Ok(c);
+        return Ok((c, noted));
     }
     let split = solidcraft_geom::brep::split_edges(r, &splits, &crate::record_geometry::RecordGeometry)
         .map_err(|e| failed(format!("stitch: splitting edges at the other sheets' vertices: {e}")))?;
@@ -1037,7 +1049,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
         split.faces.iter().map(|f| c.faces.get(*f as usize).copied().ok_or_else(|| failed("stitch: a face reference"))).collect::<Result<_>>()?;
     let edges =
         split.edges.iter().map(|e| c.edges.get(*e as usize).copied().ok_or_else(|| failed("stitch: an edge reference"))).collect::<Result<_>>()?;
-    Ok(Canonical { brep: split.brep, faces, edges })
+    Ok((Canonical { brep: split.brep, faces, edges }, noted))
 }
 
 /// Samples along an edge for finding the points of it near a vertex.
@@ -1409,13 +1421,98 @@ fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option
 
 /// [`sheet_of`]'s sewn pieces as one piece again, to be joined with others unsewn.
 pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, None)
+}
+
+/// [`sewn`], each piece's edges first split at every vertex of another piece that lies on them
+/// within `tol` ([`without_t_junctions`], as [`stitch`] splits them): a face extended past a
+/// corner of the face it was sewn to (its side running on free past the corner), or two faces
+/// cut where they meet whose edges along the meeting end at different points, sew again where
+/// their edges coincide.
+pub(crate) fn sewn_split_within(pieces: Vec<(Brep, Vec<FaceProv>)>, tol: f64) -> Result<(Brep, Vec<FaceProv>)> {
+    sewn_pieces(pieces, Some(tol))
+}
+
+/// The pieces joined in canonical order, with each piece's edges split first at the vertices of
+/// the others within `split` when given ([`without_t_junctions`]), stitched, each face the face
+/// its piece says ([`sewn`], [`sewn_split_within`]).
+fn sewn_pieces(pieces: Vec<(Brep, Vec<FaceProv>)>, split: Option<f64>) -> Result<(Brep, Vec<FaceProv>)> {
     let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = parts.canonical()?;
+    let c = match split {
+        Some(tol) => without_t_junctions(c, &offsets, tol)?,
+        None => c,
+    };
     let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
     let (body, faces) = stitch_joined(&c.brep, faces)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
     Ok((body.record().clone(), faces))
+}
+
+/// An edge split where another piece's vertex lies inside it, as [`sheet_of_split`] sews: the
+/// faces whose edge it was (operand faces, as the pieces' histories name them) and the point of
+/// the vertex it was split at.
+#[derive(Clone, Debug)]
+pub(crate) struct Split {
+    pub faces: Vec<usize>,
+    pub at: [f64; 3],
+}
+
+/// [`sheet_of`] sewn, each piece's edges first split where another piece's vertex lies inside
+/// them (within the sewing tolerance), as [`stitch`] splits them, and the splits made: a side
+/// sewn along part of a longer edge of another piece (Surface Extend's side lengthened along part
+/// of the edge of the face next to it, #30988). Not [`sheet_of`]'s own way: splitting there would
+/// sew pieces today's results leave apart where one's corner lies on another's edge.
+pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body]) -> Result<(Body, Vec<Split>)> {
+    let counts = record::counts(operands);
+    let (c, faces, splits) = split_joined(&pieces)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    Ok((record::attach(body, &counts, sewn, &[]), splits))
+}
+
+/// [`sewn`] with [`sheet_of_split`]'s splits.
+pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<((Brep, Vec<FaceProv>), Vec<Split>)> {
+    let (c, faces, splits) = split_joined(&pieces)?;
+    let (body, faces) = stitch_joined(&c.brep, faces)?;
+    let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
+    Ok(((body.record().clone(), faces), splits))
+}
+
+/// The pieces joined into one record, each edge split where another piece's vertex lies inside
+/// it within the tolerance [`stitch_joined`] sews at ([`without_t_junctions`]), the history of
+/// each face (`None` where that can't be told) and the splits made.
+fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<Vec<FaceProv>>, Vec<Split>)> {
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.canonical()?;
+    let tol = c.brep.tolerance * 10.0;
+    // Each edge's faces, as the pieces' histories name them, before the splits renumber them.
+    let prov = |p: usize| owner(&offsets, p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i));
+    let edge_faces: Vec<Vec<usize>> = c
+        .brep
+        .edges
+        .iter()
+        .map(|e| {
+            let mut faces: Vec<usize> = e
+                .uses
+                .iter()
+                .filter_map(|u| c.faces.get(u.face as usize).and_then(|p| prov(*p)))
+                .flat_map(|h| h.origins.iter())
+                .filter_map(|o| match o {
+                    FaceOrigin::Face { face, .. } => Some(*face),
+                    _ => None,
+                })
+                .collect();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        })
+        .collect();
+    let (c, noted) = without_t_junctions_noted(c, &offsets, tol)?;
+    let splits = noted.into_iter().map(|(e, at)| Split { faces: edge_faces.get(e).cloned().unwrap_or_default(), at }).collect();
+    let faces = c.faces.iter().map(|p| prov(*p).cloned()).collect();
+    Ok((c, faces, splits))
 }
 
 /// A surface extruded from chains of sketch segments on `plane`: each chain (open, or closed such
@@ -2741,12 +2838,45 @@ mod imp {
         crate::offset_backend::thicken(body, thickness, symmetric)
     }
 
+    /// SMLib's refusal of a face's offset by `d`, in the feature's words where the kernel says why
+    /// (#32051): a distance past the face's radius of curvature on that side, where the offset
+    /// folds over itself, or equal to it, where it collapses to a line. Each names the limit the
+    /// kernel found. Anything else stays SMLib's own error.
+    fn offset_refused(d: f64, e: solidcraft_smlib::Error) -> KernelError {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let mm = crate::blend::trimmed_mm;
+        let words = match &e {
+            Sm::WallFolds { largest: Some(largest), .. } if largest.is_finite() && *largest > 0.0 => Some(format!(
+                "offset: the distance {} mm is more than the face's smallest radius of curvature on that side, so the offset would fold over itself; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(d.abs()),
+                mm(*largest)
+            )),
+            Sm::WallFolds { .. } => Some(format!(
+                "offset: the distance {} mm is more than the face curves on that side, so the offset would fold over itself; use a smaller distance",
+                mm(d.abs())
+            )),
+            Sm::Refused(Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. })
+            | Sm::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { why: Why::Collapses { radius, .. }, .. }, .. } => Some(format!(
+                "offset: the distance reaches the face's radius of curvature on that side, where the offset collapses to a line; \
+                 keep the distance below {} mm in magnitude on that side",
+                mm(*radius)
+            )),
+            _ => None,
+        };
+        match words {
+            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
+            None => sm("offset")(e),
+        }
+    }
+
     /// The face `f` of `r` alone, offset by `d` along its normal (`smlib_offset_sheet`), checked
     /// unless the evaluation's validation mode is off (`crate::validation`).
     pub(super) fn offset_face(r: &Brep, f: usize, d: f64) -> Result<Brep> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
-        let moved = sheet.offset_sheet(d).map_err(sm("offset"))?;
+        let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
     }
 
