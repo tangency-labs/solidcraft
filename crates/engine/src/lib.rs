@@ -8052,6 +8052,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         marker,
         next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences,
         assembly,
@@ -8121,6 +8122,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly

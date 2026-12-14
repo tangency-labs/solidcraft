@@ -1795,6 +1795,9 @@ impl OriginFrames {
 /// Model after some prefix of the timeline.
 #[derive(Clone, Debug, Default)]
 pub struct ModelState {
+    /// The feature being built takes the first body whose box holds a pick that names no body
+    /// (`Document::first_box_picks`).
+    pub(crate) first_box_pick: bool,
     /// Frame placements belong to the evaluator. A weak reference avoids a cycle through
     /// cached bodies' naming origins, which retain earlier model states.
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
@@ -2034,6 +2037,7 @@ impl ModelState {
     pub fn with_bodies(&self, bodies: Vec<ModelBody>) -> ModelState {
         // Every field named, so a new one is not left out.
         let ModelState {
+            first_box_pick,
             frame_bodies,
             fingerprint_texts,
             origin_frames,
@@ -2070,6 +2074,7 @@ impl ModelState {
             grown,
         } = self;
         ModelState {
+            first_box_pick: *first_box_pick,
             frame_bodies: frame_bodies.clone(),
             fingerprint_texts: fingerprint_texts.clone(),
             origin_frames: origin_frames.clone(),
@@ -15173,13 +15178,32 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     if let [_] = st.bodies.as_slice() {
         return Ok(0);
     }
-    st.bodies
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (i, box_dist(b, *p)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
-        .ok_or_else(|| DocError::Invalid("there is no body".into()))
+    let gaps: Vec<f64> = st.bodies.iter().map(|b| box_dist(b, *p)).collect();
+    let least = gaps.iter().copied().min_by(f64::total_cmp).ok_or_else(|| DocError::Invalid("there is no body".into()))?;
+    let mut tied: Vec<usize> = (0..gaps.len()).filter(|&i| gaps.get(i) == Some(&least)).collect();
+    if st.first_box_pick {
+        tied.truncate(1);
+    }
+    nearest_surface(st, &tied, *p, least).ok_or_else(|| DocError::Invalid("there is no body".into()))
+}
+
+/// Of the bodies `tied` (indices into the model's bodies), whose boxes lie equally near `p` (by
+/// `box_gap`), the one whose exact surface lies nearest it; of those as near, the first. A box
+/// says only where a body may be: a pick on a pin that stands in a block's hole lies in the
+/// block's box as well, and the first of the two bodies was taken whichever the pick was on.
+fn nearest_surface(st: &ModelState, tied: &[usize], p: Vec3, box_gap: f64) -> Option<usize> {
+    let [first, rest @ ..] = tied else { return None };
+    if rest.is_empty() {
+        return Some(*first);
+    }
+    let surface = |i: usize| {
+        st.bodies.get(i).map_or(f64::INFINITY, |b| {
+            let reach = b.body.size() * 2.0 + box_gap;
+            b.body.faces_within(p, reach).ok().and_then(|near| near.into_iter().map(|(_, d)| d).min_by(f64::total_cmp)).unwrap_or(f64::INFINITY)
+        })
+    };
+    // Nearer by more than rounding: on faces two bodies share, the first stays.
+    tied.iter().copied().reduce(|best, i| if surface(i) + 1e-6 < surface(best) { i } else { best })
 }
 
 /// How far from a face of `b` a Shell pick may lie and still pick that face, by exact distance.
@@ -30996,6 +31020,7 @@ fn eval_feature(
     // (an op sink a composition root set; nothing without one).
     let _reported = kernel::held_kernel::feature_scope(&f.name);
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    st.first_box_pick = doc.first_box_picks.contains(&f.id);
     // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
     // other step takes ([`effective_participants`]).
     let scoped;
@@ -36421,6 +36446,84 @@ mod named_face_lookup_tests {
             st.bodies.push(ModelBody::new(format!("Part{i}"), cube, 1));
         }
         st
+    }
+
+    /// A block with a round hole, and a pin standing in it: the pin's box lies inside the block's,
+    /// so a pick on the pin lies in both boxes.
+    fn block_and_pin() -> (kernel::Body, kernel::Body) {
+        let block = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let hole = kernel::cylinder(Vec3::new(10.0, 10.0, -1.0), Vec3::Z, 5.0, 12.0).unwrap();
+        let block = kernel::boolean(&block, &hole, kernel::BoolOp::Cut).unwrap().unwrap();
+        (block, kernel::cylinder(Vec3::new(10.0, 10.0, 0.0), Vec3::Z, 3.0, 10.0).unwrap())
+    }
+
+    /// A face-based feature with no body named takes the body whose surface the pick lies on. A
+    /// pick on the pin stood in a block's hole lies in the block's box too, and the block, first in
+    /// the model, was taken (the pin only when it came first).
+    #[test]
+    fn a_pick_on_a_pin_in_a_blocks_box_takes_the_pin_whichever_body_is_first() {
+        let (block, pin) = block_and_pin();
+        for pin_first in [false, true] {
+            let mut st = ModelState::default();
+            let (b, p) = (ModelBody::new("Block".into(), block.clone(), 1), ModelBody::new("Pin".into(), pin.clone(), 2));
+            st.bodies = if pin_first { vec![p, b] } else { vec![b, p] };
+            for (at, want) in [(Vec3::new(13.0, 10.0, 5.0), "Pin"), (Vec3::new(15.0, 10.0, 5.0), "Block")] {
+                let i = body_at(&st, &None, &[at]).unwrap();
+                assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
+            }
+        }
+    }
+
+    /// A pattern reads its source's pick on the model after the source ran, when a rounded edge
+    /// is no longer on its own body's surface: the frame stays that of the first body whose box
+    /// holds the pick, not of another body that now lies nearer.
+    #[test]
+    fn a_pattern_keeps_the_body_its_filleted_edge_was_picked_on() {
+        let block = kernel::box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let edge = Vec3::new(20.0, 0.0, 20.0);
+        let rounded = kernel::fillet(&block, &[edge], 1.0).unwrap();
+        let other = kernel::box_solid(Vec3::new(15.0, -10.0, 15.0), Vec3::new(25.0, 10.0, 20.0)).unwrap();
+        let st =
+            ModelState { bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)], ..Default::default() };
+        let mut doc = Document::new("t");
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![crate::Position(edge)],
+            radius: "1".into(),
+            body: None,
+            style: crate::FilletStyle::Constant,
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: false,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
+        };
+        let src = doc.add_feature(kind, None).unwrap();
+        let src = doc.feature(src).unwrap();
+        assert_eq!(picked_body(&doc, &st, src), Some(0));
+    }
+
+    /// A design saved before face features took the body by its surface keeps the first body whose
+    /// box holds the pick, for the features it had; one added since takes the body picked.
+    #[test]
+    fn an_older_designs_face_feature_with_no_body_keeps_the_first_body_in_the_box() {
+        let old = serde_json::json!({"format": "solidcraft/89", "name": "t", "units": "mm", "params": [], "next_id": 5, "features": [
+            {"type": "box", "id": 1, "name": "Box1", "corner": [0, 0, 0], "length": "20", "width": "20", "height": "10", "operation": "new_body", "body_names": ["Block"]},
+            {"type": "cylinder", "id": 2, "name": "Cylinder1", "base": [10, 10, -1], "axis": [0, 0, 1], "radius": "5", "height": "12", "operation": "cut"},
+            {"type": "cylinder", "id": 3, "name": "Cylinder2", "base": [10, 10, 0], "axis": [0, 0, 1], "radius": "3", "height": "10", "operation": "new_body", "body_names": ["Pin"]},
+            {"type": "offset_face", "id": 4, "name": "OffsetFace1", "faces": [[13, 10, 5]], "distance": "0.5"},
+        ]});
+        let mut doc = crate::format::read(&old.to_string()).unwrap();
+        assert!(doc.first_box_picks.contains(&4) && !doc.first_box_picks.contains(&1), "{:?}", doc.first_box_picks);
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(4).unwrap().error.is_some(), "the block has no face there, as before");
+        doc.first_box_picks.clear();
+        model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(4).unwrap().error.is_none(), "{:?}", model.result(4).unwrap().error);
     }
 
     /// The name of the face of `body` at `p`.
