@@ -164,6 +164,11 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "number", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub dpi: Option<f64>,
+    /// The scale its views draw at, `"paper:model"` such as `"1:2"`; `null` for none. A view with a
+    /// scale of its own keeps it. Not given: kept, or for a new sheet that of the sheet it follows.
+    /// Taken away, each view that followed it keeps it as its own.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Option<super::drawing_view::ScaleParam>>,
     /// The ISO 128 line group its views are drawn in, by its wide line: `"0.25"`, `"0.35"`,
     /// `"0.5"`, `"0.7"`, `"1"`, `"1.4"` or `"2"`; `null` for the drawing's. A view may choose another.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -229,14 +234,15 @@ pub struct SheetName {
 }
 
 /// What the sheet commands return: the drawing's sheets in order, the new sheet's id from
-/// `drawing.sheet.add`, and the views a change of paper leaves outside from `drawing.sheet.set`.
+/// `drawing.sheet.add`, and the views a change of paper or scale leaves outside from
+/// `drawing.sheet.set`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetsResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
     pub sheets: Vec<SheetName>,
-    /// After a change of paper or title block, the sheet's views whose boundary leaves its drawing
-    /// space or lies over its title block. None is moved: what goes where stays the drawing's
+    /// After a change of paper, title block or scale, the sheet's views whose boundary leaves its
+    /// drawing space or lies over its title block. None is moved: what goes where stays the drawing's
     /// author's choice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<super::drawing_view::OutsideResult>,
