@@ -1,0 +1,1 @@
+make: fit patch boundaries with local split constraints and reuse continuity and tangent strength across numbered groups

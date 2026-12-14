@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "ui.patch_group": "رقم المجموعة",
+    "ui.patch_second_continuity": "استمرارية المقطع الثاني",
+    "ui.patch_second_group": "رقم المجموعة الثانية",
+    "ui.patch_second_strength": "شدة التماس في المقطع الثاني",
+    "ui.patch_split_edge": "تقسيم الحافة",
+    "ui.patch_split_fraction": "نسبة التقسيم"
+  },
+  "en": {
+    "ui.patch_group": "Group number",
+    "ui.patch_second_continuity": "Second segment continuity",
+    "ui.patch_second_group": "Second group number",
+    "ui.patch_second_strength": "Second segment tangent strength",
+    "ui.patch_split_edge": "Divide edge",
+    "ui.patch_split_fraction": "Split fraction"
+  },
+  "he": {
+    "ui.patch_group": "מספר קבוצה",
+    "ui.patch_second_continuity": "רציפות המקטע השני",
+    "ui.patch_second_group": "מספר הקבוצה השנייה",
+    "ui.patch_second_strength": "עוצמת ההשקה במקטע השני",
+    "ui.patch_split_edge": "חלוקת קצה",
+    "ui.patch_split_fraction": "יחס חלוקה"
+  },
+  "it": {
+    "ui.patch_group": "Numero del gruppo",
+    "ui.patch_second_continuity": "Continuità del secondo tratto",
+    "ui.patch_second_group": "Numero del secondo gruppo",
+    "ui.patch_second_strength": "Intensità di tangenza del secondo tratto",
+    "ui.patch_split_edge": "Dividi spigolo",
+    "ui.patch_split_fraction": "Posizione del taglio (0–1)"
+  },
+  "ja": {
+    "ui.patch_group": "グループ番号",
+    "ui.patch_second_continuity": "第2区間の連続性",
+    "ui.patch_second_group": "第2グループの番号",
+    "ui.patch_second_strength": "第2区間の接線強度",
+    "ui.patch_split_edge": "エッジを分割",
+    "ui.patch_split_fraction": "分割位置の比率"
+  },
+  "vi": {
+    "ui.patch_group": "Số nhóm",
+    "ui.patch_second_continuity": "Độ liên tục của đoạn thứ hai",
+    "ui.patch_second_group": "Số nhóm thứ hai",
+    "ui.patch_second_strength": "Cường độ tiếp tuyến của đoạn thứ hai",
+    "ui.patch_split_edge": "Chia cạnh",
+    "ui.patch_split_fraction": "Tỷ lệ chia"
+  },
+  "zh": {
+    "ui.patch_group": "组编号",
+    "ui.patch_second_continuity": "第二段连续性",
+    "ui.patch_second_group": "第二组编号",
+    "ui.patch_second_strength": "第二段切向强度",
+    "ui.patch_split_edge": "分割边线",
+    "ui.patch_split_fraction": "分割位置比例"
+  }
+}

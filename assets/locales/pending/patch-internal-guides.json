@@ -1,0 +1,54 @@
+{
+  "ar": {
+    "ui.patch_guide": "دليل داخلي",
+    "ui.patch_guide_needs_edges": "تتطلب الأدلة الداخلية رقعة يحدها محيط من الحواف.",
+    "ui.patch_require_single_face": "اشتراط سطح بوجه واحد",
+    "ui.patch_second_guide": "دليل داخلي ثانٍ"
+  },
+  "de": {
+    "ui.patch_guide": "Innere Führung",
+    "ui.patch_guide_needs_edges": "Innere Führungen benötigen eine Füllfläche mit Körperkanten als Begrenzung.",
+    "ui.patch_second_guide": "Zweite innere Führung"
+  },
+  "en": {
+    "ui.patch_guide": "Interior Guide",
+    "ui.patch_guide_needs_edges": "Interior guides require a patch bounded by body edges.",
+    "ui.patch_require_single_face": "Require one face",
+    "ui.patch_second_guide": "Second Interior Guide"
+  },
+  "he": {
+    "ui.patch_guide": "מנחה פנימי",
+    "ui.patch_guide_needs_edges": "מנחים פנימיים דורשים משטח מילוי התחום בקצוות של גוף.",
+    "ui.patch_require_single_face": "דרוש פאה אחת",
+    "ui.patch_second_guide": "מנחה פנימי שני"
+  },
+  "it": {
+    "ui.patch_guide": "Guida interna",
+    "ui.patch_guide_needs_edges": "Le guide interne richiedono una superficie delimitata da spigoli di un corpo.",
+    "ui.patch_require_single_face": "Richiedi faccia unica",
+    "ui.patch_second_guide": "Seconda guida interna"
+  },
+  "ja": {
+    "ui.patch_guide": "内部ガイド",
+    "ui.patch_guide_needs_edges": "内部ガイドには、ボディのエッジで囲まれたパッチが必要です。",
+    "ui.patch_require_single_face": "単一フェースを必須にする",
+    "ui.patch_second_guide": "第2内部ガイド"
+  },
+  "ko": {
+    "ui.patch_guide": "내부 가이드",
+    "ui.patch_guide_needs_edges": "내부 가이드를 사용하려면 본체 모서리로 둘러싸인 패치가 필요합니다.",
+    "ui.patch_second_guide": "두 번째 내부 가이드"
+  },
+  "vi": {
+    "ui.patch_guide": "Đường dẫn bên trong",
+    "ui.patch_guide_needs_edges": "Đường dẫn bên trong yêu cầu một mặt vá được giới hạn bởi các cạnh của khối.",
+    "ui.patch_require_single_face": "Yêu cầu một mặt",
+    "ui.patch_second_guide": "Đường dẫn bên trong thứ hai"
+  },
+  "zh": {
+    "ui.patch_guide": "内部导向",
+    "ui.patch_guide_needs_edges": "内部导向要求补面由实体边线围成。",
+    "ui.patch_require_single_face": "要求单一面",
+    "ui.patch_second_guide": "第二内部导向"
+  }
+}

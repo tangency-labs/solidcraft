@@ -13,6 +13,35 @@ fn spec() -> MatchedSpec {
     MatchedSpec { tol: TOL, angle_tol: ANGLE, curvature_tol: CURVATURE }
 }
 
+#[test]
+fn short_planar_edge_fades_only_at_its_incompatible_corner() {
+    let rim = [Vec3::ZERO, Vec3::X, Vec3::new(12.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0)];
+    let per_side = 20;
+    let mut stations = Vec::new();
+    for (side, &start) in rim.iter().enumerate() {
+        let end = rim[(side + 1) % rim.len()];
+        for i in 0..per_side {
+            stations.push((
+                Station {
+                    p: start + (end - start) * (i as f64 / per_side as f64),
+                    up: Vec3::Z,
+                    across: (side == 0).then_some(Across { leave: Vec3::Y, normal: Vec3::Z, bend: Some(Vec3::ZERO), jet: None }),
+                    strength: 0.5,
+                    corner: i == 0 && side != 1,
+                    clash: false,
+                },
+                i % 2 == 0,
+            ));
+        }
+    }
+    let frame = loop_frame(&rim).unwrap();
+    let original = rows(&stations, &frame, true).unwrap();
+    assert!(original[..per_side].iter().all(|r| r.to_corner < FADE_SHARE));
+    let local = planar_transition(&stations, &original, per_side, ANGLE, false).unwrap();
+    assert_eq!(local[0].to_tangent_fade, 0.0);
+    assert!(local[per_side / 2..per_side].iter().all(|r| r.to_corner >= FADE_SHARE && r.to_tangent_fade >= FADE_SHARE));
+}
+
 /// The hole a setback leaves at the corner of three rounds of radius `r` set back `s` (> r)
 /// along each edge of a corner at the origin, the solid below it in every axis: three sections
 /// of the rounds (quarter circles on the cylinders about the three edges) and three curves on the
@@ -41,6 +70,7 @@ fn setback_hole(r: f64, s: f64, g2: bool) -> impl FnMut(usize, &[f64]) -> Result
                     p,
                     up,
                     across: Some(Across { leave, normal, bend: g2.then_some(Vec3::ZERO), jet: None }),
+                    strength: 1.0,
                     corner: *t == 0.0,
                     clash: false,
                 })
@@ -86,6 +116,32 @@ fn a_setback_corner_hole_is_filled_g2_to_its_rounds_and_faces() {
 }
 
 #[test]
+fn patch_strength_changes_the_surface_while_meeting_the_same_boundary_conditions() {
+    let fit = |strength: f64| {
+        let mut rim = setback_hole(5.0, 8.0, true);
+        fill_matched_patch(
+            6,
+            &mut |k, ts| {
+                let mut stations = rim(k, ts)?;
+                for (station, &t) in stations.iter_mut().zip(ts) {
+                    let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
+                    station.strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
+                }
+                Ok(stations)
+            },
+            &spec(),
+        )
+        .unwrap()
+    };
+    let weak = fit(0.5);
+    let strong = fit(1.5);
+    for candidate in [&weak, &strong] {
+        assert!(candidate.fill.deviation <= TOL && candidate.normal_deviation <= ANGLE && candidate.curvature_mismatch <= CURVATURE);
+    }
+    assert_ne!(weak.fill.surface, strong.fill.surface);
+}
+
+#[test]
 fn a_setback_corner_hole_is_filled_g1_on_a_coarser_grid() {
     let f = fill_matched(6, &mut setback_hole(5.0, 8.0, false), &spec()).unwrap();
     eprintln!("setback hole G1: spans {:?}, deviation {:e}, normal {:.5}°", f.spans, f.fill.deviation, f.normal_deviation.to_degrees());
@@ -117,13 +173,40 @@ fn a_hole_in_a_cylinder_is_filled_with_the_cylinder_to_the_second_order() {
                 // over the radius, bending away from the normal.
                 let across = leave - Vec3::X * leave.x;
                 let bend = normal * (-across.len2() / r);
-                Ok(Station { p, up: normal, across: Some(Across { leave, normal, bend: Some(bend), jet: None }), corner: false, clash: false })
+                Ok(Station {
+                    p,
+                    up: normal,
+                    across: Some(Across { leave, normal, bend: Some(bend), jet: None }),
+                    strength: 1.0,
+                    corner: false,
+                    clash: false,
+                })
             })
             .collect()
     };
     let f = fill_matched(1, &mut rim, &spec()).unwrap();
     eprintln!("cylinder hole: spans {:?}, deviation {:e}, curvature {:e}", f.spans, f.fill.deviation, f.curvature_mismatch_all);
     assert!(f.fill.deviation <= TOL && f.normal_deviation_all <= ANGLE && f.curvature_mismatch_all <= CURVATURE);
+}
+
+#[test]
+fn patch_fits_an_interior_point_inside_its_contour() {
+    let corners = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 0.0, 0.0), Vec3::new(12.0, 8.0, 0.0), Vec3::new(0.0, 8.0, 0.0)];
+    let mut stations = |k: usize, ts: &[f64]| {
+        let start = corners[k];
+        let end = corners[(k + 1) % corners.len()];
+        Ok(ts
+            .iter()
+            .map(|&t| Station { p: start + (end - start) * t, up: Vec3::Z, across: None, strength: 1.0, corner: t == 0.0, clash: false })
+            .collect())
+    };
+    let point = Vec3::new(6.0, 4.0, 0.3);
+    let fit = fill_matched_patch_through(4, &mut stations, &spec(), &[point]).unwrap();
+    let d = point - fit.fill.origin;
+    let [u, v] = fit.fill.axes.map(|axis| d.dot(axis));
+    assert!(fit.point_deviation <= TOL);
+    assert!((fit.fill.surface.eval(u, v).unwrap() - point).len() <= TOL);
+    assert!(fill_matched_patch_through(4, &mut stations, &spec(), &[Vec3::new(13.0, 4.0, 0.3)]).is_err());
 }
 
 #[test]
@@ -138,7 +221,14 @@ fn hostile_matched_fills_are_refused() {
             .map(|t| {
                 let a = t * std::f64::consts::TAU / 3.0;
                 let p = Vec3::new(a.det_cos(), a.det_sin(), 0.0);
-                Station { p, up: Vec3::Z, across: Some(Across { leave: Vec3::Z, normal: p, bend: None, jet: None }), corner: false, clash: false }
+                Station {
+                    p,
+                    up: Vec3::Z,
+                    across: Some(Across { leave: Vec3::Z, normal: p, bend: None, jet: None }),
+                    strength: 1.0,
+                    corner: false,
+                    clash: false,
+                }
             })
             .collect())
     };
@@ -185,4 +275,29 @@ fn a_setback_g2_fill_stays_under_its_planes() {
         eprintln!("set back {s}: spans {:?}, curvature {:.2e}, over the planes {over:.2e}", f.spans, f.curvature_mismatch);
         assert!(over < 1e-3, "set back {s}: {over}");
     }
+}
+
+#[test]
+fn a_mixed_corner_fades_tangency_only_next_to_the_position_only_side() {
+    let square = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+    let all: Vec<_> = (0..4)
+        .flat_map(|side| {
+            (0..20).map(move |i| {
+                let t = f64::from(i) / 20.0;
+                let start = square[side];
+                let end = square[(side + 1) % 4];
+                let across = (side < 2).then_some(Across { leave: Vec3::Y, normal: Vec3::Z, bend: Some(Vec3::ZERO), jet: None });
+                (Station { p: start + (end - start) * t, up: Vec3::Z, across, strength: 0.5, corner: i == 0, clash: false }, true)
+            })
+        })
+        .collect();
+    let frame = loop_frame(&square).unwrap();
+    let mixed = rows(&all, &frame, true).unwrap();
+    assert!((mixed[1].to_tangent_fade - 0.05).abs() < 1e-12);
+    assert!((mixed[39].to_tangent_fade - 0.05).abs() < 1e-12);
+    assert_eq!(fade(mixed[4].to_tangent_fade), 1.0);
+    assert_eq!(fade(mixed[19].to_tangent_fade), 1.0);
+    assert_eq!(fade(mixed[21].to_tangent_fade), 1.0);
+    assert!(mixed[1].curvature.is_some());
+    assert_eq!(rows(&all, &frame, false).unwrap()[1].to_tangent_fade, 1.0);
 }

@@ -1,5 +1,5 @@
 //! Portable opaque ordered spline-fit solve operators.
-pub use kernel::MAX_SHARED_UNKNOWNS;
+pub use kernel::{MAX_COORDINATES, MAX_SHARED_UNKNOWNS, MAX_SPARSE_COORDINATES};
 use solidcore::geom::ordered_solve as kernel;
 /// Portable numerical-stage refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,13 @@ impl Normal {
     /// Retain scalar coordinate owners for the ordered Schur reduction.
     pub fn blocks(owner: Vec<Option<usize>>) -> Result<Self, Failure> {
         kernel::Normal::blocks(owner)
+            .map(Self)
+            .map_err(|error| classify(&error))
+    }
+
+    /// Use bounded sparse storage for large normal equations.
+    pub fn sparse(n: usize) -> Result<Self, Failure> {
+        kernel::Normal::sparse(n)
             .map(Self)
             .map_err(|error| classify(&error))
     }
