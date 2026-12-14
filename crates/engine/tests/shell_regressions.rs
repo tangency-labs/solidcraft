@@ -631,6 +631,31 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         let body = &state.bodies[0].body;
         assert_eq!(body.classify_point(cad_values::Vec3::new(0.0, 0.0, 10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "wall {wall}");
     }
+    // Two cavities 1 mm apart, each 14.5 × 30 × 10, and a wall of 1.5 with no face open: the
+    // skin of each reaches 0.5 mm into the other, and both stay empty. Outer wall
+    // 32000 − 37 · 37 · 17 = 8727; the two skins together fill 33 × 33 × 13 = 14157 less the
+    // cavities' 8700, 5457, clear of the wall: 14184.
+    let mut s = crate::session();
+    block(&mut s);
+    for x in [-15.0, 0.5] {
+        run(&mut s, "solid.box", json!({"corner": [x, -15, 5], "length": 14.5, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
+    }
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.5}));
+    valid(&s);
+    let got = volume(&s);
+    assert!((got - 14184.0).abs() < 1e-6 * 14184.0, "two cavities: shell volume {got}, want 14184");
+    for (x, want) in [
+        (-0.75, solidcraft_kernel::PointClass::Outside),
+        (-8.0, solidcraft_kernel::PointClass::Outside),
+        (0.75, solidcraft_kernel::PointClass::Outside),
+        (8.0, solidcraft_kernel::PointClass::Outside),
+        (0.0, solidcraft_kernel::PointClass::Inside),
+    ] {
+        let state = s.model.state();
+        let class = state.bodies[0].body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap();
+        assert_eq!(class, want, "x {x}");
+    }
+
     let mut s = crate::session();
     block(&mut s);
     run(&mut s, "solid.sphere", json!({"center": [0, 0, 10], "radius": 3, "operation": "cut", "targets": ["Part"]}));
@@ -639,4 +664,26 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
     let want = 4564.0 + 4.0 * std::f64::consts::PI / 3.0 * (64.0 - 27.0);
     let got = volume(&s);
     assert!((got - want).abs() < 1e-6 * want, "ball cavity: shell volume {got}, want {want}");
+}
+
+/// `shell-cavity-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the 40 × 40 × 20
+/// block with the 30 × 30 × 10 cavity, shelled 1 mm with no face open, when the shell filled the
+/// cavity (#32524): 18296 mm³. Opened now, the rebuild says the part came out differently and
+/// keeps it as saved; Undo shows it rebuilt, the cavity empty, 9296 mm³.
+#[test]
+fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-cavity-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 18296.0), "shown as 0.64.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 18296.0), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }

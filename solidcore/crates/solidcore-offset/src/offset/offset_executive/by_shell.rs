@@ -211,6 +211,7 @@ pub fn shell_by_shell(
         return Ok(None);
     }
     let mut made = shell_brep(k, &outer, options, &open_in_outer)?;
+    let mut emptied = Vec::new();
     for i in 0..voids.len() {
         // the cavity as a solid: every face but its walls deleted
         let mut cavity = without_faces(k, b, |c, voids, f| {
@@ -229,6 +230,11 @@ pub fn shell_by_shell(
         if !faces(&skin, None)?.is_empty() {
             made = boolean(k, made, skin, BooleanOperation::Union)?.result;
         }
+        emptied.push(cavity);
+    }
+    // every cavity goes after every skin is there: the skin of one cavity reaches into another
+    // that is nearer than the wall, and would fill part of it again
+    for cavity in emptied {
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
     Ok(Some(made))
