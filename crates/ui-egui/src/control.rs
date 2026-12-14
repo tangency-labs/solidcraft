@@ -54,6 +54,9 @@
 
 use solidcraft_engine::geom::prelude::*;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use solidcraft_engine::io::vfs;
@@ -74,7 +77,7 @@ pub(crate) use solidcraft_control::{ControlRequest, ControlResponse, DOCUMENT_WA
 pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     app.finish_module_replies();
     if app.docked_tools.take_change() {
-        watch.post(solidcraft_control::DOCKED_TOOLS_CHANGED, json!({}));
+        watch.post(solidcraft_control::docked::TOOLS_CHANGED, json!({}));
     }
     if !watch.subscribed() {
         app.open_designs_seen = None;
@@ -1028,25 +1031,33 @@ fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str>
     (!waits).then_some(id)
 }
 
-/// The reply to a request answered after its frame: `result`, or its error.
-fn reply(result: Result<Value, String>) -> Value {
-    match wrap(result) {
-        Outcome::Done(reply) => reply,
-        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
-    }
-}
-
-/// `mcp.docked.call`: start the docked app's tool and answer when it does.
-fn docked_call(app: &mut SolveApp, req: &ControlRequest) -> Outcome {
+/// `mcp.docked.call`: start the docked app's tool and answer when it does, with how it ended
+/// ([`solidcraft_control::docked::Ended`]). The folders named for the agent (`scope`'s roots) go to
+/// the app as the call's roots; its design folders do not, since they reach visible names only,
+/// which roots cannot say. A `control.cancel` asks the app to stop the call, and its answer says
+/// whether it did.
+fn docked_call(app: &mut SolveApp, req: &ControlRequest, scope: Option<vfs::PathScope>) -> Outcome {
     let q: params::DockedCall = match params::parse(&req.params) {
         Ok(q) => q,
         Err(e) => return err(e),
     };
+    let roots = scope.map(|scope| scope.roots().iter().map(|r| r.to_string_lossy().into_owned()).collect());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&cancel);
+    req.ticket.delegated(move || asked.store(true, Ordering::SeqCst));
     let sender = req.reply.clone();
-    let answer: crate::docked_tools::Answer = Box::new(move |result| {
-        let _ = sender.send(reply(result));
-    });
-    match app.docked_tools.call(&q.app, &q.name, q.arguments, answer) {
+    let ticket = Arc::clone(&req.ticket);
+    let call = crate::docked_tools::ToolCall {
+        name: q.name,
+        arguments: q.arguments,
+        roots,
+        answer: Box::new(move |ended| {
+            let _ = sender.send(json!({"ok": true, "result": ended}));
+        }),
+        progress: Box::new(move |progress| ticket.report(progress)),
+        cancel,
+    };
+    match app.docked_tools.call(&q.app, call) {
         Ok(()) => Outcome::Deferred,
         Err(e) => err(e),
     }
@@ -1055,7 +1066,10 @@ fn docked_call(app: &mut SolveApp, req: &ControlRequest) -> Outcome {
 /// The reply to an agent's save written off the window thread, as `dispatch` and
 /// `dispatch_checked` give it for one written here.
 pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck>) -> Value {
-    let mut reply = reply(result);
+    let mut reply = match wrap(result) {
+        Outcome::Done(reply) => reply,
+        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
+    };
     if let (Some(level), Value::Object(o)) = (level, &mut reply) {
         o.insert("param_check".into(), json!(level.name()));
     }
@@ -1171,7 +1185,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         return dock_request(app, req, id, scope, level);
     }
     if req.method == "mcp.docked.call" {
-        return docked_call(app, req);
+        return docked_call(app, req, scope);
     }
     if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();

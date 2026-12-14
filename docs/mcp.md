@@ -972,8 +972,11 @@ Bridged to an app with another app docked in it (FieldCraft in the Simulation wo
 docked app's own MCP tools are listed beside SolidCraft's as `<id>_<name>` (`fieldcraft_execute`,
 `fieldcraft_screenshot`), each description starting with a line such as `FieldCraft (docked in
 SolidCraft):`. A call goes to the docked app under the tool's own name, and its result comes back
-as that app gives it, pictures included (a call still running past the wait ends through `pending`,
-which gives the result as text); the app checks the call as its own MCP server does. A
+as that app gives it, pictures included, also when a call still running past the wait ends through
+`pending`. The app checks the call as its own MCP server does, within the agent's folders, which go
+with each call as its roots; arguments it refuses are invalid params (-32602). A cancelled call
+asks the app to stop it; its result says whether it did. The app's progress reaches the client
+while the call is waited for through `control.pending`. A
 name over 64 characters or with characters MCP does not take, and every tool of an app whose
 prefix starts one of SolidCraft's own tool names, are left out and logged (`--debug`). The server
 sends `notifications/tools/list_changed` when an app docks or leaves, when a docked app's tools

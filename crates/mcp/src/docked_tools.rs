@@ -3,6 +3,8 @@
 //! call, so an app that left is gone from the next listing.
 
 use serde_json::{Value, json};
+use solidcraft_control::docked::Ended;
+use solidcraft_mcp_server::InvalidParams;
 
 use crate::backend::Backend;
 
@@ -96,13 +98,25 @@ pub(crate) fn find(b: &mut dyn Backend, name: &str, host: &[Value], host_title: 
     listed(b, host, host_title).into_iter().find(|d| d.route.tool == name).map(|d| (d.definition, d.route))
 }
 
-/// Run the docked tool `route` names: its `CallToolResult` as the app made it, or the failure as a
-/// tool error. A call still running past the wait answers as other calls do (`still running:`).
-pub(crate) fn call(b: &mut dyn Backend, route: &Route, arguments: &Value) -> Value {
+/// Run the docked tool `route` names. `Err`: the app refused the arguments. A call still running
+/// past the wait answers as other calls do (`still running:`, then `pending`).
+pub(crate) fn call(b: &mut dyn Backend, route: &Route, arguments: &Value) -> Result<Value, InvalidParams> {
     let (app, name) = (&route.app, &route.name);
     match b.call("mcp.docked.call", json!({"app": app, "name": name, "arguments": arguments})) {
-        Ok(result) if result["content"].is_array() => result,
-        Ok(other) => solidcraft_mcp_server::text_result(format!("`{app}` answered `{name}` without a tool result: {other}"), true),
-        Err(e) => solidcraft_mcp_server::text_result(e, true),
+        Ok(reply) => ended(app, name, reply),
+        Err(e) => Ok(solidcraft_mcp_server::text_result(e, true)),
+    }
+}
+
+/// The tool result of a docked call from the app's reply ([`Ended`]): the app's own result as it
+/// is (pictures included), a cancel or failure as a tool error, refused arguments as `Err`.
+pub(crate) fn ended(app: &str, name: &str, reply: Value) -> Result<Value, InvalidParams> {
+    match serde_json::from_value::<Ended>(reply) {
+        Ok(Ended::Result(result)) if result["content"].is_array() => Ok(result),
+        Ok(Ended::Result(other)) => Ok(solidcraft_mcp_server::text_result(format!("`{app}` answered `{name}` without a tool result: {other}"), true)),
+        Ok(Ended::BadParams(message)) => Err(InvalidParams(message)),
+        Ok(Ended::Cancelled(message)) => Ok(solidcraft_mcp_server::text_result(format!("cancelled: {message}"), true)),
+        Ok(Ended::Failed(message)) => Ok(solidcraft_mcp_server::text_result(message, true)),
+        Err(e) => Ok(solidcraft_mcp_server::text_result(format!("`{app}` answered `{name}` with what is not a docked call's end: {e}"), true)),
     }
 }

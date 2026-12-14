@@ -9892,9 +9892,17 @@ impl crate::Backend for Docking {
         match method {
             "mcp.docked.tools" => Ok(json!({"apps": self.apps})),
             "mcp.docked.call" => {
+                let command = params["arguments"]["command"].as_str().unwrap_or_default().to_owned();
                 self.calls.lock().unwrap().push(params);
-                Ok(docked_result())
+                match command.as_str() {
+                    "bad" => Ok(json!({"bad_params": "execute: unknown command `bad`"})),
+                    "slow" => Err(format!("{} `mcp.docked.call` is still running in the app", crate::backend::STILL_RUNNING)),
+                    _ => Ok(json!({"result": docked_result()})),
+                }
             }
+            "control.pending" => Ok(
+                json!({"pending": "`mcp.docked.call`", "method": "mcp.docked.call", "done": true, "reply": {"ok": true, "result": {"result": docked_result()}}}),
+            ),
             _ => Ok(json!({})),
         }
     }
@@ -9924,7 +9932,8 @@ fn docked_tool(name: &str) -> Value {
 
 /// A docked app's tools are listed as `<id>_<name>` with a first line naming the app; a name MCP
 /// does not take and an app whose prefix starts one of SolidCraft's own tools are left out; a call
-/// goes to the app with its own name, and its result, picture included, comes back as it is.
+/// goes to the app with its own name, and its result, picture included, comes back as it is,
+/// also through `pending`; arguments the app refuses are invalid params.
 #[test]
 fn docked_tools_are_listed_under_their_prefix_and_called_by_their_own_name() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9954,6 +9963,15 @@ fn docked_tools_are_listed_under_their_prefix_and_called_by_their_own_name() {
         assert_eq!(r["error"]["code"], -32602, "{name}: {r}");
     }
     assert_eq!(calls.lock().unwrap().len(), 1);
+    // Arguments the app refuses are invalid params too.
+    let r = call(&mut s, 4, "tools/call", json!({"name": "fieldcraft_execute", "arguments": {"command": "bad"}}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["message"], "execute: unknown command `bad`", "{r}");
+    // A call still running past the wait ends through `pending`, as the app's own tool result.
+    let r = call(&mut s, 5, "tools/call", json!({"name": "fieldcraft_execute", "arguments": {"command": "slow"}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = call(&mut s, 6, "tools/call", json!({"name": "pending", "arguments": {}}));
+    assert_eq!(r["result"]["content"], docked_result()["content"], "{r}");
 }
 
 /// The client is told to list the tools again on reaching an app with docked apps, when the app

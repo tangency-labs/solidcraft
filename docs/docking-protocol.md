@@ -881,7 +881,7 @@ without a second MCP server, connection or token.
 ```
 host   request  mcp.tools          {}                                      → { tools: [Tool] }
 guest  note     mcp.tools_changed  {}
-host   request  mcp.call           { name: String, arguments: Json }       → CallToolResult
+host   request  mcp.call           { name: String, arguments: Json, roots?: [String] }  → CallToolResult
 ```
 
 - `Tool` and `CallToolResult` are the Model Context Protocol's own (`name`, `description`,
@@ -902,7 +902,14 @@ host   request  mcp.call           { name: String, arguments: Json }       → C
   request, which the host maps to MCP's `notifications/progress` and `notifications/cancelled`.
   A long call answers in the host's own way (SolidCraft: `still running:`, then `pending`).
 - The guest checks every call as its own MCP server does (schemas, read and write roots, limits):
-  the host passes calls through, it does not vouch for them.
+  the host passes calls through, it does not vouch for them. Arguments it refuses are a `Refused`
+  failure with code `core.bad_params`, which the host's MCP server answers as -32602.
+- **Roots.** The host sends with each call, as `roots`, the folders its agent may reach: the MCP
+  client's roots, or, when the client gave none, the host's own agent folder scope (SolidCraft: its
+  `--allow-path` folders and its recovery folder; not the folders of the designs the agent opened
+  or saved, which reach only names that are not hidden, as `roots` cannot say). The guest keeps
+  every file the call reads or writes inside them, and refuses any other path with `Refused`.
+  Without `roots` the host's agent is not confined, and neither is the call.
 - `mcp` serves agents; `commands` serves the apps and their scripts. A guest that has both lists
   the same actions in each, from one table.
 

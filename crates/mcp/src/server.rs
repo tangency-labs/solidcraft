@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::{self, PathScope};
-use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, ResourceError, Tools, notification};
+use solidcraft_mcp_server::{Contents, Info, InvalidParams, ProgressReporter, Reference, ResourceError, Tools, notification};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
 
@@ -694,6 +694,120 @@ impl Agent {
         emitted
     }
 
+    /// A call to one of SolidCraft's own or plugin tools.
+    fn call_own(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+        // The open design's folder counts, and goes on counting for the rest of this run when a
+        // save-as or open moves the design elsewhere (#7181).
+        let open = self.backend.design_path();
+        self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
+        let scope = self.scope.clone();
+        // Bridged, a call that names no `document` acts on this client's own tab (#27584). A batch
+        // from a file is judged by the file's steps, read once, as the batch reads them: the batch
+        // then runs those same steps, as if given inline.
+        let given = args;
+        let bridged = !self.backend.in_process();
+        let file_args = if name == "batch" && self.own_tabs && bridged {
+            vfs::scoped(scope.clone(), || crate::tools::batch_file_steps(args)).and_then(|steps| {
+                let mut map = args.as_object()?.clone();
+                map.remove("path");
+                map.insert("commands".into(), Value::Array(steps));
+                Some(Value::Object(map))
+            })
+        } else {
+            None
+        };
+        let args = file_args.as_ref().unwrap_or(args);
+        let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
+        let args = own_args.as_ref().unwrap_or(args);
+        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
+        if track_changes {
+            self.ensure_design_baseline();
+        }
+        let options = self.listed;
+        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
+        self.backend.set_progress(progress.cloned());
+        self.backend.set_cancel_flag(self.cancel.clone());
+        let backend = self.backend.as_mut();
+        let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
+        self.backend.set_progress(None);
+        self.backend.set_cancel_flag(None);
+        // Asked after the call: the first call may be the one that bridged to the app.
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+            // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
+            // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
+            // land behind the tab shown; a switch; a batch), a call still running, or an error
+            // that may come after the tab changed (a batch step, a failed `expect`). Asking the app
+            // which tab it shows would race with other clients, so later calls act on the tab
+            // shown, as before.
+            let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
+            self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        }
+        say_own_tab_gone(&mut result, own_args.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(name, "find_commands" | "skill_reference" | "running")
+            && !Self::result_unavailable(&result)
+            && result["isError"] != true
+            && !self.backend.in_process()
+        {
+            self.remote_call_succeeded = true;
+        }
+        // So does the folder of each design file the call opened or saved: the call reached it,
+        // so it was one of the agent's folders already. Only paths given in full: a running app
+        // resolves a relative one against its own working folder.
+        let dry_run_batch = name == "batch" && args.get("dry_run").and_then(Value::as_bool) == Some(true);
+        if result["isError"] != true && !dry_run_batch {
+            for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
+                self.scope = self.scope.take().map(|s| s.with_design_file(file));
+            }
+        }
+        if let Some(note) = self.backend.notice()
+            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(json!({"type": "text", "text": note}));
+        }
+        let doc_arg = args.get("document").filter(|v| !v.is_null());
+        // Reuse `document.revision` results directly before `structure()` wraps `content`.
+        if self.notifications_active()
+            && !ctx.is_cancelled()
+            && !Self::result_unavailable(&result)
+            && result["isError"] != true
+            && is_active_document_revision_call(name, args)
+            && let Some(state) = design_state_from_tool_result(&result)
+        {
+            if !self.backend.in_process() || self.last_design.is_some() {
+                self.observe_design_state(state);
+            } else {
+                self.ensure_design_baseline();
+            }
+        }
+        // What the user has selected goes with every reply, so "this" and "these" mean something.
+        let sel_state = if !ctx.is_cancelled() {
+            let (block, sel_state) = self.selection(name, &result, doc_arg);
+            if let Some(block) = block
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": block}));
+            }
+            sel_state
+        } else {
+            None
+        };
+        if self.options.structured {
+            structure(&mut result);
+        }
+        if track_changes && !ctx.is_cancelled() && !Self::result_unavailable(&result) {
+            if doc_arg.is_none()
+                && !self.backend.in_process()
+                && let Some(current) = sel_state
+            {
+                self.observe_design_state(current);
+            } else if let Some(current) = self.backend.design_state() {
+                self.observe_design_state(current);
+            }
+        }
+        result
+    }
+
     /// The tools of the docked apps changed, or the app with them went away (`gone`): tell the
     /// client to list the tools again.
     fn docked_tools_changed(&mut self, gone: bool) {
@@ -805,129 +919,24 @@ impl Tools for Agent {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
-        self.call_with_progress(name, args, None)
+        self.call_with_progress(name, args, None).unwrap_or_else(|InvalidParams(e)| solidcraft_mcp_server::text_result(e, true))
     }
 
-    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Result<Value, InvalidParams> {
         if let Some(route) = self.docked_checked.take().filter(|r| r.tool == name) {
-            // Passed through as the docked app answers it: none of SolidCraft's own additions.
+            // Passed through as the docked app answers it: none of SolidCraft's own additions. The
+            // agent's folders go with it as the call's roots.
+            let open = self.backend.design_path();
+            self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
             self.backend.set_progress(progress.cloned());
             self.backend.set_cancel_flag(self.cancel.clone());
-            let result = crate::docked_tools::call(self.backend.as_mut(), &route, args);
+            let backend = self.backend.as_mut();
+            let result = vfs::scoped(self.scope.clone(), || crate::docked_tools::call(backend, &route, args));
             self.backend.set_progress(None);
             self.backend.set_cancel_flag(None);
             return result;
         }
-        // The open design's folder counts, and goes on counting for the rest of this run when a
-        // save-as or open moves the design elsewhere (#7181).
-        let open = self.backend.design_path();
-        self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
-        let scope = self.scope.clone();
-        // Bridged, a call that names no `document` acts on this client's own tab (#27584). A batch
-        // from a file is judged by the file's steps, read once, as the batch reads them: the batch
-        // then runs those same steps, as if given inline.
-        let given = args;
-        let bridged = !self.backend.in_process();
-        let file_args = if name == "batch" && self.own_tabs && bridged {
-            vfs::scoped(scope.clone(), || crate::tools::batch_file_steps(args)).and_then(|steps| {
-                let mut map = args.as_object()?.clone();
-                map.remove("path");
-                map.insert("commands".into(), Value::Array(steps));
-                Some(Value::Object(map))
-            })
-        } else {
-            None
-        };
-        let args = file_args.as_ref().unwrap_or(args);
-        let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
-        let args = own_args.as_ref().unwrap_or(args);
-        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
-        if track_changes {
-            self.ensure_design_baseline();
-        }
-        let options = self.listed;
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
-        self.backend.set_progress(progress.cloned());
-        self.backend.set_cancel_flag(self.cancel.clone());
-        let backend = self.backend.as_mut();
-        let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
-        self.backend.set_progress(None);
-        self.backend.set_cancel_flag(None);
-        // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
-            // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
-            // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
-            // land behind the tab shown; a switch; a batch), a call still running, or an error
-            // that may come after the tab changed (a batch step, a failed `expect`). Asking the app
-            // which tab it shows would race with other clients, so later calls act on the tab
-            // shown, as before.
-            let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
-            self.own_document = if named { document_id_from_tool_result(&result) } else { None };
-        }
-        say_own_tab_gone(&mut result, own_args.as_ref());
-        #[cfg(not(target_arch = "wasm32"))]
-        if !matches!(name, "find_commands" | "skill_reference" | "running")
-            && !Self::result_unavailable(&result)
-            && result["isError"] != true
-            && !self.backend.in_process()
-        {
-            self.remote_call_succeeded = true;
-        }
-        // So does the folder of each design file the call opened or saved: the call reached it,
-        // so it was one of the agent's folders already. Only paths given in full: a running app
-        // resolves a relative one against its own working folder.
-        let dry_run_batch = name == "batch" && args.get("dry_run").and_then(Value::as_bool) == Some(true);
-        if result["isError"] != true && !dry_run_batch {
-            for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
-                self.scope = self.scope.take().map(|s| s.with_design_file(file));
-            }
-        }
-        if let Some(note) = self.backend.notice()
-            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
-        {
-            content.push(json!({"type": "text", "text": note}));
-        }
-        let doc_arg = args.get("document").filter(|v| !v.is_null());
-        // Reuse `document.revision` results directly before `structure()` wraps `content`.
-        if self.notifications_active()
-            && !ctx.is_cancelled()
-            && !Self::result_unavailable(&result)
-            && result["isError"] != true
-            && is_active_document_revision_call(name, args)
-            && let Some(state) = design_state_from_tool_result(&result)
-        {
-            if !self.backend.in_process() || self.last_design.is_some() {
-                self.observe_design_state(state);
-            } else {
-                self.ensure_design_baseline();
-            }
-        }
-        // What the user has selected goes with every reply, so "this" and "these" mean something.
-        let sel_state = if !ctx.is_cancelled() {
-            let (block, sel_state) = self.selection(name, &result, doc_arg);
-            if let Some(block) = block
-                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
-            {
-                content.push(json!({"type": "text", "text": block}));
-            }
-            sel_state
-        } else {
-            None
-        };
-        if self.options.structured {
-            structure(&mut result);
-        }
-        if track_changes && !ctx.is_cancelled() && !Self::result_unavailable(&result) {
-            if doc_arg.is_none()
-                && !self.backend.in_process()
-                && let Some(current) = sel_state
-            {
-                self.observe_design_state(current);
-            } else if let Some(current) = self.backend.design_state() {
-                self.observe_design_state(current);
-            }
-        }
-        result
+        Ok(self.call_own(name, args, progress))
     }
 
     fn resources(&self) -> Vec<Value> {
