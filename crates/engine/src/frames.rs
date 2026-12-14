@@ -1650,7 +1650,9 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // removals must not hide an owner, or force its points into the active component's frame.
     let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
         && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
-    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
+    // A Boundary Fill's cells go with its first tool, which the fill itself may have removed.
+    let fill_edit = params.get("command").and_then(Value::as_str) == Some("solid.boundary_fill");
+    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit || fill_edit) {
         edit_target().map(|feature| s.model.state_before(feature.id))
     } else {
         None
@@ -2248,7 +2250,8 @@ fn map_local_with_input(
                 Body => m.body(v),
                 TargetPoints => {
                     // A Boundary Fill has no target: its cells go with its first tool.
-                    let target = obj.get("target").or_else(|| obj.get("tools").and_then(|t| t.get(0))).and_then(Value::as_str);
+                    let first = obj.get("tools").and_then(|t| if t.is_string() { Some(t) } else { t.get(0) });
+                    let target = obj.get("target").or(first).and_then(Value::as_str);
                     let frame = target.and_then(|t| m.f.bodies(s).iter().find(|(world, own, _)| world == t || own == t).map(|(.., frame)| *frame));
                     frame.and_then(|frame| m.points_in(&frame, v))
                 }
