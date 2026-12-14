@@ -199,6 +199,16 @@ fn unread<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 
+/// Run `f` as if the machine could spare `bytes` for a STEP import, on this thread only. The stub
+/// reads no STEP, so no figure is kept: `f` runs as it is.
+pub fn step_with_memory_to_spare<R>(_bytes: usize, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Let go of every recent import: the stub keeps none, so there is nothing to forget.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {}
+
 /// A STEP file's bodies, product tree and warnings: refused.
 ///
 /// # Errors
