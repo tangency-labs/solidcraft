@@ -647,21 +647,7 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     })
 }
 
-/// Why [`delete_faces_grown`] deleted faces beyond the pick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Growth {
-    /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
-    Enclosed,
-    /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
-    /// a notch.
-    Emptied,
-    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
-    Stranded,
-    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
-    /// short of a side or its top.
-    Lump,
-}
+pub use solidcraft_kernel_api::op_values::Growth;
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
 /// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
