@@ -887,11 +887,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         && app.run("canvas.edit", p).is_ok()
     {
         // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
-        }
+        solidcraft_engine::fold_undo(&mut app.session.undo, m.depth, None);
     }
     match follow {
         Some(true) => {

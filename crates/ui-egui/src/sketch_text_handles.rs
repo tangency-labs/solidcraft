@@ -274,7 +274,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         params["height"] = json!(height);
     }
     if app.session.execute("sketch.edit_text", &params).is_ok() {
-        app.session.undo.truncate(d.depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, d.depth, None);
     }
 }
 
@@ -282,7 +282,7 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     let _ = app.session.execute("sketch.drag_end", &json!({}));
-    app.session.undo.truncate(d.depth + 1);
+    solidcraft_engine::fold_undo(&mut app.session.undo, d.depth, None);
     crate::sketch_text_move::end_drag(app);
 }
 

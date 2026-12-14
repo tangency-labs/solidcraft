@@ -1075,7 +1075,7 @@ pub(crate) fn merge_eye_drag(app: &mut SolveApp, dragged: bool) {
     // from being merged wrongly.
     let undo = &mut app.session.undo;
     if undo.len() > depth + 1 && undo.get(depth).is_some_and(|s| Arc::ptr_eq(&s.doc, &doc) && without_origin(s.visibility.clone()) == visibility) {
-        undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(undo, depth, None);
     }
 }
 

@@ -1744,6 +1744,73 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), before + 2);
     }
 
+    /// Steps after a live preview folded into one that starts at the preview's step (an assistant
+    /// message's changes, through `agent_chat::merge_undo`) are a new step: neither Cancel nor a
+    /// target change may undo it to take the preview back.
+    #[test]
+    fn steps_merged_into_a_live_preview_are_kept_by_cancel_and_target_changes() {
+        // Body1 and Body2 are the user's steps; Body1 is previewed red, Body2 is renamed, and the
+        // two steps are merged into one from the preview's step on.
+        fn previewed_renamed_and_merged() -> (crate::scenario::Harness, usize) {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Body2"})).unwrap();
+            let before = h.app.session.undo.len();
+            // As an assistant turn marks the history when it starts.
+            let (start_doc, start) = (h.app.session.doc.clone(), crate::agent_chat::UndoMark::of(&h.app.session.undo));
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let mut d = h.app.dialog.take().unwrap();
+            d.pick(&h.app.session, Sel::Body { name: "Body1".into() });
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            k.color = [200, 30, 30];
+            k.touched = true;
+            h.app.dialog = Some(d);
+            h.frames(2);
+            assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([200, 30, 30]));
+            assert_eq!(h.app.session.undo.len(), before + 1);
+            h.app.run_heavy("body.rename", json!({"bodies": ["Body2"], "name": "Renamed"})).unwrap();
+            h.frames(8);
+            assert_eq!(h.app.session.undo.len(), before + 2);
+            assert_eq!(crate::agent_chat::merge_undo(&mut h.app.session.undo, &start_doc, &start, "Agent"), 2);
+            assert_eq!(h.app.session.undo.len(), before + 1);
+            assert!(h.app.dialog.is_some(), "the merge leaves the Appearance dialog open");
+            (h, before)
+        }
+        let renamed = |h: &crate::scenario::Harness| {
+            let state = h.app.session.model.state();
+            state.body("Renamed").is_some() && state.body("Body2").is_none()
+        };
+
+        // Cancel after the merge: the merged step stays whole, with the preview in it, and the
+        // dialog no longer holds a live preview.
+        let (mut h, before) = previewed_renamed_and_merged();
+        let mut d = h.app.dialog.take().unwrap();
+        let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+        cancelled(&mut h.app, k);
+        assert!(!k.live && k.preview_step.is_none(), "Cancel left the preview live");
+        h.frames(8);
+        assert!(renamed(&h), "Cancel undid the merged step");
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([200, 30, 30]));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // A target change after the merge previews on the new targets without undoing the merged
+        // step, and Cancel then takes back only that new preview.
+        let (mut h, before) = previewed_renamed_and_merged();
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Renamed".into() });
+        h.app.dialog = Some(d);
+        h.frames(8);
+        assert!(renamed(&h), "a target change undid the merged step");
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Renamed").map(|l| l.color), Some([200, 30, 30]));
+        assert_eq!(h.app.session.undo.len(), before + 2);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(8);
+        assert!(renamed(&h), "Cancel undid the merged step");
+        assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
     #[test]
     fn editing_color_opacity_pbr_and_applying_live_previews_with_outline_only_highlight() {
         let mut h = crate::scenario::Harness::new();

@@ -719,7 +719,7 @@ pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let Some((w, i, p)) = selected(app) else { return };
     let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
     if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
-        app.session.undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
     }
 }
 

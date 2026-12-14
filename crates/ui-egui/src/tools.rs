@@ -637,7 +637,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         && app.run(tool.cmd, params).is_ok()
                     {
                         if let Some(before) = undo_before {
-                            app.session.undo.truncate(before + 1);
+                            solidcraft_engine::fold_undo(&mut app.session.undo, before, None);
                         }
                         tool.point_picks.clear();
                         if tool.preselected {

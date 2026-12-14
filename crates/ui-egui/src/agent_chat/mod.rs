@@ -4083,9 +4083,9 @@ pub(crate) fn merge_undo(
     let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
-    undo.truncate(first + 1);
-    if let Some(s) = undo.get_mut(first) {
-        s.label = label.to_string();
+    // Of more than one step, the merged step is a new one, with a new serial: an app that recorded
+    // the first step's (the Appearance dialog's live preview) no longer takes it for its own.
+    if let Some(s) = solidcraft_engine::fold_undo(undo, first, Some(label)) {
         s.steps = grouped.max(1);
         s.section = s.section.take().or(section);
     }

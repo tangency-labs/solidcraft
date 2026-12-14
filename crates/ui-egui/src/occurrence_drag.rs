@@ -280,9 +280,11 @@ pub(crate) fn run_frame(app: &mut SolveApp, params: serde_json::Value, step: Opt
     let before = app.session.doc.clone();
     let pushed = app.run("occurrence.drag", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     match own {
-        Some(own) => {
+        Some(mut own) => {
             if pushed {
                 app.session.undo.pop();
+                // It now takes this frame back too: a new step (`fold_undo`).
+                own.renew_serial();
             }
             app.session.undo.push(own);
             step
