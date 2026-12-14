@@ -1762,6 +1762,14 @@ fn insert_entities_3d(
                         ids.push(sk.add_drawn_wire_in(w, WireSpace::Component)?);
                     }
                 }
+                Geom3::Arc([from, through, to]) => {
+                    let (from, through, to) = (place(*from), place(*through), place(*to));
+                    match sk.add_drawn_arc_in(&[from, through, to], WireSpace::Component) {
+                        Ok(id) => ids.push(id),
+                        // Three points on one line (an arc of huge radius): its chord is the same curve.
+                        Err(_) => ids.push(sk.add_drawn_wire_in(&[from, to], WireSpace::Component)?),
+                    }
+                }
             }
         }
         // Joined end to end where the ends meet, once for the whole layer.

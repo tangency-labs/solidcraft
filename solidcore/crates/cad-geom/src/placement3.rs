@@ -46,6 +46,56 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
     )
 }
 
+/// The start, a middle point and the end of a DXF ARC, in world coordinates. `center` is in the
+/// entity's object coordinate system (its z is the elevation), the angles are degrees counter-
+/// clockwise from the OCS X axis, and an end angle at or below the start angle sweeps through 360.
+#[must_use]
+pub fn arc_three_points(
+    center: Vec3,
+    radius: f64,
+    start_deg: f64,
+    end_deg: f64,
+    extrusion: Vec3,
+) -> [Vec3; 3] {
+    let sweep = if end_deg > start_deg {
+        end_deg - start_deg
+    } else {
+        end_deg - start_deg + 360.0
+    };
+    let at = |deg: f64| {
+        let (sin, cos) = deg.to_radians().det_sin_cos();
+        ocs_to_world(
+            Vec3::new(center.x + radius * cos, center.y + radius * sin, center.z),
+            extrusion,
+        )
+    };
+    [
+        at(start_deg),
+        at(start_deg + sweep * 0.5),
+        at(start_deg + sweep),
+    ]
+}
+
+/// The point halfway along the arc of a polyline segment with a bulge, in world coordinates. The
+/// segment runs from `from` to `to` in the object coordinate system (same z). The bulge is the
+/// tangent of a quarter of the arc's included angle: positive turns counter-clockwise, which bulges
+/// to the right of the direction of travel. `None` when the segment has no length.
+#[must_use]
+pub fn bulge_midpoint(from: Vec3, to: Vec3, bulge: f64, extrusion: Vec3) -> Option<Vec3> {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let chord = (dx * dx + dy * dy).sqrt();
+    if chord.is_nan() || chord <= 1e-12 {
+        return None;
+    }
+    let sagitta = bulge * chord * 0.5;
+    let mid = Vec3::new(
+        (from.x + to.x) * 0.5 + sagitta * dy / chord,
+        (from.y + to.y) * 0.5 - sagitta * dx / chord,
+        from.z,
+    );
+    Some(ocs_to_world(mid, extrusion))
+}
+
 /// Scale every point about the origin by `k`.
 pub fn scale_points<'a>(points: impl IntoIterator<Item = &'a mut Vec3>, k: f64) {
     for p in points {
@@ -112,6 +162,39 @@ mod tests {
         assert!(
             (w.x - 3.0).abs() < 1e-12 && (w.y - 1.0).abs() < 1e-12 && (w.z - 2.0).abs() < 1e-12,
             "{w:?}"
+        );
+    }
+
+    #[test]
+    fn an_arc_and_a_bulge_give_their_middle_points() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        // Quarter circle of radius 2 about (1, 1, 5), from 0 to 90 degrees.
+        let [a, m, b] = arc_three_points(Vec3::new(1.0, 1.0, 5.0), 2.0, 0.0, 90.0, up);
+        let r2 = 2.0f64.sqrt();
+        assert!(
+            (a.x - 3.0).abs() < 1e-9 && (a.y - 1.0).abs() < 1e-9 && (a.z - 5.0).abs() < 1e-12,
+            "{a:?}"
+        );
+        assert!(
+            (m.x - (1.0 + r2)).abs() < 1e-9 && (m.y - (1.0 + r2)).abs() < 1e-9,
+            "{m:?}"
+        );
+        assert!(
+            (b.x - 1.0).abs() < 1e-9 && (b.y - 3.0).abs() < 1e-9,
+            "{b:?}"
+        );
+        // An end angle below the start sweeps through zero: 270 to 90 goes through 0.
+        let [_, m, _] = arc_three_points(Vec3::new(0.0, 0.0, 0.0), 1.0, 270.0, 90.0, up);
+        assert!((m.x - 1.0).abs() < 1e-9 && m.y.abs() < 1e-9, "{m:?}");
+        // A semicircle (bulge 1) from (0,0) to (2,0) counter-clockwise passes below the chord.
+        let m =
+            bulge_midpoint(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 1.0, up).unwrap();
+        assert!(
+            (m.x - 1.0).abs() < 1e-9 && (m.y + 1.0).abs() < 1e-9,
+            "{m:?}"
+        );
+        assert!(
+            bulge_midpoint(Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0), 1.0, up).is_none()
         );
     }
 

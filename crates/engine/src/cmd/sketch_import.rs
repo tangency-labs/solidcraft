@@ -1403,20 +1403,35 @@ mod tests {
         let id = r["sketch"].as_u64().unwrap();
         assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         // What a 3D import leaves out is counted by type in the reply.
-        let with_extras = dxf.replace(
-            "0\nPOINT",
-            "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n0\nPOINT",
-        );
+        let with_extras = dxf.replace("0\nPOINT", "0\nSPLINE\n10\n0\n20\n0\n0\nTEXT\n10\n0\n20\n0\n1\nA\n0\nTEXT\n10\n5\n20\n0\n1\nB\n0\nPOINT");
         let r = Session::default().execute("sketch.insert_dxf", &json!({"text": with_extras, "three_d": true})).unwrap();
         assert_eq!(r["curves"], 3, "{r}");
         let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(words.iter().any(|w| w.contains("1 ARC and 2 CIRCLE entities are not read in 3D")), "{words:?}");
+        assert!(words.iter().any(|w| w.contains("1 SPLINE and 2 TEXT entities are not read in 3D")), "{words:?}");
         // Without it the drawing is flattened onto the plane as before, and the reply says so.
         let mut s = Session::default();
         let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
         let id = r["sketch"].as_u64().unwrap();
         assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// Arcs, circles and the curved segments of polylines come in as true 3D arcs.
+    #[test]
+    fn arcs_circles_and_bulges_come_in_as_3d_arcs() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n\
+            0\nARC\n8\nA\n10\n0\n20\n0\n30\n2\n40\n5\n50\n0\n51\n90\n\
+            0\nCIRCLE\n8\nA\n10\n20\n20\n0\n30\n2\n40\n3\n\
+            0\nLWPOLYLINE\n8\nA\n90\n3\n70\n0\n38\n2\n10\n40\n20\n0\n10\n42\n20\n0\n42\n1\n10\n44\n20\n2\n\
+            0\nENDSEC\n0\nEOF\n";
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "by_layer": false})).unwrap();
+        // The arc, the circle's two halves, the polyline's straight piece and its curved segment.
+        assert_eq!(r["curves"], 5, "{r}");
+        assert!(r.get("warnings").and_then(|w| w.as_array()).is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().contains("not read"))), "{r}");
+        let id = r["sketch"].as_u64().unwrap();
+        let sk = super::sketch_store::read(&s.doc, id).unwrap();
+        assert_eq!(sk.wires.iter().filter(|w| w.arc.is_some()).count(), 4, "the arc, two circle halves and the bulge are true arcs");
     }
 
     /// Options the 3D import cannot honour are refused, not ignored: a grouped or simplified 3D
