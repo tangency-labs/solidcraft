@@ -54,11 +54,15 @@ pub enum GeoRef {
         at: Vec3,
         name: String,
     },
-    /// A body face: the one named `name`, else the one at `at`.
+    /// A body face: the one named `name`, else the one at `at`. `body` is the body the face was
+    /// picked on, saved only where the name alone finds no one face: a face two bodies share the
+    /// name of, as the cut faces of a split body do (#31340).
     Face {
         at: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<crate::BodyName>,
     },
     /// A plane (origin, construction, offset…).
     Plane { plane: PlaneRef },
@@ -416,19 +420,25 @@ fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
 /// The body and face a face reference picks, as the model is now.
 pub(crate) fn face_pick<'a>(st: &'a ModelState, g: &GeoRef) -> Result<(&'a ModelBody, usize)> {
     match g {
-        GeoRef::Face { at, name } => face_of(st, *at, name).map(|(b, i, _)| (b, i)),
+        GeoRef::Face { at, name, body } => face_of(st, *at, name, body).map(|(b, i, _)| (b, i)),
         _ => Err(bad("pick a face")),
     }
 }
 
 /// The face picked: (body, face index, point on it). A face picked with a name is the face the
-/// name finds, or the reference fails, asking for it to be picked again.
-fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec3)> {
+/// name finds, or the reference fails, asking for it to be picked again. With `body` (a name
+/// two bodies share) it is that body's face of the name, or the name's face elsewhere when
+/// that body no longer has one.
+fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize, Vec3)> {
     // The named face itself: its nearest point to the old pick can lie on an edge it shares
     // (a corner round that a parameter moved away from the pick), where picking again by the
     // point finds the flat face beside it (#1255).
     if let Some(n) = name.as_deref() {
-        return crate::name_lookup::locate_face(st, n, at)
+        let hit = match body.as_ref().map(|b| b.0.as_str()) {
+            Some(on) => crate::name_lookup::locate_face_on_body(st, Some(on), n, at),
+            None => crate::name_lookup::locate_face(st, n, at),
+        };
+        return hit
             .and_then(|hit| st.bodies.get(hit.body).filter(|b| !b.body.is_mesh() && hit.face < b.body.face_count()).map(|b| (b, hit.face, hit.point)))
             .ok_or_else(|| DocError::reselect(n));
     }
@@ -451,9 +461,26 @@ pub fn mesh_pick_refusal(st: &ModelState, at: Vec3) -> Option<String> {
     Some(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name))
 }
 
+/// The solid bodies with a face named `name` at `at` ([`crate::name_lookup::locate_face_on_body`]).
+fn face_bodies(st: &ModelState, name: &str, at: Vec3) -> Vec<String> {
+    st.bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && crate::name_lookup::locate_face_on_body(st, Some(&b.name), name, at).is_some())
+        .map(|b| b.name.clone())
+        .collect()
+}
+
+/// The persistent name of `b`'s face at `at` (on it, else the nearest within the pick
+/// tolerance), as [`crate::naming::face_names_at`] names it on the first body that has one.
+fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
+    let tol = (b.body.size() * 1e-3).max(1e-3);
+    let face = b.body.face_at_point(at).ok().flatten().or_else(|| b.body.face_and_dist_at(at, tol).map(|(_, f)| f))?;
+    crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
+}
+
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
 /// their triangles are the body itself.
-fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
+pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     if !b.body.is_mesh() {
         return false;
     }
@@ -757,8 +784,8 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
 /// The centres of the circular edges that end a cylinder or cone face, from its B-rep (low, high
 /// along its axis), if it is one.
 fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
-    let GeoRef::Face { at, name } = of else { return None };
-    let (b, fi, _) = face_of(st, *at, name).ok()?;
+    let GeoRef::Face { at, name, body } = of else { return None };
+    let (b, fi, _) = face_of(st, *at, name, body).ok()?;
     let (origin, axis) = match kernel::face_surface(&b.body, fi) {
         Some(FaceSurface::Cylinder { origin, axis, .. }) => (origin, axis),
         Some(FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
@@ -783,8 +810,8 @@ fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
 /// The centres of the circular edges that bound a face (holes, circular bosses, rounded corners),
 /// if it has any.
 fn face_circular_centres(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
-    let GeoRef::Face { at, name } = of else { return None };
-    let (b, fi, _) = face_of(st, *at, name).ok()?;
+    let GeoRef::Face { at, name, body } = of else { return None };
+    let (b, fi, _) = face_of(st, *at, name, body).ok()?;
     if b.body.is_mesh() {
         return None;
     }
@@ -802,8 +829,8 @@ fn face_circular_centres(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
 
 /// The middles of the edges bounding a face.
 fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
-    let GeoRef::Face { at, name } = of else { return None };
-    let (b, fi, _) = face_of(st, *at, name).ok()?;
+    let GeoRef::Face { at, name, body } = of else { return None };
+    let (b, fi, _) = face_of(st, *at, name, body).ok()?;
     if b.body.is_mesh() {
         return None;
     }
@@ -838,7 +865,7 @@ fn nearest(found: Vec<Vec3>, at: Vec3) -> Option<(usize, Vec3)> {
 /// else the one nearest `at`), a face's circular edge centre, or a face's edge middle.
 fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<usize>) -> Result<Vec3> {
     match (kind, of) {
-        (SnapAt::Centre, GeoRef::Face { at: face_at, name }) => {
+        (SnapAt::Centre, GeoRef::Face { at: face_at, name, body }) => {
             if let Some(ends) = face_axis_ends(st, of) {
                 return match end {
                     Some(i) => ends.get(i).copied(),
@@ -846,7 +873,7 @@ fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<
                 }
                 .ok_or_else(|| bad("the snap point is gone"));
             }
-            if let Ok((b, fi, _)) = face_of(st, *face_at, name)
+            if let Ok((b, fi, _)) = face_of(st, *face_at, name, body)
                 && let Some(FaceSurface::Sphere { center, .. } | FaceSurface::Torus { center, .. }) = kernel::face_surface(&b.body, fi)
             {
                 return Ok(center);
@@ -920,8 +947,8 @@ pub fn sketch_point_position(st: &ModelState, sketch: u64, point: &str) -> Optio
 /// [`point`] finds. A named face or edge that is gone fails, asking for it to be picked again.
 pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
-        GeoRef::Face { at, name } => {
-            let (b, fi, p) = face_of(ctx.st, *at, name)?;
+        GeoRef::Face { at, name, body } => {
+            let (b, fi, p) = face_of(ctx.st, *at, name, body)?;
             if let Some(c) = kernel::cylinder_face_at(&b.body, p) {
                 let s = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), p.into());
                 let end = if (s - c.start).abs() <= (c.end - s).abs() { c.start } else { c.end };
@@ -955,8 +982,8 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             let (b, i, _) = edge_pick(st, *at, name)?;
             line_of_edge(b, i)
         }
-        GeoRef::Face { at, name } => {
-            let (b, fi, _) = face_of(st, *at, name)?;
+        GeoRef::Face { at, name, body } => {
+            let (b, fi, _) = face_of(st, *at, name, body)?;
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),
@@ -1023,8 +1050,8 @@ pub fn model_axis(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
 /// A flat end face starts the coil at its centre, growing along its outward normal
 /// ([`coil_end_face`]); other faces and edges give their axis as [`model_axis`] does.
 pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
-    if let GeoRef::Face { at, name } = geo
-        && let Some((centre, normal, _)) = coil_end_face(st, *at, name)?
+    if let GeoRef::Face { at, name, body } = geo
+        && let Some((centre, normal, _)) = coil_end_face_on(st, *at, name, body)?
     {
         return Ok((centre, normal));
     }
@@ -1038,7 +1065,12 @@ pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
 /// circle's centre, or the face's area centroid when no edge of it is a whole circle. `None` when
 /// the face is not flat.
 pub fn coil_end_face(st: &ModelState, at: Vec3, name: &Option<String>) -> Result<Option<(Vec3, Vec3, Option<f64>)>> {
-    let (b, fi, _) = face_of(st, at, name)?;
+    coil_end_face_on(st, at, name, &None)
+}
+
+/// [`coil_end_face`] of a face reference that names the body it was picked on ([`GeoRef::Face`]).
+fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<Option<(Vec3, Vec3, Option<f64>)>> {
+    let (b, fi, _) = face_of(st, at, name, body)?;
     let Some(FaceSurface::Plane { normal, .. }) = kernel::face_surface(&b.body, fi) else { return Ok(None) };
     let circle = kernel::face_edge_indices(&b.body, fi)
         .into_iter()
@@ -1073,11 +1105,11 @@ pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>>
             let (b, i, _) = edge_pick(st, *at, name)?;
             Ok(kernel::edge_circle(&b.body, i).map(|c| 2.0 * c.radius))
         }
-        GeoRef::Face { at, name } => {
-            if let Some((_, _, d)) = coil_end_face(st, *at, name)? {
+        GeoRef::Face { at, name, body } => {
+            if let Some((_, _, d)) = coil_end_face_on(st, *at, name, body)? {
                 return Ok(d);
             }
-            let (b, fi, _) = face_of(st, *at, name)?;
+            let (b, fi, _) = face_of(st, *at, name, body)?;
             Ok(match kernel::face_surface(&b.body, fi) {
                 Some(FaceSurface::Cylinder { radius, .. }) => Some(2.0 * radius),
                 _ => None,
@@ -1198,7 +1230,7 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
 
 /// The plane of a verified planar B-rep face at `at` (rejects curved faces and mesh bodies).
 pub fn planar_face_plane(st: &ModelState, at: Vec3) -> Result<Plane> {
-    let (b, fi, _) = face_of(st, at, &None)?;
+    let (b, fi, _) = face_of(st, at, &None, &None)?;
     match kernel::face_surface(&b.body, fi) {
         Some(FaceSurface::Plane { normal, point }) => Plane::from_normal(point, normal).ok_or_else(|| bad("degenerate face")),
         _ => Err(bad("the face is not planar")),
@@ -1209,8 +1241,8 @@ pub fn planar_face_plane(st: &ModelState, at: Vec3) -> Result<Plane> {
 pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     match g {
         GeoRef::Plane { plane } => ctx.doc.resolve_plane_in(ctx.vals, plane, ctx.depth + 1, ctx.component, Some(ctx.st)),
-        GeoRef::Face { at, name } => {
-            let (b, fi, q) = face_of(ctx.st, *at, name)?;
+        GeoRef::Face { at, name, body } => {
+            let (b, fi, q) = face_of(ctx.st, *at, name, body)?;
             match kernel::face_surface(&b.body, fi) {
                 Some(FaceSurface::Plane { normal, point }) => {
                     let o = q - normal * (q - point).dot(normal);
@@ -1325,8 +1357,8 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             // The pieces of one sketch curve lie on one circle: the first piece's centre.
             circles.first().map(|(c, _, _)| *c).ok_or_else(|| bad(format!("sketch curve `{curve}` has no length")))
         }
-        GeoRef::Face { at, name } => {
-            let (b, fi, _) = face_of(ctx.st, *at, name)?;
+        GeoRef::Face { at, name, body } => {
+            let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_centre(s).map_err(|e| worded(Asked::CentreFace, e)),
                 None => Err(bad("the face is not a sphere or torus")),
@@ -1708,8 +1740,8 @@ enum Touched<'a> {
 
 fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     match g {
-        GeoRef::Face { at, name } => {
-            let (b, fi, _) = face_of(ctx.st, *at, name)?;
+        GeoRef::Face { at, name, body } => {
+            let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
             Ok(kernel::face_surface(&b.body, fi).map_or(Touched::Face(b, fi), Touched::Surface))
         }
         // A construction or origin plane, or a component's origin plane (#23006).
@@ -1728,10 +1760,11 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
 /// ([`crate::name_lookup::coplanar_level_face`]): both halves of a split keep the cut face's
 /// name (#31138).
 fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
-    let GeoRef::Face { at, name: Some(n) } = g else { return touched(ctx, g) };
+    let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
@@ -1757,9 +1790,9 @@ fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Optio
         PlaneRef::Tangent { face, .. } => face,
         _ => return None,
     };
-    let GeoRef::Face { at, name } = &**face else { return None };
+    let GeoRef::Face { at, name, body } = &**face else { return None };
     let n = name.as_deref()?;
-    if face_of(st, *at, name).is_ok() {
+    if face_of(st, *at, name, body).is_ok() {
         return None;
     }
     crate::name_lookup::whole_again_surface_face(st, n, *at).map(|_| {
@@ -1796,7 +1829,9 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for g in refs {
         let found: Vec<String> = match g {
-            GeoRef::Face { at, name } => face_of(ctx.st, *at, name).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default(),
+            GeoRef::Face { at, name, body } => {
+                face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
+            }
             GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default(),
             GeoRef::Vertex { .. } => {
                 point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
@@ -2060,7 +2095,7 @@ impl GeoRef {
                 };
                 edge_pick(st, on, &None).ok().map(|_| on)
             }
-            GeoRef::Face { at, name } => face_of(st, *at, name).ok().map(|(_, _, p)| p),
+            GeoRef::Face { at, name, body } => face_of(st, *at, name, body).ok().map(|(_, _, p)| p),
             _ => None,
         }
     }
@@ -2082,9 +2117,45 @@ impl GeoRef {
     /// Picked faces and edges get their persistent names, and picked vertices the names of the
     /// edges that meet there (only those still missing them).
     pub fn name_picks(&mut self, st: &ModelState) {
+        self.name_picks_on(st, None);
+    }
+
+    /// The bodies a named face pick without a body could mean (#31340): where its name alone
+    /// finds no one face, each body that has a face of that name at its point. The cut faces of a
+    /// split body share a name and a place, and only the body says which half is meant. Empty
+    /// for any other pick.
+    pub fn face_bodies(&self, st: &ModelState) -> Vec<String> {
         match self {
-            GeoRef::Face { at, name: name @ None } => {
-                *name = crate::naming::face_names_at(st, &[*at]).into_iter().next().filter(|n| !n.is_empty());
+            GeoRef::Face { at, name: Some(n), body: None } if crate::name_lookup::locate_face(st, n, *at).is_none() => face_bodies(st, n, *at),
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
+    /// body, and keeps the body where the name alone finds no one face (#31340).
+    pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
+        match self {
+            GeoRef::Face { at, name: name @ None, body } => {
+                let on = picked.and_then(|p| st.bodies.iter().find(|b| b.name == p && !b.body.is_mesh()));
+                *name = match on {
+                    Some(b) => face_name_on(b, *at),
+                    None => crate::naming::face_names_at(st, &[*at]).into_iter().next().filter(|n| !n.is_empty()),
+                };
+                // Where the name alone finds no one face, the body picked on keeps it, or the one
+                // body that has the named face at the point. Several such bodies are not guessed
+                // between ([`Self::face_bodies`]).
+                if let Some(n) = name.as_deref()
+                    && crate::name_lookup::locate_face(st, n, *at).is_none()
+                {
+                    let holding = match on {
+                        Some(b) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
+                        None => match face_bodies(st, n, *at).as_slice() {
+                            [one] => Some(one.clone()),
+                            _ => None,
+                        },
+                    };
+                    *body = holding.map(crate::BodyName);
+                }
             }
             GeoRef::Edge { at, name: name @ None } => {
                 for b in bodies(st) {

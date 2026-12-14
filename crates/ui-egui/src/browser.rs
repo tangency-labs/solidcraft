@@ -356,6 +356,10 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
 #[path = "browser_model_tests.rs"]
 mod model_tests;
 
+#[cfg(test)]
+#[path = "browser_change_perf_tests.rs"]
+mod change_perf_tests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
@@ -4030,6 +4034,15 @@ fn folder_label(folder: &str) -> &'static str {
     }
 }
 
+/// What an item's eye says while it is on but the folder or group `key` around it is hidden, so
+/// the item still isn't drawn (#31170).
+pub(crate) fn hidden_by_folder(app: &SolveApp, key: &str) -> String {
+    let last = key.rsplit_once('/').map_or(key, |(_, last)| last);
+    let group = last.strip_prefix('g').and_then(|id| id.parse().ok()).and_then(|id| find_group(app, id));
+    let folder = group.map_or_else(|| solidcraft_ui_text::tr_label(folder_label(last)), |g| g.name.as_str());
+    tr!("browser.hidden_by_folder", folder = folder)
+}
+
 fn folder_static(folder: &str) -> &'static str {
     match folder {
         "bodies" => "bodies",
@@ -4425,6 +4438,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
+    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+        .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
+        .flatten()
+        .map(|key| hidden_by_folder(app, &key));
     let locked = match &e.sel {
         Some(Sel::Body { name }) => app.session.visibility.locked_bodies.contains(name),
         _ => e.locked,
@@ -4475,6 +4492,7 @@ fn entry_row(
             depth,
             fold: pattern_key.map(|_| patterns_open).or(built_key.as_ref().map(|_| built_open)),
             eye: Some(visible),
+            eye_note: eye_note.as_deref(),
             icon: e.icon,
             kind_tip: e.tip,
             label: marked.as_deref().unwrap_or(&e.label),
@@ -4985,8 +5003,20 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+///
+/// A command that only reads the design never asks (#31977); where a moved component sits makes
+/// no difference to it. That is one its specification declares read-only (Measure, Inspect
+/// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
+/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
+/// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+        spec.effect == solidcraft_engine::plugin::Effect::Read
+            || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
+    });
     app.session.has_uncaptured_positions()
+        && !reads
         && !matches!(
             what,
             "component.capture_position"

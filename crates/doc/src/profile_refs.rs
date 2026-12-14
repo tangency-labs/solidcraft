@@ -347,6 +347,7 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
 /// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
 /// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
+/// Only while a feature is evaluated: a command's pick is checked by the exact rule.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
     if curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
@@ -488,7 +489,10 @@ fn selection_indices_in(
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
-                        if let Some(index) = same_curve_runs(ss, curves) {
+                        // Only while a feature is evaluated: a command's pick stays exact.
+                        if notes.is_some()
+                            && let Some(index) = same_curve_runs(ss, curves)
+                        {
                             if !indices.contains(&index) {
                                 indices.push(index);
                             }
