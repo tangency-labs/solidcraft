@@ -16,6 +16,10 @@
 //! where it lies, so a split one is the piece the reference's point lies on (see
 //! [`locate_level_face_on_body`], #22281). A face whose name was worked out from
 //! geometry, found where the reference's point no longer lies, is reported: only geometry decided.
+//! So is a face named only by its place among a feature's faces (`F2:face:41`), except that a
+//! rebuild which renumbered the feature's faces finds it where the saved pick lies
+//! ([`numbered_face_at`]); a face a file numbered (a linked or imported body's) keeps its number,
+//! which Update Links keeps meaning the same face.
 //! Saved numbered Project links also have a compatibility check for a whole face that
 //! contains the saved pick and comes directly from its original construction feature.
 //! This check is local to manual sketch projection. A thread alone also finds a round side
@@ -1861,6 +1865,16 @@ fn recover_numbered_sphere_face<'a>(bodies: impl Iterator<Item = (usize, &'a Mod
     found.ok_or(Miss::Gone)
 }
 
+/// Whether face `face` of `b` is a file's own, read by an import or a link: a STEP part numbers
+/// its faces by their place in the file, and Update Links keeps a number meaning the same face as
+/// the part changes (and says when it cannot vouch for it), so a rebuild never renumbers it.
+fn face_from_file(b: &ModelBody, face: usize) -> bool {
+    b.body
+        .face_sources()
+        .and_then(|sources| sources.get(face))
+        .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::Imported { .. })))
+}
+
 /// The one face of feature `stem` (`F2`) that a saved pick lies on, when a face named only by
 /// its place among that feature's faces (`F2:face:41`) no longer is the face it was: a rebuild
 /// renumbered the feature's faces, and the pick is all the old name still says. `None` when no
@@ -2606,8 +2620,10 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         // A face named only by its place among feature `F2`'s faces (`F2:face:41`) says
         // nothing more than that place. A rebuild may renumber the feature's faces (an exact
         // circle can split one face in two), and the saved pick is then the only thing left
-        // that says which face the design meant.
+        // that says which face the design meant. A file's own faces keep their numbers (see
+        // [`face_from_file`]).
         if !hit.on_point
+            && !face_from_file(one.1, one.2)
             && let Some(stem) = numbered_face_name(name)
             && let Some(p) = pick.filter(|p| p.is_finite())
             && let Some(hit) = numbered_face_at(bodies.clone(), stem, p)
@@ -3493,6 +3509,34 @@ mod tests {
         other.names = NameCell::saved(Arc::new(other_names), None);
         let hit = locate_in(std::iter::once((0, &other)), "F2:face:41", Some(Vec3::new(10., 3., 2.))).unwrap();
         assert_eq!(hit.face, minus_x);
+    }
+
+    #[test]
+    fn a_face_a_file_numbered_keeps_its_number_though_the_saved_pick_moved_off_it() {
+        use crate::history_names::FaceInfo;
+        // A STEP part numbers its faces by their place in the file, and Update Links keeps a
+        // number meaning the same face as the part changes: a joint on a hole that moved still
+        // points at the hole, and the saved pick, which did not move, lies on another face.
+        let solid = solidcraft_kernel::step_import(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body;
+        let mut body = ModelBody::new("Plate".into(), solid, 7);
+        assert!(
+            body.body.face_sources().is_some_and(|s| s.iter().flatten().any(|s| matches!(s, solidcraft_kernel::FaceSource::Imported { .. }))),
+            "a STEP body's faces are the file's"
+        );
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (kept, moved) = (at(-Vec3::X), at(Vec3::X));
+        names_of_faces[kept] = "F7:face:41".into();
+        names_of_faces[moved] = "F7:face:50".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let pick = crate::naming::face_spots(&body)[moved].as_ref().unwrap().point;
+        let hit = locate_in(std::iter::once((0, &body)), "F7:face:41", Some(pick)).unwrap();
+        assert_eq!(hit.face, kept, "the file's number still names its face");
+        assert!(!hit.on_point);
     }
 
     #[test]
