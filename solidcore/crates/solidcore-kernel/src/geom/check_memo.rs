@@ -63,9 +63,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
-    /// The orientations the 3D walk of a face loop found, by the digest of what it reads
-    /// ([`loop_walk_key`]).
-    walks: HashMap<ContentId, crate::nurbs::b_spline_surface_n_lib::p2::OrientType>,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -244,48 +244,14 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
 /// again.
 const MOST_WALKS: usize = 4096;
 
-/// Not upstream: the key of the 3D walk of a face loop ([`crate::topology::face::p3`]'s
-/// `loop_orientation_3d`), the digest of all it reads: face `f`'s surface, tolerance and
-/// parameter domain ([`surface_id`]), and for each of `edgeuses` in order its sense and its
-/// edge's curve, interval and tolerance ([`edge_geometry_id`]), under the kernel's inputs
-/// ([`salt`]). The walk's answer is a function of these alone (its sample budget and passes
-/// are constants), so a loop met again with the same content walks to the same answer: a
-/// blend's candidate results, refused and built again with other edges, carry the same corner
-/// patch, each walked again at seconds a time (the cast bracket's rounds, 2026-12-13). `None`
-/// when the memo is off, or a part has no digest (a blend's own definition).
-pub(crate) fn loop_walk_key(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    edgeuses: &[crate::topology::EdgeuseId],
-) -> Option<ContentId> {
-    use crate::topology::edgeuse::p1 as eu1;
-    let mut d = Digest::new();
-    d.tag(0x100F);
-    d.hashed(&salt(k, false)?);
-    d.hashed(&surface_id(b, f)?);
-    d.usize(edgeuses.len());
-    for &eu in edgeuses {
-        d.hashed(&eu1::orientation(b, eu).ok()?);
-        d.hashed(&edge_geometry_id(b, eu1::edge(b, eu).ok()??)?);
-    }
-    Some(d.finish())
-}
-
-/// The orientation the walk keyed `key` found before, if kept.
-pub(crate) fn loop_walk(
-    k: &Kernel,
-    key: ContentId,
-) -> Option<crate::nurbs::b_spline_surface_n_lib::p2::OrientType> {
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
     k.check_memo.borrow().walks.get(&key).copied()
 }
 
-/// Keeps the orientation the walk keyed `key` found.
-pub(crate) fn keep_loop_walk(
-    k: &Kernel,
-    key: ContentId,
-    found: crate::nurbs::b_spline_surface_n_lib::p2::OrientType,
-) {
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
     let mut memo = k.check_memo.borrow_mut();
     if memo.walks.len() >= MOST_WALKS {
         memo.walks.clear();
@@ -719,7 +685,7 @@ impl Parts {
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
@@ -737,7 +703,7 @@ fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;
