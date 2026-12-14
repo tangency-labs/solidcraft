@@ -641,8 +641,52 @@ fn partials_on(
     // only as smooth as that line (T-4812 kernel review)
     let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
 
-    // the arc from the first rail to the second about the ball's centre, weights 1,
-    // cos(theta / 2), 1 (to total order lk: the rest is not asked for)
+    let sum = arc_over(&e, t, lk)?;
+
+    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
+    let mut out = Partials::default();
+    let mut fa = 1.0_f64;
+    for a in 0..=lk {
+        if a > 0 {
+            fa *= a as f64;
+        }
+        let mut fb = 1.0_f64;
+        for b in 0..=(lk - a) {
+            if b > 0 {
+                fb *= b as f64;
+            }
+            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
+            let mut scale = Ivl::from(fa * fb);
+            for _ in 0..i {
+                scale = scale * Ivl::from(d.b[0]);
+            }
+            for _ in 0..j {
+                scale = scale * Ivl::from(d.b[1]);
+            }
+            let [sx, sy, sz] = &sum.a;
+            out.set(
+                a,
+                b,
+                V3 {
+                    x: sx.at(i, j) * scale,
+                    y: sy.at(i, j) * scale,
+                    z: sz.at(i, j) * scale,
+                },
+            );
+        }
+    }
+    Ok((out, crossed, held))
+}
+
+/// The ball's circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
+/// the arc from the first rail to the second about the ball's centre, weights 1,
+/// cos(theta / 2), 1, as `EvaluateDefinition` makes it, in `(sigma, dt)` to total order `lk`
+/// (the rest is not asked for).
+///
+/// # Errors
+///
+/// `SM_ERR` where a radius or the arc's weight is not proved positive.
+fn arc_over(e: &Enclosure, t: Ivl, lk: usize) -> Result<Tv> {
     let one = Ivl::from(1.0);
     let mut rho1 = Tv::zero_with_order(lk, lk, lk);
     let mut rho2 = rho1.clone();
@@ -689,45 +733,11 @@ fn partials_on(
     let [bs0, bs1, bs2] = &basis;
     let wb1 = w.mul(bs1);
     let inv_den = t2_pow(&bs0.add(&wb1).add(bs2), -1.0)?;
-    let sum = rho1
+    Ok(rho1
         .times(bs0)
         .add(&p1.times(&wb1))
         .add(&rho2.times(bs2))
-        .times(&inv_den);
-
-    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
-    let mut out = Partials::default();
-    let mut fa = 1.0_f64;
-    for a in 0..=lk {
-        if a > 0 {
-            fa *= a as f64;
-        }
-        let mut fb = 1.0_f64;
-        for b in 0..=(lk - a) {
-            if b > 0 {
-                fb *= b as f64;
-            }
-            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
-            let mut scale = Ivl::from(fa * fb);
-            for _ in 0..i {
-                scale = scale * Ivl::from(d.b[0]);
-            }
-            for _ in 0..j {
-                scale = scale * Ivl::from(d.b[1]);
-            }
-            let [sx, sy, sz] = &sum.a;
-            out.set(
-                a,
-                b,
-                V3 {
-                    x: sx.at(i, j) * scale,
-                    y: sy.at(i, j) * scale,
-                    z: sz.at(i, j) * scale,
-                },
-            );
-        }
-    }
-    Ok((out, crossed, held))
+        .times(&inv_den))
 }
 
 /// The net's piece (by its knot span along s) that holds the part `s` of the definition:
