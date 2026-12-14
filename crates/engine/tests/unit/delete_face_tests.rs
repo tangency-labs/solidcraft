@@ -279,7 +279,41 @@ fn deleting_one_piece_of_a_split_face_leaves_the_neighbours_split_lines_where_th
     }
 }
 
-/// A pick that heals on its own deletes nothing more and says nothing of it.
+/// `delete-face-split-piece-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// two-sides script above (#32212), when the heal slanted the +Y side's split line: its pieces
+/// 300 and 100 mm². Opened now, the rebuild says the block came out differently and keeps it as
+/// saved; Undo shows it rebuilt, the +Y pieces 200 mm² each.
+#[test]
+fn a_split_piece_deleted_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-split-piece-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    // The areas of the +Y side's pieces, smallest first.
+    let y_pieces = |s: &mut Session| {
+        let listed = run(s, "model.faces", json!({"body": "Block"}));
+        let mut areas: Vec<f64> = listed["faces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| (f["centroid"][1].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6)
+            .filter_map(|f| f["area"].as_f64())
+            .collect();
+        areas.sort_by(f64::total_cmp);
+        areas
+    };
+    let near = |got: &[f64], want: [f64; 2]| got.len() == 2 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    let saved = y_pieces(&mut opened);
+    assert!(near(&saved, [100.0, 300.0]), "shown as 0.64.0 saved it at first: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    let kept = y_pieces(&mut opened);
+    assert!(near(&kept, [100.0, 300.0]), "kept as saved: {kept:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = y_pieces(&mut opened);
+    assert!(near(&rebuilt, [200.0, 200.0]), "{rebuilt:?}");
+}
+
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
     let mut s = crate::session();
