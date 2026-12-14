@@ -4459,7 +4459,15 @@ fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
             b.check_solid().unwrap();
             let report = b.check(crate::CheckLevel::All).unwrap();
             assert_eq!(report.failures, 0, "turn {turn} m {m}: {}", report.text);
-            b.to_record().unwrap();
+            // one shell, and the moved wall is still the one cylinder among the block's planes
+            let (record, _) = b.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "turn {turn} m {m}");
+            let cylinders = record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. }))
+                .count();
+            assert_eq!(cylinders, 1, "turn {turn} m {m}");
         }
     }
 }
