@@ -653,7 +653,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
 /// holds the body, and adopted by `adopt` (`M`: what the kernel gives back). `None` when no kernel
 /// is asked, it does not hold the body (counted), or it does not take the operation: solidcore
 /// runs it then.
-fn held_as<M, T>(
+pub(crate) fn held_as<M, T>(
     body: &Body,
     op: OpKind,
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
@@ -2123,6 +2123,100 @@ mod tests {
             assert_eq!((ta.record(), tb.record()), (want_a.record(), want_b.record()), "takes: {takes}");
             let made = |p: &Body| p.held_record_reads().is_some_and(|(made, _)| made);
             assert_eq!((made(&a), made(&b)), (!takes, !takes), "sheets' records made only when solidcore trims them");
+        }
+    }
+
+    /// Faces picked by index on a body a kernel holds (a stub with no solidcore form, not the
+    /// loopback, whose ids are not the record's indices) are offset into a surface by that
+    /// kernel, asked with its own ids of the picked faces: the surface is held by it, is
+    /// solidcore's, and no record of the body is made. A kernel that does not take it has
+    /// solidcore offset them from the record: the same surface.
+    #[test]
+    fn a_registered_kernel_offsets_the_faces_it_holds_into_a_surface() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldKernel, HeldLoop, HeldShell, HeldTopology};
+        use std::sync::{Arc, Mutex};
+        /// The kernel's ids: the record's indices moved up by this much.
+        const K: u64 = 1000;
+        #[derive(Debug)]
+        struct Shifted(Body);
+        impl HeldBody for Shifted {
+            fn backend(&self) -> BackendId {
+                BackendId("offsets")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                let mut t = solidcraft_kernel_api::topology::of_record(self.0.record());
+                let up = |i: &mut u64| *i += K;
+                for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+                    match shell {
+                        HeldShell::Faces { faces, wires } => {
+                            faces.iter_mut().for_each(|(f, _)| up(f));
+                            wires.iter_mut().for_each(up);
+                        }
+                        HeldShell::Wire { edges } => edges.iter_mut().for_each(up),
+                        HeldShell::Vertex { vertex } => up(vertex),
+                    }
+                }
+                for f in &mut t.faces {
+                    up(&mut f.id);
+                    for l in &mut f.loops {
+                        match l {
+                            HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| up(e)),
+                            HeldLoop::Vertex(v) => up(v),
+                        }
+                    }
+                }
+                for e in &mut t.edges {
+                    up(&mut e.id);
+                    e.vertices.iter_mut().for_each(up);
+                }
+                Some(Ok(t))
+            }
+        }
+        #[derive(Debug)]
+        struct Offsets {
+            takes: bool,
+            asked: Mutex<Vec<u64>>,
+        }
+        impl HeldKernel for Offsets {
+            fn backend(&self) -> BackendId {
+                BackendId("offsets")
+            }
+            fn offset_surface(
+                &self,
+                body: &dyn HeldBody,
+                faces: &[u64],
+                distance: f64,
+                tolerance: f64,
+            ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+                self.asked.lock().unwrap().extend_from_slice(faces);
+                if !self.takes {
+                    return None;
+                }
+                let own = &body.as_any().downcast_ref::<Shifted>().expect("its own body").0;
+                let picked: Vec<usize> = faces.iter().map(|&id| usize::try_from(id - K).unwrap()).collect();
+                let made = solidcraft_kernel_solidcore::surfaces::offset_faces(own, &picked, distance, tolerance);
+                Some(made.map(|b| Arc::new(Stubbed("offsets", b)) as Arc<dyn HeldBody>).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let picked = [1, 4];
+        let want = crate::surfaces::offset_faces(&solid, &picked, 2.0, 1e-7).unwrap();
+        assert!(want.held_body().is_none() && want.face_count() == 2, "solidcore's own two-face surface with no kernel registered");
+        for takes in [true, false] {
+            let kernel = Arc::new(Offsets { takes, asked: Mutex::new(Vec::new()) });
+            let held = Body::held(Arc::new(Shifted(solid.clone())));
+            let got = crate::held_kernel::with(kernel.clone(), || crate::surfaces::offset_faces(&held, &picked, 2.0, 1e-7))
+                .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
+            assert_eq!(*kernel.asked.lock().unwrap(), [1 + K, 4 + K], "asked in the kernel's own ids");
+            assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("offsets")), "held by the kernel that offset them");
+            assert_eq!(got.record(), want.record(), "takes: {takes}");
+            assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !takes, "the body's record made only when solidcore offsets");
         }
     }
 }
