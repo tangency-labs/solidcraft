@@ -1847,3 +1847,45 @@ fn every_other_build_keeps_the_updater() {
     check_now(&mut h.app, &ctx);
     assert!(h.app.updater.open, "Check now shows the update window");
 }
+
+#[test]
+fn update_max_version_caps_offers_and_ignores_invalid_policy() {
+    let mut h = crate::scenario::Harness::new();
+    let current = parse_version(current_version()).unwrap();
+    let cap = semver::Version::new(current.major + 1, 0, 0);
+    let below = semver::Version::new(current.major, current.minor + 1, 0);
+    let above = semver::Version::new(cap.major + 1, 0, 0);
+    for (policy, tag, expected) in [
+        (cap.to_string(), below.to_string(), true),
+        (cap.to_string(), cap.to_string(), true),
+        (cap.to_string(), above.to_string(), false),
+        ("invalid".into(), above.to_string(), true),
+        ("0.0.1".into(), "0.0.1".into(), false),
+    ] {
+        h.app.policy = crate::policy::Policy::from_json(&json!({"UpdateMaxVersion": policy}).to_string());
+        for from_feed in [false, true] {
+            let mut release = Release::parse(json!({"tag_name": tag, "assets": []}).to_string().as_bytes()).unwrap();
+            release.from_feed = from_feed;
+            h.app.updater.release = Some(release);
+            assert_eq!(offered(&h.app).is_some(), expected, "policy={policy}, tag={tag}, feed={from_feed}");
+        }
+    }
+}
+
+#[test]
+fn update_max_version_fetches_approved_tag_only_for_github() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let get: HttpGet = Arc::new(move |url| {
+        calls.lock().unwrap().push(url.to_string());
+        let tag = if url == LATEST_API { "v9.0.0" } else { "v2.0.0" };
+        Ok(json!({"tag_name": tag, "assets": []}).to_string().into_bytes())
+    });
+    let cap = semver::Version::new(2, 0, 0);
+    assert_eq!(fetch_approved(None, Some(&get), None, Some(&cap)).unwrap().tag, "v2.0.0");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    let release = fetch_approved(None, Some(&get), Some(FEED), Some(&semver::Version::new(0, 0, 1))).unwrap();
+    assert!(!approved(&release, Some(&semver::Version::new(0, 0, 1))));
+    assert_eq!(asked.lock().unwrap().last().unwrap(), FEED);
+}

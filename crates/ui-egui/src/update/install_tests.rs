@@ -92,6 +92,7 @@ fn net(files: Vec<(String, Vec<u8>)>) -> Net {
     Net {
         feed: None,
         feed_url: None,
+        cap: None,
         get: Arc::new(move |url: &str| find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))),
         download: Arc::new(move |url: &str, to: &Path, progress: &dyn Fn(u64, Option<u64>) -> bool| {
             let body = find2(&f2, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
@@ -153,6 +154,7 @@ fn an_appimage_is_replaced_only_when_it_verifies() {
     let n = Net {
         feed: None,
         feed_url: None,
+        cap: None,
         get: Arc::new(move |url: &str| {
             let body = find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
             if url.ends_with(SUMS) {
@@ -404,6 +406,7 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         let n = Net {
             feed: None,
             feed_url: None,
+            cap: None,
             get: Arc::new(move |url| {
                 if url == super::LATEST_API {
                     return answer.clone();
@@ -467,6 +470,7 @@ mod feed {
         let n = Net {
             feed: None,
             feed_url: Some(FEED.into()),
+            cap: None,
             get: Arc::new(move |url| {
                 a.lock().unwrap().push(url.to_string());
                 match url {
@@ -532,6 +536,7 @@ mod feed {
         let n = Net {
             feed: None,
             feed_url: Some(FEED.into()),
+            cap: None,
             get: Arc::new(get),
             download: Arc::new(|_, to, _| std::fs::write(to, b"new").map_err(|e| FetchError::Failed(e.to_string()))),
         };
@@ -587,4 +592,20 @@ mod feed {
         assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
+}
+
+#[test]
+fn update_max_version_blocks_install_before_package_download() {
+    let dir = scratch("update-cap");
+    let target = dir.join("SolidCraft.AppImage");
+    std::fs::write(&target, b"old version").unwrap();
+    let mut network = net(Vec::new());
+    network.cap = Some(semver::Version::new(1, 0, 0));
+    let release = release_with(&[]);
+    let error =
+        run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &network, &dir, &Progress::default())
+            .unwrap_err();
+    assert!(error.contains("approved version"), "{error}");
+    assert_eq!(std::fs::read(target).unwrap(), b"old version");
+    std::fs::remove_dir_all(dir).unwrap();
 }

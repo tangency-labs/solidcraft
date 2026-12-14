@@ -1,0 +1,6 @@
+{
+  "en": {
+    "update.approved_up_to": "Your organization has approved updates up to {version}.",
+    "update.exceeds_approval": "This release exceeds your organization\u2019s approved version. Nothing was installed."
+  }
+}

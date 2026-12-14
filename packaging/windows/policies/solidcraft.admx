@@ -63,6 +63,13 @@
         <text id="UpdateFeedUrl" valueName="UpdateFeedUrl" maxLength="2048" required="true" />
       </elements>
     </policy>
+    <policy name="UpdateMaxVersion" class="Both" displayName="$(string.UpdateMaxVersion)" explainText="$(string.UpdateMaxVersion_Explain)" presentation="$(presentation.UpdateMaxVersion)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <text id="UpdateMaxVersion" valueName="UpdateMaxVersion" maxLength="128" required="true" />
+      </elements>
+    </policy>
     <policy name="DefaultUnits" class="Both" displayName="$(string.DefaultUnits)" explainText="$(string.DefaultUnits_Explain)" presentation="$(presentation.DefaultUnits)" key="Software\Policies\SolidCraft">
       <parentCategory ref="SolidCraft" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />

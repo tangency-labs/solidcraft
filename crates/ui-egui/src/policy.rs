@@ -167,8 +167,10 @@ pub enum Setting {
 /// The organization's name, shown as "Managed by {name}". Mandatory only; it locks nothing.
 pub const ORGANIZATION_NAME: &str = "OrganizationName";
 
-/// The update feed: an https URL that answers like GitHub's `releases/latest` (#25187). Mandatory
-/// only; it locks no preference.
+/// The newest version an organization approves for updates.
+pub const UPDATE_MAX_VERSION: &str = "UpdateMaxVersion";
+
+/// The organization's https update feed; mandatory only.
 pub const UPDATE_FEED_URL: &str = "UpdateFeedUrl";
 
 /// The longest update feed URL, in characters.
@@ -237,6 +239,7 @@ pub struct Layer {
     pub settings_profiles: Vec<String>,
     /// [`UPDATE_FEED_URL`], when it is a valid https URL (see [`clean_feed_url`]).
     pub update_feed_url: Option<String>,
+    pub update_max_version: Option<semver::Version>,
 }
 
 impl Layer {
@@ -333,6 +336,10 @@ impl Layer {
             update_check_hours,
             organization: text(ORGANIZATION_NAME),
             log_folder,
+            update_max_version: match get(UPDATE_MAX_VERSION) {
+                Some(Value::Text(text)) => semver::Version::parse(&text).ok(),
+                _ => None,
+            },
             update_feed_url,
             settings_profiles,
         }
@@ -360,6 +367,7 @@ impl Layer {
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
             || self.update_feed_url.is_some()
+            || self.update_max_version.is_some()
             || self.log_folder.is_some()
     }
 
@@ -386,6 +394,7 @@ impl Layer {
             log_folder: self.log_folder.or(under.log_folder),
             settings_profiles,
             update_feed_url: self.update_feed_url.or(under.update_feed_url),
+            update_max_version: self.update_max_version.or(under.update_max_version),
         }
     }
 }
@@ -615,7 +624,12 @@ impl Policy {
         self.mandatory.organization.as_deref()
     }
 
-    /// The administrator's update feed ([`UPDATE_FEED_URL`]); None: update checks ask GitHub.
+    /// The mandatory approval limit; invalid and recommended values do not apply.
+    pub fn update_max_version(&self) -> Option<&semver::Version> {
+        self.mandatory.update_max_version.as_ref()
+    }
+
+    /// The administrator's update feed; None: update checks ask GitHub.
     pub fn update_feed_url(&self) -> Option<&str> {
         self.mandatory.update_feed_url.as_deref()
     }
@@ -1999,6 +2013,7 @@ mod tests {
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,
             UPDATE_FEED_URL,
+            UPDATE_MAX_VERSION,
         ]) {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
             assert!(adml.contains(&format!(r#"<string id="{name}">"#)), "{name} is missing from solidcraft.adml");
@@ -2091,5 +2106,19 @@ mod tests {
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");
         }
         assert!(mobileconfig.contains(&format!("<string>{MACOS_DOMAIN}</string>")));
+    }
+}
+
+#[cfg(test)]
+mod update_max_version_tests {
+    #[test]
+    fn update_max_version_is_mandatory_and_invalid_values_are_unset() {
+        use super::Policy;
+        let policy = Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        assert_eq!(policy.update_max_version().unwrap().to_string(), "2.0.0");
+        assert!(policy.managed_by().is_some());
+        for text in [r#"{"UpdateMaxVersion":"bad"}"#, r#"{"UpdateMaxVersion":2}"#, r#"{"Recommended":{"UpdateMaxVersion":"2.0.0"}}"#, "{}"] {
+            assert!(Policy::from_json(text).update_max_version().is_none());
+        }
     }
 }
