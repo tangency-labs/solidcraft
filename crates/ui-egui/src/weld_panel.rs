@@ -67,8 +67,6 @@ impl WeldType {
 /// The icon of a groove weld made with the groove at `groove` in the document's list
 /// (`solidcraft_engine::doc::weld::GROOVES`): that groove's elementary symbol.
 fn groove_icon(groove: usize) -> &'static str {
-    // shortcut: double-U and double-J show the single U and J icons; draw their own (the
-    // elementary symbol on both sides, as x and k) when the icon set is next touched
     const ICONS: [&str; 11] = [
         "weld_symbol_square",
         "weld_symbol_v",
@@ -79,8 +77,8 @@ fn groove_icon(groove: usize) -> &'static str {
         "weld_symbol_hy",
         "weld_symbol_x",
         "weld_symbol_k",
-        "weld_symbol_u",
-        "weld_symbol_j",
+        "weld_symbol_uu",
+        "weld_symbol_jj",
     ];
     ICONS.get(groove).copied().unwrap_or("weld_symbol_v")
 }
